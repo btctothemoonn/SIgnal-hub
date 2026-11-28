@@ -10,7 +10,7 @@
 // reported, not counted as fresh failures.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -127,7 +127,9 @@ export function check(now = Date.now()) {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// systemd starts this script through the signal-hub-current release symlink.
+const entry = process.argv[1];
+if (entry && existsSync(entry) && realpathSync(entry) === import.meta.filename) {
   let result;
   try {
     result = check();

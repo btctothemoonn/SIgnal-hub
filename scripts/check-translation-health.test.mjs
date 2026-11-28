@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { summarizeWorker } from "./check-translation-health.mjs";
 
 const failure = (reason) => ({ event: "minimax_translation_failure", model: "MiniMax-M3", failure: reason });
@@ -19,3 +23,19 @@ assert.deepEqual(
   { translated: 2, failed: 1, failures: { unusable_output: 1 } },
 );
 console.log("ok - translation health check summarizes every translating worker");
+
+const tempDir = mkdtempSync(join(tmpdir(), "translation-watch-"));
+try {
+  const current = join(tempDir, "signal-hub-current");
+  symlinkSync(import.meta.dirname, current, "junction");
+  // An empty command search path makes systemctl fail on every platform.
+  const result = spawnSync(process.execPath, [join(current, "check-translation-health.mjs")], {
+    env: { ...process.env, PATH: tempDir },
+    encoding: "utf8",
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, "the linked entry point must report a failed check");
+  assert.equal(JSON.parse(result.stdout).status, "check_failed");
+} finally {
+  rmSync(tempDir, { recursive: true, force: true });
+}
