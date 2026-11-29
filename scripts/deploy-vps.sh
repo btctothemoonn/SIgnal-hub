@@ -105,6 +105,14 @@ if "$NODE_BIN" --env-file-if-exists="$APP_DIR/.env.local" -e 'process.exit(["1",
   "$NODE_BIN" --experimental-strip-types --experimental-transform-types scripts/x-owned-reader-worker.mjs --doctor
 fi
 
+# The independently configured news worker uses its own credential file and unit.
+# Restart it with the release when running, without managing its configuration.
+managed_services=("${services[@]}")
+if systemctl is-active --quiet signal-hub-eqn-news; then
+  services+=(signal-hub-eqn-news)
+  scripts+=(eqn-news-worker.mjs)
+fi
+
 activate() {
   local target="$1"
   local pending_link="${CURRENT_LINK}.pending-$$"
@@ -146,6 +154,8 @@ rollback() {
       fi
       if [[ -f "$previous_release/scripts/${scripts[$index]}" ]]; then
         rollback_services+=("$service")
+      elif [[ "$service" == "signal-hub-eqn-news" ]]; then
+        sudo systemctl stop "$service" || true
       else
         sudo systemctl disable --now "$service" || true
       fi
@@ -169,6 +179,7 @@ trap 'rollback 143' TERM INT
 # A final drop-in preserves existing environment, resource and security settings.
 for index in "${!services[@]}"; do
   service="${services[$index]}"
+  if [[ "$service" == "signal-hub-eqn-news" ]]; then continue; fi
   if ! systemctl cat "$service" >/dev/null 2>&1; then
     sudo tee "/etc/systemd/system/$service.service" >/dev/null <<EOF
 [Unit]
@@ -226,7 +237,7 @@ fi
 if [[ "$wss_enabled" == "0" ]] && systemctl cat signal-hub-x-pipeline >/dev/null 2>&1; then
   sudo systemctl disable --now signal-hub-x-pipeline
 fi
-sudo systemctl enable "${services[@]}" >/dev/null
+sudo systemctl enable "${managed_services[@]}" >/dev/null
 sudo systemctl restart "${services[@]}"
 if [[ "$push_enabled" == "0" ]] && systemctl cat signal-hub-web-push >/dev/null 2>&1; then
   sudo systemctl disable --now signal-hub-web-push

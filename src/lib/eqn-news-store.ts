@@ -156,15 +156,17 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     if (JSON.stringify(updated) === JSON.stringify(found)) return false;
     return transaction(() => { write(updated); bump(); return true; });
   }
-  // One-time repair for rows stored before text pair extraction existed. Existing exchange-provided coins win.
-  if (!getState("migration:textCoins:v1")) {
+  // Recheck untagged rows written by the older parser. Preserve provider-supplied tags.
+  const pairMigration = "migration:textCoins:v2";
+  if (!getState(pairMigration)) {
     transaction(() => {
+      if (getState(pairMigration)) return;
       const rows = db.prepare("SELECT json FROM eqn_news WHERE json_array_length(json_extract(json,'$.coins'))=0").all().map((row) => decode(row)!);
       for (const row of rows) {
         const coins = extractEqnTextCoins(row.title, row.original).map((symbol) => ({ symbol, assetId: null, marketCapAtPublish: null }));
         if (coins.length) { const updated = { ...row, coins }; updated.score = scoreEqnNews(updated); write(updated); }
       }
-      db.prepare("INSERT INTO eqn_news_state VALUES('migration:textCoins:v1','true') ON CONFLICT(key) DO NOTHING").run();
+      db.prepare("INSERT OR REPLACE INTO eqn_news_state VALUES(?,'true')").run(pairMigration);
       bump();
     });
   }

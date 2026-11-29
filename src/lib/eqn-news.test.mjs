@@ -18,6 +18,10 @@ assert.equal(core.normalizeEqnNews({ news_title: "x".repeat(50000), timestamp: 1
 assert.equal(core.normalizeEqnNews({ ...raw(1), images: ["/image/a.jpg", "javascript:bad"] }, "mcp").images[0], "https://eqn.news/image/a.jpg");
 const textCoins = (zh, en = zh) => core.normalizeEqnNews({ no: 9, time: "2026-11-17T09:00:00Z", zh, en, source: "Price Monitor", coins: [] }, "mcp").coins.map((coin) => coin.symbol);
 assert.deepEqual(textCoins("Bybit.P 监控：LONGXIAUSDT 在过去 10 秒内下跌了 6.5%"), ["LONGXIA"]);
+assert.deepEqual(textCoins("币安合约监测：OUSDT (O) 在过去 30 秒内下跌 6%。"), ["O"]);
+assert.deepEqual(textCoins("监测ETHUSDT上涨，BTC/USDT、SOL-USDC 同步上涨"), ["ETH", "BTC", "SOL"]);
+assert.deepEqual(textCoins("xETHUSDT TESTUSDTOKEN 123USDT USDT"), []);
+assert.deepEqual(textCoins("以USDC赚取返现"), []);
 assert.deepEqual(textCoins("价格监测：龙虾USDT (龙虾) 在过去 10 秒内下跌 5.4%。"), ["龙虾"]);
 assert.deepEqual(textCoins("🟢 [龙虾USDT] 多头进场", "PREDICTUSDT and 1000PEPEUSDT"), ["龙虾", "PREDICT", "PEPE"]);
 assert.deepEqual(textCoins("OKX将上线代币化股票xAVGO的USDC交易对", "USDT rewards for BTC holders"), [], "bare words and lowercase tokens are not guessed");
@@ -30,7 +34,7 @@ const dir = mkdtempSync(join(tmpdir(), "eqn-news-"));
 let store;
 try {
   store = openEqnNewsStore(join(dir, "news.sqlite"));
-  assert.equal(store.getState("migration:textCoins:v1"), true);
+  assert.equal(store.getState("migration:textCoins:v2"), true);
   const placeholder = core.normalizeEqnNews({ news_title: "WS", source_name: "BWENEWS", timestamp: 1794826821, url: "https://example.com/15258" }, "ws");
   store.upsert(placeholder);
   store.upsert(item);
@@ -51,6 +55,16 @@ try {
   assert.equal(store.get(item.id).title, item.title);
   assert.deepEqual(store.get(item.id).digest, ["point"]);
   assert.equal(store.get(item.id).coins[0].marketCapAtPublish, 1000);
+
+  // Simulate a historical row missed by the old worker, with v1 already applied.
+  const missed = core.normalizeEqnNews({ ...raw(18212), zh: "币安合约监测：OUSDT (O)", coins: [] }, "mcp");
+  store.upsert({ ...missed, coins: [] });
+  store.setState("migration:textCoins:v1", true);
+  store.setState("migration:textCoins:v2", false);
+  store.close();
+  store = openEqnNewsStore(join(dir, "news.sqlite"));
+  assert.deepEqual(store.get("18212").coins.map((coin) => coin.symbol), ["O"]);
+  assert.equal(store.feed({ coin: "O" }).items[0].id, "18212");
 
   store.setState("watermark:main", { no: 2, time: 1794826800000 });
   const calls = [];
@@ -188,7 +202,7 @@ try {
 
   const legacy = { ...core.normalizeEqnNews({ no: 501, time: "2026-11-17T09:00:00Z", zh: "价格监测：龙虾USDT (龙虾) 下跌", source: "Price Monitor" }, "mcp"), coins: [] };
   store.upsert(legacy);
-  store.setState("migration:textCoins:v1", null);
+  store.setState("migration:textCoins:v2", null);
   store.close();
   store = openEqnNewsStore(join(dir, "news.sqlite"));
   assert.deepEqual(store.get("501").coins.map((coin) => coin.symbol), ["龙虾"], "stored legacy rows are repaired once");

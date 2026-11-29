@@ -37,6 +37,8 @@ assert.match(source, /trap rollback ERR/);
 assert.match(source, /activate "\$previous_release"/);
 assert.match(source, /scripts\/check-deployment\.mjs/);
 assert.match(source, /systemctl restart/);
+assert.match(source, /systemctl is-active --quiet signal-hub-eqn-news[\s\S]*?services\+=\(signal-hub-eqn-news\)/);
+assert.match(source, /if \[\[ "\$service" == "signal-hub-eqn-news" \]\]; then continue; fi/);
 assert.match(source, /signal-hub-web/);
 assert.match(source, /signal-hub-stocks-cache/);
 assert.match(source, /signal-hub-daily-brief/);
