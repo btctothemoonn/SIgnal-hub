@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
-import { eqnArray, eqnNumber, eqnObject, eqnText, extractEqnTextCoins, scoreEqnNews } from "./eqn-news-core.ts";
+import { eqnArray, eqnNumber, eqnObject, eqnText, inferEqnNewsCoins, scoreEqnNews } from "./eqn-news-core.ts";
 import type { EqnFeedQuery, EqnRecord } from "./eqn-news-core.ts";
 import type { NewsFeed, NewsItem, NewsSourceSummary, NewsWorkerStatus } from "./news-terminal-types.ts";
 
@@ -157,13 +157,13 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     return transaction(() => { write(updated); bump(); return true; });
   }
   // Recheck untagged rows written by the older parser. Preserve provider-supplied tags.
-  const pairMigration = "migration:textCoins:v2";
+  const pairMigration = "migration:textCoins:v3";
   if (!getState(pairMigration)) {
     transaction(() => {
       if (getState(pairMigration)) return;
       const rows = db.prepare("SELECT json FROM eqn_news WHERE json_array_length(json_extract(json,'$.coins'))=0").all().map((row) => decode(row)!);
       for (const row of rows) {
-        const coins = extractEqnTextCoins(row.title, row.original).map((symbol) => ({ symbol, assetId: null, marketCapAtPublish: null }));
+        const coins = inferEqnNewsCoins(row.title, row.original);
         if (coins.length) { const updated = { ...row, coins }; updated.score = scoreEqnNews(updated); write(updated); }
       }
       db.prepare("INSERT OR REPLACE INTO eqn_news_state VALUES(?,'true')").run(pairMigration);

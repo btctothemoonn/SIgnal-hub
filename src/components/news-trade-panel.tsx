@@ -194,7 +194,7 @@ export function NewsTradePanel({
           {busy ? "提交中" : confirmation === "sell" ? "确认开空" : "开空"}
         </button>
       </div>
-      <div className={styles.tradeGate}>
+      {status?.enabled && status.mode === "live" ? <div className={styles.tradeGate}>
         {!status?.unlocked ? (
           <form
             onSubmit={async (event) => {
@@ -243,12 +243,12 @@ export function NewsTradePanel({
             锁定
           </button>
         )}
-      </div>
+      </div> : null}
       <p className={styles.gateReason}>
-        {!status?.enabled
-          ? "交易服务未启用"
-          : status.mode !== "live"
-            ? "账户只读"
+        {status?.mode === "readonly" && account?.configured
+          ? "账户只读"
+          : !status?.enabled
+            ? "交易服务未启用"
             : !account?.configured
               ? "当前账户待配置"
               : !account.connected
@@ -469,7 +469,9 @@ export function NewsPositions({
             </table>
           </div>
         ) : (
-          <div className={styles.emptySmall}>暂无挂单</div>
+          <div className={styles.emptySmall}>
+            {!status?.enabled && account?.configured ? "只读接入仅显示余额和持仓" : "暂无挂单"}
+          </div>
         )
       ) : null}
       {tab === "fills" ? (

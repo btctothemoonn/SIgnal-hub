@@ -28,6 +28,16 @@ export function extractEqnTextCoins(...texts: string[]): string[] {
   return found;
 }
 
+const NVIDIA_MENTION = /英伟达|英偉達|辉达|輝達|\b(?:NVIDIA|NVDA)\b/i;
+
+export function inferEqnNewsCoins(title: string, original: string): NewsItem["coins"] {
+  const symbols = extractEqnTextCoins(title, original);
+  if (symbols.length < 5 && !symbols.includes("NVDA") && [title, original].some(text => NVIDIA_MENTION.test(text))) {
+    symbols.push("NVDA");
+  }
+  return symbols.map(symbol => ({ symbol, assetId: null, marketCapAtPublish: null }));
+}
+
 export function eqnUrl(value: unknown, relative = false): string {
   const text = eqnText(value, 4096);
   if (!text) return "";
@@ -76,7 +86,7 @@ export function normalizeEqnNews(value: unknown, origin: EqnOrigin, receivedAt =
     return { symbol, assetId: eqnText(coin.asset_id, 160) || null, marketCapAtPublish: eqnNumber(coin.mc_at_publish) };
   }).filter((coin, index, all) => isEqnSymbol(coin.symbol) && all.findIndex((x) => x.symbol === coin.symbol) === index);
   const original = eqnText(row.body ?? row.en ?? i18n.en ?? title, 64000) || title;
-  const coins = listed.length ? listed : extractEqnTextCoins(title, original).map((symbol) => ({ symbol, assetId: null, marketCapAtPublish: null }));
+  const coins = listed.length ? listed : inferEqnNewsCoins(title, original);
   const item: EqnRecord = {
     id: no === null ? `ws:${identity}` : String(no), no, publishedAt, receivedAt,
     channels: eqnArray(row.channels ?? (origin === "ws" ? ["main"] : [])).map((x) => eqnText(x, 32)).filter((x) => (EQN_CHANNELS as readonly string[]).includes(x)).slice(0, 13),

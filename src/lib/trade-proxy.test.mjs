@@ -32,6 +32,26 @@ assert.deepEqual(Object.keys(status).sort(), ['enabled','mode','unlocked','csrfT
 assert.equal(status.fills[0].side, 'buy');
 assert.equal(status.unlocked, false);
 assert.equal(response.headers.get('cache-control'), 'private, no-store');
+const beforeHoldings = calls.length;
+const readonlyOptions = {
+  env: { ...env, TRADER_INTERNAL_TOKEN: undefined },
+  loadBinanceHoldings: async () => ({
+    updatedAt: new Date().toISOString(), warnings: [],
+    summary: { futuresAvailableBalance: 80, futuresMarginBalance: 100 },
+    futuresPositions: [{ symbol: 'BTCUSDT', side: 'SHORT', amount: -0.1, notional: 100, entryPrice: 1010,
+      markPrice: 1000, unrealizedPnl: 1, liquidationPrice: 0, leverage: 3 }],
+  }),
+};
+const readonly = await (await run(req('status'), 'status', readonlyOptions)).json();
+assert.equal(readonly.enabled, false);
+assert.equal(readonly.mode, 'readonly');
+assert.equal(readonly.error, null);
+assert.equal(readonly.accounts[0].connected, true);
+assert.equal(readonly.accounts[0].availableBalance, 80);
+assert.equal(readonly.accounts[0].positions[0].size, 0.1);
+assert.equal(readonly.accounts[0].positions[0].side, 'short');
+assert.equal(calls.length, beforeHoldings, 'read-only holdings do not call the order service');
+assert.equal((await run(new Request('https://hub.example/api/trade/status'), 'status', readonlyOptions)).status, 401);
 csrf = status.csrfToken;
 cookies += `; signal_hub_trade_csrf=${csrf}`;
 assert.equal((await run(req('order', {}), 'order')).status, 403);

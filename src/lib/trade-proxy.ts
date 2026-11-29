@@ -1,4 +1,5 @@
 import type { TradeStatus, TradeVenue } from './news-terminal-types.ts';
+import type { BinanceHoldingSnapshot } from './binance-holdings.ts';
 import { TradeAuth, tradeAuth, TradeHttpError, cookieValue, PIN_COOKIE, CSRF_COOKIE } from './trade-auth.ts';
 
 type Action = 'status' | 'unlock' | 'lock' | 'order' | 'cancel' | 'close-all';
@@ -12,6 +13,36 @@ export function offlineStatus(): Omit<TradeStatus, 'csrfToken' | 'unlocked'> {
   accounts: (['binance', 'hyperliquid'] as const).map(venue => ({ venue, configured: false, connected: false,
     availableBalance: null, equity: null, positions: [], orders: [], error: 'Trader service unavailable', updatedAt: null })),
   logs: [], error: 'Trader service unavailable; trading disabled' };
+}
+
+async function binanceHoldingsStatus(load: () => Promise<BinanceHoldingSnapshot>) {
+  const status = offlineStatus();
+  try {
+    const snapshot = await load();
+    const updatedAt = Date.parse(snapshot.updatedAt);
+    const fresh = Number.isFinite(updatedAt) && Date.now() - updatedAt < 120_000;
+    const connected = fresh && !snapshot.warnings.some(warning => warning.scope === 'futures');
+    const account = status.accounts[0];
+    account.configured = true;
+    account.connected = connected;
+    account.error = connected ? null : 'Binance 持仓暂未更新';
+    account.updatedAt = Number.isFinite(updatedAt) ? updatedAt : null;
+    if (connected) {
+      account.availableBalance = snapshot.summary.futuresAvailableBalance;
+      account.equity = snapshot.summary.futuresMarginBalance;
+      account.positions = snapshot.futuresPositions.map(position => ({
+        symbol: position.symbol, side: position.side === 'LONG' ? 'long' : 'short',
+        size: Math.abs(position.amount), notional: Math.abs(position.notional),
+        entryPrice: position.entryPrice, markPrice: position.markPrice,
+        unrealizedPnl: position.unrealizedPnl, liquidationPrice: position.liquidationPrice || null,
+        leverage: position.leverage,
+      }));
+    }
+    status.error = null;
+  } catch {
+    // Keep upstream failures and account secrets out of the response.
+  }
+  return status;
 }
 
 async function body(request: Request): Promise<Record<string, unknown>> {
@@ -49,6 +80,7 @@ function upstreamUrl(env: Env, action: Action): string {
 
 export async function handleTrade(request: Request, action: Action, options: {
   auth?: TradeAuth; env?: Env; fetch?: typeof fetch;
+  loadBinanceHoldings?: () => Promise<BinanceHoldingSnapshot>;
 } = {}): Promise<Response> {
   const auth = options.auth || tradeAuth, env = options.env || process.env;
   const fetcher = options.fetch || fetch;
@@ -72,7 +104,9 @@ export async function handleTrade(request: Request, action: Action, options: {
     }
     const data = action === 'status' ? undefined : await body(request);
     let upstream: Response;
-    try {
+    if (action === 'status' && !env.TRADER_INTERNAL_TOKEN && options.loadBinanceHoldings) {
+      upstream = Response.json(await binanceHoldingsStatus(options.loadBinanceHoldings));
+    } else try {
       upstream = await fetcher(upstreamUrl(env, action), { method: action === 'status' ? 'GET' : 'POST',
         headers: { Authorization: 'Bearer ' + env.TRADER_INTERNAL_TOKEN, 'Content-Type': 'application/json' },
         body: data ? JSON.stringify(data) : undefined, cache: 'no-store', redirect: 'error',
