@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { isMediaPage, playableMediaUrl } from "@/lib/feed-media";
+import { groupFeedMedia, isMediaPage, playableMediaUrl, xVideoUrl } from "@/lib/feed-media";
 import { SignalFeedFloatingNavigation } from "@/components/signal-feed-floating-navigation";
 import {
   Fragment,
@@ -537,13 +537,33 @@ function getMediaViewport(media: TelegramMediaPreview | null) {
   };
 }
 
-function FeedAttachment({ media, link, zoom }: { media: FeedMedia; link: string; zoom: (media: FeedMedia) => void }) {
+function FeedAttachment({ media, urls, link, zoom }: { media: FeedMedia; urls: string[]; link: string; zoom: (media: FeedMedia) => void }) {
   const [failed, setFailed] = useState(false);
-  const src = playableMediaUrl(media.playbackUrl) ?? playableMediaUrl(media.previewUrl);
+  const [variant, setVariant] = useState(0);
+  const [nearby, setNearby] = useState(false);
+  const video = useRef<HTMLVideoElement>(null);
+  const src = urls[variant];
+  useEffect(() => {
+    if (!video.current || nearby || !window.IntersectionObserver) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) {
+        setNearby(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: "150px" });
+    observer.observe(video.current);
+    return () => observer.disconnect();
+  }, [nearby, src]);
   const moving = media.kind === "gif" || media.kind === "video";
   const fallback = /^https?:\/\//i.test(link) ? <a href={link} target="_blank" rel="noreferrer" className="text-xs text-accent hover:underline">到原帖查看{moving ? "动图或视频" : "图片"}</a> : null;
-  if (failed || (!src && isMediaPage(media.previewUrl))) return fallback;
-  if (src) return <video src={src} poster={media.previewUrl === src || isMediaPage(media.previewUrl) ? undefined : media.previewUrl} controls playsInline loop={media.kind === "gif"} muted={media.kind === "gif"} preload="none" onError={() => setFailed(true)} className="block max-h-80 max-w-full" />;
+  if (src) return (
+    <video key={src} ref={video} src={xVideoUrl(src) ? `/api/x/video?src=${encodeURIComponent(src)}` : src}
+      poster={playableMediaUrl(media.previewUrl) || isMediaPage(media.previewUrl) ? undefined : media.previewUrl}
+      controls playsInline loop={media.kind === "gif"} muted={media.kind === "gif"}
+      preload={nearby ? "metadata" : "none"} onError={() => setVariant(variant + 1)}
+      className="block max-h-80 max-w-full" />
+  );
+  if (failed || isMediaPage(media.previewUrl) || playableMediaUrl(media.previewUrl)) return fallback;
   const image = <Image src={media.previewUrl} alt={media.label} {...getMediaViewport(media)} unoptimized onError={() => setFailed(true)} className="block max-h-80 w-full object-contain" />;
   if (moving && !/\.gif(?:$|[?#])|^data:image\/gif/i.test(media.previewUrl) && !/^image\/gif$/i.test(media.mimeType)) return <>{image}{fallback}</>;
   return <button type="button" onClick={() => zoom(media)} aria-label={`查看${media.label}大图`} className="block w-full cursor-zoom-in">{image}</button>;
@@ -551,13 +571,13 @@ function FeedAttachment({ media, link, zoom }: { media: FeedMedia; link: string;
 
 function FeedAttachments({ item, zoom }: { item: Pick<UnifiedNewsItem, "media" | "xMedia" | "link">; zoom: (media: FeedMedia) => void }) {
   const media: FeedMedia[] = item.xMedia ?? (item.media ? [item.media] : []);
-  const distinct = new Map<string, FeedMedia>();
-  for (const entry of media) {
-    if (isMediaPage(entry.previewUrl) && !entry.playbackUrl) continue;
-    if (!distinct.has(entry.previewUrl) || entry.playbackUrl) distinct.set(entry.previewUrl, entry);
-  }
-  const visible = distinct.size ? [...distinct.values()] : media.slice(0, 1);
-  return visible.length ? <div className="mt-2 grid gap-2" onClick={event => event.stopPropagation()}>{visible.map(entry => <FeedAttachment key={entry.playbackUrl ?? entry.previewUrl} media={entry} link={item.link} zoom={zoom} />)}</div> : null;
+  const groups = groupFeedMedia(media);
+  return groups.length ? (
+    <div className="mt-2 grid gap-2" onClick={event => event.stopPropagation()}>
+      {groups.map(group => <FeedAttachment key={JSON.stringify([group.media.previewUrl, ...group.urls])}
+        media={group.media} urls={group.urls} link={item.link} zoom={zoom} />)}
+    </div>
+  ) : null;
 }
 
 function requestTelegramSnapshot(options: {
