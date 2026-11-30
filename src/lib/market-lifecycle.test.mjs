@@ -119,8 +119,8 @@ test("lifecycle win rates settle at the exact horizon and preserve sampled close
     assert.deepEqual(early[0].horizons["1h"], { wins: 0, settled: 0 });
     assert.equal(early[1].total, 0);
     const expected = [
-      { kind: "startup", total: 1, horizons: { "1h": { wins: 1, settled: 1 }, "4h": { wins: 0, settled: 1 }, "24h": { wins: 1, settled: 1 } } },
-      { kind: "weakening", total: 1, horizons: { "1h": { wins: 1, settled: 1 }, "4h": { wins: 0, settled: 1 }, "24h": { wins: 0, settled: 0 } } },
+      { kind: "startup", total: 1, horizons: { "1h": { wins: 1, settled: 1, medianPct: 18.1 }, "4h": { wins: 0, settled: 1, medianPct: 0 }, "24h": { wins: 1, settled: 1, medianPct: 14.29 } } },
+      { kind: "weakening", total: 1, horizons: { "1h": { wins: 1, settled: 1, medianPct: 13.04 }, "4h": { wins: 0, settled: 1, medianPct: -13.04 }, "24h": { wins: 0, settled: 0 } } },
     ];
     assert.deepEqual(rates(at(0), at(202)), expected);
     assert.deepEqual(rates(at(101), at(202)).map(row => row.total), [0, 1]);

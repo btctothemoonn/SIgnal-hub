@@ -195,14 +195,12 @@ store.close();
     async getTickers24h() { return []; },
   };
   const alerts = {
-    getMarketAlertsSnapshot: () => ({
-      events: [
+    listAlertEvents: () => [
         { id: "e1", type: "volatility", symbol: "AUSDT", side: "LONG", occurredAt: new Date(T).toISOString(), price: 1, level: 1, trigger: "B加速·实时" },
         { id: "e2", type: "volatility", symbol: "BUSDT", side: "SHORT", occurredAt: new Date(T).toISOString(), price: 1, level: 1, trigger: "A趋势·实时" },
         { id: "equity", type: "volatility", symbol: "SOXSUSDT", side: "LONG", occurredAt: new Date(T).toISOString(), price: 1, level: 1, trigger: "A趋势·实时" },
         { id: "unknown", type: "volatility", symbol: "UNKNOWNUSDT", side: "LONG", occurredAt: new Date(T).toISOString(), price: 1, level: 1, trigger: "A趋势·实时" },
-      ],
-    }),
+    ],
   };
   const cycle = await runMarketSignalsCycle({ env: {}, nowMs, alerts, signals, client });
   assert.equal(cycle.filled, 1);
@@ -262,7 +260,7 @@ store.close();
       ];
     },
   };
-  const alerts = { getMarketAlertsSnapshot: () => ({ events: [] }) };
+  const alerts = { listAlertEvents: () => [] };
   const cycle = await runMarketSignalsCycle({ env: {}, nowMs: hourNow, alerts, signals, client });
   assert.equal(cycle.positioning.symbols, 1);
   assert.equal(cycle.positioning.coil, 1);
@@ -362,7 +360,7 @@ store.close();
     return `${context.signal.symbol} 说明`;
   };
   const client = { async getKlinesSince() { return []; }, async getHourlyOpenInterest() { return []; }, async getPremiumIndex() { return []; }, async getTickers24h() { return []; } };
-  const alerts = { getMarketAlertsSnapshot: () => ({ events: [] }) };
+  const alerts = { listAlertEvents: () => [] };
   const first = await runMarketSignalsCycle({ env: {}, nowMs: T + H, alerts, signals, client, generateNote });
   assert.equal(first.notes, 1);
   assert.deepEqual(asked.sort(), ["c1", "p1"]);
@@ -401,7 +399,7 @@ store.close();
         return Response.json({ choices: [{ message: { content: "价格回调后出现提示。" } }] });
       },
     });
-    const input = { env: {}, alerts: { getMarketAlertsSnapshot: () => ({ events: [] }) },
+    const input = { env: {}, alerts: { listAlertEvents: () => [] },
       signals, client: {}, generateNote };
     await runMarketSignalsCycle({ ...input, nowMs: T + H });
     await runMarketSignalsCycle({ ...input, nowMs: T + 2 * H });
@@ -438,7 +436,7 @@ store.close();
     },
     async getKlinesSince() { return []; }, async getHourlyOpenInterest() { return []; }, async getPremiumIndex() { return []; }, async getTickers24h() { return []; },
   };
-  const alerts = { getMarketAlertsSnapshot: () => ({ events: [] }) };
+  const alerts = { listAlertEvents: () => [] };
   await runMarketSignalsCycle({ env: { MARKET_SIGNAL_AI_ENABLED: "false" }, nowMs: T, alerts, signals, client });
   assert.deepEqual(signals.readSymbolClasses(), { NVDAUSDT: "EQUITY", PENDINGUSDT: "EQUITY", "0700USDT": "HK_EQUITY", XAUUSDT: "COMMODITY" });
   assert.deepEqual(signals.readBoardSymbols("crypto"), ["BTCUSDT"]);

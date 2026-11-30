@@ -13,7 +13,8 @@ export const eqnArray = (value: unknown): unknown[] => Array.isArray(value) ? va
 const HAN = "\\p{Script=Han}";
 const EQN_SYMBOL = new RegExp(`^[A-Z0-9${HAN}][A-Z0-9._${HAN}-]{0,31}$`, "u");
 export const isEqnSymbol = (value: string) => EQN_SYMBOL.test(value);
-const PAIR_IN_TEXT = new RegExp(`(?:(?<![A-Za-z0-9_])([A-Z0-9]{1,20}?)|(?<![A-Za-z0-9_${HAN}])([${HAN}]{2,6}))(?:[ \\t]*[/／][ \\t]*|-)?(?:USDT|USDC)(?![A-Za-z0-9_])`, "gu");
+const PAIR_IN_TEXT = new RegExp(`(?:(?<![A-Za-z0-9_])([A-Z0-9]{1,20}?)|(?<![A-Za-z0-9_${HAN}])([${HAN}]{2,6}))(?:[ \\t]*[/／][ \\t]*|-)?(?:USDT|USDC|KRW)(?![A-Za-z0-9_])`, "gu");
+const CASH_TICKER = /(?<![A-Za-z0-9_$])\$([A-Z][A-Z0-9]{0,14}|1000[A-Z][A-Z0-9]{0,14})(?![A-Za-z0-9_])/gu;
 const SCALED_PREFIX = /^1000(PEPE|SHIB|BONK|FLOKI|LUNC|XEC)$/;
 // ASCII pairs can touch Chinese prose. Han tickers need a boundary so prose isn't part of the base.
 export function extractEqnTextCoins(...texts: string[]): string[] {
@@ -22,6 +23,11 @@ export function extractEqnTextCoins(...texts: string[]): string[] {
     const base = match[1] ?? match[2];
     if (!/[A-Z\p{Script=Han}]/u.test(base)) continue;
     const symbol = base.replace(SCALED_PREFIX, "$1");
+    if (!found.includes(symbol)) found.push(symbol);
+    if (found.length >= 5) return found;
+  }
+  for (const text of texts) for (const match of text.matchAll(CASH_TICKER)) {
+    const symbol = match[1].replace(SCALED_PREFIX, "$1");
     if (!found.includes(symbol)) found.push(symbol);
     if (found.length >= 5) return found;
   }

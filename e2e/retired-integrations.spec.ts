@@ -18,7 +18,9 @@ test("retired integrations have no settings, navigation, or active endpoints", a
     await expect(page.getByRole("button", { name: "抖音博主" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Telegram 频道/ })).toBeVisible();
   }
-  await expect(page.getByRole("navigation", { name: "Mobile primary navigation" }).getByRole("link")).toHaveCount(5);
+  const links = page.getByRole("navigation", { name: "Mobile primary navigation" }).getByRole("link");
+  expect(await links.evaluateAll(items => items.map(item => item.getAttribute("href"))))
+    .toEqual(["/", "/alerts", "/news", "/intel", "/holding", "/stocks"]);
 
   const settings = await page.request.get("/api/settings");
   expect(settings.ok()).toBe(true);

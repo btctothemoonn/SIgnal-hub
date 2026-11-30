@@ -10,7 +10,7 @@ import {
   scoreShortSqueeze,
   squeezeRecoveryDecision,
 } from "./market-alerts-core.ts";
-import type { VolatilitySignal } from "./market-alerts-core.ts";
+import type { VolatilityRules, VolatilitySignal } from "./market-alerts-core.ts";
 import { qualifySqueeze, qualifySqueezeRecovery } from "./important-push-policy.ts";
 import { buildPushCandleWindow } from "./market-push-freshness.ts";
 import type { MarketPushObservation } from "./important-push-types.ts";
@@ -565,7 +565,7 @@ export function buildVolatilityInputFromKlines(input: {
     symbol: input.symbol,
     price: numberValue(input.ticker?.lastPrice, klineClose(latest1m) || klineClose(latest5m)),
     pct1m: percentChange(klineClose(latest1m), klineOpen(latest1m)),
-    pct5m: pct25m,
+    pct5m: percentChange(klineClose(latest5m), klineOpen(latest5m)),
     pct25m,
     pct24h: numberValue(input.ticker?.priceChangePercent),
     candle5mPct: percentChange(klineClose(latest5m), klineOpen(latest5m)),
@@ -598,11 +598,16 @@ function volatilityReasons(signal: VolatilitySignal) {
   ];
 }
 
+type FdvCache = Map<string, { value: number | null; expiresAt: number }>;
+const restFdvCache: FdvCache = new Map();
+const injectedFdvCaches = new WeakMap<BinanceMarketClient, FdvCache>();
+
 async function isFdvEligible(
   market: SelectedMarket,
   client: BinanceMarketClient,
   minFdvUsd: number,
   minQuoteVolumeUsd = 0,
+  cache?: FdvCache,
 ) {
   // A thin contract can spike on a single taker order; require real 24h
   // turnover before FDV/CMC checks so low-liquidity wicks never alert.
@@ -614,7 +619,15 @@ async function isFdvEligible(
     return false;
   }
   if (isTradFiContract(market.meta) || !client.getFullyDilutedValuation) return true;
-  const fdv = await client.getFullyDilutedValuation(market.symbol, market.price);
+  const now = Date.now();
+  const cached = cache?.get(market.symbol);
+  const fdv = cached && cached.expiresAt > now
+    ? cached.value
+    : await client.getFullyDilutedValuation(market.symbol, market.price);
+  if (cache && (!cached || cached.expiresAt <= now)) {
+    if (cache.size >= 2048) cache.delete(cache.keys().next().value!);
+    cache.set(market.symbol, { value: fdv, expiresAt: now + (fdv === null ? 60_000 : 600_000) });
+  }
   return fdv === null || !Number.isFinite(fdv) || fdv <= 0 || fdv >= minFdvUsd;
 }
 
@@ -721,6 +734,7 @@ async function persistVolatilitySignal(input: {
   scheduleChart?: (event: ReturnType<Store["insertMarketAlertEvent"]>) => void;
   onDeliveryError?: (error: unknown) => void;
   isEligible?: () => Promise<boolean>;
+  rules: VolatilityRules;
   equityBoardOnly?: boolean;
 }) {
   const key = `${input.signal.side}:${input.signal.symbol}`;
@@ -729,6 +743,7 @@ async function persistVolatilitySignal(input: {
     strength: input.signal.strengthPct,
     nowMs: input.nowMs,
     owner: input.owner,
+    rules: input.rules,
   });
   if (!reservation.send || !reservation.next) return false;
   let event: ReturnType<Store["insertMarketAlertEvent"]> | null = null;
@@ -847,6 +862,8 @@ export async function runVolatilityRestScan(input: {
   const ownsStore = !input.store;
   const nowMs = input.nowMs ?? Date.now();
   const scanIso = new Date(nowMs).toISOString();
+  const fdvCache = input.client ? injectedFdvCaches.get(client) ?? new Map() : restFdvCache;
+  if (input.client) injectedFdvCaches.set(client, fdvCache);
   const chartQueue = createMarketAlertChartQueue({
     client,
     store,
@@ -948,6 +965,7 @@ export async function runVolatilityRestScan(input: {
           store,
           owner: `rest:${process.pid}:${market.symbol}:${nowMs}`,
           equityBoardOnly,
+          rules: config.volatilityRules,
           nowMs,
           deliverAlert: input.deliverAlert,
           scheduleChart: chartQueue.enqueue,
@@ -960,6 +978,7 @@ export async function runVolatilityRestScan(input: {
               client,
               config.minFdvUsd,
               config.minQuoteVolumeUsd,
+              fdvCache,
             ),
         });
       } catch (error) {
@@ -1432,6 +1451,7 @@ export async function startVolatilityWebSocketWorker(input: {
   createWebSocket?: (url: string) => Pick<WebSocket, "addEventListener" | "close">;
   once?: boolean;
   signal?: AbortSignal;
+  silenceTimeoutMs?: number;
 } = {}) {
   const config = mergeConfig(input.config);
   const store = input.store ?? openMarketAlertsStore();
@@ -1447,7 +1467,8 @@ export async function startVolatilityWebSocketWorker(input: {
       client.getExchangeInfo(),
       client.getTickers24h(),
     ]);
-    const activeVolatilitySymbols = new Set(store.getActiveVolatilitySymbols());
+    let activeKeys = new Set(store.getActiveVolatilityKeys());
+    const activeVolatilitySymbols = new Set([...activeKeys].map(key => key.split(":").at(-1)!));
     const allMarkets = selectFuturesUniverse(exchangeInfo, tickers, {
       topN: Math.max(1, tickers.length),
       excludeTradFi: false,
@@ -1525,23 +1546,7 @@ export async function startVolatilityWebSocketWorker(input: {
     const collectLiquidation = createLiquidationCollector(store);
     const pendingAlerts = new Map<string, Promise<unknown>>();
     let cacheHydration: Promise<void> = Promise.resolve();
-    const fdvCache = new Map<string, { eligible: boolean; expiresAt: number }>();
-    const cachedFdvEligibility = async (market: SelectedMarket) => {
-      const nowMs = Date.now();
-      const cached = fdvCache.get(market.symbol);
-      if (cached && cached.expiresAt > nowMs) return cached.eligible;
-      const eligible = await isFdvEligible(
-        market,
-        client,
-        config.minFdvUsd,
-        config.minQuoteVolumeUsd,
-      );
-      fdvCache.set(market.symbol, {
-        eligible,
-        expiresAt: nowMs + 10 * 60 * 1000,
-      });
-      return eligible;
-    };
+    const fdvCache: FdvCache = new Map();
     const recordWsError = (error: unknown) => {
       store.setMarketAlertsHeartbeat({
         worker: "volatility-ws",
@@ -1578,6 +1583,16 @@ export async function startVolatilityWebSocketWorker(input: {
       let cacheReady = false;
       const bufferedKlines = new Map<string, unknown>();
       let firstMessageTimer: ReturnType<typeof setTimeout> | null = null;
+      const silenceMs = input.silenceTimeoutMs ?? 60_000;
+      let lastMessageAt = Date.now();
+      let refreshActiveKeysAt = lastMessageAt + 10_000;
+      const watchdog = setInterval(() => {
+        if (!receivedFirstMessage || Date.now() - lastMessageAt < silenceMs) return;
+        if (finishTransport()) {
+          socket.close(4001, "market-message-timeout");
+          reject(new Error("Binance WebSocket market messages went silent"));
+        }
+      }, Math.min(1000, silenceMs));
       const refreshTimer = setTimeout(() => socket.close(1000, "refresh-universe"), config.wsRankRefreshMs);
       const onAbort = () => socket.close(1000, "shutdown");
       input.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1586,6 +1601,7 @@ export async function startVolatilityWebSocketWorker(input: {
         if (transportEnded) return false;
         transportEnded = true;
         clearTimeout(refreshTimer);
+        clearInterval(watchdog);
         if (firstMessageTimer) clearTimeout(firstMessageTimer);
         input.signal?.removeEventListener("abort", onAbort);
         try {
@@ -1595,6 +1611,13 @@ export async function startVolatilityWebSocketWorker(input: {
         }
         return true;
       };
+      const startFirstMessageTimeout = () => setTimeout(() => {
+        if (finishTransport()) {
+          socket.close(4000, "first-message-timeout");
+          reject(new Error("Binance WebSocket did not deliver the first market message in time"));
+        }
+      }, config.wsFirstMessageTimeoutMs);
+      firstMessageTimer = startFirstMessageTimeout();
       socket.addEventListener("open", () => {
         if (transportEnded) return;
         if (!input.once) nextCoverageAt = Math.ceil(Date.now() / 60_000) * 60_000;
@@ -1604,10 +1627,8 @@ export async function startVolatilityWebSocketWorker(input: {
           detail: `连接已建立，等待 ${subscribedMarkets.length} 个合约的首帧行情`,
           meta: { universe: markets.length, subscribed: subscribedMarkets.length, probe: input.once },
         });
-        firstMessageTimer = setTimeout(
-          () => socket.close(4000, "first-message-timeout"),
-          config.wsFirstMessageTimeoutMs,
-        );
+        if (firstMessageTimer) clearTimeout(firstMessageTimer);
+        firstMessageTimer = startFirstMessageTimeout();
       });
       const handleMessage = (rawData: unknown, replay = false) => {
         try {
@@ -1618,6 +1639,10 @@ export async function startVolatilityWebSocketWorker(input: {
             if (!input.once) collectLiquidation(payload, Date.now());
             return;
           }
+          const symbol = stringValue(payload.s).toUpperCase();
+          const kline = payload.k as JsonRecord | undefined;
+          if (!symbol || !(kline || (stream.endsWith("@ticker") && cache.has(symbol)))) return;
+          if (!replay) lastMessageAt = Date.now();
           if (!receivedFirstMessage) {
             receivedFirstMessage = true;
             if (firstMessageTimer) clearTimeout(firstMessageTimer);
@@ -1637,8 +1662,6 @@ export async function startVolatilityWebSocketWorker(input: {
             });
             if (input.once) socket.close(1000, "probe-complete");
           }
-          const symbol = stringValue(payload.s).toUpperCase();
-          const kline = payload.k as JsonRecord | undefined;
           if (!replay && kline?.x === true && stream === `${symbol.toLowerCase()}@kline_1m`) {
             // Binance marks the final frame even when the local clock is slightly behind.
             queueMinute(symbol, wsKlineToRow(kline), Number.POSITIVE_INFINITY);
@@ -1686,15 +1709,18 @@ export async function startVolatilityWebSocketWorker(input: {
           });
           const signal = evaluateWsVolatilitySignal(metrics, config.volatilityRules);
           const recoveryCalm = isVolatilityRecoveryCalm(metrics);
-          if (signal?.side !== "LONG" && recoveryCalm) {
-            store.recoverVolatilityAlert(`LONG:${symbol}`, nowMs);
-          } else if (!recoveryCalm) {
-            store.resetVolatilityRecovery(`LONG:${symbol}`, nowMs);
+          if (nowMs >= refreshActiveKeysAt) {
+            activeKeys = new Set(store.getActiveVolatilityKeys());
+            refreshActiveKeysAt = nowMs + 10_000;
           }
-          if (signal?.side !== "SHORT" && recoveryCalm) {
-            store.recoverVolatilityAlert(`SHORT:${symbol}`, nowMs);
-          } else if (!recoveryCalm) {
-            store.resetVolatilityRecovery(`SHORT:${symbol}`, nowMs);
+          for (const side of ["LONG", "SHORT"] as const) {
+            const key = side + ":" + symbol;
+            if (!activeKeys.has(key) || pendingAlerts.has(key)) continue;
+            if (signal?.side !== side && recoveryCalm) {
+              if (store.recoverVolatilityAlert(key, nowMs)) activeKeys.delete(key);
+            } else if (!recoveryCalm) {
+              store.resetVolatilityRecovery(key, nowMs);
+            }
           }
           if (signal) {
             const taskKey = `${signal.side}:${symbol}`;
@@ -1705,11 +1731,13 @@ export async function startVolatilityWebSocketWorker(input: {
                 store,
                 owner: `ws:${process.pid}:${symbol}:${nowMs}`,
                 nowMs,
+                rules: config.volatilityRules,
                 deliverAlert: input.deliverAlert,
                 scheduleChart: chartQueue.enqueue,
                 onDeliveryError: recordWsError,
-                isEligible: () => cachedFdvEligibility(item.market),
+                isEligible: () => isFdvEligible(item.market, client, config.minFdvUsd, config.minQuoteVolumeUsd, fdvCache),
               })
+                .then((accepted) => { if (accepted) activeKeys.add(taskKey); })
                 .catch((error) => {
                   recordWsError(error);
                   console.error(`[VOLATILITY-WS] ${symbol}: ${safeError(error)}`);
@@ -1759,6 +1787,7 @@ export async function startVolatilityWebSocketWorker(input: {
         }
         else reject(new Error(`Binance WebSocket closed: ${event.code} ${event.reason}`));
       });
+      if (input.signal?.aborted) onAbort();
       cacheHydration = mapLimit(minuteMarkets, 10, async (market) => {
         try {
           // Capture before requesting. A slow response may contain a partial candle which has since closed.

@@ -63,7 +63,7 @@ test("the hourly scan stores exact-hour OI quantity and source-stamped funding, 
     },
     async getKlinesSince() { return [3, 2, 1].map(i => [boundary - i * hour, "1", "2", "1", "2"]); },
   };
-  const cycle = await runMarketSignalsCycle({ nowMs: now, signals, alerts: { getMarketAlertsSnapshot: () => ({ events: [] }) }, client, env });
+  const cycle = await runMarketSignalsCycle({ nowMs: now, signals, alerts: { listAlertEvents: () => [] }, client, env });
   assert.deepEqual(cycle.errors, []);
   const metrics = readMarketCardMetrics([...symbols, "BTCUSDT", "OLDUSDT", "ALPHAUSDT"], now, env);
   assert.deepEqual(metrics.ALPHAUSDT, { ...blank, oi1hPct: 25, fundingRate: -0.001 });

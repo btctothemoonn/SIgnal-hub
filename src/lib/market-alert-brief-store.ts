@@ -120,6 +120,7 @@ export function createMarketBriefStore(db: DatabaseSync) {
     db.exec("ROLLBACK");
     throw error;
   }
+  const briefRow = db.prepare("SELECT * FROM market_alert_brief WHERE id=1");
 
   function getMarketBriefInput(nowMs = Date.now()): MarketBriefReports {
     const windowEnd = new Date(nowMs).toISOString();
@@ -173,7 +174,7 @@ export function createMarketBriefStore(db: DatabaseSync) {
     return reports;
   }
   function readMarketBriefCache(nowMs = Date.now()) {
-    const row = db.prepare("SELECT * FROM market_alert_brief WHERE id=1").get() as Row;
+    const row = briefRow.get() as Row;
     const reports: Partial<MarketBriefReports> = {};
     try {
       const cached = JSON.parse(String(row.reports_json || "{}"));
