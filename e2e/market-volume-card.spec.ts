@@ -103,11 +103,13 @@ test("focus cards promote sharp crashes and merge updates with lifecycle stages 
     await expect(page).toHaveURL(/\/alerts$/);
     const rates = page.getByRole("region", { name: "信号胜率", exact: true });
     const shortRates = rates.getByRole("row").filter({ has: page.getByRole("rowheader", { name: /强暴跌/ }) });
-    await expect(rates.getByRole("rowheader")).toHaveCount(5);
+    await expect(rates.getByRole("rowheader", { name: /次触发/ })).toHaveCount(5);
+    await expect(rates.getByRole("rowheader", { name: "A趋势 2 次" })).toBeVisible();
+    await expect(rates.getByRole("rowheader", { name: "B加速 3 次" })).toBeVisible();
     const cells = shortRates.getByRole("cell");
-    await expect(cells.nth(0)).toHaveText("50%1/2");
-    await expect(cells.nth(1)).toHaveText("0%0/1");
-    await expect(cells.nth(2)).toHaveText("100%1/1");
+    await expect(cells.nth(0)).toHaveText("50%1/2+1%");
+    await expect(cells.nth(1)).toHaveText("0%0/1-1%");
+    await expect(cells.nth(2)).toHaveText("100%1/1+3%");
     await expect(rates.getByRole("row").filter({ has: page.getByRole("rowheader", { name: /轧空/ }) })
       .getByRole("cell").first()).toHaveText("—0/0");
     const startups = page.getByRole("region", { name: "启动候选", exact: true });
@@ -141,7 +143,7 @@ test("focus cards promote sharp crashes and merge updates with lifecycle stages 
     await expect(card.locator('[data-marker="startup"]')).toHaveCount(1);
     await expect(page.locator(`#coin-${burstOnly}, #coin-${ordinary}, #coin-${tracked}`)).toHaveCount(0);
     const search = page.getByRole("searchbox", { name: "搜索币种" });
-    await expect(sudden.locator(`#coin-${olderCrash}`)).toHaveCount(0);
+    await expect(sudden.locator(`#coin-${olderCrash}`)).toBeVisible();
     await search.fill("older/usdt");
     await expect(sudden.locator(`#coin-${olderCrash}`)).toBeVisible();
     await expect(crashCard).toHaveCount(0);
@@ -150,7 +152,7 @@ test("focus cards promote sharp crashes and merge updates with lifecycle stages 
     await expect(page.getByRole("region", { name: "其他匹配标的" }).getByRole("link", { name: "查看 OLDER 实时行情" })).toHaveAttribute("href", "/news?symbol=OLDERUSDT");
     await search.fill("missing-fixture");
     await expect(page.getByText("当前市场没有匹配的标的")).toBeVisible();
-    await expect(cells.nth(0)).toHaveText("50%1/2");
+    await expect(cells.nth(0)).toHaveText("50%1/2+1%");
     await page.getByRole("button", { name: "清空搜索" }).click();
     await expect(search).toHaveValue("");
     await page.getByRole("button", { name: "24h", exact: true }).click();
