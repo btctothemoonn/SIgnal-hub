@@ -525,9 +525,11 @@ async function readUpstreamMessage(response: Response): Promise<string> {
   }
 }
 
-function connectSocket(host: string, port: number): Promise<Socket> {
+function connectSocket(host: string, port: number, track: (socket: Socket) => void): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const socket = netConnect(port, host);
+    track(socket);
+    socket.once("close", () => reject(new Error("Proxy connection closed")));
     socket.once("connect", () => resolve(socket));
     socket.once("error", reject);
   });
@@ -545,6 +547,10 @@ function readConnectResponse(socket: Socket): Promise<Buffer> {
     };
     socket.on("data", onData);
     socket.once("error", reject);
+    socket.once("close", () => {
+      socket.off("data", onData);
+      reject(new Error("Proxy CONNECT closed"));
+    });
   });
 }
 
@@ -552,14 +558,16 @@ async function createProxyTlsSocket({
   targetHost,
   targetPort,
   proxyUrl,
+  track,
 }: {
   targetHost: string;
   targetPort: number;
   proxyUrl: string;
+  track: (socket: Socket) => void;
 }): Promise<TLSSocket> {
   const proxy = new URL(proxyUrl);
   const proxyPort = Number(proxy.port || 80);
-  const socket = await connectSocket(proxy.hostname, proxyPort);
+  const socket = await connectSocket(proxy.hostname, proxyPort, track);
   const auth =
     proxy.username || proxy.password
       ? `Proxy-Authorization: Basic ${Buffer.from(
@@ -583,6 +591,8 @@ async function createProxyTlsSocket({
       socket,
       servername: targetHost,
     });
+    track(secureSocket);
+    secureSocket.once("close", () => reject(new Error("Proxy TLS connection closed")));
     secureSocket.once("secureConnect", () => resolve(secureSocket));
     secureSocket.once("error", reject);
   });
@@ -591,6 +601,19 @@ async function createProxyTlsSocket({
 class BinanceProxyAgent extends HttpsAgent {
   private readonly proxyUrl: string;
   private readonly target: URL;
+  private readonly pendingSockets = new Set<Socket>();
+
+  private trackSocket = (socket: Socket) => {
+    this.pendingSockets.add(socket);
+    socket.once("close", () => this.pendingSockets.delete(socket));
+  };
+
+  override destroy() {
+    // Agent.destroy alone cannot see sockets still connecting or negotiating CONNECT/TLS.
+    for (const socket of this.pendingSockets) socket.destroy();
+    this.pendingSockets.clear();
+    super.destroy();
+  }
 
   constructor(proxyUrl: string, target: URL) {
     super({ keepAlive: false });
@@ -610,9 +633,10 @@ class BinanceProxyAgent extends HttpsAgent {
       targetHost,
       targetPort,
       proxyUrl: this.proxyUrl,
+      track: this.trackSocket,
     }).then(
       (socket) => callback?.(null, socket),
-      (error: Error) => callback?.(error, new NetSocket()),
+      (error: Error) => callback?.(error, new NetSocket().destroy()),
     );
     return undefined;
   }
@@ -631,32 +655,48 @@ async function requestViaHttpProxy({
   const agent = new BinanceProxyAgent(proxyUrl, target);
 
   return await new Promise((resolve, reject) => {
-    const request = httpsRequest(
-      target,
-      {
-        agent,
-        headers,
-        method: "GET",
-        timeout: 20000,
-      },
-      (response) => {
-        const chunks: Buffer[] = [];
-        response.on("data", (chunk: Buffer) => chunks.push(chunk));
-        response.once("end", () => {
-          resolve(
-            new Response(Buffer.concat(chunks), {
-              status: response.statusCode ?? 500,
-              statusText: response.statusMessage,
-            }),
-          );
-        });
-      },
-    );
-    request.once("timeout", () => {
-      request.destroy(new Error("Binance proxy request timed out"));
-    });
-    request.once("error", reject);
-    request.end();
+    let request: ReturnType<typeof httpsRequest> | undefined;
+    let responseStream: { destroy(): void } | undefined;
+    let settled = false;
+    const finish = (error: unknown, response?: Response) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      responseStream?.destroy();
+      request?.destroy();
+      agent.destroy();
+      if (error) reject(error);
+      else resolve(response!);
+    };
+    // One wall-clock budget covers DNS/TCP, CONNECT, TLS and the entire response body.
+    const deadline = setTimeout(() => finish(new Error("Binance proxy request timed out")), 15_000);
+    try {
+      request = httpsRequest(
+        target,
+        { agent, headers, method: "GET" },
+        (response) => {
+          responseStream = response;
+          if (settled) { response.destroy(); return; }
+          const chunks: Buffer[] = [];
+          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          response.once("error", (error) => finish(error));
+          response.once("aborted", () => finish(new Error("Binance proxy response aborted")));
+          response.once("close", () => {
+            if (!settled) finish(new Error("Binance proxy response closed"));
+          });
+          response.once("end", () => {
+            try {
+              finish(null, new Response(Buffer.concat(chunks), {
+                status: response.statusCode ?? 500,
+                statusText: response.statusMessage,
+              }));
+            } catch (error) { finish(error); }
+          });
+        },
+      );
+      request.once("error", (error) => finish(error));
+      request.end();
+    } catch (error) { finish(error); }
   });
 }
 
