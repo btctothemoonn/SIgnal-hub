@@ -9,6 +9,7 @@ const priorDocument = globalThis.document;
 let renderer;
 try {
   const source = readFileSync(new URL('./daily-brief-panel.tsx', import.meta.url), 'utf8')
+    .replace('"next/link"', '"next/link.js"')
     .replace('"@/lib/daily-brief-display"', JSON.stringify(new URL('../lib/daily-brief-display.ts', import.meta.url).href));
   writeFileSync(runtime, ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText);
   const { DailyBriefPanel } = await import(runtime.href);

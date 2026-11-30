@@ -247,7 +247,9 @@ test("focus cards promote sharp crashes and merge updates with lifecycle stages 
       await expect(details).toHaveAttribute("aria-expanded", "true");
       await expect(timeline).toBeVisible();
       await expect(card.getByText("+0.005%", { exact: true })).toBeVisible();
-      await expect(card.getByRole("link", { name: "打开 PIEVERSE 实时 K 线" })).toHaveAttribute("href", "/news?symbol=PIEVERSEUSDT");
+      const sincePct = ((bars.at(-1)!.close / event.price - 1) * 100).toFixed(2);
+      await expect(card.getByRole("link", { name: "打开 PIEVERSE 实时 K 线" })).toHaveAttribute("href",
+        `/news?symbol=PIEVERSEUSDT&alertAt=${quarter}&alertDir=down&alertPct=${sincePct}`);
       expect(await chart.evaluate(el => el.getBoundingClientRect().height)).toBe(viewport.width < 640 ? 288 : 320);
       await checkPriceAxis();
       expect(await card.evaluate(el => el.getBoundingClientRect().height)).toBeGreaterThan(compactHeight);
@@ -259,7 +261,10 @@ test("focus cards promote sharp crashes and merge updates with lifecycle stages 
 
     await page.goto(`/alerts?symbol=${crash}`);
     await expect(crashCard.getByRole("button", { name: "收起详情" })).toHaveAttribute("aria-expanded", "true");
-    await expect(crashCard.getByRole("link", { name: "打开 MEGA 实时 K 线" })).toHaveAttribute("href", "/news?symbol=MEGAUSDT");
+    const marketLink = crashCard.getByRole("link", { name: "打开 MEGA 实时 K 线" });
+    await expect(marketLink).toHaveAttribute("href", `/news?symbol=MEGAUSDT&alertAt=${Date.parse(confirmedAt)}&alertDir=down`);
+    await marketLink.click();
+    await expect(page.locator("[data-alert-context-banner]")).toContainText("MEGA 异动下跌");
     await page.goto(`/alerts?symbol=${ordinary}`);
     await expect(page.locator(`#coin-${ordinary}, #coin-${burstOnly}, #coin-${tracked}`)).toHaveCount(0);
   } finally {

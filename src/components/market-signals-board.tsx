@@ -243,8 +243,9 @@ function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expand
           </button>
           <Link
             href={buildNewsLinkHref(symbol, {
-              alertAt: row.latestAt,
-              alertDir: (since ?? 0) >= 0 ? "up" : "down",
+              alertAt: focus.kind === "special" ? eventTime(focus.event) : focus.phase.at,
+              alertDir: focus.kind === "special" ? (directionOf(focus.event) === "down" ? "down" : "up")
+                : focus.kind === "weakening" ? "down" : "up",
               alertPct: since,
             })}
             prefetch={false}
