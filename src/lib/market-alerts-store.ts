@@ -1519,13 +1519,36 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     });
   }
 
+  // Keep evaluating open push participants even after the original alert leaves
+  // the seed window. These are delivery episodes, not the retired Top 5.
+  function getContinuingOpportunityDecisions(nowMs: number) {
+    const rows = db.prepare(`
+      SELECT e.observation_json FROM important_push_market_episodes ep
+      CROSS JOIN json_each(ep.state_json, '$.participants') p
+      JOIN important_push_latest_evaluation e ON e.symbol=ep.symbol AND e.participant_key=p.key
+      WHERE json_extract(ep.state_json,'$.endedAt') IS NULL
+        AND json_extract(ep.state_json,'$.startedAt') >= ?
+        AND json_extract(p.value,'$.producer')='opportunity' AND json_extract(p.value,'$.ended')=0
+      ORDER BY e.evaluated_at ASC, e.symbol, e.participant_key
+    `).all(new Date(nowMs - MARKET_OPPORTUNITY_RULES.maxLifetimeMs).toISOString());
+    const decisions = new Map<string, MarketOpportunityDecision>();
+    for (const row of rows) {
+      const decision = parseJson<MarketPushObservation | null>(row.observation_json, null)?.opportunityDecision;
+      if (decision && !decisions.has(decision.symbol)) decisions.set(decision.symbol, decision);
+      if (decisions.size >= MARKET_OPPORTUNITY_RULES.outputLimit) break;
+    }
+    return [...decisions.values()];
+  }
+
   function commitOpportunityScan(input: {
-    states: MarketOpportunityCandidateState[]; pushObservations: MarketPushObservation[]; scannedAt: string;
+    states?: MarketOpportunityCandidateState[]; pushObservations: MarketPushObservation[]; scannedAt: string;
   }): void {
     transaction(() => {
-      run(opportunityCandidateDeleteAll);
-      for (const state of input.states) {
-        run(opportunityCandidateInsert, state.symbol.trim().toUpperCase(), JSON.stringify(state), state.updatedAt);
+      if (input.states) {
+        run(opportunityCandidateDeleteAll);
+        for (const state of input.states) {
+          run(opportunityCandidateInsert, state.symbol.trim().toUpperCase(), JSON.stringify(state), state.updatedAt);
+        }
       }
       pushOutbox.applyMarketObservations(input.pushObservations, Date.parse(input.scannedAt), {
         suppressEvents: !pushOutbox.isProducerInitialized("opportunity"),
@@ -2023,6 +2046,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     getOpportunityEnrichment,
     upsertOpportunityEnrichment,
     getOpportunityCandidateStates,
+    getContinuingOpportunityDecisions,
     replaceOpportunityCandidateStates,
     commitOpportunityScan,
     commitSqueezePushScan,

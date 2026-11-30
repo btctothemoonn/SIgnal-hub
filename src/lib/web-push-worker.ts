@@ -1,6 +1,9 @@
 import type { EnvLike, PushEvent, SequencedPushEvent } from './important-push-types.ts';
 import { qualifyOpportunity, qualifySqueeze } from './important-push-policy.ts';
 import { qualifyImportantNews } from './important-news-push.ts';
+import { revalidateEqnNewsPush } from './eqn-news-push.ts';
+import { openEqnNewsStore } from './eqn-news-store.ts';
+import { getRuntimeDataPath } from './runtime-storage.ts';
 import type { HynixPremiumPushStore } from './hynix-premium-push.ts';
 import { getMarketSignalRules, legacyMarketPushAllowed, type MarketSignalsStore } from './market-signals.ts';
 import { readDailyBriefPushEvidence, readDailyBriefPushOutboxAfter, getDailyBriefPushBaseline } from './daily-investment-brief.ts';
@@ -32,6 +35,11 @@ export function createMarketPushSource(
 }
 export function createNewsPushSource(env: EnvLike = process.env): PushSourceAdapter {
   return { readAfter: (sequence, limit) => readDailyBriefPushOutboxAfter(sequence, limit, env), getBaseline: () => getDailyBriefPushBaseline(env), revalidate(event, nowMs) {
+    if (event.stage === 'eqn_news') {
+      // Only the reader's systemd unit owns its enable flag; validate durable evidence here.
+      const store = openEqnNewsStore(env.EQN_NEWS_DB?.trim() || getRuntimeDataPath(env, 'eqn-news', 'news.sqlite'));
+      try { return revalidateEqnNewsPush(store, event, nowMs); } finally { store.close(); }
+    }
     const evidence = readDailyBriefPushEvidence(event.id, env);
     return Boolean(evidence && qualifyImportantNews(evidence, nowMs)?.id === event.id && Date.parse(event.expiresAt) > nowMs);
   } };

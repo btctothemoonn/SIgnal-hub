@@ -184,6 +184,8 @@ async function translateWithMiniMax(
   if (translationCooldown(cooldownKey) > Date.now()) return null;
   let ok = false;
   let failure = "network";
+  const started = performance.now();
+  let usage: unknown;
   try {
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
@@ -222,6 +224,7 @@ async function translateWithMiniMax(
     string,
     unknown
   >;
+  usage = payload?.usage;
   const error = payload.error as Record<string, unknown> | undefined;
   const base = payload.base_resp as Record<string, unknown> | undefined;
   const code = String(base?.status_code ?? error?.code ?? "");
@@ -277,7 +280,8 @@ async function translateWithMiniMax(
     if (!ok) console.warn(JSON.stringify({ event: "minimax_translation_failure", model, failure }));
     if (ok || TEXT_FAILURES.has(failure)) recordTextOutcome(textFailureKey(text, targetLanguage), ok ? null : failure);
     try {
-      recordAiProviderAttempt({ providerId: "minimax", model, ok });
+      recordAiProviderAttempt({ providerId: "minimax", model, ok, usage,
+        durationMs: Math.round(performance.now() - started) });
     } catch {
       // Usage metrics must not change translation.
     }

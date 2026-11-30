@@ -34,12 +34,23 @@ export function extractEqnTextCoins(...texts: string[]): string[] {
   return found;
 }
 
-const NVIDIA_MENTION = /英伟达|英偉達|辉达|輝達|\b(?:NVIDIA|NVDA)\b/i;
+// Ordinary words (coin, strategy, apple, gold) need instrument or company context.
+const TRADFI_MENTIONS: ReadonlyArray<readonly [string, RegExp]> = [
+  ["NVDA", /英伟达|英偉達|辉达|輝達|\b(?:NVIDIA|NVDA)\b/i],
+  ["TSLA", /特斯拉|\b(?:TSLA|Tesla)\b/i],
+  ["AAPL", /\bAAPL\b|\bApple\s+(?:Inc\b|shares?\b|stock\b|earnings\b)|(?:苹果|蘋果)(?:公司|股价|股價|股票|财报|財報)/i],
+  ["COIN", /^COIN$|\bCOIN\s*(?:盘[前后]|盤[前後]|上涨|上漲|下跌)/],
+  ["COIN", /\bNASDAQ\s*:\s*COIN\b|\(COIN\)|\b(?:COIN|Coinbase)\b\s*(?:shares?\b|stock\b|earnings\b|股价|股價|股票|财报|財報)|\bCoinbase Global\b/i],
+  ["MSTR", /\b(?:MSTR|MicroStrategy|Strategy Inc)\b|微策略/i],
+  ["AMD", /\bAMD\b|\bAdvanced Micro Devices\b|超微半导体|超微半導體|美國超微|美国超微/i],
+  ["XAU", /\bXAU(?:USD)?\b|\b(?:spot gold|gold (?:futures|prices?))\b|(?:现货|現貨)[黄黃]金|(?:伦敦|倫敦)金(?!融|属|屬)|[黄黃]金(?:期货|期貨|价格|價格)/i],
+];
 
 export function inferEqnNewsCoins(title: string, original: string): NewsItem["coins"] {
   const symbols = extractEqnTextCoins(title, original);
-  if (symbols.length < 5 && !symbols.includes("NVDA") && [title, original].some(text => NVIDIA_MENTION.test(text))) {
-    symbols.push("NVDA");
+  for (const [symbol, mention] of TRADFI_MENTIONS) {
+    if (symbols.length >= 5) break;
+    if (!symbols.includes(symbol) && (mention.test(title) || mention.test(original))) symbols.push(symbol);
   }
   return symbols.map(symbol => ({ symbol, assetId: null, marketCapAtPublish: null }));
 }

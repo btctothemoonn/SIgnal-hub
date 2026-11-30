@@ -78,13 +78,24 @@ export function createImportantNewsPushStore(db: DatabaseSync) {
   const outbox = createImportantPushOutbox(db);
   db.exec(`CREATE TABLE IF NOT EXISTS important_news_push_identity (event_id TEXT PRIMARY KEY, evidence_json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS important_news_push_alias (alias TEXT PRIMARY KEY, event_id TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS important_news_push_edition (generated_at TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS important_news_push_edition (generated_at TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS important_news_identity_time ON important_news_push_identity(json_extract(evidence_json, '$.generatedAt'));
+    CREATE INDEX IF NOT EXISTS important_news_alias_event ON important_news_push_alias(event_id);`);
   function appendGeneratedBrief(snapshot: DailyBriefSnapshot, nowMs: number): { events: PushEvent[]; snapshot: DailyBriefSnapshot } {
     if (!snapshot.success || snapshot.status !== "generated" || snapshot.error || !snapshot.generatedAt || !snapshot.brief) return { events: [], snapshot };
     const result = structuredClone(snapshot);
     const events: PushEvent[] = [];
     db.exec("SAVEPOINT important_news_generated;");
     try {
+      // Expire the edition and its aliases together, without resetting delivery cursors.
+      const cutoff = new Date(nowMs - 90 * 86_400_000).toISOString();
+      db.prepare(`DELETE FROM important_news_push_alias WHERE event_id IN (
+        SELECT event_id FROM important_news_push_identity WHERE json_extract(evidence_json, '$.generatedAt') < ?)`).run(cutoff);
+      db.prepare("DELETE FROM important_news_push_identity WHERE json_extract(evidence_json, '$.generatedAt') < ?").run(cutoff);
+      db.prepare("DELETE FROM important_news_push_edition WHERE generated_at < ?").run(cutoff);
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_brief_cache'").get()) {
+        db.prepare("DELETE FROM daily_brief_cache WHERE date_key < ?").run(cutoff.slice(0, 10));
+      }
       for (const item of result.brief!.items) {
         // Retained earlier editions carry their own assessment timestamp and cannot become new events.
         if (item.pushAssessedAt !== snapshot.generatedAt) continue;

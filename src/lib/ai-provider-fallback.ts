@@ -5,7 +5,15 @@ export type AiProviderConfig = {
   model: string;
 };
 
-import { recordAiProviderAttempt } from "./ai-usage.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { readResponseTokens, recordAiProviderAttempt } from "./ai-usage.ts";
+
+// One provider attempt may parse multiple responses when retrying invalid model output.
+const attemptResponses = new AsyncLocalStorage<ReturnType<typeof readResponseTokens>[]>();
+
+export function captureAiResponseUsage(usage: unknown) {
+  attemptResponses.getStore()?.push(readResponseTokens(usage));
+}
 
 const DEFAULT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const blockedUntilByProvider = new Map<string, number>();
@@ -67,6 +75,7 @@ export class AiProvidersBlockedError extends Error {
 }
 
 export function aiChatResponseError(payload: Record<string, unknown>, status: number, context: string) {
+  captureAiResponseUsage(payload?.usage);
   const error = payload.error as Record<string, unknown> | string | undefined;
   const base = payload.base_resp as Record<string, unknown> | undefined;
   const code = base?.status_code ?? (typeof error === "object" ? error?.code : undefined);
@@ -101,12 +110,14 @@ export async function runWithAiProviderFallback<T>({
   let lastError: unknown = new Error("No AI provider request was attempted");
   for (let index = 0; index < candidates.length; index += 1) {
     const provider = candidates[index];
+    const responses: ReturnType<typeof readResponseTokens>[] = [];
+    const started = performance.now();
+    let ok = false;
     try {
-      const value = await request(provider);
-      try { recordAiProviderAttempt({ providerId: provider.id, model: provider.model, ok: true, atMs: asTimestamp(now) }); } catch { /* usage metrics must not affect generation */ }
+      const value = await attemptResponses.run(responses, request, provider);
+      ok = true;
       return { value, provider };
     } catch (error) {
-      try { recordAiProviderAttempt({ providerId: provider.id, model: provider.model, ok: false, atMs: asTimestamp(now) }); } catch { /* usage metrics must not affect generation */ }
       lastError = error;
       if (!shouldFallback(error)) {
         throw error;
@@ -118,6 +129,11 @@ export async function runWithAiProviderFallback<T>({
       if (index === candidates.length - 1) {
         throw error;
       }
+    } finally {
+      try {
+        recordAiProviderAttempt({ providerId: provider.id, model: provider.model, ok,
+          atMs: asTimestamp(now), durationMs: Math.round(performance.now() - started), responses });
+      } catch { /* usage metrics must not affect generation */ }
     }
   }
 

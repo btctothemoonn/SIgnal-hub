@@ -56,6 +56,23 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     try { const value = fn(); db.exec("COMMIT"); return value; }
     catch (error) { db.exec("ROLLBACK"); throw error; }
   };
+  // Publish the index, its backfill and the sync triggers in one transaction across worker/web opens.
+  const hasSearchIndex = () => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='eqn_news_fts'").get();
+  if (!hasSearchIndex()) transaction(() => {
+    if (hasSearchIndex()) return;
+    db.exec(`CREATE VIRTUAL TABLE eqn_news_fts USING fts5(search, content='eqn_news', tokenize='trigram');
+      CREATE TRIGGER eqn_news_fts_insert AFTER INSERT ON eqn_news BEGIN
+        INSERT INTO eqn_news_fts(rowid,search) VALUES(new.rowid,new.search);
+      END;
+      CREATE TRIGGER eqn_news_fts_delete AFTER DELETE ON eqn_news BEGIN
+        INSERT INTO eqn_news_fts(eqn_news_fts,rowid,search) VALUES('delete',old.rowid,old.search);
+      END;
+      CREATE TRIGGER eqn_news_fts_update AFTER UPDATE OF search ON eqn_news WHEN old.search != new.search BEGIN
+        INSERT INTO eqn_news_fts(eqn_news_fts,rowid,search) VALUES('delete',old.rowid,old.search);
+        INSERT INTO eqn_news_fts(rowid,search) VALUES(new.rowid,new.search);
+      END;
+      INSERT INTO eqn_news_fts(eqn_news_fts) VALUES('rebuild');`);
+  });
   const bump = () => db.prepare("UPDATE eqn_news_revision SET revision=revision+1 WHERE id=1").run();
   const bumpStatus = () => db.prepare("UPDATE eqn_news_status_revision SET revision=revision+1 WHERE id=1").run();
   function getState<T = unknown>(key: string): T | null {
@@ -142,7 +159,16 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     if (query.channel && query.channel !== "all") { conditions.push("EXISTS(SELECT 1 FROM eqn_news_channels c WHERE c.id=n.id AND c.channel=?)"); args.push(query.channel); }
     if (query.coin) { conditions.push("EXISTS(SELECT 1 FROM eqn_news_coins c WHERE c.id=n.id AND c.symbol=?)"); args.push(query.coin.toUpperCase()); }
     if (query.source) { conditions.push("n.source=? COLLATE NOCASE"); args.push(query.source); }
-    if (query.q) { conditions.push("n.search LIKE ? ESCAPE '\\'"); args.push(`%${query.q.replace(/[\\%_]/g, "\\$&")}%`); }
+    if (query.q) {
+      if (query.q.includes("\0")) conditions.push("0");
+      else if (Array.from(query.q).length < 3) {
+        conditions.push("instr(lower(n.search), lower(?)) > 0");
+        args.push(query.q);
+      } else {
+        conditions.push("n.rowid IN (SELECT rowid FROM eqn_news_fts WHERE eqn_news_fts MATCH ?)");
+        args.push('"' + query.q.replaceAll('"', '""') + '"');
+      }
+    }
     const rows = db.prepare(`SELECT n.json FROM eqn_news n ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""} ORDER BY n.published DESC,n.id DESC LIMIT ?`).all(...args, limit + 1);
     const items = rows.slice(0, limit).map((row) => publicItem(decode(row)!));
     return { items, nextCursor: rows.length > limit ? cursorFor(items[items.length - 1]) : null, status: status() };
@@ -166,20 +192,31 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
   // Recheck untagged rows written by the older parser. Preserve provider-supplied tags.
   const pairMigration = "migration:textCoins:v3";
   const expandedPairMigration = "migration:textCoins:v4";
-  if (!getState(pairMigration) || !getState(expandedPairMigration)) {
+  const tradfiMigration = "migration:textCoins:v5";
+  if (!getState(pairMigration) || !getState(expandedPairMigration) || !getState(tradfiMigration)) {
     transaction(() => {
-      if (getState(pairMigration) && getState(expandedPairMigration)) return;
-      const rows = db.prepare("SELECT json FROM eqn_news WHERE json_array_length(json_extract(json,'$.coins'))=0").all().map((row) => decode(row)!);
-      for (const row of rows) {
-        const coins = inferEqnNewsCoins(row.title, row.original);
-        if (coins.length) { const updated = { ...row, coins }; updated.score = scoreEqnNews(updated); write(updated); }
+      if (getState(pairMigration) && getState(expandedPairMigration) && getState(tradfiMigration)) return;
+      const batch = db.prepare("SELECT rowid,json FROM eqn_news WHERE rowid>? AND json_array_length(json,'$.coins')=0 ORDER BY rowid LIMIT 100");
+      let after = 0;
+      for (let rows = batch.all(after); rows.length; rows = batch.all(after)) {
+        for (const candidate of rows) {
+          const row = decode(candidate)!;
+          const coins = inferEqnNewsCoins(row.title, row.original);
+          if (coins.length) { const updated = { ...row, coins }; updated.score = scoreEqnNews(updated); write(updated); }
+        }
+        after = Number(rows[rows.length - 1].rowid);
       }
-      db.prepare("INSERT OR REPLACE INTO eqn_news_state VALUES(?,'true'),(?,'true')").run(pairMigration, expandedPairMigration);
+      db.prepare("INSERT OR REPLACE INTO eqn_news_state VALUES(?,'true'),(?,'true'),(?,'true')").run(pairMigration, expandedPairMigration, tradfiMigration);
       bump();
     });
   }
   return {
     upsert, augment, getState, setState, status, feed, sources, blockedSources,
+    recentPushCandidateIds: (after: number, through: number, minScore: number) =>
+      db.prepare(`SELECT id FROM eqn_news WHERE published>? AND published<=?
+        AND json_extract(json,'$.score')>=? AND lower(source) NOT IN (SELECT value FROM json_each(?))
+        ORDER BY published,id`).all(after, through, minScore, blockedJson()).map(row => String(row.id)),
+    aliasesFor: (id: string) => db.prepare("SELECT alias FROM eqn_news_alias WHERE id=?").all(id).map(row => String(row.alias)),
     setBlockedSources: (value: unknown) => { const blocked = normalizeEqnBlockedSources(value); setState("blockedSources", blocked); return blocked; },
     get: (id: string) => { const item = record(id); return item ? publicItem(item) : null; },
     feedRevision: () => Number(db.prepare("SELECT revision FROM eqn_news_revision WHERE id=1").get()!.revision),
@@ -192,12 +229,16 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
       ORDER BY n.published DESC LIMIT ?
     `).all(now, Math.min(50, limit)).map((row) => decode(row)!),
     prune(now = Date.now()) {
-      return transaction(() => {
+      transaction(() => {
         const expired = db.prepare("DELETE FROM eqn_news WHERE published<?").run(now - 30 * 86400000);
         const overflow = db.prepare("DELETE FROM eqn_news WHERE id IN (SELECT id FROM eqn_news ORDER BY published DESC,id DESC LIMIT -1 OFFSET 100000)").run();
         db.prepare("DELETE FROM eqn_news_state WHERE key LIKE 'detailRetry:%' AND substr(key,13) NOT IN (SELECT id FROM eqn_news)").run();
         if (expired.changes || overflow.changes) bump();
       });
+      // Do not wait on live readers; a busy checkpoint can retry on the next prune.
+      db.exec("PRAGMA busy_timeout=0");
+      try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); }
+      finally { db.exec("PRAGMA busy_timeout=5000"); }
     },
     close: () => db.close(),
   };

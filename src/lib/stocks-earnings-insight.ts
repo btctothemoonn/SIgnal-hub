@@ -4,7 +4,7 @@ import {
   getAlphaSummaryProviderCandidates,
   isMiniMaxBaseUrl,
 } from "./alpha-summary.ts";
-import { runWithAiProviderFallback } from "./ai-provider-fallback.ts";
+import { captureAiResponseUsage, runWithAiProviderFallback } from "./ai-provider-fallback.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 import type { StocksEarningsComparison } from "./stocks-earnings-comparison.ts";
 import type { StocksFinancialSnapshot } from "./stocks-financial-data.ts";
@@ -197,6 +197,7 @@ export async function getOrCreateStocksEarningsInsight({
           string,
           unknown
         >;
+        captureAiResponseUsage(payload?.usage);
         if (!response.ok) throw new Error(providerError(payload, response.status));
         const choices = Array.isArray(payload.choices) ? payload.choices : [];
         const message = (choices[0] as Record<string, unknown> | undefined)

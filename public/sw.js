@@ -4,7 +4,14 @@ self.addEventListener('activate', event => event.waitUntil(self.clients.claim())
 function safeTarget(value) {
   try {
     const url = new URL(typeof value === 'string' ? value : '/settings', self.location.origin);
-    if (url.origin === self.location.origin && !url.username && !url.password && ['/alerts', '/intel', '/settings', '/stocks'].includes(url.pathname)) return url.href;
+    if (url.origin === self.location.origin && !url.username && !url.password) {
+      if (['/alerts', '/intel', '/settings', '/stocks'].includes(url.pathname)) return url.href;
+      const symbol = url.searchParams.get('symbol');
+      if (url.pathname === '/news' && !url.hash && url.searchParams.size === 1 && symbol &&
+          /^[A-Z0-9\p{Script=Han}]{1,25}$/u.test(symbol)) {
+        return self.location.origin + '/news?symbol=' + encodeURIComponent(symbol);
+      }
+    }
   } catch {}
   return new URL('/settings', self.location.origin).href;
 }

@@ -3,6 +3,7 @@ import {
   isMiniMaxBaseUrl,
 } from "./alpha-summary.ts";
 import {
+  captureAiResponseUsage,
   runWithAiProviderFallback,
   type AiProviderConfig,
 } from "./ai-provider-fallback.ts";
@@ -201,6 +202,7 @@ async function generate(input: {
           string,
           unknown
         >;
+        captureAiResponseUsage(payload?.usage);
         if (!response.ok) {
           throw new Error(providerError(payload, response.status));
         }
