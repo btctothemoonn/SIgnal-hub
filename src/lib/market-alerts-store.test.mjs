@@ -74,6 +74,13 @@ try {
   a = openMarketAlertsStore(dbPath);
   b = openMarketAlertsStore(dbPath);
 
+  const configured = a.reserveVolatilityAlert({
+    key: "LONG:CUSTOMUSDT", strength: 9, nowMs: 1000, owner: "ws",
+    rules: { pumpMinPct: 6, crashMinPct: -6, level2MinPct: 8, level3MinPct: 15 },
+  });
+  assert.equal(configured.next.level, 2);
+  a.releaseVolatilityAlert("LONG:CUSTOMUSDT", "ws");
+
   const first = a.reserveVolatilityAlert({
     key: "LONG:BTCUSDT",
     strength: 6.2,

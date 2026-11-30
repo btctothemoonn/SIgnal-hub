@@ -9,6 +9,7 @@ export const ALERTS_SCAN_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const ALERTS_DIAGNOSTIC_RETENTION_MS = MARKET_OPPORTUNITY_RULES.diagnosticRetentionMs;
 export const ALERTS_AI_RUN_RETENTION_MS = 30 * 24 * 60 * 60_000;
 export const ALERTS_LIQUIDATION_RETENTION_MS = 30 * 24 * 60 * 60_000;
+export const ALERTS_EVENTS_RETENTION_MS = 90 * 24 * 60 * 60_000;
 /**
  * Dedup is `INSERT OR IGNORE` on (symbol, participant_key, scan_id). A deleted
  * scan id can be applied again. Live workers only emit the current scan, and
@@ -30,11 +31,17 @@ type RetentionResult = {
   diagnostics: number;
   aiRuns: number;
   liquidations: number;
+  events: number;
   scanTimesBackfilled: number;
 };
 
 function changes(result: { changes?: number | bigint }) {
   return Number(result.changes ?? 0);
+}
+
+export function initializeAlertsRetention(db: DatabaseSync) {
+  db.exec("CREATE TABLE IF NOT EXISTS market_alert_maintenance (id INTEGER PRIMARY KEY CHECK (id=1), last_retention_at INTEGER NOT NULL DEFAULT 0)");
+  db.exec("INSERT OR IGNORE INTO market_alert_maintenance (id, last_retention_at) VALUES (1, 0)");
 }
 
 export function pruneAlertsRetention(
@@ -44,13 +51,6 @@ export function pruneAlertsRetention(
 ): RetentionResult {
   const batchSize = Math.max(1, options.batchSize ?? ALERTS_RETENTION_BATCH_SIZE);
   const maxBatches = Math.max(1, options.maxBatches ?? ALERTS_RETENTION_MAX_BATCHES);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS market_alert_maintenance (
-      id INTEGER PRIMARY KEY CHECK (id=1),
-      last_retention_at INTEGER NOT NULL DEFAULT 0
-    );
-    INSERT OR IGNORE INTO market_alert_maintenance (id, last_retention_at) VALUES (1, 0);
-  `);
   if (options.force) {
     db.prepare("UPDATE market_alert_maintenance SET last_retention_at=? WHERE id=1").run(nowMs);
   } else {
@@ -60,7 +60,7 @@ export function pruneAlertsRetention(
       WHERE id=1 AND last_retention_at<=?
     `).run(nowMs, nowMs - ALERTS_RETENTION_INTERVAL_MS);
     if (!changes(claimed)) {
-      return { ran: false, scans: 0, diagnostics: 0, aiRuns: 0, liquidations: 0, scanTimesBackfilled: 0 };
+      return { ran: false, scans: 0, diagnostics: 0, aiRuns: 0, liquidations: 0, events: 0, scanTimesBackfilled: 0 };
     }
   }
 
@@ -116,24 +116,31 @@ export function pruneAlertsRetention(
       LIMIT ?
     )
   `);
-  const totals = { scans: 0, diagnostics: 0, aiRuns: 0, liquidations: 0, scanTimesBackfilled: 0 };
+  const beforeEvents = new Date(nowMs - ALERTS_EVENTS_RETENTION_MS).toISOString();
+  const deleteEvents = db.prepare(
+    "DELETE FROM market_alert_events WHERE id IN (SELECT id FROM market_alert_events WHERE occurred_at < ? AND created_at < ? ORDER BY occurred_at LIMIT ?)",
+  );
+  const totals = { scans: 0, diagnostics: 0, aiRuns: 0, liquidations: 0, events: 0, scanTimesBackfilled: 0 };
   for (let batch = 0; batch < maxBatches; batch += 1) {
     const scanTimesBackfilled = changes(backfill.run(batchSize));
     const scans = changes(deleteScans.run(beforeScan, batchSize));
     const diagnostics = changes(deleteDiagnostics.run(beforeDiagnostics, batchSize));
     const aiRuns = changes(deleteAiRuns.run(beforeAiRuns, batchSize));
     const liquidations = changes(deleteLiquidations.run(beforeLiquidations, batchSize));
+    const events = changes(deleteEvents.run(beforeEvents, beforeEvents, batchSize));
     totals.scanTimesBackfilled += scanTimesBackfilled;
     totals.scans += scans;
     totals.diagnostics += diagnostics;
     totals.aiRuns += aiRuns;
     totals.liquidations += liquidations;
+    totals.events += events;
     if (
       scanTimesBackfilled < batchSize &&
       scans < batchSize &&
       diagnostics < batchSize &&
       aiRuns < batchSize &&
-      liquidations < batchSize
+      liquidations < batchSize &&
+      events < batchSize
     ) break;
   }
   return { ran: true, ...totals };

@@ -54,13 +54,14 @@ try {
   const rows = snapshot("crypto");
   const pump = rows.find(row => row.kind === "pump"), crash = rows.find(row => row.kind === "crash");
   assert.equal(pump.total, 2);
-  assert.deepEqual(pump.horizons, { "1h": { wins: 1, settled: 2 }, "4h": { wins: 0, settled: 1 }, "24h": { wins: 0, settled: 1 } });
+  assert.deepEqual(pump.horizons, { "1h": { wins: 1, settled: 2, medianPct: 0.5 }, "4h": { wins: 0, settled: 1, medianPct: 0 }, "24h": { wins: 0, settled: 1, medianPct: -3 } });
   assert.equal(crash.total, 2, "include signals missing the outcome row in total only");
-  assert.deepEqual(crash.horizons, { "1h": { wins: 1, settled: 1 }, "4h": { wins: 0, settled: 1 }, "24h": { wins: 0, settled: 0 } });
-  assert.deepEqual(rows.find(row => row.kind === "squeeze").horizons["1h"], { wins: 1, settled: 1 });
+  assert.deepEqual(crash.horizons, { "1h": { wins: 1, settled: 1, medianPct: 1 }, "4h": { wins: 0, settled: 1, medianPct: -1 }, "24h": { wins: 0, settled: 0 } });
+  assert.deepEqual(crash.triggers.map(({ label, total }) => ({ label, total })), [{ label: "A+B", total: 1 }, { label: "B加速", total: 1 }]);
+  assert.deepEqual(rows.find(row => row.kind === "squeeze").horizons["1h"], { wins: 1, settled: 1, medianPct: 1 });
   const equities = snapshot("equities");
   assert.deepEqual(equities.map(row => [row.kind, row.total]), [["pump", 0], ["crash", 1]]);
-  assert.deepEqual(equities[1].horizons["1h"], { wins: 1, settled: 1 });
+  assert.deepEqual(equities[1].horizons["1h"], { wins: 1, settled: 1, medianPct: 2 });
 } finally {
   alerts.close();
   signals.close();

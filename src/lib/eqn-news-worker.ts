@@ -11,6 +11,30 @@ const defaultTimers: Timers = {
   setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
   setInterval: (fn, ms) => setInterval(fn, ms), clearInterval: (id) => clearInterval(id as ReturnType<typeof setInterval>),
 };
+const CHANNEL_POLL_MS: Readonly<Record<string, number>> = {
+  main: 15_000, binance: 15_000, korea: 15_000, alpha: 15_000,
+  major: 30_000, cz: 30_000, tradfi: 30_000, earn: 30_000,
+};
+const pollInterval = (channel: string) => CHANNEL_POLL_MS[channel] ?? 120_000;
+
+export async function pollEqnNewsChannel(
+  store: Store, client: Pick<EqnClient, "listNews">, channel: string,
+  { now = Date.now(), force = false, signal }: { now?: number; force?: boolean; signal?: AbortSignal } = {},
+) {
+  const gap = store.getState<number>("socketGapRequestedAt") ?? 0;
+  const started = store.getState<number>("socketGapStarted:" + channel) ?? 0;
+  const finished = store.getState<number>("socketGapFinished:" + channel) ?? 0;
+  const lastPoll = store.getState<number>("poll:" + channel) ?? 0;
+  if (!force && gap <= finished && now - lastPoll < pollInterval(channel)) return null;
+  if (gap > finished && gap > started) {
+    store.setState("scan:" + channel, null);
+    store.setState("socketGapStarted:" + channel, gap);
+  }
+  store.setState("poll:" + channel, now);
+  const outcome = await fillEqnChannelGap(store, client, channel, { maxPages: 2, now, signal });
+  if (gap > finished && outcome.complete) store.setState("socketGapFinished:" + channel, gap);
+  return outcome;
+}
 export function eqnReconnectDelay(attempt: number, code = 1006, random = Math.random) {
   const base = code === 1008 || code === 1013 ? 30000 : Math.min(30000, 1000 * 2 ** Math.min(5, attempt));
   return Math.min(30000, base + Math.floor(random() * 500));
@@ -134,21 +158,28 @@ export async function runEqnNewsWorker(options: {
   let augmentationFailures = 0;
   let channelOffset = 0;
   try {
-    if (!options.once && !options.doctor) stopSocket = startEqnNewsSocket({ store, signal, onReconnect: () => { store.setState("socketGapRequestedAt", Date.now()); }, onState: (isConnected, error) => { connected = isConnected; socketError = error; publish(); } });
+    if (!options.once) stopSocket = startEqnNewsSocket({
+      store, signal,
+      onReconnect: () => {
+        const previous = store.getState<number>("socketGapRequestedAt") ?? 0;
+        store.setState("socketGapRequestedAt", Math.max(Date.now(), previous + 1));
+      },
+      onState: (isConnected, error) => { connected = isConnected; socketError = error; publish(); },
+    });
     do {
       errors = [];
       const started = Date.now();
       const channels = options.channels ?? EQN_CHANNELS.filter((ch) => ch !== "all");
       // Rotate non-main channels so an upstream failure cannot permanently starve the last channel.
-      const others = channels.filter((ch) => ch !== "main");
-      const ordered = channels.includes("main") ? ["main", ...others.slice(channelOffset), ...others.slice(0, channelOffset)] : channels;
-      channelOffset = (channelOffset + 1) % Math.max(1, others.length);
+      const rotated = [...channels.slice(channelOffset), ...channels.slice(0, channelOffset)];
+      const ordered = rotated.sort((left, right) => pollInterval(left) - pollInterval(right));
+      channelOffset = (channelOffset + 1) % Math.max(1, channels.length);
       for (const channel of ordered) {
         if (signal?.aborted) break;
         try {
-          const outcome = await fillEqnChannelGap(store, client, channel, { maxPages: options.doctor ? 1 : 2, signal });
+          const outcome = await pollEqnNewsChannel(store, client, channel, { force: options.once, signal });
+          if (!outcome) continue;
           if (!outcome.complete) errors.push(`${channel} backfill pending`);
-          store.setState(`poll:${channel}`, Date.now());
           store.setState("lastMessageAt", Date.now());
           if (options.once || options.doctor) connected = true;
         } catch {
@@ -163,7 +194,8 @@ export async function runEqnNewsWorker(options: {
           if (Number(store.getState("eqnBlockedUntil") ?? 0) > Date.now()) break;
         }
       }
-      for (const pending of store.pendingDetails(options.doctor ? 1 : 8)) {
+      const mcpBlocked = Number(store.getState("eqnBlockedUntil") ?? 0) > Date.now();
+      for (const pending of mcpBlocked ? [] : store.pendingDetails(options.doctor ? 1 : 8)) {
         if (signal?.aborted) break;
         try {
           const full = normalizeEqnNews(await client.getNews(pending.no!), "mcp");

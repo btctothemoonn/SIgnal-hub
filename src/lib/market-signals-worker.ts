@@ -70,8 +70,8 @@ async function runPullbackChecks(input: {
   if (!client.getKlinesSince || !coinSymbols.size) return;
   const since = new Date(nowMs - rules.pullbackWindowMs - HOUR_MS).toISOString();
   const events = alerts
-    .getMarketAlertsSnapshot({ type: "volatility", from: since, limit: 200, now: new Date(nowMs).toISOString() })
-    .events.filter((event) => event.side === "LONG" && coinSymbols.has(event.symbol));
+    .listAlertEvents({ type: "volatility", from: since, limit: 200, to: new Date(nowMs).toISOString() })
+    .filter((event) => event.side === "LONG" && coinSymbols.has(event.symbol));
   const statuses = signals.anchorStatuses(events.map((event) => event.id));
   const open = events.filter((event) => !statuses.has(event.id));
   result.anchors = open.length;
@@ -196,13 +196,14 @@ async function runAlertOutcomes(input: {
 }) {
   const { alerts, signals, client, nowMs, result } = input;
   const repo = signals.alertOutcomes;
+  repo.prune(nowMs);
   // Seed new alerts; the overlap re-reads alerts recorded slightly out of order.
   const latest = repo.latestSeededAt();
   const fromMs = Math.max(nowMs - ALERT_OUTCOME_BACKFILL_MS, latest === null ? 0 : latest - ALERT_OUTCOME_SEED_OVERLAP_MS);
   const from = new Date(fromMs).toISOString();
   const now = new Date(nowMs).toISOString();
   for (let page = 1; page <= ALERT_OUTCOME_SEED_PAGES; page += 1) {
-    const events = alerts.getMarketAlertsSnapshot({ from, to: now, limit: 200, page, now }).events;
+    const events = alerts.listAlertEvents({ from, to: now, limit: 200, page });
     const rows = events.map((event) => seedFromEvent(event)).filter((row): row is AlertOutcomeRow => row !== null);
     result.alertOutcomes.seeded += repo.seed(rows, nowMs);
     if (events.length < 200) break;
@@ -367,8 +368,8 @@ async function runNotes(input: {
     let note: string | null = null;
     try {
       const recentEvents = alerts
-        .getMarketAlertsSnapshot({ symbol: signal.symbol, from: new Date(nowMs - 24 * HOUR_MS).toISOString(), limit: 12, now: new Date(nowMs).toISOString() })
-        .events.map((event) => ({ occurredAt: event.occurredAt, stage: event.stage, level: event.level, changePct: event.changePct === null ? null : Math.round(event.changePct * 10) / 10 }));
+        .listAlertEvents({ symbol: signal.symbol, from: new Date(nowMs - 24 * HOUR_MS).toISOString(), limit: 12, to: new Date(nowMs).toISOString() })
+        .map((event) => ({ occurredAt: event.occurredAt, stage: event.stage, level: event.level, changePct: event.changePct === null ? null : Math.round(event.changePct * 10) / 10 }));
       note = await generate({ context: { signal, recentEvents }, env: input.env });
       if (note === null) break;
     } catch (error) {

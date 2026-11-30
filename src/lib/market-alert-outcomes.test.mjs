@@ -75,6 +75,8 @@ assert.equal(find("crash", "A趋势").horizons["24h"].medianPct, 8);
 // Worker cycle: seeds alerts from the alerts store and fills due horizons from 5m klines.
 {
   const signals = openMarketSignalsStore(":memory:");
+  signals.alertOutcomes.seed([seedFromEvent({ ...event("expired", "LONG", "A"), occurredAt: new Date(T - 91 * 24 * H).toISOString() })], T);
+  assert.equal(signals.alertOutcomes.prune(T), 1);
   const raw = fiveMinBars.map((bar) => [bar.t, String(bar.o), String(bar.h), String(bar.l), String(bar.c)]);
   const calls = [];
   const client = {
@@ -90,7 +92,7 @@ assert.equal(find("crash", "A趋势").horizons["24h"].medianPct, 8);
     event("w1", "SHORT", "A趋势·实时"),
     { ...event("w2", "LONG", "轧空启动"), type: "short_squeeze", stage: "轧空启动" },
   ];
-  const alerts = { getMarketAlertsSnapshot: () => ({ events }) };
+  const alerts = { listAlertEvents: () => events };
   const env = { MARKET_SIGNAL_AI_ENABLED: "false" };
   const first = await runMarketSignalsCycle({ env, nowMs: T + 2 * H, alerts, signals, client });
   assert.equal(first.alertOutcomes.seeded, 2);

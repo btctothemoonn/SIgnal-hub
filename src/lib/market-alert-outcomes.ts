@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Bar } from "./market-signals.ts";
+import { ALERTS_EVENTS_RETENTION_MS, ALERTS_RETENTION_BATCH_SIZE } from "./market-alerts-retention.ts";
 
 // Follow-up price of every pump / crash / squeeze alert at fixed horizons, so the board can
 // show which trigger conditions actually continue in the alert's direction.
@@ -262,6 +263,12 @@ export function createAlertOutcomeRepo(db: DatabaseSync) {
   `);
 
   return {
+    prune(nowMs: number) {
+      const before = new Date(nowMs - ALERTS_EVENTS_RETENTION_MS).toISOString();
+      return Number(db.prepare(
+        "DELETE FROM market_alert_outcomes WHERE event_id IN (SELECT event_id FROM market_alert_outcomes WHERE occurred_at < ? ORDER BY occurred_at LIMIT ?)",
+      ).run(before, ALERTS_RETENTION_BATCH_SIZE).changes);
+    },
     latestSeededAt() {
       const row = db.prepare("SELECT MAX(occurred_at) AS value FROM market_alert_outcomes").get() as Row;
       const ms = Date.parse(String(row?.value ?? ""));

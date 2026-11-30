@@ -40,6 +40,14 @@ assert.doesNotMatch(readFileSync(new URL("./market-alerts-store.ts", import.meta
 try {
   const store = openMarketAlertsStore(dbPath);
   const nowMs = pushNowMs;
+  const expiredEventAt = new Date(nowMs - 91 * day).toISOString();
+  for (const [id, occurredAt, createdAt] of [
+    ["expired", expiredEventAt, expiredEventAt], ["late", expiredEventAt, pushNow], ["fresh", pushNow, pushNow],
+  ]) {
+    store.insertMarketAlertEvent({ id, symbol: "BTCUSDT", type: "volatility", side: "LONG", level: 1,
+      stage: "pump", trigger: "A", source: "ws", price: 10, changePct: 5, volumeRatio: 10, score: null,
+      occurredAt, createdAt, metrics: {}, reasons: [] });
+  }
   const oldDiagnostic = new Date(nowMs - 15 * day).toISOString();
   const freshDiagnostic = new Date(nowMs - 13 * day).toISOString();
   const oldRun = new Date(nowMs - 31 * day).toISOString();
@@ -90,6 +98,8 @@ try {
   assert.equal(limited.ran, true);
   assert.equal(limited.diagnostics, 2, "each batch deletes at most batchSize rows");
   assert.equal(limited.liquidations, 1);
+  assert.equal(limited.events, 1);
+  assert.deepEqual(db.prepare("SELECT id FROM market_alert_events ORDER BY id").all().map(row => row.id), ["fresh", "late"]);
   assert.deepEqual(
     db.prepare("SELECT symbol FROM market_liquidation_minutes").all().map((row) => row.symbol),
     ["KEEPUSDT"],
