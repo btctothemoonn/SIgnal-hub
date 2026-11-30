@@ -26,7 +26,12 @@ try {
   store.commitOpportunityScan({ states: [candidate], pushObservations: [observation], scannedAt: pushNow });
   assert.equal(store.readMarketPushOutboxAfter(0, 100).length, 1);
   store.close(); store = openMarketAlertsStore(path);
-  store.commitOpportunityScan({ states: [candidate], pushObservations: [observation], scannedAt: pushNow });
+  assert.deepEqual(store.getContinuingOpportunityDecisions(pushNowMs + 3 * 3_600_000), [decision],
+    "push-only scanner follows open participants beyond the two-hour seed window");
+  assert.deepEqual(store.getContinuingOpportunityDecisions(pushNowMs + 13 * 3_600_000), [],
+    "abandoned old episodes cannot displace fresh seeds indefinitely");
+  store.commitOpportunityScan({ pushObservations: [observation], scannedAt: pushNow });
+  assert.deepEqual(store.getOpportunityCandidateStates(), [candidate], "push-only scan preserves historical radar state");
   assert.equal(store.readMarketPushOutboxAfter(0, 100).length, 1, "restart preserves dedup");
   store.commitSqueezePushScan({ pushObservations: [], scannedAt: pushNow });
   const rows = Array.from({ length: 25 }, (_, i) => [pushNowMs - (25 - i) * 300_000, "100", "101", "99", "100", "10", pushNowMs - (24 - i) * 300_000 - 1, "1000"]);

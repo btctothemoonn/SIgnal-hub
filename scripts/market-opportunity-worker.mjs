@@ -1,4 +1,5 @@
 import { getMarketAlertsConfig } from "../src/lib/market-alerts-config.ts";
+import { getMarketAlertsStore, closeMarketAlertsStore } from "../src/lib/market-alerts-store.ts";
 import { isMarketLegacyAiEnabled } from "../src/lib/market-opportunity-config.ts";
 import { runMarketOpportunityScan } from "../src/lib/market-opportunity-worker.ts";
 import { runMarketBriefCheck } from "../src/lib/market-alert-brief-worker.ts";
@@ -66,7 +67,7 @@ do {
   const cycleStartedAt = Date.now();
   try {
     logWorker("market.opportunity.start", { reason: once ? "once" : "interval" });
-    const result = await runMarketOpportunityScan();
+    const result = await runMarketOpportunityScan({ store: getMarketAlertsStore(), mode: isMarketLegacyAiEnabled() ? "legacy" : "push-only" });
     logWorker("market.opportunity.done", {
       durationMs: Date.now() - cycleStartedAt,
       ...result,
@@ -81,3 +82,4 @@ do {
 } while (!once && !controller.signal.aborted);
 await briefTask;
 await signalsTask;
+closeMarketAlertsStore();

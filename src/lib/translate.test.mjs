@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readAiUsageSummary } from "./ai-usage.ts";
 import * as translateModule from "./translate.ts";
 
 const { cleanTranslationText, translateText } = translateModule;
 
 const originalFetch = globalThis.fetch;
 const originalEnv = {
+  SIGNAL_HUB_RUNTIME_DIR: process.env.SIGNAL_HUB_RUNTIME_DIR,
   AI_TRANSLATION_ALLOW_SUMMARY_KEY: process.env.AI_TRANSLATION_ALLOW_SUMMARY_KEY,
   AI_TRANSLATION_API_KEY: process.env.AI_TRANSLATION_API_KEY,
   AI_TRANSLATION_BASE_URL: process.env.AI_TRANSLATION_BASE_URL,
@@ -32,9 +37,12 @@ assert.equal(
   "NVDA \u4f9b\u5e94\u94fe\u9700\u6c42\u4ecd\u5f3a\u52b2\u3002",
 );
 const requests = [];
+const usageDir = mkdtempSync(join(tmpdir(), "translate-usage-"));
+process.env.SIGNAL_HUB_RUNTIME_DIR = usageDir;
 globalThis.fetch = async (url, init) => {
   requests.push({ url: String(url), init });
   return Response.json({
+    usage: { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 },
     choices: [
       {
         message: {
@@ -65,12 +73,16 @@ try {
   assert.equal(translated?.text, finalTranslation);
   assert.equal(translated?.text.includes("<think>"), false);
   assert.equal(requests.length, 1);
+  const usage = readAiUsageSummary().totals;
+  assert.equal(usage.totalTokens, 19);
+  assert.ok(Number.isFinite(usage.avgDurationMs) && usage.avgDurationMs >= 0);
   assert.equal(requests[0].url, "https://api.minimaxi.com/v1/chat/completions");
   const body = JSON.parse(String(requests[0].init.body));
   assert.equal(body.model, "MiniMax-M3");
   assert.deepEqual(body.thinking, { type: "disabled" }, "MiniMax reasoning is disabled for translation");
   assert.ok(body.messages[1].content.includes("NVDA supplier checks raised"));
 } finally {
+  rmSync(usageDir, { recursive: true, force: true });
   globalThis.fetch = originalFetch;
   for (const [key, value] of Object.entries(originalEnv)) {
     if (value === undefined) {

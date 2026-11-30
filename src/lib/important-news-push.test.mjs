@@ -32,6 +32,17 @@ try {
   assert.equal(news.appendGeneratedBrief({ ...snapshot, brief: { ...snapshot.brief, items: [{ ...item, sourceUrls: ["https://apnews.com/policy"], validatedSources: [{ ...item.validatedSources[0], canonicalUrl: "https://apnews.com/policy" }] }] } }, pushNowMs).events.length, 0, "normalized title aliases merge source rewrites");
   assert.equal(news.appendGeneratedBrief({ ...snapshot, status: "cached" }, pushNowMs).events.length, 0);
   assert.equal(news.getBaseline().lastSequence, 1);
+  const cutoff = pushNowMs + 90 * 86_400_000;
+  db.exec("CREATE TABLE daily_brief_cache(date_key TEXT PRIMARY KEY); INSERT INTO daily_brief_cache VALUES ('2025-01-01'),('2026-10-02')");
+  const empty = at => ({ ...snapshot, generatedAt: new Date(at).toISOString(), brief: { ...snapshot.brief, items: [] } });
+  news.appendGeneratedBrief(empty(cutoff), cutoff);
+  assert.ok(news.readSnapshot(first.events[0].id), "the retention boundary is inclusive");
+  news.appendGeneratedBrief(empty(cutoff + 1), cutoff + 1);
+  assert.equal(news.readSnapshot(first.events[0].id), null, "expired edition body is pruned even without new push events");
+  assert.equal(news.readEvidence(first.events[0].id), null);
+  assert.equal(db.prepare("select count(*) as n from important_news_push_alias").get().n, 0);
+  assert.equal(news.getBaseline().lastSequence, 1, "cleanup never touches delivery sequence or outbox");
+  assert.deepEqual(db.prepare("select date_key from daily_brief_cache").all().map(row => row.date_key), ["2026-10-02"]);
 } finally { db.close(); }
 
 const dir = mkdtempSync(join(tmpdir(), "news-push-integration-"));

@@ -28,7 +28,7 @@ function safeError(error: unknown) {
 }
 
 function seedFromCandidate(
-  state: ReturnType<Store["getOpportunityCandidateStates"]>[number],
+  state: Pick<ReturnType<Store["getOpportunityCandidateStates"]>[number], "symbol" | "decision" | "lastQualifiedAt" | "updatedAt">,
 ): MarketOpportunitySeed {
   const metrics = state.decision.metrics;
   return {
@@ -72,7 +72,7 @@ function seedFromCandidate(
 
 function includeSelectedSeeds(
   freshSeeds: MarketOpportunitySeed[],
-  states: ReturnType<Store["getOpportunityCandidateStates"]>,
+  states: Array<Parameters<typeof seedFromCandidate>[0] & { selected: boolean }>,
 ) {
   const selectedSymbols = new Set(
     states.filter((state) => state.selected).map((state) => state.symbol),
@@ -94,6 +94,7 @@ function includeSelectedSeeds(
 }
 
 export async function runMarketOpportunityScan(input: {
+  mode?: "push-only" | "legacy";
   store?: Store;
   client?: BinanceMarketClient;
   nowMs?: number;
@@ -111,18 +112,22 @@ export async function runMarketOpportunityScan(input: {
   });
 
   try {
-    store.setMarketAlertsHeartbeat({
+    const pushOnly = input.mode === "push-only";
+    if (!pushOnly) store.setMarketAlertsHeartbeat({
       worker: "opportunity",
       status: "starting",
       detail: "scanning candidates",
       now,
     });
-    const previousStates = store.getOpportunityCandidateStates();
+    const previousStates = pushOnly ? [] : store.getOpportunityCandidateStates();
     const freshSeeds = store.getOpportunitySeedData({
       since: new Date(nowMs - 2 * 60 * 60_000).toISOString(),
       limit: MARKET_OPPORTUNITY_RULES.enrichmentLimit,
     });
-    const seeds = includeSelectedSeeds(freshSeeds, previousStates);
+    const continuing = pushOnly ? store.getContinuingOpportunityDecisions(nowMs).map(decision => ({
+      symbol: decision.symbol, decision, selected: true, updatedAt: decision.observedAt, lastQualifiedAt: null,
+    })) : previousStates;
+    const seeds = includeSelectedSeeds(freshSeeds, continuing);
     const enrichment = await enrichOpportunitySeeds({
       seeds,
       client,
@@ -133,6 +138,7 @@ export async function runMarketOpportunityScan(input: {
     });
 
     for (const item of enrichment) {
+      if (pushOnly && item.source === "cache") continue;
       store.upsertOpportunityEnrichment({
         symbol: item.symbol,
         metrics: item.metrics,
@@ -153,9 +159,16 @@ export async function runMarketOpportunityScan(input: {
       for (const decision of scored) {
         pushObservations.push(qualifyOpportunity({ decision, enrichment: item, scanId: `opportunity:${nowMs}` }, completedAtMs));
       }
-      const chosen = chooseMarketOpportunityDecision(scored);
+      const chosen = pushOnly ? null : chooseMarketOpportunityDecision(scored);
       return chosen ? [chosen] : [];
     });
+    if (pushOnly) {
+      store.commitOpportunityScan({ pushObservations, scannedAt: new Date(completedAtMs).toISOString() });
+      store.pruneMarketAlertsRetention(nowMs);
+      store.setMarketAlertsHeartbeat({ worker: "opportunity", status: "live", detail: `push-only seeds=${seeds.length}`,
+        meta: { mode: "push-only", enrichedCount: enrichment.length }, now });
+      return { seedCount: seeds.length, enrichedCount: enrichment.length, selectedCount: 0, fingerprint: null, aiStatus: "skipped" };
+    }
     const transitioned = transitionMarketOpportunityCandidates(
       previousStates,
       decisions,

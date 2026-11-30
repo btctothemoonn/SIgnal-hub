@@ -193,6 +193,18 @@ try {
   });
   assert.equal(aiCalls, 1, "the default worker leaves the cached AI result alone");
 
+  const live = await runMarketOpportunityScan({ store: new Proxy(store, {
+    get(target, key) {
+      if (["getOpportunityCandidateStates", "saveOpportunitySelection", "recordOpportunityDiagnostic", "getOpportunityAiPolicy"].includes(key)) {
+        throw new Error("push-only scan touched retired radar: " + key);
+      }
+      return target[key];
+    }
+  }), client, nowMs: nowMs + 180_000, mode: "push-only" });
+  assert.equal(live.enrichedCount, 12);
+  assert.equal(store.readMarketPushEvaluation("T00USDT", "opportunity:capital_long").scanId, `opportunity:${nowMs + 180_000}`);
+  assert.equal(store.getMarketAlertsSnapshot({limit: 1}).opportunities.length, 5, "do not overwrite old snapshots");
+
   const priorDiagnostics = store.pruneOpportunityDiagnostics("2026-09-04T03:59:30.000Z");
   assert.ok(priorDiagnostics >= 0);
 

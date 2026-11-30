@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { getIntradayWindow, runDailyBriefIntraday } from "../src/lib/daily-brief-intraday.ts";
 import {
   getDailyBriefWorkerDelayMs,
   getDailyBriefWorkerIntervalMs,
@@ -83,6 +84,29 @@ function installShutdownHandlers() {
   }
 }
 
+async function runIntradayLoop() {
+  const retryMs = getDailyBriefWorkerIntervalMs(process.env);
+  while (!stopRequested) {
+    const now = new Date();
+    const { slot, nextAt } = getIntradayWindow(now, process.env);
+    let wakeAt = nextAt;
+    if (slot !== null && isDailyBriefPrewarmEnabled(process.env)) {
+      if (running) {
+        wakeAt = Math.min(nextAt, now.getTime() + retryMs);
+      } else {
+        try {
+          const result = await runDailyBriefIntraday({ now, env: process.env });
+          log("daily_brief.intraday.done", { slot, ...result });
+        } catch (error) {
+          log("daily_brief.intraday.error", { error: error instanceof Error ? error.message : String(error) });
+          wakeAt = Math.min(nextAt, Date.now() + retryMs);
+        }
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(1_000, wakeAt - Date.now())));
+  }
+}
+
 await loadEnv();
 installShutdownHandlers();
 
@@ -95,6 +119,8 @@ if (once) {
 
 const intervalMs = getDailyBriefWorkerIntervalMs(process.env);
 log("daily_brief.worker.ready", { retryIntervalMs: intervalMs });
+// A slow feed or assessment never moves the full edition's scheduled wake-up.
+const intradayLoop = runIntradayLoop();
 
 while (!stopRequested) {
   const now = new Date();
@@ -115,3 +141,4 @@ while (!stopRequested) {
     previousResult = await runPrewarm(mode);
   }
 }
+await intradayLoop;

@@ -2,6 +2,7 @@ import { EQN_CHANNELS, normalizeEqnNews } from "./eqn-news-core.ts";
 import { createEqnClient, fillEqnChannelGap, eqnWait } from "./eqn-news-client.ts";
 import type { EqnClient } from "./eqn-news-client.ts";
 import { eqnNewsEnabled, openEqnNewsStore } from "./eqn-news-store.ts";
+import { reconcileEqnNewsPush } from "./eqn-news-push.ts";
 import type { NewsWorkerStatus } from "./news-terminal-types.ts";
 
 type Store = ReturnType<typeof openEqnNewsStore>;
@@ -115,7 +116,7 @@ export function startEqnNewsSocket(options: {
 
 export async function runEqnNewsWorker(options: {
   enabled?: boolean; once?: boolean; doctor?: boolean; store?: Store; client?: EqnClient; signal?: AbortSignal;
-  channels?: string[]; rssFallback?: boolean; augmentation?: boolean;
+  channels?: string[]; rssFallback?: boolean; augmentation?: boolean; pushDbPath?: string;
 } = {}): Promise<NewsWorkerStatus> {
   const enabled = options.enabled ?? eqnNewsEnabled();
   const store = options.store ?? openEqnNewsStore();
@@ -124,8 +125,9 @@ export async function runEqnNewsWorker(options: {
   let connected = false;
   let socketError: string | null = null;
   let errors: string[] = [];
+  let pushError: string | null = null;
   let stopSocket = () => {};
-  const snapshot = (): NewsWorkerStatus => ({ enabled, connected, updatedAt: Date.now(), lastMessageAt: store.getState<number>("lastMessageAt"), error: errors.length ? errors.join("; ").slice(0, 700) : socketError });
+  const snapshot = (): NewsWorkerStatus => ({ enabled, connected, updatedAt: Date.now(), lastMessageAt: store.getState<number>("lastMessageAt"), error: [...errors, pushError, socketError].filter(Boolean).join("; ").slice(0, 700) || null });
   const publish = () => { const status = snapshot(); store.setState("status", status); return status; };
   if (!enabled) {
     errors = ["News worker disabled"];
@@ -152,7 +154,17 @@ export async function runEqnNewsWorker(options: {
     if (!options.store) store.close();
     return status;
   }
-  const heartbeat = setInterval(publish, 15000);
+  let pushRevision: number | null = null;
+  const syncPush = () => {
+    try {
+      const revision = store.feedRevision();
+      if (revision === pushRevision) return;
+      reconcileEqnNewsPush(store, Date.now(), options.pushDbPath);
+      pushRevision = revision;
+      pushError = null;
+    } catch { pushError = "EQN push outbox pending"; }
+  };
+  const heartbeat = setInterval(() => { syncPush(); publish(); }, 15000);
   let lastPrune = 0;
   let augmentationAfter = 0;
   let augmentationFailures = 0;
@@ -214,6 +226,7 @@ export async function runEqnNewsWorker(options: {
         }
       }
       if (Date.now() - lastPrune > 86400000) { store.prune(); lastPrune = Date.now(); }
+      syncPush();
       const status = publish();
       if (options.once || options.doctor || signal?.aborted) return status;
       await eqnWait(Math.max(1000, 15000 - (Date.now() - started)), signal);
