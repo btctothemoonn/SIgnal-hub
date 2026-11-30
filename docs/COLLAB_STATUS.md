@@ -7,7 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Codex | `codex/holding-position-monitor` | `.worktrees/holding-position-monitor` | Holding 持仓后台监控与 Web Push；用户已授权由 Codex 合并上线 | 新增 `holding-monitor*`；修改 Holding 入口、Web Push 接入、部署服务清单；不改交易下单 | 实施中；尚未推送或部署 | 2026-11-30 |
+| Codex | `codex/holding-position-monitor` | `.worktrees/holding-position-monitor` | Holding 持仓后台监控与 Web Push；用户已授权由 Codex 合并上线 | `holding-monitor*`、Holding/API、Web Push、Binance 超时、部署服务清单；不改交易下单 | 实现与复核完成：328 个测试文件、生产构建、桌面/手机布局通过；准备合并发布 | 2026-11-30 |
 
 
 ## 已完成 / 待合并分支

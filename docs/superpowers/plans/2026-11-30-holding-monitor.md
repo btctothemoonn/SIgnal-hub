@@ -22,3 +22,9 @@
 - Monitor remains live independently of whether web push is enabled. Use Holding credentials only, never trader account fallback.
 - Funding/OI display their observed timestamps; stale metrics remain unavailable rather than fabricated. Independent news/squeeze outages become visible and notify once after three failed scans.
 - Shared Binance cooldowns and HTTP requests are cancellable. Candle IDs and source timestamps use the actual 1m/5m trigger, not the polling minute.
+
+## Verification Before Release
+- 328 test files passed after integration, including proxy deadline/cleanup and cooldown cancellation.
+- Production build and type checking passed; ESLint has zero errors and two existing unrelated warnings.
+- Playwright Holding monitor fixture passed at 1440, 390 and 320 px with no page errors or horizontal panel overflow.
+- Independent follow-up review cleared all three deadline/candle identity findings. VPS activation and real device receipt remain separate verification steps.
