@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pushNow, pushNowMs } from "./important-push-test-fixtures.mjs";
+import { createNewsPushSource } from "./web-push-worker.ts";
 import { getOrCreateDailyInvestmentBrief, readDailyBriefPushOutboxAfter } from "./daily-investment-brief.ts";
 const { qualifyImportantNews, createImportantNewsPushStore, normalizePushAssessment, newsPublicationTimeBasis } = await import("./important-news-push.ts");
 const assessment = { exceptional: true, category: "已公布的重大政策决定", fact: "正式公布了重大政策决定。", impact: "显著改变市场资金成本。", candidateIndexes: [1] };
@@ -46,16 +47,29 @@ try {
 } finally { db.close(); }
 
 const dir = mkdtempSync(join(tmpdir(), "news-push-integration-"));
-const env = { DAILY_BRIEF_DB: join(dir, "brief.sqlite"), MINIMAX_API_KEY: "fixture-key" };
+const env = { DAILY_BRIEF_DB: join(dir, "brief.sqlite"), MINIMAX_API_KEY: "fixture-key", DAILY_BRIEF_NEWS_PUSH_ENABLED: "true" };
 const candidate = { id: "https://www.reuters.com/world/policy", source: "Reuters", title: item.title, summary: assessment.fact, url: item.sourceUrls[0], publishedAt: pushNow, publicationTimeBasis: "publication", imageUrl: null, language: "English", country: "US" };
 let calls = 0;
 const generate = async (request) => { calls++; return { brief: { title: "简报", marketPulse: "", items: [{ ...item, validatedSources: undefined, pushAssessedAt: undefined }], watchVariables: [], priorityLine: "" }, provider: request.provider }; };
 try {
+  const quietEnv = { ...env, DAILY_BRIEF_DB: join(dir, "quiet.sqlite"), DAILY_BRIEF_NEWS_PUSH_ENABLED: undefined };
+  const quiet = await getOrCreateDailyInvestmentBrief({
+    now: new Date(pushNowMs), env: quietEnv, collectCandidates: async () => [candidate], requestBrief: generate,
+  });
+  assert.equal(quiet.status, "generated");
+  assert.equal(quiet.brief.items[0].title, item.title);
+  assert.equal(quiet.brief.items[0].pushEventId, undefined);
+  assert.equal(readDailyBriefPushOutboxAfter(0, 100, quietEnv).length, 0);
+  calls = 0;
   const result = await getOrCreateDailyInvestmentBrief({ now: new Date(pushNowMs), env, collectCandidates: async () => [candidate], requestBrief: generate });
   assert.equal(result.status, "generated");
   assert.equal(result.brief.items[0].validatedSources[0].timeBasis, "publication");
   assert.equal(readDailyBriefPushOutboxAfter(0, 100, env).length, 1);
   assert.ok(result.brief.items[0].pushEventId);
+  const queued = readDailyBriefPushOutboxAfter(0, 100, env)[0].event;
+  assert.equal(createNewsPushSource(env).revalidate(queued, pushNowMs), true);
+  assert.equal(createNewsPushSource({ ...env, DAILY_BRIEF_NEWS_PUSH_ENABLED: undefined }).revalidate(queued, pushNowMs), false,
+    "previously queued general news must not be dispatched by default");
   await getOrCreateDailyInvestmentBrief({ now: new Date(pushNowMs), env, collectCandidates: async () => [candidate], requestBrief: generate });
   assert.equal(calls, 1, "push assessment shares existing generation request");
   assert.equal(readDailyBriefPushOutboxAfter(0, 100, env).length, 1);
@@ -74,7 +88,7 @@ try {
 // Regression: verified Google News RSS article links for Reuters/AP must pass push provenance validation
 const rssDir = mkdtempSync(join(tmpdir(), "news-push-rss-"));
 try {
-  const rssEnv = { DAILY_BRIEF_DB: join(rssDir, "brief.sqlite"), MINIMAX_API_KEY: "fixture-key" };
+  const rssEnv = { ...env, DAILY_BRIEF_DB: join(rssDir, "brief.sqlite") };
   const rssCandidate = {
     id: "https://news.google.com/rss/articles/CBMiUkFVX3lxTE0?oc=5",
     source: "Reuters",

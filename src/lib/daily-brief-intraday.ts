@@ -6,7 +6,7 @@ import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
 import { collectIndependentDailyBriefCandidates, type IndependentDailyBriefCandidate as Candidate } from "./daily-brief-independent-sources.ts";
 import { getDailyBriefDbPath, getDailyBriefPeriod, getDailyBriefScheduleSlot, getNextDailyBriefScheduleAt, type DailyBriefItem } from "./daily-investment-brief.ts";
 import { isDailyBriefPrewarmEnabled } from "./daily-investment-brief-prewarm.ts";
-import { canonicalNewsPushUrl, createImportantNewsPushStore, IMPORTANT_NEWS_CATEGORIES, isTrustedNewsPushUrl, NEWS_PUSH_FRESH_MS, normalizePushAssessment } from "./important-news-push.ts";
+import { canonicalNewsPushUrl, createImportantNewsPushStore, IMPORTANT_NEWS_CATEGORIES, isDailyBriefNewsPushEnabled, isTrustedNewsPushUrl, NEWS_PUSH_FRESH_MS, normalizePushAssessment } from "./important-news-push.ts";
 import { isFreshPushTime } from "./important-push-policy.ts";
 import type { EnvLike } from "./important-push-types.ts";
 
@@ -102,7 +102,8 @@ export async function runDailyBriefIntraday({
 } = {}) {
   const { slot } = getIntradayWindow(now, env);
   const skipped = { assessed: 0, pushed: 0 };
-  if (slot === null || !isDailyBriefPrewarmEnabled(env) || /^(0|false|off|no)$/i.test(env.DAILY_BRIEF_INTRADAY_ENABLED?.trim() ?? "")) return skipped;
+  if (slot === null || !isDailyBriefPrewarmEnabled(env) || !isDailyBriefNewsPushEnabled(env) ||
+      /^(0|false|off|no)$/i.test(env.DAILY_BRIEF_INTRADAY_ENABLED?.trim() ?? "")) return skipped;
   const dbPath = getDailyBriefDbPath(env);
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);

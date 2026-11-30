@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { DailyBriefItem, DailyBriefSnapshot } from "./daily-investment-brief.ts";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import { IMPORTANT_PUSH_RULE_VERSION, isFreshPushTime } from "./important-push-policy.ts";
-import type { PushEvent } from "./important-push-types.ts";
+import type { EnvLike, PushEvent } from "./important-push-types.ts";
 
 export type SourceTimeBasis = "publication" | "discovery" | "fallback";
 export type ValidatedNewsSource = { sourceId: string; canonicalUrl: string; source: string; publishedAt: string | null; timeBasis: SourceTimeBasis };
@@ -11,6 +11,10 @@ export const IMPORTANT_NEWS_CATEGORIES = ["已公布的重大政策决定", "系
 export type PushAssessment = { exceptional: boolean; category: (typeof IMPORTANT_NEWS_CATEGORIES)[number] | null; fact: string; impact: string; candidateIndexes: number[] };
 export const NEWS_PUSH_FRESH_MS = 12 * 60 * 60_000;
 export const NEWS_PUSH_QUEUE_MS = 60 * 60_000;
+
+export function isDailyBriefNewsPushEnabled(env: EnvLike = process.env) {
+  return /^(1|true|on|yes)$/i.test(env.DAILY_BRIEF_NEWS_PUSH_ENABLED?.trim() ?? "");
+}
 
 export function normalizePushAssessment(value: unknown): PushAssessment | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -81,7 +85,7 @@ export function createImportantNewsPushStore(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS important_news_push_edition (generated_at TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS important_news_identity_time ON important_news_push_identity(json_extract(evidence_json, '$.generatedAt'));
     CREATE INDEX IF NOT EXISTS important_news_alias_event ON important_news_push_alias(event_id);`);
-  function appendGeneratedBrief(snapshot: DailyBriefSnapshot, nowMs: number): { events: PushEvent[]; snapshot: DailyBriefSnapshot } {
+  function appendGeneratedBrief(snapshot: DailyBriefSnapshot, nowMs: number, pushEnabled = true): { events: PushEvent[]; snapshot: DailyBriefSnapshot } {
     if (!snapshot.success || snapshot.status !== "generated" || snapshot.error || !snapshot.generatedAt || !snapshot.brief) return { events: [], snapshot };
     const result = structuredClone(snapshot);
     const events: PushEvent[] = [];
@@ -96,7 +100,7 @@ export function createImportantNewsPushStore(db: DatabaseSync) {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_brief_cache'").get()) {
         db.prepare("DELETE FROM daily_brief_cache WHERE date_key < ?").run(cutoff.slice(0, 10));
       }
-      for (const item of result.brief!.items) {
+      for (const item of pushEnabled ? result.brief!.items : []) {
         // Retained earlier editions carry their own assessment timestamp and cannot become new events.
         if (item.pushAssessedAt !== snapshot.generatedAt) continue;
         const event = qualifyImportantNews({ item, generatedAt: snapshot.generatedAt }, nowMs);
