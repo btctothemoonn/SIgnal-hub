@@ -59,4 +59,39 @@ try {
   assert.equal(readDailyBriefPushOutboxAfter(0, 100, env).length, 1, "failed cache transaction rolls back news aliases and outbox");
   injector.exec("DROP TRIGGER fail_cache;"); injector.close();
 } finally { rmSync(dir, { recursive: true, force: true }); }
+
+// Regression: verified Google News RSS article links for Reuters/AP must pass push provenance validation
+const rssDir = mkdtempSync(join(tmpdir(), "news-push-rss-"));
+try {
+  const rssEnv = { DAILY_BRIEF_DB: join(rssDir, "brief.sqlite"), MINIMAX_API_KEY: "fixture-key" };
+  const rssCandidate = {
+    id: "https://news.google.com/rss/articles/CBMiUkFVX3lxTE0?oc=5",
+    source: "Reuters",
+    title: "重大央行政策突发",
+    summary: assessment.fact,
+    url: "https://news.google.com/rss/articles/CBMiUkFVX3lxTE0?oc=5",
+    publishedAt: pushNow,
+    publicationTimeBasis: "publication",
+    imageUrl: null,
+    language: "English",
+    country: "US",
+  };
+  const rssResult = await getOrCreateDailyInvestmentBrief({
+    now: new Date(pushNowMs),
+    env: rssEnv,
+    collectCandidates: async () => [rssCandidate],
+    requestBrief: async (request) => ({
+      brief: {
+        title: "简报",
+        marketPulse: "",
+        items: [{ ...item, title: rssCandidate.title, sourceUrls: [rssCandidate.url], validatedSources: undefined, pushAssessedAt: undefined }],
+        watchVariables: [],
+        priorityLine: "",
+      },
+      provider: request.provider,
+    }),
+  });
+  assert.equal(rssResult.status, "generated");
+  assert.equal(readDailyBriefPushOutboxAfter(0, 100, rssEnv).length, 1, "Google News RSS Reuters article should qualify for important push");
+} finally { rmSync(rssDir, { recursive: true, force: true }); }
 console.log("important news assessment, provenance and outbox tests passed");

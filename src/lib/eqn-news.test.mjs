@@ -115,7 +115,9 @@ try {
   const listing = { symbol: "NEWTOKENUSDT", baseAsset: "NEWTOKEN", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
   assert.equal(resolveEqnAsset("NEWTOKEN", "binance", [listing]).pair, "NEWTOKENUSDT", "new listing exact exchange metadata is sufficient without aliasing");
   assert.equal(resolveEqnAsset("NEWTOKEN", "hyperliquid", [{ name: "NEWTOKEN" }]).pair, "NEWTOKEN");
-  assert.equal(resolveEqnAsset("NEWTOKEN", "binance", [listing], "unknown-project"), null);
+  assert.equal(resolveEqnAsset("NEWTOKEN", "binance", [listing], "coingecko:newtoken-project").pair, "NEWTOKENUSDT", "newly listed tokens outside static ASSET_IDS should resolve when exchange metadata is unambiguous");
+  const scaledListing = { symbol: "1000NEWMEMEUSDT", baseAsset: "1000NEWMEME", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
+  assert.deepEqual(resolveEqnAsset("NEWMEME", "binance", [scaledListing], "newmeme-id"), { symbol: "NEWMEME", pair: "1000NEWMEMEUSDT", multiplier: 1000, tradable: true }, "dynamic 1000-scaled perpetual resolves without hardcoded entry");
   assert.equal(resolveEqnAsset("NEWTOKEN", "binance", [listing, listing]), null, "ambiguous metadata fails closed");
   assert.equal(resolveEqnAsset("PEPE", "binance", [{ ...metadata[0], status: "BREAK" }]), null);
   assert.equal(resolveEqnAsset("BTC", "binance", metadata).tradable, true);

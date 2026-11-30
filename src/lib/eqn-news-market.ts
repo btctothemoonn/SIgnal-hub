@@ -25,16 +25,23 @@ const SCALED: Record<string, { binance: string; hyperliquid: string }> = {
   PEPE: { binance: "1000PEPE", hyperliquid: "kPEPE" }, SHIB: { binance: "1000SHIB", hyperliquid: "kSHIB" },
   BONK: { binance: "1000BONK", hyperliquid: "kBONK" }, FLOKI: { binance: "1000FLOKI", hyperliquid: "kFLOKI" },
   LUNC: { binance: "1000LUNC", hyperliquid: "kLUNC" }, XEC: { binance: "1000XEC", hyperliquid: "kXEC" },
+  SATS: { binance: "1000SATS", hyperliquid: "kSATS" }, RATS: { binance: "1000RATS", hyperliquid: "kRATS" },
+  CAT: { binance: "1000CAT", hyperliquid: "kCAT" }, CHEEMS: { binance: "1000CHEEMS", hyperliquid: "kCHEEMS" },
+  NEIRO: { binance: "1000NEIRO", hyperliquid: "kNEIRO" }, WHY: { binance: "1000WHY", hyperliquid: "kWHY" },
 };
 // Explicit cross-exchange names for the same contract (Bybit LONGXIAUSDT is Binance 龙虾USDT).
 const NAMED: Record<string, Partial<Record<EqnMarketRequest["venue"], string>>> = { LONGXIA: { binance: "龙虾" } };
 export function resolveEqnAsset(symbol: string, venue: EqnMarketRequest["venue"], metadata: unknown[], assetId?: string | null): EqnAsset | null {
   const canonical = symbol.trim().toUpperCase();
   if (!isEqnSymbol(canonical)) return null;
-  // asset_id namespace must be known. Do not silently equate unrelated assets sharing a ticker.
-  if (assetId && !ASSET_IDS[canonical]?.includes(assetId.replace(/^coingecko:/, ""))) return null;
+  // For known major tickers in ASSET_IDS, reject mismatched assetIds to prevent lookalike token spoofing.
+  // For newly listed / long-tail tokens not in ASSET_IDS, allow unique exact venue perpetual matches.
+  const knownIds = ASSET_IDS[canonical];
+  if (assetId && knownIds && !knownIds.includes(assetId.replace(/^coingecko:/, ""))) return null;
   const rows = metadata.map(eqnObject);
-  const candidates = [canonical, SCALED[canonical]?.[venue], NAMED[canonical]?.[venue]].filter((value): value is string => Boolean(value));
+  const scaledFallback = venue === "binance" ? `1000${canonical}` : `k${canonical}`;
+  const scaledCandidate = SCALED[canonical]?.[venue] ?? scaledFallback;
+  const candidates = [...new Set([canonical, scaledCandidate, NAMED[canonical]?.[venue]].filter((value): value is string => Boolean(value)))];
   // Crypto perpetuals are tradable. Equity/TradFi markets are chart-only until the trader explicitly supports them.
   const kinds = venue === "binance"
     ? [{ market: "PERPETUAL", tradable: true }, { market: "TRADIFI_PERPETUAL", tradable: false }]
@@ -44,7 +51,7 @@ export function resolveEqnAsset(symbol: string, venue: EqnMarketRequest["venue"]
       ? row.baseAsset === candidate && row.quoteAsset === "USDT" && row.status === "TRADING" && row.contractType === kind.market && row.symbol === `${candidate}USDT`
       : row.name === (kind.market ? `${kind.market}:${candidate}` : candidate) && row.isDelisted !== true);
     // The trader only signs ASCII symbols; CJK-named Binance perpetuals are chart-only.
-    if (matches.length === 1) return { symbol: canonical, pair: venue === "binance" ? String(matches[0].symbol) : String(matches[0].name), multiplier: candidate === SCALED[canonical]?.[venue] ? 1000 : 1, tradable: kind.tradable && /^[A-Za-z0-9]+$/.test(candidate) };
+    if (matches.length === 1) return { symbol: canonical, pair: venue === "binance" ? String(matches[0].symbol) : String(matches[0].name), multiplier: candidate === scaledCandidate && candidate !== canonical ? 1000 : 1, tradable: kind.tradable && /^[A-Za-z0-9]+$/.test(candidate) };
   }
   return null;
 }

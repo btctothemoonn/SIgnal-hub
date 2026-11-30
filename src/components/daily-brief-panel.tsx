@@ -7,9 +7,12 @@ import {
   ChevronUp,
   Cpu,
   ExternalLink,
+  Flame,
   Globe2,
   LoaderCircle,
   RefreshCw,
+  Search,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -87,12 +90,13 @@ function ItemImage({ item }: { item: DailyBriefItem }) {
     );
   }
 
+  const safeImageUrl = item.imageUrl.replace(/["\\]/g, "\\$&");
   return (
     <div
       role="img"
       aria-label={`${item.title} 配图`}
       className="aspect-[16/7] min-h-28 border-b border-line bg-workspace-canvas bg-cover bg-center bg-no-repeat sm:aspect-auto sm:min-h-full sm:border-b-0 sm:border-r"
-      style={{ backgroundImage: `url("${item.imageUrl}")` }}
+      style={{ backgroundImage: `url("${safeImageUrl}")` }}
     />
   );
 }
@@ -225,12 +229,32 @@ export function DailyBriefPanel({
   });
   const scrolledPush = useRef<string | null>(null);
   const [marketContextExpanded, setMarketContextExpanded] = useState(false);
+  const [highPriorityOnly, setHighPriorityOnly] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const [pending, setPending] = useState(false);
   const [uiError, setUiError] = useState<string | null>(null);
   const groupedItems = useMemo(
     () => groupDailyBriefItems(snapshot.brief?.items ?? []),
     [snapshot.brief?.items],
   );
+  const visibleItems = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return groupedItems[activeGroup].filter((item) => {
+      if (highPriorityOnly && item.importance !== "high") return false;
+      if (!query) return true;
+      const haystack = [
+        item.title,
+        item.topic,
+        item.whatHappened,
+        item.investmentImpact,
+        item.watchNext,
+        ...item.sourceNames,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [activeGroup, groupedItems, highPriorityOnly, searchQuery]);
   useEffect(() => {
     if (!initialPushEventId || scrolledPush.current === initialPushEventId ||
       !groupedItems[activeGroup].some(item => item.pushEventId === initialPushEventId)) return;
@@ -419,7 +443,7 @@ export function DailyBriefPanel({
             暂无每日投资简报缓存
           </div>
           <p className="mt-2 text-sm text-muted">
-            后台会在每天 08:00 后生成；也可以现在手动生成。
+            后台会在每天 00:00 / 08:00 / 16:00 自动生成；也可以现在手动生成。
           </p>
         </div>
       ) : (
@@ -536,14 +560,60 @@ export function DailyBriefPanel({
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-workspace-line-strong bg-workspace-surface px-3 py-2 shadow-sm">
+            <button
+              type="button"
+              aria-pressed={highPriorityOnly}
+              onClick={() => setHighPriorityOnly((current) => !current)}
+              className={[
+                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold transition-colors",
+                highPriorityOnly
+                  ? "border-danger/40 bg-danger-soft text-danger"
+                  : "border-line bg-workspace-surface-raised text-muted hover:text-foreground",
+              ].join(" ")}
+            >
+              <Flame aria-hidden className="h-3.5 w-3.5" />
+              只看高优先
+            </button>
+            <div className="relative min-w-[12rem] flex-1">
+              <Search
+                aria-hidden
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+              />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                placeholder="筛选标题、币种或关键词..."
+                aria-label="筛选情报关键词"
+                className="h-8 w-full rounded-md border border-line bg-workspace-surface-raised pl-8 pr-7 text-xs text-foreground placeholder:text-muted focus:border-accent/50 focus:outline-none"
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  aria-label="清空筛选"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-foreground"
+                >
+                  <X aria-hidden className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
+            </div>
+            {(highPriorityOnly || searchQuery.trim()) ? (
+              <span className="text-xs font-medium text-muted">
+                匹配 {visibleItems.length} / {groupedItems[activeGroup].length} 条
+              </span>
+            ) : null}
+          </div>
+
           <div
             id={`daily-brief-panel-${activeGroup}`}
             role="tabpanel"
             aria-labelledby={`daily-brief-tab-${activeGroup}`}
           >
-            {groupedItems[activeGroup].length > 0 ? (
+            {visibleItems.length > 0 ? (
               <div className="grid min-w-0 gap-3 lg:grid-cols-2">
-                {groupedItems[activeGroup].map((item) => (
+                {visibleItems.map((item) => (
                   <BriefItemCard
                     key={`${item.rank}:${item.title}`}
                     item={item}
@@ -554,7 +624,9 @@ export function DailyBriefPanel({
               <div className="flex min-h-40 flex-col items-center justify-center rounded-lg border border-dashed border-workspace-line-strong bg-workspace-surface px-4 text-center">
                 <Globe2 aria-hidden className="h-5 w-5 text-muted" />
                 <div className="mt-2 text-sm font-semibold text-foreground">
-                  当前分类暂无重点情报
+                  {highPriorityOnly || searchQuery.trim()
+                    ? "当前筛选条件下暂无匹配情报"
+                    : "当前分类暂无重点情报"}
                 </div>
               </div>
             )}

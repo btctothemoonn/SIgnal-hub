@@ -37,6 +37,7 @@ import type {
   NewsDetail,
   NewsFeed,
   NewsItem,
+  NewsMarket,
   NewsSourceSummary,
   TradeRequest,
   TradeStatus,
@@ -93,6 +94,50 @@ function newsTime(timestamp: number) {
     second: "2-digit",
     hour12: false,
   });
+}
+function newsRelativeAge(timestamp: number, now = Date.now()) {
+  const diffSec = Math.max(0, Math.floor((now - timestamp) / 1000));
+  if (diffSec < 60) return `${diffSec}s前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}h前`;
+  return `${Math.floor(diffHour / 24)}d前`;
+}
+function newsSentimentTag(item: NewsItem): { label: string; tone: "bullish" | "bearish" } | null {
+  const text = `${item.title} ${item.original || ""}`;
+  if (item.kind === "listing" || /\b(will list|lists|listing|launches? perpetual|etf approv|buyback|partnership|mainnet launch)\b|上线|上币|获批|回购|战略合作/i.test(text)) {
+    return { label: "利好", tone: "bullish" };
+  }
+  if (/\b(delist|delisting|hack|hacked|exploit|exploited|bankrupt|insolven|sec sues|lawsuit|indict|arrest|suspend(?:s|ed)? withdrawals|rug\s?pull)\b|下架|被盗|遭攻击|破产|起诉|暂停提现|调查/i.test(text)) {
+    return { label: "利空", tone: "bearish" };
+  }
+  return null;
+}
+function computeSinceNewsPct(selected: NewsItem | null, market: NewsMarket | null): number | null {
+  if (!selected || !market?.candles.length || market.price == null || market.price <= 0) return null;
+  const pubSec = Math.floor(selected.publishedAt / 1000);
+  const bars = market.candles;
+  let baseline = bars.find((candle) => candle.time >= pubSec && candle.open > 0);
+  if (!baseline) {
+    for (let i = bars.length - 1; i >= 0; i -= 1) {
+      if (bars[i].time <= pubSec && bars[i].open > 0) {
+        baseline = bars[i];
+        break;
+      }
+    }
+  }
+  if (!baseline || baseline.open <= 0) return null;
+  return ((market.price - baseline.open) / baseline.open) * 100;
+}
+function computeVolumeSpike(candles: NewsMarket["candles"] | undefined): number | null {
+  if (!candles || candles.length < 6) return null;
+  const latest = candles[candles.length - 1];
+  const windowBars = candles.slice(Math.max(0, candles.length - 21), candles.length - 1);
+  if (!windowBars.length || !Number.isFinite(latest.volume) || latest.volume <= 0) return null;
+  const avg = windowBars.reduce((sum, bar) => sum + (Number.isFinite(bar.volume) ? bar.volume : 0), 0) / windowBars.length;
+  if (avg <= 0) return null;
+  return latest.volume / avg;
 }
 function safeHttpUrl(value: string) {
   try {
@@ -184,6 +229,15 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
         if (typeof prefs.original === "boolean") setOriginal(prefs.original);
         if (typeof prefs.onlyCoins === "boolean") setOnlyCoins(prefs.onlyCoins);
         if (typeof prefs.immediate === "boolean") setImmediate(prefs.immediate);
+        if (prefs.draft && typeof prefs.draft === "object") {
+          setDraft((current) => ({
+            ...current,
+            notional: Number.isFinite(Number(prefs.draft.notional)) && Number(prefs.draft.notional) > 0 ? Number(prefs.draft.notional) : current.notional,
+            leverage: Number.isFinite(Number(prefs.draft.leverage)) && Number(prefs.draft.leverage) >= 1 ? Number(prefs.draft.leverage) : current.leverage,
+            stopLoss: typeof prefs.draft.stopLoss === "string" ? prefs.draft.stopLoss : current.stopLoss,
+            takeProfit: typeof prefs.draft.takeProfit === "string" ? prefs.draft.takeProfit : current.takeProfit,
+          }));
+        }
       } catch {
         /* Defaults remain usable when browser storage is unavailable. */
       }
@@ -221,6 +275,12 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
           original,
           onlyCoins,
           immediate,
+          draft: {
+            notional: draft.notional,
+            leverage: draft.leverage,
+            stopLoss: draft.stopLoss,
+            takeProfit: draft.takeProfit,
+          },
           ...patch,
         }),
       );
@@ -255,6 +315,29 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
     oscillator.start();
     oscillator.stop(audio.currentTime + 0.12);
   }
+
+  const loadFeedRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const events = new EventSource("/api/eqn-news/stream");
+    events.onmessage = () => {
+      loadFeedRef.current?.();
+    };
+    return () => {
+      events.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!confirmation) return;
+    const remaining = confirmation.expiresAt - Date.now();
+    if (remaining <= 0) {
+      setConfirmation(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setConfirmation(null), remaining);
+    return () => window.clearTimeout(timer);
+  }, [confirmation]);
 
   useEffect(() => {
     olderRequest.current?.abort();
@@ -294,18 +377,17 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
         if (!controller.signal.aborted) setFeedLoading(false);
       }
     }
-    void load(true);
-    const events = new EventSource("/api/eqn-news/stream");
-    events.onmessage = () => {
+    loadFeedRef.current = () => {
       void load();
     };
+    void load(true);
     const poll = window.setInterval(() => {
       if (!document.hidden) void load();
     }, 30_000);
     return () => {
+      loadFeedRef.current = null;
       controller.abort();
       olderRequest.current?.abort();
-      events.close();
       window.clearInterval(poll);
     };
   }, [channel, searchQuery, source, revision]);
@@ -346,9 +428,18 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
       } finally { inFlight = false; }
     }
     void load();
-    const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 30_000);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, [selected, symbol, venue, revision]);
+    const shouldPollDetail =
+      sideTab === "detail" || Date.now() - selected.publishedAt < 65 * 60_000;
+    const timer = shouldPollDetail
+      ? window.setInterval(() => {
+          if (!document.hidden) void load();
+        }, 30_000)
+      : null;
+    return () => {
+      controller.abort();
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [selected, symbol, venue, sideTab, revision]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -547,21 +638,33 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
       notify("请输入有效的限价", true);
       return;
     }
+    if (
+      !order.reduceOnly &&
+      currentAccount?.availableBalance != null &&
+      order.leverage > 0 &&
+      order.notional / order.leverage > currentAccount.availableBalance
+    ) {
+      notify(
+        `预计保证金 ${formatNewsPrice(order.notional / order.leverage)} 超出可用余额 ${formatNewsPrice(currentAccount.availableBalance)}`,
+        true,
+      );
+      return;
+    }
     const key = tradeConfirmationKey(order);
     const needsConfirmation =
       !immediate ||
       forceConfirm ||
       window.matchMedia("(max-width: 767px)").matches ||
-      Boolean(selected && Date.now() - selected.publishedAt > 600000);
+      Boolean(order.newsId && selected && selected.id === order.newsId && Date.now() - selected.publishedAt > 600000);
     if (
       needsConfirmation &&
       (!confirmation ||
         confirmation.key !== key ||
         Date.now() > confirmation.expiresAt)
     ) {
-      setConfirmation({ key, side: order.side, expiresAt: Date.now() + 2000 });
+      setConfirmation({ key, side: order.side, expiresAt: Date.now() + 5000 });
       notify(
-        `再次点击确认${order.reduceOnly ? "平仓" : order.side === "buy" ? "开多" : "开空"} ${order.symbol} · ${formatNewsMoney(order.notional)} ${venue === "binance" ? "USDT" : "USDC"}`,
+        `5 秒内再次点击确认${order.reduceOnly ? "平仓" : order.side === "buy" ? "开多" : "开空"} ${order.symbol} · ${formatNewsMoney(order.notional)} ${venue === "binance" ? "USDT" : "USDC"}`,
       );
       return;
     }
@@ -645,6 +748,19 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
       (item) => !feed?.items.some((previous) => previous.id === item.id),
     ).length || 0;
   const currentPrice = matchingMarket?.price;
+  const sinceNewsPct = computeSinceNewsPct(selected, matchingMarket);
+  const volumeSpike = computeVolumeSpike(matchingMarket?.candles);
+  const updateDraft = (next: OrderDraft) => {
+    setDraft(next);
+    savePrefs({
+      draft: {
+        notional: next.notional,
+        leverage: next.leverage,
+        stopLoss: next.stopLoss,
+        takeProfit: next.takeProfit,
+      },
+    });
+  };
   const confirmedSide =
     confirmation &&
     confirmation.key ===
@@ -915,8 +1031,23 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
                   {item.kind === "listing" ? (
                     <span className={styles.listingBadge}>上币</span>
                   ) : null}
+                  {(() => {
+                    const sentiment = newsSentimentTag(item);
+                    if (!sentiment) return null;
+                    return (
+                      <span
+                        className={
+                          sentiment.tone === "bullish"
+                            ? styles.positive
+                            : styles.negative
+                        }
+                      >
+                        {sentiment.label}
+                      </span>
+                    );
+                  })()}
                   <time dateTime={new Date(item.publishedAt).toISOString()}>
-                    {newsTime(item.publishedAt)}
+                    {newsTime(item.publishedAt)} · {newsRelativeAge(item.publishedAt)}
                   </time>
                   {item.score >= 70 ? (
                     <span className={styles.score} title="规则重要性评分">
@@ -965,38 +1096,68 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
                       </button>
                       {currentAccount?.configured ? (
                         <div className={styles.quickActions}>
-                          <button
-                            title={`市价开多 ${draft.notional} · ${venue}`}
-                            disabled={
-                              busy ||
-                              !trade?.enabled ||
-                              !trade.unlocked ||
-                              trade.mode !== "live" ||
-                              !currentAccount.connected
-                            }
-                            onClick={() =>
-                              void quickOrder(item, coin.symbol, "buy")
-                            }
-                          >
-                            <ArrowUpRight size={11} />
-                            {draft.notional}
-                          </button>
-                          <button
-                            title={`市价开空 ${draft.notional} · ${venue}`}
-                            disabled={
-                              busy ||
-                              !trade?.enabled ||
-                              !trade.unlocked ||
-                              trade.mode !== "live" ||
-                              !currentAccount.connected
-                            }
-                            onClick={() =>
-                              void quickOrder(item, coin.symbol, "sell")
-                            }
-                          >
-                            <ArrowDownLeft size={11} />
-                            {draft.notional}
-                          </button>
+                          {(() => {
+                            const execSymbol =
+                              coin.symbol === symbol && matchingMarket?.pair
+                                ? newsExecutionSymbol(matchingMarket.pair, venue)
+                                : coin.symbol;
+                            const buyKey = tradeConfirmationKey(
+                              draftOrder("buy", {
+                                symbol: execSymbol,
+                                newsId: item.id,
+                                type: "market",
+                                limitPrice: undefined,
+                              }),
+                            );
+                            const sellKey = tradeConfirmationKey(
+                              draftOrder("sell", {
+                                symbol: execSymbol,
+                                newsId: item.id,
+                                type: "market",
+                                limitPrice: undefined,
+                              }),
+                            );
+                            const confirmingBuy = confirmation?.key === buyKey;
+                            const confirmingSell = confirmation?.key === sellKey;
+                            return (
+                              <>
+                                <button
+                                  title={`市价开多 ${draft.notional} · ${venue}`}
+                                  className={confirmingBuy ? styles.positive : undefined}
+                                  disabled={
+                                    busy ||
+                                    !trade?.enabled ||
+                                    !trade.unlocked ||
+                                    trade.mode !== "live" ||
+                                    !currentAccount.connected
+                                  }
+                                  onClick={() =>
+                                    void quickOrder(item, coin.symbol, "buy")
+                                  }
+                                >
+                                  <ArrowUpRight size={11} />
+                                  {confirmingBuy ? "确认多" : draft.notional}
+                                </button>
+                                <button
+                                  title={`市价开空 ${draft.notional} · ${venue}`}
+                                  className={confirmingSell ? styles.negative : undefined}
+                                  disabled={
+                                    busy ||
+                                    !trade?.enabled ||
+                                    !trade.unlocked ||
+                                    trade.mode !== "live" ||
+                                    !currentAccount.connected
+                                  }
+                                  onClick={() =>
+                                    void quickOrder(item, coin.symbol, "sell")
+                                  }
+                                >
+                                  <ArrowDownLeft size={11} />
+                                  {confirmingSell ? "确认空" : draft.notional}
+                                </button>
+                              </>
+                            );
+                          })()}
                         </div>
                       ) : (
                         <ArrowUpRight size={13} className={styles.muted} />
@@ -1163,6 +1324,29 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
               </span>
             </div>
             <div className={styles.marketStats}>
+              {sinceNewsPct != null ? (
+                <span>
+                  发布至今{" "}
+                  <b className={sinceNewsPct >= 0 ? styles.positive : styles.negative}>
+                    {sinceNewsPct >= 0 ? "+" : ""}
+                    {sinceNewsPct.toFixed(2)}%
+                  </b>
+                </span>
+              ) : null}
+              {volumeSpike != null ? (
+                <span>
+                  量能{" "}
+                  <b className={volumeSpike >= 2 ? styles.positive : undefined}>
+                    {volumeSpike.toFixed(1)}×
+                  </b>
+                </span>
+              ) : null}
+              <span>
+                24h额 <b>{formatNewsMoney(matchingMarket?.volume24h)}</b>
+              </span>
+              <span>
+                OI <b>{formatNewsMoney(matchingMarket?.openInterest)}</b>
+              </span>
               <span>
                 流通市值 <b>{formatNewsMoney(matchingMarket?.marketCap)}</b>
               </span>
@@ -1202,7 +1386,7 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
             <div className={styles.chartArea}>
               {matchingMarket?.candles.length ? (
                 <NewsCandleChart
-                  key={`${venue}:${symbol}:${interval}`}
+                  key={`${venue}:${symbol}`}
                   market={matchingMarket}
                   news={newsForChart}
                   selected={selected}
@@ -1243,6 +1427,10 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
               status={trade}
               venue={venue}
               busy={busy}
+              confirmationKey={confirmation?.key ?? null}
+              getOrderKey={(order) =>
+                tradeConfirmationKey(draftOrder(order.side || "sell", order))
+              }
               onOrder={(order) =>
                 void submitOrder(draftOrder(order.side || "sell", order), true)
               }
@@ -1300,7 +1488,7 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
                 status={trade}
                 draft={draft}
                 setDraft={(value) => {
-                  setDraft(value);
+                  updateDraft(value);
                   setConfirmation(null);
                 }}
                 busy={busy}
