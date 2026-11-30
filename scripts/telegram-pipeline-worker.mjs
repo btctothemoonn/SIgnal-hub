@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { TelegramClient } from "telegram";
+import { Api, TelegramClient, utils } from "telegram";
 import { NewMessage } from "telegram/events/index.js";
 import { ConnectionTCPObfuscated } from "telegram/network/index.js";
 import { StringSession } from "telegram/sessions/index.js";
@@ -24,6 +24,7 @@ import {
   disableTelegramPipelineChannelsExcept,
   listTelegramPipelineTranslationCandidates,
   listTelegramPipelineChannels,
+  getTelegramPipelineRawMessage,
   getTelegramPipelineMessageMediaPreview,
   markTelegramPipelineBackfill,
   setTelegramPipelineMessageTranslation,
@@ -32,6 +33,7 @@ import {
   upsertTelegramPipelineChannel,
   upsertTelegramPipelineMessage,
 } from "../src/lib/telegram-pipeline-store.ts";
+import { createChannelUpdatePoller } from "./telegram-channel-updates.mjs";
 
 function log(event, data = {}) {
   console.log(JSON.stringify({ at: new Date().toISOString(), event, ...data }));
@@ -471,6 +473,7 @@ async function syncChannels(client, config) {
         ...base,
         ...avatar,
         lastMessageId: previous?.lastMessageId || 0,
+        lastMessageAt: previous?.lastMessageAt || null,
         lastBackfillAt: previous?.lastBackfillAt || null,
       };
       upsertTelegramPipelineChannel(channel);
@@ -522,15 +525,10 @@ async function backfillChannel(client, config, channel, entity, mode = "full") {
   }
 }
 
-function matchChannel(channels, message, chat) {
-  const username = pickString(chat?.username).replace(/^@+/, "").toLowerCase();
-  const chatId = normalizeId(chat?.id || message?.chatId);
-  return channels.find(({ channel }) => {
-    return (
-      (username && channel.username.toLowerCase() === username) ||
-      (chatId && channel.channelId === chatId)
-    );
-  });
+function matchChannel(channels, message) {
+  const peer = message?.peerId;
+  const chatId = normalizeId(peer?.channelId || peer?.chatId || peer?.userId || message?.chatId);
+  return channels.find(({ channel }) => channel.channelId === chatId);
 }
 
 async function main() {
@@ -573,41 +571,37 @@ async function main() {
     return;
   }
 
-  client.addEventHandler(async (event) => {
+  async function enrichLive(message, matched, input) {
+    const { channel, entity } = matched;
+    const media = await maybeDownloadMessageMedia(client, message, channel, config, 0);
+    const enriched = await toTranslatedMessageInput(client, entity, message, channel, input.origin, media);
+    if (enriched && getTelegramPipelineRawMessage(channel.channelId, input.messageId)?.message === input.text) {
+      upsertTelegramPipelineMessage(enriched);
+    }
+    void backfillMissingTranslations().catch(() => log("telegram_translation_backfill_failed"));
+  }
+
+  function ingestLive(message, matched, source) {
+    if (message?.className !== "Message") return;
+    const { channel } = matched;
+    const input = toMessageInput(message, channel, source === "push" ? "realtime" : "history", null);
+    if (!input || getTelegramPipelineRawMessage(channel.channelId, input.messageId)?.id) return;
+    upsertTelegramPipelineMessage(input);
+    log(source === "push" ? "telegram_realtime_message" : "telegram_channel_difference_message", {
+      ref: channel.ref, messageId: input.messageId,
+    });
+
+    void enrichLive(message, matched, input).catch(() => {
+      log("telegram_live_enrichment_failed", { ref: channel.ref, messageId: input.messageId });
+    });
+  }
+
+  client.addEventHandler((event) => {
     try {
       const message = event.message;
-      const chat = typeof message?.getChat === "function" ? await message.getChat() : null;
-      const matched = matchChannel(channels, message, chat);
+      const matched = matchChannel(channels, message);
       if (!matched) return;
-      const media = await maybeDownloadMessageMedia(
-        client,
-        message,
-        matched.channel,
-        config,
-        0,
-      );
-      const input = await toTranslatedMessageInput(
-        client,
-        matched.entity,
-        message,
-        matched.channel,
-        "realtime",
-        media,
-      );
-      if (!input) return;
-      upsertTelegramPipelineMessage(input);
-      setTelegramPipelineHealth({
-        scope: "collector",
-        status: "live",
-        detail: `收到 ${matched.channel.title} 新消息`,
-      });
-      log("telegram_realtime_message", {
-        ref: matched.channel.ref,
-        messageId: input.messageId,
-      });
-      void backfillMissingTranslations().catch((error) => {
-        log("telegram_translation_backfill_failed", { error: String(error) });
-      });
+      ingestLive(message, matched, "push");
     } catch (error) {
       setTelegramPipelineHealth({
         scope: "collector",
@@ -618,8 +612,36 @@ async function main() {
     }
   }, new NewMessage({}));
 
+  const armUpdates = async () => {
+    try {
+      await client.invoke(new Api.updates.GetState());
+      log("telegram_updates_ready");
+    } catch (error) {
+      log("telegram_updates_state_failed", { code: error.errorMessage || error.name });
+    }
+  };
+  await armUpdates();
+  const poll = createChannelUpdatePoller({
+    getPts: async ({ entity }) => {
+      const full = await client.invoke(new Api.channels.GetFullChannel({ channel: utils.getInputChannel(entity) }));
+      return full.fullChat.pts;
+    },
+    getDifference: ({ entity }, pts) => client.invoke(new Api.updates.GetChannelDifference({
+      channel: utils.getInputChannel(entity), pts, limit: 30, filter: new Api.ChannelMessagesFilterEmpty(),
+    })),
+    onMessages: (target, messages) => {
+      for (const message of messages) ingestLive(message, target, "difference");
+    },
+    onError: ({ channel }, error) => log("telegram_channel_difference_failed", {
+      ref: channel.ref, code: error.errorMessage || error.name, retrySeconds: error.seconds,
+    }),
+  });
+  void poll(channels);
+  setInterval(() => { void poll(channels); }, 1000);
+
   setInterval(async () => {
     try {
+      await armUpdates();
       channels = await syncChannels(client, config);
       for (const { channel, entity } of channels) {
         await backfillChannel(client, config, channel, entity, "incremental");
