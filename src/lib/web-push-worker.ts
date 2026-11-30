@@ -1,6 +1,6 @@
 import type { EnvLike, PushEvent, SequencedPushEvent } from './important-push-types.ts';
 import { qualifyOpportunity, qualifySqueeze } from './important-push-policy.ts';
-import { qualifyImportantNews } from './important-news-push.ts';
+import { isDailyBriefNewsPushEnabled, qualifyImportantNews } from './important-news-push.ts';
 import { revalidateEqnNewsPush } from './eqn-news-push.ts';
 import { openEqnNewsStore } from './eqn-news-store.ts';
 import { getRuntimeDataPath } from './runtime-storage.ts';
@@ -40,6 +40,7 @@ export function createNewsPushSource(env: EnvLike = process.env): PushSourceAdap
       const store = openEqnNewsStore(env.EQN_NEWS_DB?.trim() || getRuntimeDataPath(env, 'eqn-news', 'news.sqlite'));
       try { return revalidateEqnNewsPush(store, event, nowMs); } finally { store.close(); }
     }
+    if (!isDailyBriefNewsPushEnabled(env)) return false;
     const evidence = readDailyBriefPushEvidence(event.id, env);
     return Boolean(evidence && qualifyImportantNews(evidence, nowMs)?.id === event.id && Date.parse(event.expiresAt) > nowMs);
   } };

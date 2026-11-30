@@ -17,7 +17,12 @@ for (const [minute, active, next] of [[0, false, 45], [44, false, 45], [45, true
 
 const dir = mkdtempSync(join(tmpdir(), "intraday-"));
 try {
-  const env = { DAILY_BRIEF_DB: join(dir, "brief.sqlite") };
+  const defaultEnv = { DAILY_BRIEF_DB: join(dir, "brief.sqlite") };
+  assert.deepEqual(await runDailyBriefIntraday({
+    now: at(45), env: defaultEnv,
+    collect: async () => { throw new Error("disabled news push must not fetch sources"); },
+  }), { assessed: 0, pushed: 0 });
+  const env = { ...defaultEnv, DAILY_BRIEF_NEWS_PUSH_ENABLED: "true" };
   const news = { id: "rss1", url: "https://reuters.com/story?utm_source=rss", source: "Reuters",
     title: "Confirmed announcement", summary: "Facts reported by the issuer", publishedAt: at(40).toISOString(),
     publicationTimeBasis: "publication", imageUrl: null, country: null, language: null };

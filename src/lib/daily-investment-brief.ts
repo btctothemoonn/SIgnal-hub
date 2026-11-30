@@ -15,7 +15,7 @@ import {
 import { getDailyBriefGroup } from "./daily-brief-display.ts";
 import { collectIndependentDailyBriefCandidates } from "./daily-brief-independent-sources.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
-import { createImportantNewsPushStore, canonicalNewsPushUrl, isTrustedNewsPushUrl, normalizePushAssessment, normalizedNewsPushTitle } from "./important-news-push.ts";
+import { createImportantNewsPushStore, canonicalNewsPushUrl, isDailyBriefNewsPushEnabled, isTrustedNewsPushUrl, normalizePushAssessment, normalizedNewsPushTitle } from "./important-news-push.ts";
 import type { SourceTimeBasis, PushAssessment, ValidatedNewsSource } from "./important-news-push.ts";
 
 type EnvLike = Record<string, string | undefined>;
@@ -1346,10 +1346,10 @@ function writeCachedBrief(snapshot: DailyBriefSnapshot, inputHash: string, db: D
   );
 }
 
-function commitGeneratedDailyBrief(snapshot: DailyBriefSnapshot, inputHash: string, db: DatabaseSync, nowMs: number) {
+function commitGeneratedDailyBrief(snapshot: DailyBriefSnapshot, inputHash: string, db: DatabaseSync, nowMs: number, env: EnvLike) {
   db.exec("BEGIN IMMEDIATE;");
   try {
-    const augmented = createImportantNewsPushStore(db).appendGeneratedBrief(snapshot, nowMs).snapshot;
+    const augmented = createImportantNewsPushStore(db).appendGeneratedBrief(snapshot, nowMs, isDailyBriefNewsPushEnabled(env)).snapshot;
     writeCachedBrief(augmented, inputHash, db);
     db.exec("COMMIT;");
     return augmented;
@@ -1799,7 +1799,7 @@ async function runGetOrCreateDailyInvestmentBrief({
         lastAttemptAt: now.toISOString(),
         error: null,
       };
-      return commitGeneratedDailyBrief(snapshot, inputHash, db, now.getTime());
+      return commitGeneratedDailyBrief(snapshot, inputHash, db, now.getTime(), env);
     } catch (error) {
       const snapshot: DailyBriefSnapshot = {
         success: false,
