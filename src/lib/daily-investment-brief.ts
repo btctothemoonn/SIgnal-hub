@@ -74,6 +74,8 @@ export type DailyBriefItem = {
   sourceNames: string[];
   sourceUrls: string[];
   imageUrl: string | null;
+  tickers?: string[];
+  impactDirection?: "bullish" | "bearish" | "neutral";
   whatHappened: string;
   investmentImpact: string;
   watchNext: string;
@@ -512,7 +514,10 @@ export async function collectDailyBriefCandidates({
   const candidates: DailyBriefCandidate[] =
     await collectIndependentDailyBriefCandidates({ now, env, fetchFn });
 
-  for (const { source, query } of candidates.length === 0 &&
+  const hasMainstreamWire = candidates.some(
+    (candidate) => candidate.source === "Reuters" || candidate.source === "AP News",
+  );
+  for (const { source, query } of !hasMainstreamWire &&
   isEnabled(env.DAILY_BRIEF_GDELT_ENABLED, true)
     ? DEFAULT_GDELT_QUERIES
     : []) {
@@ -555,7 +560,9 @@ export async function collectDailyBriefCandidates({
   const byRecency = (left: DailyBriefCandidate, right: DailyBriefCandidate) =>
     Date.parse(right.publishedAt) - Date.parse(left.publishedAt) ||
     left.source.localeCompare(right.source);
-  const deduped = Array.from(byUrl.values());
+  const deduped = deduplicateCandidatesByTitleCluster(
+    Array.from(byUrl.values()).sort(byRecency),
+  );
   const blockBeatsQuota = Math.min(30, Math.floor(maxCandidates * 0.375));
   const blockBeats = deduped
     .filter((candidate) => candidate.source === "BlockBeats")
@@ -625,7 +632,7 @@ export function buildDailyBriefPrompt({
     ? `当天现有简报（请与本轮新信息综合，保留仍重要且未重复的内容）:\n${JSON.stringify(dailyBriefForPrompt(existingBrief))}`
     : "当天现有简报: 暂无，这是当天第一版。";
   return `
-你是中文每日投资简报编辑。请只基于下面的 Reuters / AP News / 官方候选新闻，生成「每日投资简报」。
+你是中文每日投资简报编辑。请只基于下面的 Reuters / AP News / BlockBeats / FMP / Finnhub 等官方候选新闻，生成「每日投资简报」。
 
 硬性边界:
 - 不要从 Signal、Telegram、X、985、6551 或 KOL 观点流里总结；这些候选新闻才是素材。
@@ -656,6 +663,8 @@ JSON 结构:
       "sourceNames": ["Reuters"],
       "sourceUrls": [],
       "imageUrl": "https://... or null",
+      "tickers": ["BTC", "NVDA"],
+      "impactDirection": "bullish | bearish | neutral",
       "whatHappened": "发生了什么",
       "investmentImpact": "为什么影响价格/供需/产业链",
       "watchNext": "后续关注什么"
@@ -767,6 +776,146 @@ function normalizeImportance(value: unknown): DailyBriefItem["importance"] {
     : "medium";
 }
 
+function normalizeImpactDirection(
+  value: unknown,
+): DailyBriefItem["impactDirection"] {
+  const normalized = stringValue(value).trim().toLowerCase();
+  if (normalized === "bullish" || normalized === "利多" || normalized === "利好") {
+    return "bullish";
+  }
+  if (normalized === "bearish" || normalized === "利空") {
+    return "bearish";
+  }
+  if (normalized === "neutral" || normalized === "中性") {
+    return "neutral";
+  }
+  return undefined;
+}
+
+const KNOWN_BRIEF_TICKER_PATTERNS: Array<[string, RegExp]> = [
+  ["BTC", /\b(BTC|BITCOIN)\b|比特币/i],
+  ["ETH", /\b(ETH|ETHEREUM)\b|以太坊/i],
+  ["SOL", /\b(SOL|SOLANA)\b/i],
+  ["BNB", /\b(BNB)\b|币安币/i],
+  ["XRP", /\b(XRP|RIPPLE)\b/i],
+  ["DOGE", /\b(DOGE|DOGECOIN)\b|狗狗币/i],
+  ["HYPE", /\b(HYPE|HYPERLIQUID)\b/i],
+  ["NVDA", /\b(NVDA|NVIDIA)\b|英伟达/i],
+  ["TSLA", /\b(TSLA|TESLA)\b|特斯拉/i],
+  ["AAPL", /\b(AAPL|APPLE)\b|苹果/i],
+  ["AMD", /\b(AMD)\b/i],
+  ["MSFT", /\b(MSFT|MICROSOFT)\b|微软/i],
+  ["META", /\b(META)\b/i],
+  ["COIN", /\b(COIN|COINBASE)\b/i],
+  ["MSTR", /\b(MSTR|MICROSTRATEGY|STRATEGY)\b/i],
+  ["TSM", /\b(TSM|TSMC)\b|台积电/i],
+];
+
+const TICKER_STOPWORDS = new Set([
+  "AI", "US", "UK", "EU", "UN", "CEO", "CFO", "ETF", "SEC", "FED", "GDP", "CPI", "PPI", "FOMC", "IPO", "API", "GPU", "HBM", "LLM", "USD", "CNY", "JPY", "KRW", "RSS", "AP",
+]);
+
+function normalizeBriefTickers(value: unknown, fallbackText: string): string[] {
+  const result: string[] = [];
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const symbol = stringValue(entry)
+        .trim()
+        .toUpperCase()
+        .replace(/^\$/, "")
+        .replace(/(?:USDT|USDC|USD)$/, "");
+      if (
+        /^[A-Z]{2,6}$/.test(symbol) &&
+        !TICKER_STOPWORDS.has(symbol) &&
+        !result.includes(symbol)
+      ) {
+        result.push(symbol);
+      }
+      if (result.length >= 4) break;
+    }
+  }
+  if (result.length === 0 && fallbackText) {
+    for (const [ticker, pattern] of KNOWN_BRIEF_TICKER_PATTERNS) {
+      if (pattern.test(fallbackText) && !result.includes(ticker)) {
+        result.push(ticker);
+        if (result.length >= 4) break;
+      }
+    }
+  }
+  return result;
+}
+
+const CLUSTER_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "from", "this", "will", "have", "after", "over", "into", "says", "said", "amid", "as", "on", "in", "of", "to", "a", "an", "is", "are", "by", "at", "be",
+]);
+
+function candidateTitleTokens(title: string): Set<string> {
+  const normalized = title.normalize("NFKC").toLowerCase();
+  const tokens = new Set<string>();
+  for (const word of normalized.match(/[a-z0-9]{2,}/g) ?? []) {
+    if (!CLUSTER_STOPWORDS.has(word)) tokens.add(word);
+  }
+  const cjk = normalized.replace(/[^\u4e00-\u9fff]+/g, "");
+  for (let i = 0; i < cjk.length - 1; i += 1) {
+    tokens.add(cjk.slice(i, i + 2));
+  }
+  return tokens;
+}
+
+function titlesLookDuplicate(leftTitle: string, rightTitle: string): boolean {
+  const leftNorm = normalizedDailyBriefTitle(leftTitle);
+  const rightNorm = normalizedDailyBriefTitle(rightTitle);
+  if (!leftNorm || !rightNorm) return false;
+  if (leftNorm === rightNorm) return true;
+  if (
+    Math.min(leftNorm.length, rightNorm.length) >= 12 &&
+    (leftNorm.includes(rightNorm) || rightNorm.includes(leftNorm))
+  ) {
+    return true;
+  }
+  const leftTokens = candidateTitleTokens(leftTitle);
+  const rightTokens = candidateTitleTokens(rightTitle);
+  if (leftTokens.size < 3 || rightTokens.size < 3) return false;
+  let intersection = 0;
+  for (const token of leftTokens) {
+    if (rightTokens.has(token)) intersection += 1;
+  }
+  const union = leftTokens.size + rightTokens.size - intersection;
+  return union > 0 && intersection / union >= 0.6;
+}
+
+function candidateAuthorityRank(candidate: DailyBriefCandidate): number {
+  const wireScore =
+    candidate.source === "Reuters" || candidate.source === "AP News" ? 2 : 1;
+  const timeScore = candidate.publicationTimeBasis === "publication" ? 1 : 0;
+  return wireScore * 2 + timeScore;
+}
+
+function deduplicateCandidatesByTitleCluster(
+  candidates: DailyBriefCandidate[],
+): DailyBriefCandidate[] {
+  const kept: DailyBriefCandidate[] = [];
+  for (const candidate of candidates) {
+    const matchIndex = kept.findIndex((existing) =>
+      titlesLookDuplicate(existing.title, candidate.title),
+    );
+    if (matchIndex === -1) {
+      kept.push(candidate);
+      continue;
+    }
+    const existing = kept[matchIndex];
+    if (candidateAuthorityRank(candidate) > candidateAuthorityRank(existing)) {
+      kept[matchIndex] = {
+        ...candidate,
+        imageUrl: candidate.imageUrl ?? existing.imageUrl,
+      };
+    } else if (!existing.imageUrl && candidate.imageUrl) {
+      kept[matchIndex] = { ...existing, imageUrl: candidate.imageUrl };
+    }
+  }
+  return kept;
+}
+
 function limitDailyBriefItemsByGroup(
   items: DailyBriefItem[],
   maxItemsPerGroup = DEFAULT_MAX_ITEMS_PER_GROUP,
@@ -812,6 +961,11 @@ function normalizeDailyBriefRecord(
           sourceNames: stringArray(record.sourceNames, 4),
           sourceUrls: stringArray(record.sourceUrls, 4),
           imageUrl: safeHttpUrl(record.imageUrl),
+          tickers: normalizeBriefTickers(
+            record.tickers,
+            `${title} ${clampText(record.whatHappened, 200)} ${clampText(record.investmentImpact, 200)}`,
+          ),
+          impactDirection: normalizeImpactDirection(record.impactDirection),
           whatHappened: clampText(record.whatHappened, 520),
           investmentImpact: clampText(record.investmentImpact, 520),
           watchNext: clampText(record.watchNext, 520),

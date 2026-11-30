@@ -1,6 +1,8 @@
 "use client";
 
 import {
+  Activity,
+  ArrowUpRight,
   Bitcoin,
   CalendarDays,
   ChevronDown,
@@ -14,6 +16,7 @@ import {
   Search,
   X,
 } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   groupDailyBriefItems,
@@ -112,7 +115,45 @@ function BriefFact({ label, value }: { label: string; value: string }) {
   );
 }
 
+const FALLBACK_TICKER_PATTERNS: Array<[string, RegExp]> = [
+  ["BTC", /\b(BTC|BITCOIN)\b|比特币/i],
+  ["ETH", /\b(ETH|ETHEREUM)\b|以太坊/i],
+  ["SOL", /\b(SOL|SOLANA)\b/i],
+  ["BNB", /\b(BNB)\b|币安币/i],
+  ["XRP", /\b(XRP|RIPPLE)\b/i],
+  ["DOGE", /\b(DOGE|DOGECOIN)\b|狗狗币/i],
+  ["HYPE", /\b(HYPE|HYPERLIQUID)\b/i],
+  ["NVDA", /\b(NVDA|NVIDIA)\b|英伟达/i],
+  ["TSLA", /\b(TSLA|TESLA)\b|特斯拉/i],
+  ["AAPL", /\b(AAPL|APPLE)\b|苹果/i],
+  ["AMD", /\b(AMD)\b/i],
+  ["COIN", /\b(COIN|COINBASE)\b/i],
+  ["MSTR", /\b(MSTR|MICROSTRATEGY)\b/i],
+];
+
+function resolveCardTickers(item: DailyBriefItem): string[] {
+  if (item.tickers && item.tickers.length > 0) return item.tickers.slice(0, 4);
+  const text = `${item.title} ${item.whatHappened} ${item.investmentImpact}`;
+  const found: string[] = [];
+  for (const [ticker, pattern] of FALLBACK_TICKER_PATTERNS) {
+    if (pattern.test(text)) {
+      found.push(ticker);
+      if (found.length >= 4) break;
+    }
+  }
+  return found;
+}
+
 function BriefItemCard({ item }: { item: DailyBriefItem }) {
+  const cardTickers = resolveCardTickers(item);
+  const directionTone =
+    item.impactDirection === "bullish"
+      ? { label: "利多", className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-500" }
+      : item.impactDirection === "bearish"
+        ? { label: "利空", className: "border-danger/30 bg-danger-soft text-danger" }
+        : item.impactDirection === "neutral"
+          ? { label: "中性", className: "border-line bg-workspace-surface-raised text-muted" }
+          : null;
   const tone =
     item.importance === "high"
       ? {
@@ -156,6 +197,16 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
             >
               {tone.label}
             </span>
+            {directionTone ? (
+              <span
+                className={[
+                  "rounded-md border px-1.5 py-0.5 text-[10px] font-semibold",
+                  directionTone.className,
+                ].join(" ")}
+              >
+                {directionTone.label}
+              </span>
+            ) : null}
             <span className="min-w-0 truncate text-[11px] font-semibold text-muted">
               {item.topic}
             </span>
@@ -190,6 +241,27 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
                 <ExternalLink aria-hidden className="h-3 w-3" />
               </a>
             ))}
+            {cardTickers.map((ticker) => (
+              <Link
+                key={ticker}
+                href={`/news?symbol=${encodeURIComponent(ticker)}`}
+                title={`前往新闻交易查看 ${ticker} K 线与下单`}
+                className="inline-flex items-center gap-0.5 rounded-md border border-workspace-line-strong bg-workspace-surface-raised px-1.5 py-0.5 font-semibold text-foreground transition-colors hover:border-accent/60 hover:text-accent"
+              >
+                {ticker}
+                <ArrowUpRight aria-hidden className="h-3 w-3" />
+              </Link>
+            ))}
+            {cardTickers.length > 0 ? (
+              <Link
+                href="/alerts"
+                title="查看市场异动"
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-workspace-surface px-1.5 py-0.5 font-semibold text-muted transition-colors hover:border-workspace-line-strong hover:text-foreground"
+              >
+                <Activity aria-hidden className="h-3 w-3" />
+                异动
+              </Link>
+            ) : null}
           </div>
         </div>
       </div>

@@ -156,7 +156,23 @@ function useDebouncedValue(value: string) {
   return debounced;
 }
 
-export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
+export type NewsAlertContext = {
+  symbol: string;
+  alertAt: number;
+  alertDir?: "up" | "down";
+  alertPct: number | null;
+};
+
+export function NewsTerminal({
+  initialSymbol,
+  initialAlertContext,
+}: {
+  initialSymbol?: string;
+  initialAlertContext?: NewsAlertContext;
+}) {
+  const [alertContext, setAlertContext] = useState<NewsAlertContext | null>(
+    initialAlertContext ?? null,
+  );
   const [feed, setFeed] = useState<NewsFeed | null>(null);
   const [pendingFeed, setPendingFeed] = useState<NewsFeed | null>(null);
   const [channel, setChannel] = useState("all");
@@ -1413,6 +1429,32 @@ export function NewsTerminal({ initialSymbol }: { initialSymbol?: string }) {
             </div>
             {marketError && matchingMarket?.candles.length ? (
               <p className={styles.errorText}>{marketError}</p>
+            ) : null}
+            {alertContext ? (
+              <div className={styles.selectedStory} data-alert-context-banner>
+                <span>
+                  <Circle size={7} fill="currentColor" />
+                  来自异动 · {newsTime(alertContext.alertAt)}
+                </span>
+                <strong>
+                  {alertContext.symbol}
+                  {alertContext.alertDir === "up"
+                    ? " 异动拉升"
+                    : alertContext.alertDir === "down"
+                      ? " 异动下跌"
+                      : " 触发异动"}
+                  {alertContext.alertPct != null
+                    ? `（触发后 ${alertContext.alertPct >= 0 ? "+" : ""}${alertContext.alertPct.toFixed(2)}%）`
+                    : ""}
+                </strong>
+                <button
+                  type="button"
+                  aria-label="关闭异动来源提示"
+                  onClick={() => setAlertContext(null)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
             ) : null}
             {selected ? (
               <div className={styles.selectedStory}>

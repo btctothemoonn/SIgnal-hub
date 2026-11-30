@@ -47,10 +47,35 @@ function base(symbol: string) {
   return symbol.replace(/USDT$/, "");
 }
 
-function MarketSymbolLink({ symbol, className }: { symbol: string; className: string }) {
+function buildNewsLinkHref(
+  symbol: string,
+  context?: { alertAt?: number; alertDir?: "up" | "down"; alertPct?: number | null },
+) {
+  const params = new URLSearchParams({ symbol });
+  if (context?.alertAt && Number.isFinite(context.alertAt)) {
+    params.set("alertAt", String(Math.round(context.alertAt)));
+  }
+  if (context?.alertDir) {
+    params.set("alertDir", context.alertDir);
+  }
+  if (context?.alertPct != null && Number.isFinite(context.alertPct)) {
+    params.set("alertPct", context.alertPct.toFixed(2));
+  }
+  return `/news?${params.toString()}`;
+}
+
+function MarketSymbolLink({
+  symbol,
+  className,
+  href,
+}: {
+  symbol: string;
+  className: string;
+  href?: string;
+}) {
   return (
     <Link
-      href={`/news?symbol=${encodeURIComponent(symbol)}`}
+      href={href ?? `/news?symbol=${encodeURIComponent(symbol)}`}
       prefetch={false}
       aria-label={`查看 ${base(symbol)} 实时行情`}
       className={`${className} hover:text-accent hover:underline`}
@@ -216,7 +241,16 @@ function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expand
             {expanded ? "收起详情" : "查看触发记录与指标"}
             <ChevronDown aria-hidden className={`size-3.5 ${expanded ? "rotate-180" : ""}`} />
           </button>
-          <Link href={`/news?symbol=${encodeURIComponent(symbol)}`} prefetch={false} className="inline-flex min-h-7 items-center gap-0.5 text-xs font-semibold text-info hover:underline" aria-label={`打开 ${base(symbol)} 实时 K 线`}>
+          <Link
+            href={buildNewsLinkHref(symbol, {
+              alertAt: row.latestAt,
+              alertDir: (since ?? 0) >= 0 ? "up" : "down",
+              alertPct: since,
+            })}
+            prefetch={false}
+            className="inline-flex min-h-7 items-center gap-0.5 text-xs font-semibold text-info hover:underline"
+            aria-label={`打开 ${base(symbol)} 实时 K 线`}
+          >
             看盘 <ArrowUpRight aria-hidden className="size-3.5" />
           </Link>
           <a href={"https://www.binance.com/en/futures/" + encodeURIComponent(symbol)} target="_blank" rel="noopener noreferrer"

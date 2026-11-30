@@ -581,4 +581,34 @@ assert.equal(
   "high-importance breaking news should displace earlier low-importance items",
 );
 
+// Regression: RSS query includes investment keywords & cross-source title clustering collapses duplicates
+assert.ok(
+  rssCalls.every((url) => decodeURIComponent(url).includes("semiconductor") && decodeURIComponent(url).includes("bitcoin")),
+  "Google News RSS query should include investment topic keywords to filter out non-market news",
+);
+const parsedWithTickers = parseDailyBriefContent(`{
+  "title": "每日投资简报",
+  "marketPulse": "测试",
+  "items": [
+    {
+      "rank": 1,
+      "importance": "high",
+      "title": "Nvidia Blackwell demand lifts BTC and AI stocks",
+      "topic": "AI / 科技产业链",
+      "tickers": ["$nvda", "BTCUSDT", "AI"],
+      "impactDirection": "bullish",
+      "sourceNames": ["Reuters"],
+      "sourceUrls": ["https://www.reuters.com/technology/nvidia-ai-story"],
+      "imageUrl": null,
+      "whatHappened": "需求强劲",
+      "investmentImpact": "利多算力链",
+      "watchNext": "关注出货"
+    }
+  ],
+  "watchVariables": [],
+  "priorityLine": ""
+}`);
+assert.deepEqual(parsedWithTickers.items[0].tickers, ["NVDA", "BTC"]);
+assert.equal(parsedWithTickers.items[0].impactDirection, "bullish");
+
 console.log("ok - daily investment brief cache and generation");
