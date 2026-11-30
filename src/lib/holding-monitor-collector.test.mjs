@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import { collectHoldingObservations, readHoldingMetrics } from './holding-monitor-collector.ts';
+const now=Date.parse('2026-11-30T12:00:00Z');
+const at=new Date(now).toISOString();
+const p={symbol:'BTCUSDT',side:'LONG',amount:1,markPrice:90000};
+const events=[{id:'1',symbol:'BTCUSDT',type:'volatility',side:'SHORT',level:1,occurredAt:at,changePct:-8,reasons:[]}];
+const news=[{id:'n1',title:'Bitcoin update',publishedAt:now,score:85,sourceName:'source',coins:[{symbol:'BTC'}]}];
+const observations=collectHoldingObservations([p],events,news);
+assert.equal(observations.length,2);
+assert.ok(observations.every(o=>o.important));
+assert.equal(collectHoldingObservations([{...p,symbol:'ETHUSDT'}],events,news).length,0);
+assert.equal(collectHoldingObservations([{...p,symbol:'1000PEPEUSDT'}],[],[{...news[0],coins:[{symbol:'PEPE'}]}]).length,1);
+assert.equal(collectHoldingObservations([{...p,side:'SHORT'}],events,[])[0].important,false);
+const rows=[0,1,2,3].map(i=>({timestamp:now-(3-i)*300000,sumOpenInterestValue:100+i*2}));
+assert.equal(readHoldingMetrics({lastFundingRate:'0.0001',time:now},rows,now).oiChangePct,6.000000000000005);
+assert.equal(readHoldingMetrics({lastFundingRate:'0.0001',time:now-3600000},rows,now).fundingRate,null);
+assert.equal(readHoldingMetrics(null,rows.map(r=>({...r,timestamp:r.timestamp-3600000})),now).oiChangePct,null);
+console.log('ok - holding monitor exact news symbols, direction-aware alerts, metric freshness');

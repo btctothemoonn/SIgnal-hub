@@ -61,14 +61,14 @@ ln -s "$APP_DIR/.signal-hub" "$release/.signal-hub"
 services=(
   signal-hub-web signal-hub-stocks-cache signal-hub-alpha-summary
   signal-hub-daily-brief signal-hub-telegram
-  signal-hub-monitor985 signal-hub-tiger-holdings
+  signal-hub-monitor985 signal-hub-tiger-holdings signal-hub-holding-monitor
   signal-hub-market-volatility-rest signal-hub-market-volatility-ws
   signal-hub-market-squeeze signal-hub-market-opportunity
 )
 scripts=(
   "" stocks-cache-worker.mjs alpha-summary-worker.mjs daily-brief-worker.mjs
   telegram-pipeline-worker.mjs monitor985-worker.mjs
-  tiger-holdings-worker.mjs market-volatility-rest-worker.mjs
+  tiger-holdings-worker.mjs holding-monitor-worker.mjs market-volatility-rest-worker.mjs
   market-volatility-ws-worker.mjs market-squeeze-worker.mjs market-opportunity-worker.mjs
 )
 

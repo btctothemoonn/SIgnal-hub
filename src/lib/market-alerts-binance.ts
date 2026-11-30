@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { readHoldingMonitoredSymbols } from "./holding-monitor-store.ts";
 import { getMarketAlertsConfig } from "./market-alerts-config.ts";
 import type { MarketAlertsConfig } from "./market-alerts-config.ts";
 import {
@@ -144,6 +146,7 @@ export function createBinanceFuturesClient(
     fetch?: typeof fetch;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
+    signal?: AbortSignal;
     rateLimitStore?: Pick<
       Store,
       "reserveBinanceRequestSlot" | "deferBinanceRequests" | "getBinanceRequestDelay"
@@ -152,7 +155,7 @@ export function createBinanceFuturesClient(
 ): BinanceMarketClient {
   const config = mergeConfig(configOverrides);
   const fetchImpl = runtime.fetch ?? fetch;
-  const sleepImpl = runtime.sleep ?? sleep;
+  const sleepImpl = runtime.sleep ?? ((ms: number) => delay(ms, undefined, { signal: runtime.signal }));
   const now = runtime.now ?? Date.now;
   const rateLimitStore = runtime.rateLimitStore;
   let requestGate = Promise.resolve();
@@ -160,8 +163,10 @@ export function createBinanceFuturesClient(
   let blockedUntil = 0;
 
   async function reserveRequestSlot() {
+    runtime.signal?.throwIfAborted();
     if (rateLimitStore) {
       while (true) {
+        runtime.signal?.throwIfAborted();
         const waitMs = rateLimitStore.reserveBinanceRequestSlot({
           nowMs: now(),
           spacingMs: config.requestSpacingMs,
@@ -217,7 +222,9 @@ export function createBinanceFuturesClient(
         await reserveRequestSlot();
         const response = await fetchImpl(url, {
           headers: { "user-agent": "SignalHubMarketAlerts/1.0" },
-          signal: AbortSignal.timeout(config.requestTimeoutMs),
+          signal: runtime.signal
+            ? AbortSignal.any([runtime.signal, AbortSignal.timeout(config.requestTimeoutMs)])
+            : AbortSignal.timeout(config.requestTimeoutMs),
         });
         if (!response.ok) {
           const error = new Error(`HTTP ${response.status} ${response.statusText}`) as Error & {
@@ -245,6 +252,7 @@ export function createBinanceFuturesClient(
         }
         return body;
       } catch (error) {
+        runtime.signal?.throwIfAborted();
         lastError = error;
         if (attempt < 2 && !(error as { rateLimited?: boolean })?.rateLimited) {
           await sleepImpl(config.requestRetryBaseMs * 2 ** attempt);
@@ -889,6 +897,7 @@ export async function runVolatilityRestScan(input: {
     const activeVolatilitySymbols = new Set(store.getActiveVolatilitySymbols());
     const triggeredSince = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
     const trackedSymbols = new Set([
+      ...readHoldingMonitoredSymbols(),
       ...store.getRecentlyTriggeredSymbols(triggeredSince),
       ...activeVolatilitySymbols,
     ]);
@@ -1155,7 +1164,7 @@ export async function runSqueezeScan(input: {
     const markets = includeTrackedMarkets(
       allMarkets.slice(0, config.squeezeTopN),
       allMarkets,
-      new Set(active.map((signal) => signal.symbol)),
+      new Set([...active.map((signal) => signal.symbol), ...readHoldingMonitoredSymbols()]),
     );
     store.upsertMarketTickers(tickerInputs(markets, scanIso));
     const premiumBySymbol = new Map(
@@ -1476,7 +1485,7 @@ export async function startVolatilityWebSocketWorker(input: {
     const markets = includeTrackedMarkets(
       allMarkets.slice(0, config.wsTopN),
       allMarkets,
-      activeVolatilitySymbols,
+      new Set([...activeVolatilitySymbols, ...readHoldingMonitoredSymbols()]),
     );
     const now = new Date().toISOString();
     store.upsertMarketTickers(tickerInputs(markets, now));

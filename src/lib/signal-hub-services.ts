@@ -8,6 +8,7 @@ export type SignalHubSystemdService = {
 };
 
 export const SIGNAL_HUB_SYSTEMD_SERVICES: SignalHubSystemdService[] = [
+  { name: "signal-hub-holding-monitor", label: "合约持仓监控", category: "holding", required: true },
   { name: "signal-hub-x-pipeline", label: "6551 实时推送", category: "collector", required: false },
   { name: "signal-hub-x-owned-reader", label: "X VPS 采集", category: "collector", required: false },
   { name: "signal-hub-web-push", label: "重要通知", category: "collector", required: false },

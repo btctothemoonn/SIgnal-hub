@@ -98,10 +98,10 @@ export function HoldingMonitorPanel() {
         <ul className="mt-3 divide-y divide-line/70">
           {snapshot.positions.map((position) => (
             <li key={position.key} className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1 py-2 sm:grid-cols-4">
-              <div className="min-w-0"><strong>{position.symbol}</strong> <span className={position.side === "LONG" ? "text-success" : "text-danger"}>{position.side === "LONG" ? "多" : "空"}</span><div className="mt-1 text-muted">开仓 {time(position.openedAt)}</div></div>
+              <div className="min-w-0"><strong>{position.symbol}</strong> <span className={position.side === "LONG" ? "text-success" : "text-danger"}>{position.side === "LONG" ? "多" : "空"}</span><div className="mt-1 text-muted">开始监控 {time(position.openedAt)}</div></div>
               <div className="min-w-0"><span className="text-muted">标记价 </span><span className="font-mono">{number(position.markPrice)}</span></div>
               <div className="min-w-0"><span className="text-muted">资金费率 </span><span className="font-mono">{number(position.fundingRate, 100)}{position.fundingRate !== null ? "%" : ""}</span></div>
-              <div className="min-w-0"><span className="text-muted">OI 变化 </span><span className="font-mono">{number(position.oiChangePct)}{position.oiChangePct !== null ? "%" : ""}</span><div className="mt-1 text-muted">指标 {time(position.metricsAt)}</div></div>
+              <div className="min-w-0"><span className="text-muted">15m OI </span><span className="font-mono">{number(position.oiChangePct)}{position.oiChangePct !== null ? "%" : ""}</span><div className="mt-1 text-muted">指标 {time(position.metricsAt)}</div></div>
             </li>
           ))}
         </ul>

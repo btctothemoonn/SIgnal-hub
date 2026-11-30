@@ -678,6 +678,7 @@ async function requestBinanceResponse({
   return fetcher(url, {
     cache: "no-store",
     headers,
+    signal: AbortSignal.timeout(15_000),
   });
 }
 
@@ -1035,11 +1036,19 @@ async function requestPortfolioFuturesResults({
   return { account, risk };
 }
 
+function assertMonitorPositions(value: unknown) {
+  if (!Array.isArray(value) || value.some(row => !row || typeof row.symbol !== "string" || !row.symbol || row.positionAmt === null || row.positionAmt === undefined || row.positionAmt === "" || !Number.isFinite(Number(row.positionAmt)))) {
+    throw new Error("invalid_futures_positions");
+  }
+}
+
 export async function getBinanceHoldingSnapshot({
+  strictFutures = false,
   env = process.env,
   fetcher = fetch,
   now = Date.now,
 }: {
+  strictFutures?: boolean;
   env?: NodeJS.ProcessEnv;
   fetcher?: typeof fetch;
   now?: () => number;
@@ -1120,6 +1129,7 @@ export async function getBinanceHoldingSnapshot({
     }
     const futuresAccount = futuresAccountResult.value;
     const futuresRiskPositions = futuresRiskResult.value;
+    if (strictFutures) assertMonitorPositions(futuresRiskPositions);
     futuresPositions = normalizeFuturesPositions(
       Array.isArray(futuresRiskPositions)
         ? futuresRiskPositions
@@ -1144,6 +1154,7 @@ export async function getBinanceHoldingSnapshot({
         preferredFuturesAccountMode = "portfolioMargin";
       }
       accountMode = "portfolioMargin";
+      if (strictFutures) assertMonitorPositions(portfolioResults.risk.value);
       futuresPositions = normalizeFuturesPositions(portfolioResults.risk.value);
       summary = buildPortfolioMarginSummary({
         spotBalances,
