@@ -118,7 +118,7 @@ export function NewsTradePanel({
       </div>
       {account?.availableBalance != null && account.availableBalance > 0 ? (
         <div className={styles.amountPresets} aria-label="按可用保证金比例快选">
-          {[0.1, 0.25, 0.5].map((ratio) => {
+          {[0.25, 0.5, 0.75, 1].map((ratio) => {
             const maxNotional = status?.limits.maxOrderNotional || 500;
             const computed = Math.min(
               maxNotional,

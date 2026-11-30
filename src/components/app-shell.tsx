@@ -191,19 +191,14 @@ export function AppShell({
       className="min-h-screen bg-workspace-canvas pb-[calc(4.25rem+env(safe-area-inset-bottom))] text-foreground lg:pb-0"
     >
       <div className="flex min-h-screen">
-        <aside className="hidden w-[13.25rem] shrink-0 border-r border-workspace-line-strong bg-workspace-rail/95 px-2.5 py-3.5 lg:sticky lg:top-0 lg:flex lg:h-screen lg:flex-col lg:items-stretch lg:overflow-y-auto lg:overscroll-contain" data-workspace-rail>
-          <div className="mb-4 flex w-full items-center gap-2.5 rounded-xl border border-line bg-workspace-surface/85 px-2.5 py-2 shadow-[0_1px_2px_rgba(0,0,0,0.06)]">
+        <aside className="hidden w-[13.25rem] shrink-0 border-r border-workspace-line-strong bg-workspace-rail/95 px-3 py-4 lg:sticky lg:top-0 lg:flex lg:h-screen lg:flex-col lg:items-stretch lg:overflow-y-auto lg:overscroll-contain" data-workspace-rail>
+          <div className="mb-5 flex w-full items-center gap-2.5 px-1.5 py-1">
             <SignalLogo className="h-7 w-7 shrink-0" />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
-                  Signal Hub
-                </span>
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" aria-hidden />
-              </div>
-              <div className="truncate text-[10px] font-medium tracking-wide text-muted">
-                ALPHA DESK
-              </div>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[15px] font-semibold tracking-tight text-foreground">
+                Signal Hub
+              </span>
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" aria-hidden />
             </div>
           </div>
           <nav className="flex w-full flex-1 flex-col gap-0.5">
