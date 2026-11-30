@@ -1279,64 +1279,64 @@ export function NewsTerminal({
             <strong>{symbol}</strong>
             <span>{venue === "binance" ? "币安合约" : "Hyperliquid"}</span>
           </div>
-          <div className={styles.marketPane}>
-            <div className={styles.kpiCard}>
-              <div className={`${styles.kpiMetric} ${styles.kpiMetricPrimary}`}>
-                <span>Price · {matchingMarket?.pair || symbol}</span>
-                <strong>
-                  {currentPrice != null
-                    ? `$${formatNewsPrice(currentPrice)}`
-                    : "--"}
-                </strong>
-              </div>
-              <div className={styles.kpiMetric}>
-                <span>24h 涨跌</span>
-                <strong
-                  className={
-                    (matchingMarket?.change24h || 0) >= 0
-                      ? styles.positive
-                      : styles.negative
-                  }
-                >
-                  {matchingMarket?.change24h != null
-                    ? `${matchingMarket.change24h >= 0 ? "+" : ""}${matchingMarket.change24h.toFixed(2)}%`
-                    : "--"}
-                </strong>
-              </div>
-              {sinceNewsPct != null ? (
-                <div className={styles.kpiMetric}>
-                  <span>Since News</span>
-                  <strong
-                    className={
-                      sinceNewsPct >= 0 ? styles.positive : styles.negative
-                    }
-                  >
-                    {sinceNewsPct >= 0 ? "+" : ""}
-                    {sinceNewsPct.toFixed(2)}%
-                  </strong>
-                </div>
-              ) : null}
-              <div className={styles.kpiMetric}>
-                <span>Volume Spike</span>
-                <strong
-                  className={
-                    volumeSpike != null && volumeSpike >= 2
-                      ? styles.positive
-                      : undefined
-                  }
-                >
-                  {volumeSpike != null ? `${volumeSpike.toFixed(1)}×` : "--"}
-                </strong>
-              </div>
-              <div className={styles.kpiMetric}>
-                <span>24h Vol</span>
-                <strong>{formatNewsMoney(matchingMarket?.volume24h)}</strong>
-              </div>
-              <div className={styles.kpiMetric}>
-                <span>OI</span>
-                <strong>{formatNewsMoney(matchingMarket?.openInterest)}</strong>
-              </div>
+          <div className={styles.kpiCard}>
+            <div className={`${styles.kpiMetric} ${styles.kpiMetricPrimary}`}>
+              <span>Price · {matchingMarket?.pair || symbol}</span>
+              <strong>
+                {currentPrice != null
+                  ? `$${formatNewsPrice(currentPrice)}`
+                  : "--"}
+              </strong>
             </div>
+            <div className={styles.kpiMetric}>
+              <span>24h 涨跌</span>
+              <strong
+                className={
+                  (matchingMarket?.change24h || 0) >= 0
+                    ? styles.positive
+                    : styles.negative
+                }
+              >
+                {matchingMarket?.change24h != null
+                  ? `${matchingMarket.change24h >= 0 ? "+" : ""}${matchingMarket.change24h.toFixed(2)}%`
+                  : "--"}
+              </strong>
+            </div>
+            {sinceNewsPct != null ? (
+              <div className={styles.kpiMetric}>
+                <span>Since News</span>
+                <strong
+                  className={
+                    sinceNewsPct >= 0 ? styles.positive : styles.negative
+                  }
+                >
+                  {sinceNewsPct >= 0 ? "+" : ""}
+                  {sinceNewsPct.toFixed(2)}%
+                </strong>
+              </div>
+            ) : null}
+            <div className={styles.kpiMetric}>
+              <span>Volume Spike</span>
+              <strong
+                className={
+                  volumeSpike != null && volumeSpike >= 2
+                    ? styles.positive
+                    : undefined
+                }
+              >
+                {volumeSpike != null ? `${volumeSpike.toFixed(1)}×` : "--"}
+              </strong>
+            </div>
+            <div className={styles.kpiMetric}>
+              <span>24h Vol</span>
+              <strong>{formatNewsMoney(matchingMarket?.volume24h)}</strong>
+            </div>
+            <div className={styles.kpiMetric}>
+              <span>OI</span>
+              <strong>{formatNewsMoney(matchingMarket?.openInterest)}</strong>
+            </div>
+          </div>
+          <div className={styles.marketPane}>
             <div className={styles.chartCard}>
             <div className={styles.marketHeading}>
               <form

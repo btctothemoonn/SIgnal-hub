@@ -224,10 +224,17 @@ export function AppShell({
           ) : null}
         </aside>
 
-        <div className="min-w-0 flex-1">
+        <div className="relative min-w-0 flex-1">
+          <div
+            aria-hidden
+            className="pointer-events-none absolute inset-x-0 top-0 z-0 hidden h-80 overflow-hidden dark:block"
+          >
+            <div className="mx-auto -mt-28 h-64 w-[52rem] max-w-full rounded-full bg-indigo-500/30 blur-[100px]" />
+            <div className="mx-auto -mt-44 h-44 w-[32rem] max-w-full rounded-full bg-violet-500/20 blur-[84px]" />
+          </div>
           <header
             data-workspace-topbar
-            className="sticky top-0 z-40 border-b border-workspace-line-strong bg-workspace-toolbar/80 backdrop-blur-xl"
+            className="sticky top-0 z-40 border-b border-workspace-line-strong bg-workspace-toolbar/75 backdrop-blur-xl"
           >
             <div className="flex min-h-14 items-center justify-between gap-2 px-3 py-2 sm:px-5">
               <div className="flex min-w-0 items-center gap-2.5">
@@ -286,7 +293,7 @@ export function AppShell({
             <DeploymentUpdateNotice />
           </header>
 
-          <main className={mainClassName}>{children}</main>
+          <main className={`relative z-10 ${mainClassName}`}>{children}</main>
         </div>
       </div>
       <nav
