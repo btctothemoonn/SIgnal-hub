@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 const { openEqnNewsStore } = await import("./eqn-news-store.ts");
 const { normalizeEqnNews } = await import("./eqn-news-core.ts");
-const { runEqnNewsWorker, startEqnNewsSocket, eqnReconnectDelay } = await import("./eqn-news-worker.ts");
+const { runEqnNewsWorker, startEqnNewsSocket, eqnReconnectDelay, pollEqnNewsChannel } = await import("./eqn-news-worker.ts");
+const { extractEqnTextCoins } = await import("./eqn-news-core.ts");
+assert.deepEqual(extractEqnTextCoins("SOL/KRW 新增，1000PEPEUSDT 与 $RIVER，非价格 $100"), ["SOL", "PEPE", "RIVER"]);
 assert.equal(eqnReconnectDelay(0, 1006, () => 0), 1000);
 assert.equal(eqnReconnectDelay(1, 1006, () => 0), 2000);
 assert.equal(eqnReconnectDelay(10, 1008, () => 0), 30000);
@@ -52,6 +54,33 @@ try {
   assert.match(result.error, /detail/i);
   assert.equal(store.get("9").title, "official story", "optional detail failure cannot lose core news");
   const now = Date.now();
+  const requestsAfterReconnect = [];
+  const gapClient = { listNews: async (query) => {
+    requestsAfterReconnect.push(query.before ?? null);
+    return { items: requestsAfterReconnect.length <= 3 ? [{
+      no: 700 - requestsAfterReconnect.length, time: now, zh: "gap record", source: "official",
+    }] : [], next_cursor: requestsAfterReconnect.length < 3 ? String(requestsAfterReconnect.length) : null };
+  } };
+  store.setState("scan:korea", { before: "old-cursor", head: null, boundary: null, startedAt: now - 1000 });
+  store.setState("socketGapRequestedAt", now);
+  assert.equal((await pollEqnNewsChannel(store, gapClient, "korea", { now })).complete, false);
+  assert.equal(store.getState("socketGapFinished:korea"), null);
+  assert.equal((await pollEqnNewsChannel(store, gapClient, "korea", { now })).complete, true);
+  assert.deepEqual(requestsAfterReconnect, [null, "1", "2"]);
+  assert.equal(store.getState("socketGapFinished:korea"), now);
+  assert.equal(await pollEqnNewsChannel(store, gapClient, "korea", { now: now + 1000 }), null);
+  assert.ok(await pollEqnNewsChannel(store, gapClient, "korea", { now: now + 15_000 }));
+  await pollEqnNewsChannel(store, gapClient, "oi", { now });
+  assert.equal(await pollEqnNewsChannel(store, gapClient, "oi", { now: now + 15_000 }), null);
+
+  const feedRevision = store.feedRevision();
+  const statusRevision = store.statusRevision();
+  store.setState("status", { ...result, updatedAt: now + 1 });
+  store.setState("poll:main", now);
+  assert.equal(store.feedRevision(), feedRevision, "heartbeats and polling cursors do not invalidate the feed");
+  assert.equal(store.statusRevision(), statusRevision + 1);
+  store.setBlockedSources(["future-source"]);
+  assert.equal(store.feedRevision(), feedRevision + 1);
   for (let i = 0; i < 9; i++) {
     const item = normalizeEqnNews({ no: 100 + i, time: now - i * 1000, zh: "pending detail", channels: ["main"] }, "mcp");
     store.upsert(item);

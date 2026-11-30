@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { closeMarketAlertsStore } from "../../../../../lib/market-alerts-store.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -120,6 +121,13 @@ try {
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
   assert.match(await response.text(), /BTCUSDT · 15m/);
 
+  const versioned = await GET(
+    new Request("http://localhost/api/market-alerts/charts/BTCUSDT?v=" + store.getMarketAlertChart("BTCUSDT").sourceKey),
+    { params: Promise.resolve({ symbol: "BTCUSDT" }) },
+  );
+  assert.equal(versioned.status, 200);
+  assert.equal(versioned.headers.get("cache-control"), "private, max-age=31536000, immutable");
+
   const stale = await GET(
     new Request("http://localhost/api/market-alerts/charts/BTCUSDT?v=stale-version"),
     { params: Promise.resolve({ symbol: "BTCUSDT" }) },
@@ -153,6 +161,7 @@ try {
   assert.equal(store.getMarketAlertChart("ETHUSDT"), null);
 } finally {
   store?.close();
+  closeMarketAlertsStore();
   if (previousRuntimeRoot === undefined) delete process.env.SIGNAL_HUB_RUNTIME_DIR;
   else process.env.SIGNAL_HUB_RUNTIME_DIR = previousRuntimeRoot;
   if (previousDb === undefined) delete process.env.MARKET_ALERTS_DB;

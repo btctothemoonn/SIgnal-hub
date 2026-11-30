@@ -48,6 +48,8 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     CREATE TABLE IF NOT EXISTS eqn_news_state(key TEXT PRIMARY KEY, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS eqn_news_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0);
     INSERT OR IGNORE INTO eqn_news_revision(id,revision) VALUES(1,0);
+    CREATE TABLE IF NOT EXISTS eqn_news_status_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0);
+    INSERT OR IGNORE INTO eqn_news_status_revision(id,revision) VALUES(1,0);
     PRAGMA foreign_keys=ON;`);
   const transaction = <T>(fn: () => T): T => {
     db.exec("BEGIN IMMEDIATE");
@@ -55,14 +57,19 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     catch (error) { db.exec("ROLLBACK"); throw error; }
   };
   const bump = () => db.prepare("UPDATE eqn_news_revision SET revision=revision+1 WHERE id=1").run();
+  const bumpStatus = () => db.prepare("UPDATE eqn_news_status_revision SET revision=revision+1 WHERE id=1").run();
   function getState<T = unknown>(key: string): T | null {
     const row = db.prepare("SELECT json FROM eqn_news_state WHERE key=?").get(key);
     return row ? JSON.parse(String(row.json)) as T : null;
   }
   function setState(key: string, value: unknown) {
     const json = JSON.stringify(value);
-    const result = db.prepare("INSERT INTO eqn_news_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json WHERE json!=excluded.json").run(key, json);
-    if (result.changes) bump();
+    const write = () => db.prepare("INSERT INTO eqn_news_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json WHERE json!=excluded.json").run(key, json);
+    if (key === "status" || key === "blockedSources") {
+      transaction(() => {
+        if (write().changes) (key === "status" ? bumpStatus : bump)();
+      });
+    } else write();
   }
   // Shared by the web process and the worker process through SQLite, so a change applies to both immediately.
   const blockedSources = () => { try { return normalizeEqnBlockedSources(getState("blockedSources") ?? []); } catch { return []; } };
@@ -158,15 +165,16 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
   }
   // Recheck untagged rows written by the older parser. Preserve provider-supplied tags.
   const pairMigration = "migration:textCoins:v3";
-  if (!getState(pairMigration)) {
+  const expandedPairMigration = "migration:textCoins:v4";
+  if (!getState(pairMigration) || !getState(expandedPairMigration)) {
     transaction(() => {
-      if (getState(pairMigration)) return;
+      if (getState(pairMigration) && getState(expandedPairMigration)) return;
       const rows = db.prepare("SELECT json FROM eqn_news WHERE json_array_length(json_extract(json,'$.coins'))=0").all().map((row) => decode(row)!);
       for (const row of rows) {
         const coins = inferEqnNewsCoins(row.title, row.original);
         if (coins.length) { const updated = { ...row, coins }; updated.score = scoreEqnNews(updated); write(updated); }
       }
-      db.prepare("INSERT OR REPLACE INTO eqn_news_state VALUES(?,'true')").run(pairMigration);
+      db.prepare("INSERT OR REPLACE INTO eqn_news_state VALUES(?,'true'),(?,'true')").run(pairMigration, expandedPairMigration);
       bump();
     });
   }
@@ -174,7 +182,8 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     upsert, augment, getState, setState, status, feed, sources, blockedSources,
     setBlockedSources: (value: unknown) => { const blocked = normalizeEqnBlockedSources(value); setState("blockedSources", blocked); return blocked; },
     get: (id: string) => { const item = record(id); return item ? publicItem(item) : null; },
-    revision: () => Number(db.prepare("SELECT revision FROM eqn_news_revision WHERE id=1").get()!.revision),
+    feedRevision: () => Number(db.prepare("SELECT revision FROM eqn_news_revision WHERE id=1").get()!.revision),
+    statusRevision: () => Number(db.prepare("SELECT revision FROM eqn_news_status_revision WHERE id=1").get()!.revision),
     pendingDetails: (limit = 10, now = Date.now()) => db.prepare(`
       SELECT n.json FROM eqn_news n
       LEFT JOIN eqn_news_state s ON s.key = 'detailRetry:' || n.id
@@ -184,10 +193,10 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     `).all(now, Math.min(50, limit)).map((row) => decode(row)!),
     prune(now = Date.now()) {
       return transaction(() => {
-        db.prepare("DELETE FROM eqn_news WHERE published<?").run(now - 30 * 86400000);
-        db.prepare("DELETE FROM eqn_news WHERE id IN (SELECT id FROM eqn_news ORDER BY published DESC,id DESC LIMIT -1 OFFSET 100000)").run();
+        const expired = db.prepare("DELETE FROM eqn_news WHERE published<?").run(now - 30 * 86400000);
+        const overflow = db.prepare("DELETE FROM eqn_news WHERE id IN (SELECT id FROM eqn_news ORDER BY published DESC,id DESC LIMIT -1 OFFSET 100000)").run();
         db.prepare("DELETE FROM eqn_news_state WHERE key LIKE 'detailRetry:%' AND substr(key,13) NOT IN (SELECT id FROM eqn_news)").run();
-        bump();
+        if (expired.changes || overflow.changes) bump();
       });
     },
     close: () => db.close(),

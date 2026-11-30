@@ -15,6 +15,7 @@ import type {
   MarketAlertType,
   VolatilitySide,
   VolatilitySignalState,
+  VolatilityRules,
 } from "./market-alerts-core.ts";
 import { MARKET_OPPORTUNITY_RULES } from "./market-opportunity-config.ts";
 import type {
@@ -22,12 +23,12 @@ import type {
   MarketOpportunityMetrics,
 } from "./market-opportunity-core.ts";
 import type { MarketOpportunityCandidateState } from "./market-opportunity-selection.ts";
-import { specialAlertCategory, type FocusAlertCandidate } from "./market-focus-win-rates.ts";
+import { focusAlertTrigger, specialAlertCategory, type FocusAlertCandidate } from "./market-focus-win-rates.ts";
 import { createMarketLifecycleStore } from "./market-lifecycle.ts";
 import { createVolumeObservationStore } from "./market-volume-observations.ts";
 import { createMarketBriefStore } from "./market-alert-brief-store.ts";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
-import { pruneAlertsRetention } from "./market-alerts-retention.ts";
+import { initializeAlertsRetention, pruneAlertsRetention } from "./market-alerts-retention.ts";
 import type { MarketPushObservation } from "./important-push-types.ts";
 
 type DbValue = string | number | null;
@@ -260,6 +261,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   db.exec("PRAGMA journal_mode=WAL;");
   db.exec("PRAGMA synchronous=NORMAL;");
   const briefStore = createMarketBriefStore(db);
+  initializeAlertsRetention(db);
   const { prune: pruneVolumeObservations, ...volumeObservations } = createVolumeObservationStore(db, transaction);
   const lifecycle = createMarketLifecycleStore(db, transaction);
   const pushOutbox = createImportantPushOutbox(db);
@@ -498,38 +500,20 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     }
   }
 
-  const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
-  function withBusyRetry<T>(operation: () => T): T {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      try {
-        return operation();
-      } catch (error) {
-        lastError = error;
-        const signature = `${(error as { code?: string })?.code ?? ""} ${String(error)}`;
-        if (!/SQLITE_BUSY|database is locked/i.test(signature)) throw error;
-        Atomics.wait(waitBuffer, 0, 0, 25 * (attempt + 1));
-      }
-    }
-    throw lastError;
-  }
-
   function transaction<T>(operation: () => T): T {
-    return withBusyRetry(() => {
-      db.exec("BEGIN IMMEDIATE;");
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = operation();
+      db.exec("COMMIT;");
+      return result;
+    } catch (error) {
       try {
-        const result = operation();
-        db.exec("COMMIT;");
-        return result;
-      } catch (error) {
-        try {
-          db.exec("ROLLBACK;");
-        } catch {
-          // The original database error is more useful than a rollback error.
-        }
-        throw error;
+        db.exec("ROLLBACK;");
+      } catch {
+        // Keep the original database error.
       }
-    });
+      throw error;
+    }
   }
 
   const volatilityGet = db.prepare("SELECT * FROM market_volatility_state WHERE key=?");
@@ -800,6 +784,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     nowMs?: number;
     owner?: string;
     pendingTtlMs?: number;
+    rules?: VolatilityRules;
   }) {
     const nowMs = input.nowMs ?? Date.now();
     const owner = input.owner ?? String(process.pid);
@@ -815,7 +800,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
         strength: input.strength,
         recovered: false,
         now: nowMs,
-      });
+      }, input.rules);
       if (!decision.send) {
         if (decision.next && numberValue(row?.level) > 0) {
           run(
@@ -929,9 +914,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   }
 
   function resetVolatilityRecovery(key: string, nowMs = Date.now()) {
-    const result = withBusyRetry(() =>
-      run(volatilityResetRecovery, new Date(nowMs).toISOString(), key),
-    );
+    const result = run(volatilityResetRecovery, new Date(nowMs).toISOString(), key);
     return Number(result.changes) > 0;
   }
 
@@ -1078,9 +1061,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     status: "site" | "sent" | "failed" | "uncertain",
     telegramMessageId: number | null = null,
   ) {
-    const result = withBusyRetry(() =>
-      run(eventDeliveryUpdate, status, telegramMessageId, id),
-    );
+    const result = run(eventDeliveryUpdate, status, telegramMessageId, id);
     return Number(result.changes) > 0;
   }
 
@@ -1121,8 +1102,12 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     ), 0)=0 ORDER BY state.last_seen_at DESC
   `);
 
+  function getActiveVolatilityKeys() {
+    return (activeVolatilityForMonitoring.all() as DbRow[]).map(row => stringValue(row.key));
+  }
+
   function getActiveVolatilitySymbols() {
-    return (activeVolatilityForMonitoring.all() as DbRow[]).map(row => stringValue(row.key).split(":").at(-1)!);
+    return getActiveVolatilityKeys().map(key => key.split(":").at(-1)!);
   }
 
   function getRecentlyTriggeredSymbols(since: string) {
@@ -1764,7 +1749,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
 
   function listFocusAlertCandidates(from: string, to: string): FocusAlertCandidate[] {
     const rows = db.prepare(`
-      SELECT id, symbol, occurred_at, type, side, level, trigger, volume_ratio,
+      SELECT id, symbol, occurred_at, type, side, level, stage, trigger, volume_ratio,
              CASE WHEN json_valid(metrics_json) THEN json_extract(metrics_json, '$.strengthPct') END AS strength
       FROM market_alert_events
       WHERE occurred_at BETWEEN ? AND ? AND created_at <= ? AND type IN ('volatility', 'short_squeeze')
@@ -1775,7 +1760,8 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
         type: String(row.type), side: row.side === null ? null : String(row.side), level: Number(row.level),
         trigger: String(row.trigger), volumeRatio: nullableNumber(row.volume_ratio), metrics: { strengthPct: row.strength },
       });
-      if (kind) candidates.push({ id: String(row.id), symbol: String(row.symbol), occurredAt: String(row.occurred_at), kind });
+      if (kind) candidates.push({ id: String(row.id), symbol: String(row.symbol), occurredAt: String(row.occurred_at), kind,
+        triggerGroup: focusAlertTrigger(String(row.type), String(row.stage), String(row.trigger)) });
     }
     return candidates;
   }
@@ -1786,6 +1772,17 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
       health: readMarketHealth(),
       latestUpdatedAt: getMarketAlertsLatestUpdatedAt(),
     };
+  }
+
+  function listAlertEvents({ from, to, type, symbol, limit, page = 1 }: {
+    from: string; to: string; type?: MarketAlertType; symbol?: string; limit: number; page?: number;
+  }) {
+    return db.prepare(
+      "SELECT * FROM market_alert_events WHERE occurred_at BETWEEN ? AND ?" +
+      (type ? " AND type=?" : "") + (symbol ? " AND symbol=?" : "") +
+      " ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ? OFFSET ?",
+    ).all(from, to, ...(type ? [type] : []), ...(symbol ? [symbol] : []), limit, (page - 1) * limit)
+      .map(row => rowToEvent(row));
   }
 
   function getMarketAlertsSnapshot(options: {
@@ -2021,6 +2018,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     getBinanceRequestDelay,
     getRecentlyTriggeredSymbols,
     getActiveVolatilitySymbols,
+    getActiveVolatilityKeys,
     getOpportunitySeedData,
     getOpportunityEnrichment,
     upsertOpportunityEnrichment,
@@ -2041,6 +2039,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     recordMarketLiquidation,
     pruneMarketAlertsRetention,
     getBoardAlerts,
+    listAlertEvents,
     listFocusAlertCandidates,
     getMarketAlertsSnapshot,
     getMarketAlertsLatestUpdatedAt,
@@ -2065,31 +2064,38 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   };
 }
 
+const serverScope = globalThis as typeof globalThis & {
+  signalHubMarketAlertsStores?: Map<string, ReturnType<typeof openMarketAlertsStore>>;
+};
+const serverStores: NonNullable<typeof serverScope.signalHubMarketAlertsStores> =
+  serverScope.signalHubMarketAlertsStores ??= new Map();
+
+export function closeMarketAlertsStore() {
+  const path = defaultDbPath();
+  serverStores.get(path)?.close();
+  serverStores.delete(path);
+}
+
+export function getMarketAlertsStore(): ReturnType<typeof openMarketAlertsStore> {
+  const path = defaultDbPath();
+  let store = serverStores.get(path);
+  if (!store) {
+    store = openMarketAlertsStore(path);
+    serverStores.set(path, store);
+  }
+  return store;
+}
+
 export function getMarketAlertsSnapshot(
   options?: Parameters<ReturnType<typeof openMarketAlertsStore>["getMarketAlertsSnapshot"]>[0],
 ) {
-  const store = openMarketAlertsStore();
-  try {
-    return store.getMarketAlertsSnapshot(options);
-  } finally {
-    store.close();
-  }
+  return getMarketAlertsStore().getMarketAlertsSnapshot(options);
 }
 
 export function getMarketAlertsLatestUpdatedAt() {
-  const store = openMarketAlertsStore();
-  try {
-    return store.getMarketAlertsLatestUpdatedAt();
-  } finally {
-    store.close();
-  }
+  return getMarketAlertsStore().getMarketAlertsLatestUpdatedAt();
 }
 
 export function getMarketAlertsRevision() {
-  const store = openMarketAlertsStore();
-  try {
-    return store.getMarketAlertsRevision();
-  } finally {
-    store.close();
-  }
+  return getMarketAlertsStore().getMarketAlertsRevision();
 }

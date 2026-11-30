@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 import { getMarketSignalsBoardData } from "./market-signals-view.ts";
+import { closeMarketAlertsStore } from "./market-alerts-store.ts";
 import { openMarketSignalsStore } from "./market-signals.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "volume-board-"));
@@ -102,5 +103,6 @@ try {
   assert.equal(store.getMarketAlertsSnapshot({ limit: 300 }).events.length, 200, "legacy pagination still caps a page at 200");
 } finally {
   store.close();
+  closeMarketAlertsStore();
   rmSync(dir, { recursive: true, force: true });
 }

@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { ArrowUpRight, ChevronDown, Search, Star, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { CARD_CANDLE_MS } from "@/lib/market-card-window";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import type { MarketSignalsBoardData } from "@/lib/market-signals-view";
@@ -23,6 +23,14 @@ const WINDOW_MS: Record<WindowKey, number> = { "1h": 3_600_000, "4h": 4 * 3_600_
 const SIGNALS_STALE_MS = 15 * 60_000;
 const REFRESH_MIN_GAP_MS = 15_000;
 const INITIAL_CARD_LIMITS = { special: 2, startup: 2, weakening: 2, up: 2, down: 2 };
+const DESKTOP_QUERY = "(min-width: 1024px)";
+function subscribeDesktop(listener: () => void) {
+  const query = window.matchMedia(DESKTOP_QUERY);
+  query.addEventListener("change", listener);
+  return () => query.removeEventListener("change", listener);
+}
+const isDesktop = () => window.matchMedia(DESKTOP_QUERY).matches;
+const serverIsDesktop = () => false;
 const SEARCH_PAGE_SIZE = 12;
 const FOCUS_GROUPS = [
   { key: "special", label: "突发异动" },
@@ -211,6 +219,10 @@ function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expand
           <Link href={`/news?symbol=${encodeURIComponent(symbol)}`} prefetch={false} className="inline-flex min-h-7 items-center gap-0.5 text-xs font-semibold text-info hover:underline" aria-label={`打开 ${base(symbol)} 实时 K 线`}>
             看盘 <ArrowUpRight aria-hidden className="size-3.5" />
           </Link>
+          <a href={"https://www.binance.com/en/futures/" + encodeURIComponent(symbol)} target="_blank" rel="noopener noreferrer"
+            className="inline-flex min-h-7 items-center gap-0.5 text-xs font-semibold text-info hover:underline" aria-label={`打开币安 ${base(symbol)} 合约页`}>
+            币安 <ArrowUpRight aria-hidden className="size-3.5" />
+          </a>
         </div>
       </div>
       <div id={detailsId} hidden={!expanded}>
@@ -260,6 +272,7 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
   const [expanded, setExpanded] = useState<string | null>(null);
   const [watchlist, setWatchlist] = useState<string[]>([]);
   const [cardLimits, setCardLimits] = useState(INITIAL_CARD_LIMITS);
+  const desktop = useSyncExternalStore(subscribeDesktop, isDesktop, serverIsDesktop);
   const [focusRequest, setFocusRequest] = useState<{ symbol: string } | null>(null);
 
   const load = useCallback(async () => {
@@ -347,7 +360,7 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
     rows: filtered.filter(({ focus }) => group.key === (equities && focus.kind === "special" ? directionOf(focus.event) : focus.kind)),
   }));
   const visibleGroups = groups.map(group => {
-    const visibleRows = group.rows.slice(0, cardLimits[group.key]);
+    const visibleRows = group.rows.slice(0, cardLimits[group.key] + (desktop ? 2 : 0));
     const target = expanded && group.rows.find(row => row.symbol === expanded);
     if (target && !visibleRows.includes(target)) visibleRows.push(target);
     return { ...group, visibleRows };

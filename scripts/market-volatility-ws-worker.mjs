@@ -21,6 +21,7 @@ if (!config.enabled) {
   process.exit(0);
 }
 
+let failures = 0;
 do {
   try {
     logWorker("market.volatility_ws.start", { once });
@@ -32,13 +33,15 @@ do {
       signal: controller.signal,
     });
     logWorker("market.volatility_ws.done", result);
+    failures = 0;
   } catch (error) {
+    failures += 1;
     logWorker("market.volatility_ws.error", {
       error: error instanceof Error ? error.message : String(error),
     });
     if (once) process.exitCode = 1;
   }
   if (!once && !controller.signal.aborted) {
-    await waitFor(3_000, controller.signal);
+    await waitFor(Math.min(60_000, 3_000 * 2 ** Math.max(0, Math.min(failures - 1, 5))), controller.signal);
   }
 } while (!once && !controller.signal.aborted);

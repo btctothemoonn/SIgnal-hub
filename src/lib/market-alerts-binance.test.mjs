@@ -240,6 +240,11 @@ assert.ok(built.volRatio5m >= 2.9);
 
   assert.equal(metrics.volRatio1m, 27);
   assert.equal(metrics.volRatio5m, 27);
+  const rolling = buildVolatilityInputFromKlines({
+    symbol: "BTCUSDT", fiveMinuteKlines: pumpKlines5m(), oneMinuteKlines, ticker: undefined, nowMs: TEST_NOW_MS,
+  });
+  assert.equal(rolling.pct5m, rolling.candle5mPct);
+  assert.notEqual(rolling.pct5m, rolling.pct25m);
 
   assert.throws(() => buildVolatilityInputFromKlines({
     symbol: "SHORTUSDT",
@@ -901,6 +906,14 @@ try {
       ),
   });
   assert.equal(wsStore.getMarketAlertsSnapshot({ limit: 1 }).health.volatilityWs?.status, "live");
+
+  await assert.rejects(startVolatilityWebSocketWorker({
+    client: websocketClient(), store: wsStore, silenceTimeoutMs: 15,
+    config: { wsTopN: 1, wsFirstMessageTimeoutMs: 100, wsRankRefreshMs: 1_000 },
+    createWebSocket: () => new FakeWebSocket(JSON.stringify({
+      stream: "btcusdt@ticker", data: { s: "BTCUSDT", c: "107", P: "12", q: "7000" },
+    })),
+  }), /went silent/);
 
   const liquidationTime = Date.now();
   const liquidation = (order, symbolType = 1) => JSON.stringify({

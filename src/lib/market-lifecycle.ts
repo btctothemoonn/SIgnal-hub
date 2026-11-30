@@ -151,12 +151,20 @@ export function createMarketLifecycleStore(db: DatabaseSync, transaction: <T>(wo
       LEFT JOIN market_lifecycle_bars b ON b.symbol=e.symbol AND b.at=e.at+h.ms AND b.at<=?
       WHERE e.at BETWEEN ? AND ? AND e.kind IN ('startup','weakening')
         AND e.symbol IN (SELECT value FROM json_each(?))
+    ), returns AS (
+      SELECT kind, horizon, CASE WHEN entry>0 AND close>0 THEN
+        100.0 * (close-entry)/entry * CASE WHEN kind='startup' THEN 1 ELSE -1 END
+      END AS pct FROM samples
+    ), ranked AS (
+      SELECT kind, horizon, pct,
+        ROW_NUMBER() OVER (PARTITION BY kind,horizon ORDER BY pct DESC) AS rank,
+        COUNT(pct) OVER (PARTITION BY kind,horizon) AS settled
+      FROM returns
     )
-    SELECT kind, horizon, COUNT(*) AS total,
-      COUNT(*) FILTER (WHERE entry>0 AND close>0) AS settled,
-      COUNT(*) FILTER (WHERE entry>0 AND close>0 AND
-        ((kind='startup' AND close>entry) OR (kind='weakening' AND close<entry))) AS wins
-    FROM samples GROUP BY kind,horizon
+    SELECT kind, horizon, COUNT(*) AS total, MAX(settled) AS settled,
+      COUNT(*) FILTER (WHERE pct>0) AS wins,
+      ROUND(AVG(pct) FILTER (WHERE rank IN ((settled+1)/2, (settled+2)/2)), 2) AS median
+    FROM ranked GROUP BY kind,horizon
   `);
   // Keep each event's three settlement closes when the worker discards its rolling warm-up bars.
   const targetEntries = ALERT_OUTCOME_HORIZONS.map(({ ms }) => `b.at-${ms}`).join(",");
@@ -198,11 +206,12 @@ export function createMarketLifecycleStore(db: DatabaseSync, transaction: <T>(wo
   function readLifecycleWinRates(from: number, to: number, eligibleSymbols: ReadonlySet<string>) {
     const result = { startup: emptyFocusWinRateRow("startup"), weakening: emptyFocusWinRateRow("weakening") };
     const counts = outcomeCounts.all(to, from, to, JSON.stringify([...eligibleSymbols])) as {
-      kind: keyof typeof result; horizon: AlertOutcomeHorizon; total: number; settled: number; wins: number;
+      kind: keyof typeof result; horizon: AlertOutcomeHorizon; total: number; settled: number; wins: number; median: number | null;
     }[];
     for (const row of counts) {
       result[row.kind].total = row.total;
-      result[row.kind].horizons[row.horizon] = { wins: row.wins, settled: row.settled };
+      result[row.kind].horizons[row.horizon] = { wins: row.wins, settled: row.settled,
+        ...(row.median === null ? {} : { medianPct: row.median }) };
     }
     return [result.startup, result.weakening];
   }

@@ -185,9 +185,10 @@ test("a sharp crypto crash and a separate equity board open the chosen Binance m
   await page.getByRole("link", { name: "美股与 ETF", exact: true }).click();
   await expect(page).toHaveURL(/\/alerts\/equities$/);
   const rates = page.getByRole("region", { name: "信号胜率", exact: true });
-  await expect(rates.getByRole("rowheader")).toHaveCount(2);
+  await expect(rates.getByRole("rowheader")).toHaveCount(3);
   await expect(rates.getByRole("rowheader", { name: /强暴涨.*看涨/ })).toBeVisible();
   await expect(rates.getByRole("rowheader", { name: /强暴跌.*看跌/ })).toBeVisible();
+  await expect(rates.getByRole("rowheader", { name: /A趋势.*1 次/ })).toBeVisible();
   const equities = page.getByRole("region", { name: "强暴跌", exact: true });
   await expect(equities.locator("#coin-AAOIUSDT")).toBeVisible();
   const equityCard = equities.locator("#coin-AAOIUSDT");
@@ -199,6 +200,7 @@ test("a sharp crypto crash and a separate equity board open the chosen Binance m
     await page.setViewportSize(viewport);
     await expect(details).toHaveAttribute("aria-expanded", "false");
     await expect(equityCard.getByRole("link", { name: "查看 AAOI 实时行情" })).toBeVisible();
+    await expect(equityCard.getByRole("link", { name: "打开币安 AAOI 合约页" })).toHaveAttribute("href", "https://www.binance.com/en/futures/AAOIUSDT");
     await expect(equityCard).toContainText("暴跌");
     await expect(equityCard.getByText(/43\.5/).first()).toBeVisible();
     await expect(chart).toBeVisible();

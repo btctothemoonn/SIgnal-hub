@@ -2,6 +2,11 @@ type StreamRegistry = { closers: Set<() => void>; listening: boolean };
 const globalRegistry = globalThis as typeof globalThis & { signalHubStreams?: StreamRegistry };
 const registry = globalRegistry.signalHubStreams ??= { closers: new Set(), listening: false };
 
+export function registerSnapshotEventStream(close: () => void) {
+  registry.closers.add(close);
+  return () => { registry.closers.delete(close); };
+}
+
 export function closeSnapshotEventStreams() {
   for (const close of registry.closers) close();
 }
@@ -13,13 +18,14 @@ if (!registry.listening) {
 }
 
 export function createSnapshotEventStream({
-  event, pollMs, signal, getRevision, getSnapshot,
+  event, pollMs, signal, getRevision, getSnapshot, getEvent,
 }: {
   event: string;
   pollMs: number;
   signal?: AbortSignal;
   getRevision: () => string | null;
   getSnapshot: (updatedSince: string | null) => unknown;
+  getEvent?: (revision: string | null, cursor: string | null) => string;
 }) {
   const encoder = new TextEncoder();
   let dispose = () => {};
@@ -48,7 +54,8 @@ export function createSnapshotEventStream({
           const revision = getRevision();
           const changed = initial || revision !== cursor;
           const payload = changed ? getSnapshot(cursor) : { servedAt: new Date().toISOString() };
-          controller.enqueue(encoder.encode(`event: ${changed ? event : "heartbeat"}\ndata: ${JSON.stringify(payload)}\n\n`));
+          const eventName = changed ? getEvent?.(revision, cursor) ?? event : "heartbeat";
+          controller.enqueue(encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`));
           // Capture the revision before querying so concurrent writes are replayed next poll.
           if (changed) { cursor = revision; initial = false; }
         } catch (error) {
