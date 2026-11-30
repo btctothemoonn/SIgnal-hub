@@ -6,9 +6,9 @@ export type EnvLike = Record<string, string | undefined>;
 export type MarketPushStage = "confirmed" | "squeeze_acceleration";
 export type PushEvent = {
   id: string;
-  source: "market" | "news" | "hynix" | "signals" | "test";
+  source: "market" | "news" | "hynix" | "signals" | "holding" | "test";
   episodeId: string;
-  stage: MarketPushStage | "exceptional_news" | "eqn_news" | "hynix_premium" | "pullback_entry" | "test";
+  stage: MarketPushStage | "exceptional_news" | "eqn_news" | "hynix_premium" | "pullback_entry" | "holding_alert" | "holding_health" | "test";
   priority: 0 | 1;
   title: string;
   body: string;

@@ -18,6 +18,8 @@ self.clients.matchAll = async () => []; navigation.length = 0;
 handlers.get('notificationclick')({ notification: { data: { target: '//evil.test/x' }, close() {} }, waitUntil: promise => { work = promise; } }); await work;
 assert.deepEqual(navigation, ['https://hub.example.com/settings']);
 for (const [target, expected] of [
+  ['/holding', '/holding'], ['/holding?account=secret#position', '/holding'],
+  ['https://evil.test/holding', '/settings'],
   ['/news?symbol=SOL', '/news?symbol=SOL'],
   ['/news?symbol=' + encodeURIComponent('龙虾'), '/news?symbol=' + encodeURIComponent('龙虾')],
   ['/news?symbol=SOL&symbol=BTC', '/settings'], ['/news?symbol=SOL&to=/admin', '/settings'],

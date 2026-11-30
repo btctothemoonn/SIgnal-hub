@@ -5,7 +5,7 @@ import { openWebPushStore, type WebPushStore, type DeviceBaseline } from './web-
 import { createWebPushSender, type WebPushSender } from './web-push-sender.ts';
 import { openHynixPremiumPushStore } from './hynix-premium-push.ts';
 import { openMarketSignalsStore } from './market-signals.ts';
-import { capturePushBaseline, createHynixPushSource, createNewsPushSource, createSignalsPushSource } from './web-push-worker.ts';
+import { capturePushBaseline, createHoldingPushSource, createHynixPushSource, createNewsPushSource, createSignalsPushSource } from './web-push-worker.ts';
 import { openMarketAlertsStore } from './market-alerts-store.ts';
 import { readWebPushDiagnostics } from './web-push-diagnostics.ts';
 import type { EnvLike, PushEvent } from './important-push-types.ts';
@@ -38,7 +38,7 @@ function errorResponse(error: unknown) {
   if (message.startsWith('invalid_') || error instanceof SyntaxError || error instanceof TypeError) return reply({ error: 'invalid_request' }, 400);
   return reply({ error: 'push_control_failed' }, 500);
 }
-export function createWebPushApiHandlers(input: { store: WebPushStore; sender: WebPushSender; baselineProvider: (nowMs: number) => DeviceBaseline; env?: EnvLike; now?: () => number }) {
+export function createWebPushApiHandlers(input: { store: WebPushStore; sender: WebPushSender; baselineProvider: (nowMs: number) => DeviceBaseline | Promise<DeviceBaseline>; env?: EnvLike; now?: () => number }) {
   const env = input.env ?? process.env; const now = input.now ?? Date.now;
   function device(request: Request) { return { deviceId: request.headers.get('X-Signal-Push-Device') ?? '', deviceKey: request.headers.get('X-Signal-Push-Device-Key') ?? '' }; }
   const protect = (handler: (request: Request) => Promise<Response> | Response, mutation: boolean) => async (request: Request) => { const denied = checkRequest(request, env, now(), mutation); if (denied) return denied; try { return await handler(request); } catch (error) { return errorResponse(error); } };
@@ -54,7 +54,7 @@ export function createWebPushApiHandlers(input: { store: WebPushStore; sender: W
       const body = JSON.parse(await readBoundedText(request));
       if (!body || typeof body.deviceId !== 'string' || typeof body.deviceKey !== 'string') return reply({ error: 'invalid_device' }, 400);
       const subscription = validatePushSubscription(body.subscription); const nowMs = now();
-      return reply(input.store.enrollDevice({ subscription, device: { deviceId: body.deviceId, deviceKey: body.deviceKey }, baseline: input.baselineProvider(nowMs), nowMs }));
+      return reply(input.store.enrollDevice({ subscription, device: { deviceId: body.deviceId, deviceKey: body.deviceKey }, baseline: await input.baselineProvider(nowMs), nowMs }));
     }, true),
     unsubscribe: protect(request => { const proof = device(request); return input.store.revokeDevice(proof.deviceId, proof.deviceKey, now()) ? reply({ success: true }) : reply({ error: 'device_proof_required' }, 403); }, true),
     testPush: protect(async request => {
@@ -74,7 +74,17 @@ export function createWebPushApiHandlers(input: { store: WebPushStore; sender: W
 export async function withWebPushApi(method: keyof ReturnType<typeof createWebPushApiHandlers>, request: Request) {
   const store = openWebPushStore();
   try {
-    return await createWebPushApiHandlers({ store, sender: createWebPushSender(getWebPushConfig()), baselineProvider: nowMs => { const market = openMarketAlertsStore(); const hynix = openHynixPremiumPushStore(); const signals = openMarketSignalsStore(); try { return capturePushBaseline(market, createNewsPushSource(), nowMs, createHynixPushSource(hynix), createSignalsPushSource(signals)); } finally { market.close(); hynix.close(); signals.close(); } } })[method](request);
+    return await createWebPushApiHandlers({ store, sender: createWebPushSender(getWebPushConfig()), baselineProvider: async nowMs => {
+      const { openHoldingMonitorStore } = await import('./holding-monitor-store.ts');
+      const resources: Array<{ close(): void }> = [];
+      try {
+        const market = openMarketAlertsStore(); resources.push(market);
+        const hynix = openHynixPremiumPushStore(); resources.push(hynix);
+        const signals = openMarketSignalsStore(); resources.push(signals);
+        const holding = openHoldingMonitorStore(); resources.push(holding);
+        return capturePushBaseline(market, createNewsPushSource(), nowMs, createHynixPushSource(hynix), createSignalsPushSource(signals), createHoldingPushSource(holding));
+      } finally { for (const resource of resources.reverse()) resource.close(); }
+    } })[method](request);
   } finally { store.close(); }
 }
 export async function revokePushForLogout(request: Request, options: { env?: EnvLike; now?: () => number; store?: WebPushStore } = {}): Promise<Response | null> {

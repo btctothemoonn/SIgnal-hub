@@ -10,9 +10,9 @@ const cookie = `signal_hub_admin=${createAdminSessionToken(env, nowMs)}`;
 const store = openWebPushStore(':memory:');
 const deviceId = randomUUID(), deviceKey = randomBytes(32).toString('base64url');
 const subscription = { endpoint: 'https://fcm.googleapis.com/a', expirationTime: null, keys: { p256dh: env.WEB_PUSH_VAPID_PUBLIC_KEY, auth: randomBytes(16).toString('base64url') } };
-const baseline = { sources: { market: 7, news: 3 }, marketEpisodes: [], enabledAt: new Date(nowMs).toISOString() };
+const baseline = { sources: { market: 7, news: 3, holding: 9 }, marketEpisodes: [], enabledAt: new Date(nowMs).toISOString() };
 let accepted = false;
-const handlers = createWebPushApiHandlers({ store, sender: { send: async () => ({ kind: accepted ? 'accepted' : 'retry', errorCode: 'safe_failure' }) }, baselineProvider: () => baseline, env, now: () => nowMs });
+const handlers = createWebPushApiHandlers({ store, sender: { send: async () => ({ kind: accepted ? 'accepted' : 'retry', errorCode: 'safe_failure' }) }, baselineProvider: async () => baseline, env, now: () => nowMs });
 const request = (method, body, headers = {}) => new Request('https://hub.example.com/api/push/subscriptions', { method, headers: { cookie, origin: 'https://hub.example.com', 'content-type': 'application/json', 'X-Signal-Push-Device': deviceId, 'X-Signal-Push-Device-Key': deviceKey, ...headers }, ...(body == null ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }) });
 try {
  assert.equal((await handlers.subscribe(request('POST', {}, { cookie: '' }))).status, 401);

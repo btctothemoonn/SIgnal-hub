@@ -5,6 +5,7 @@ function safeTarget(value) {
   try {
     const url = new URL(typeof value === 'string' ? value : '/settings', self.location.origin);
     if (url.origin === self.location.origin && !url.username && !url.password) {
+      if (url.pathname === '/holding') return self.location.origin + '/holding';
       if (['/alerts', '/intel', '/settings', '/stocks'].includes(url.pathname)) return url.href;
       const symbol = url.searchParams.get('symbol');
       if (url.pathname === '/news' && !url.hash && url.searchParams.size === 1 && symbol &&
