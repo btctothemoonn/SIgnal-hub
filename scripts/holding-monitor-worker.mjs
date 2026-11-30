@@ -8,6 +8,7 @@ import { createBinanceFuturesClient, buildVolatilityInputFromKlines } from '../s
 import { evaluateRestVolatilitySignal } from '../src/lib/market-alerts-core.ts';
 import { getMarketAlertsConfig } from '../src/lib/market-alerts-config.ts';
 import { getMarketAlertWorkerView } from '../src/lib/market-alerts-health.ts';
+import { holdingNewsSourceError } from '../src/lib/holding-news-health.ts';
 import { loadWorkerEnv, installWorkerShutdown, waitFor, logWorker } from './market-alerts-worker-runtime.mjs';
 
 await loadWorkerEnv();
@@ -67,7 +68,9 @@ try {
    }
    // The EQN enable flag belongs to its own service; use its persisted heartbeat here.
    const newsStatus=news.status(now,true);
-   if(symbols.length && (!newsStatus.connected || newsStatus.error)) sourceError='新闻采集延迟或离线';
+   // A single failing upstream channel is not an outage; see holding-news-health.ts.
+   const newsError=holdingNewsSourceError(newsStatus,now);
+   if(symbols.length && newsError) sourceError=newsError;
    const squeezeHealth=market.getMarketAlertsSnapshot({limit:1}).health.squeeze;
    if(symbols.length && !getMarketAlertWorkerView(squeezeHealth,now).online) sourceError='轧空扫描延迟或离线';
    const enriched=positions.map(p=>({...p,...readHoldingMetrics(premiumCache.find(v=>v.symbol===p.symbol)??null,metricCache.get(p.symbol)?.rows??[],now)}));

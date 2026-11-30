@@ -58,4 +58,12 @@ try {
  assert.equal(durable.revalidate(failure.event,now+300000),true);
  update(now+360000);
  assert.equal(durable.revalidate(failure.event,now+360000),false);
+ const healthEvents=()=>durable.readAfter(0,100).filter(x=>x.event.stage==='holding_health');
+ // Flapping: one healthy scan between failures keeps the same outage, no second push.
+ for(const t of [420000,480000,540000]) update(now+t,'新闻离线');
+ assert.equal(healthEvents().length,1,'a single healthy scan must not reopen the outage');
+ // Three consecutive healthy scans clear it; a later outage notifies again.
+ for(const t of [600000,660000,720000]) update(now+t);
+ for(const t of [780000,840000,900000]) update(now+t,'新闻离线');
+ assert.equal(healthEvents().length,2,'a recovered source notifies again on the next outage');
 } finally {durable.close();rmSync(directory,{recursive:true,force:true});}

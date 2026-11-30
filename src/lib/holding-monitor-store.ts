@@ -9,10 +9,11 @@ type Side = 'LONG' | 'SHORT';
 export type HoldingMonitorPositionInput = {symbol:string;side:Side;amount:number;markPrice:number;fundingRate?:number|null;oiChangePct?:number|null;metricsAt?:string|null};
 export type HoldingMonitorObservation = {id:string;symbol:string;kind:string;direction?:Side;title:string;body:string;occurredAt:string;important:boolean};
 type Position = {key:string;symbol:string;side:Side;openedAt:string;markPrice:number;fundingRate:number|null;oiChangePct:number|null;metricsAt:string|null;missing:number;epoch:string};
-type State = {account:string|null;updatedAt:string|null;lastSuccessAt:string|null;error:string|null;failures:number;sourceFailures?:number;outage:string|null;positions:Position[]};
+type State = {account:string|null;updatedAt:string|null;lastSuccessAt:string|null;error:string|null;failures:number;sourceFailures?:number;healthyScans?:number;outage:string|null;positions:Position[]};
 const freshMs = 180_000;
 const ttlMs = 600_000;
 const cooldownMs = 30 * 60_000;
+const HEALTHY_SCANS_TO_CLEAR_OUTAGE = 3;
 const emptyState = ():State => ({account:null,updatedAt:null,lastSuccessAt:null,error:null,failures:0,outage:null,positions:[]});
 const finite = (value:unknown):value is number => typeof value === 'number' && Number.isFinite(value);
 
@@ -75,7 +76,10 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
       }
       state.positions=next;state.lastSuccessAt=input.observedAt;state.updatedAt=new Date(nowMs).toISOString();state.error=input.sourceError??null;state.failures=0;
       state.sourceFailures=input.sourceError?(state.sourceFailures??0)+1:0;
-      if(!input.sourceError) state.outage=null;
+      // Clear an outage only after consecutive healthy scans, so a flapping source
+      // does not open a new outage (and send another push) every few minutes.
+      state.healthyScans=input.sourceError?0:(state.healthyScans??0)+1;
+      if(state.healthyScans>=HEALTHY_SCANS_TO_CLEAR_OUTAGE) state.outage=null;
       if(state.sourceFailures>=3 && !state.outage) {
         state.outage=randomUUID();
         const id='holding:health:'+state.outage;
