@@ -1906,7 +1906,7 @@ export function UnifiedNewsPanel({
               placeholder="搜索关键词..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="h-9 w-full rounded-[6px] border border-workspace-line-strong bg-workspace-surface px-3 text-xs text-foreground placeholder:text-muted/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent-soft"
+              className="h-9 w-full rounded-md border border-workspace-line-strong bg-workspace-surface px-3 text-xs text-foreground placeholder:text-muted/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent-soft"
             />
             <div ref={authorMenuRef} className="relative">
               <button
@@ -1917,7 +1917,7 @@ export function UnifiedNewsPanel({
                   setAuthorSearch("");
                   setAuthorMenuOpen((open) => !open);
                 }}
-                className="flex h-9 w-full items-center justify-between gap-2 rounded-[6px] border border-workspace-line-strong bg-workspace-surface px-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-workspace-surface-raised focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent-soft"
+                className="flex h-9 w-full items-center justify-between gap-2 rounded-md border border-workspace-line-strong bg-workspace-surface px-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-workspace-surface-raised focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent-soft"
               >
                 <span className="min-w-0 truncate">{selectedAuthorLabel}</span>
                 <span className="flex shrink-0 items-center gap-1 text-[10px] text-muted">
@@ -1944,7 +1944,7 @@ export function UnifiedNewsPanel({
               </button>
 
               {authorMenuOpen ? (
-                <div className="absolute right-0 top-[calc(100%+0.35rem)] z-30 max-h-80 w-full overflow-y-auto rounded-[6px] border border-workspace-line-strong bg-workspace-surface-raised p-1">
+                <div className="absolute right-0 top-[calc(100%+0.35rem)] z-30 max-h-80 w-full overflow-y-auto rounded-md border border-workspace-line-strong bg-workspace-surface-raised p-1">
                   <div className="sticky top-0 z-10 bg-workspace-surface-raised p-1">
                     <input
                       type="search"
@@ -2157,7 +2157,7 @@ export function UnifiedNewsPanel({
           data-telegram-fault-alert
           className="border-b border-danger/30 bg-danger-soft/35 px-3 py-2"
         >
-          <p className="rounded-[6px] border border-danger/40 bg-danger-soft px-3 py-2 text-xs font-medium leading-5 text-danger">
+          <p className="rounded-md border border-danger/40 bg-danger-soft px-3 py-2 text-xs font-medium leading-5 text-danger">
             <span className="font-semibold">TG 采集异常</span>
             <span className="ml-2">{telegramFirstError}</span>
           </p>
@@ -2229,7 +2229,7 @@ export function UnifiedNewsPanel({
                     });
                   }
                 }}
-                className="group relative grid cursor-pointer grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-[6px] border border-workspace-line-strong border-l-2 border-l-accent/50 bg-workspace-surface-raised px-2.5 py-2.5 transition-all duration-75 active:scale-[0.995] hover:border-accent/45 hover:bg-workspace-surface focus:outline-none focus:ring-2 focus:ring-accent"
+                className="group relative grid cursor-pointer grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-md border border-workspace-line-strong border-l-2 border-l-accent/50 bg-workspace-surface-raised px-2.5 py-2.5 transition-all duration-75 active:scale-[0.995] hover:border-accent/45 hover:bg-workspace-surface focus:outline-none focus:ring-2 focus:ring-accent"
               >
                 {/* Avatar */}
                 <div className="relative shrink-0 pt-0.5">
@@ -2242,7 +2242,7 @@ export function UnifiedNewsPanel({
                       height={36}
                       loading="lazy"
                       decoding="async"
-                      className="h-8 w-8 rounded-[6px] bg-workspace-surface-raised object-cover ring-1 ring-line/55"
+                      className="h-8 w-8 rounded-md bg-workspace-surface-raised object-cover ring-1 ring-line/55"
                       onError={(e) => {
                         e.currentTarget.style.display = "none";
                         const fallback = e.currentTarget.nextElementSibling as HTMLElement | null;
@@ -2251,7 +2251,7 @@ export function UnifiedNewsPanel({
                     />
                   ) : null}
                   <div
-                    className={`h-8 w-8 items-center justify-center rounded-[6px] text-xs font-bold ring-1 ring-line/30 ${icon.tone} ${item.avatar ? "hidden" : "flex"}`}
+                    className={`h-8 w-8 items-center justify-center rounded-md text-xs font-bold ring-1 ring-line/30 ${icon.tone} ${item.avatar ? "hidden" : "flex"}`}
                   >
                     {icon.letter}
                   </div>
@@ -2299,7 +2299,7 @@ export function UnifiedNewsPanel({
 
                   {/* Translation */}
                   {item.translation ? (
-                    <div className="mt-2 rounded-[6px] border border-info/20 bg-info-soft/45 px-2.5 py-2">
+                    <div className="mt-2 rounded-md border border-info/20 bg-info-soft/45 px-2.5 py-2">
                       <p className="text-[11px] font-medium text-muted">
                         {formatLanguageTag(item.translation.sourceLanguage)} → {item.translation.targetLanguage}
                       </p>
@@ -2314,7 +2314,7 @@ export function UnifiedNewsPanel({
 
                   {/* Quoted tweet */}
                   {item.quotedTweet ? (
-                    <div className="mt-2.5 rounded-[6px] border border-accent/25 bg-accent/5 px-2.5 py-2">
+                    <div className="mt-2.5 rounded-md border border-accent/25 bg-accent/5 px-2.5 py-2">
                       <div className="flex min-w-0 items-center gap-1.5 text-[12px] leading-5">
                         <div className="relative h-7 w-7 shrink-0 overflow-hidden rounded-md bg-panel-strong ring-1 ring-accent/25">
                           {item.quotedTweet.avatar ? (
@@ -2412,7 +2412,7 @@ export function UnifiedNewsPanel({
                   {item.members.length > 1 ? (
                     <details
                       data-signal-feed-group
-                      className="mt-2 rounded-[6px] border border-workspace-line-strong bg-workspace-canvas px-2.5 py-2"
+                      className="mt-2 rounded-md border border-workspace-line-strong bg-workspace-canvas px-2.5 py-2"
                       onClick={(event) => event.stopPropagation()}
                     >
                       <summary
@@ -2582,7 +2582,7 @@ export function UnifiedNewsPanel({
                 src={lightboxMedia.previewUrl}
                 alt={lightboxMedia.label}
                 onClick={(e) => e.stopPropagation()}
-                className="max-h-[92vh] max-w-[92vw] cursor-default rounded-[6px] bg-white object-contain shadow-2xl"
+                className="max-h-[92vh] max-w-[92vw] cursor-default rounded-md bg-white object-contain shadow-2xl"
               />
             </div>,
             portalRoot,

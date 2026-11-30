@@ -85,7 +85,7 @@ export function AlphaSectorList({
   return (
     <aside
       data-stocks-pool
-      className="min-w-0 rounded-[6px] border border-line/70 bg-panel-strong p-2.5 sm:p-3 lg:sticky lg:top-[11.75rem] lg:max-h-[calc(100vh-12.5rem)] lg:self-start lg:overflow-y-auto lg:overscroll-contain"
+      className="min-w-0 rounded-md border border-line/70 bg-panel-strong p-2.5 sm:p-3 lg:sticky lg:top-[11.75rem] lg:max-h-[calc(100vh-12.5rem)] lg:self-start lg:overflow-y-auto lg:overscroll-contain"
     >
       <div className="mb-2 sm:mb-3">
         <h2 className="text-sm font-semibold text-foreground">产业链股票池</h2>
@@ -106,7 +106,7 @@ export function AlphaSectorList({
                   <span className="mt-0.5 block">{sector.description}</span>
                 </p>
               </div>
-              <span className="shrink-0 rounded-[6px] bg-accent-soft px-2 py-1 font-mono text-[11px] font-semibold text-accent">
+              <span className="shrink-0 rounded-md bg-accent-soft px-2 py-1 font-mono text-[11px] font-semibold text-accent">
                 {sector.themeScore}
               </span>
             </div>
@@ -136,7 +136,7 @@ export function AlphaSectorList({
                     type="button"
                     onClick={() => onSelectTicker(stock.ticker)}
                     className={[
-                      "grid w-full min-w-0 grid-cols-[3.5rem_minmax(0,1fr)_4.75rem] items-center gap-1.5 rounded-[6px] border px-2 py-1.5 text-left transition-colors sm:py-2",
+                      "grid w-full min-w-0 grid-cols-[3.5rem_minmax(0,1fr)_4.75rem] items-center gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors sm:py-2",
                       selected
                         ? "border-accent/45 bg-accent-soft"
                         : "border-line/60 bg-panel-strong/70 hover:border-line hover:bg-panel-strong",
@@ -162,7 +162,7 @@ export function AlphaSectorList({
                         {stock.businessTags.slice(0, 2).map((tag) => (
                           <span
                             key={tag}
-                            className="rounded-[6px] bg-background/55 px-1.5 py-0.5 text-[10px] font-medium text-muted"
+                            className="rounded-md bg-background/55 px-1.5 py-0.5 text-[10px] font-medium text-muted"
                           >
                             {tag}
                           </span>
@@ -183,7 +183,7 @@ export function AlphaSectorList({
                           : "n/a"}
                       </span>
                       <span
-                        className={`rounded-[6px] px-1.5 py-0.5 text-[10px] font-semibold ${earningsTone(
+                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${earningsTone(
                           stock.market.earningsStatus,
                         )}`}
                       >

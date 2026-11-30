@@ -9,7 +9,7 @@ assert.match(page, /Signal Hub/);
 assert.doesNotMatch(page, /landing|hero|marketing/i);
 assert.match(form, /action="\/api\/login"/);
 assert.match(form, /autoComplete="current-password"/);
-assert.match(form, /rounded-\[6px\]/);
+assert.match(form, /rounded-md/);
 assert.match(form, /text-danger/);
 
 console.log("ok - login command workspace layout");

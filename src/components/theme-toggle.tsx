@@ -77,7 +77,7 @@ export function ThemeToggle() {
   return (
     <button
       onClick={cycle}
-      className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-workspace-line-strong bg-workspace-surface text-muted shadow-sm transition-colors hover:border-accent/40 hover:bg-accent-soft hover:text-accent"
+      className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-workspace-line-strong bg-workspace-surface text-muted transition-colors hover:border-accent/40 hover:bg-accent-soft hover:text-accent"
       aria-label={`切换主题，当前：${label}`}
       title={label}
     >

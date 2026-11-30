@@ -33,7 +33,7 @@
   background: var(--workspace-surface-raised);
   color: var(--foreground);
   border: 1px solid var(--news-border);
-  border-radius: 7px;
+  border-radius: 12px;
   padding: 6px 8px;
   max-width: 100%;
 }
@@ -60,7 +60,7 @@
 .channelTabs button {
   flex: none;
   padding: 6px 10px;
-  border-radius: 7px;
+  border-radius: 12px;
   color: var(--muted);
   transition: background 0.15s, color 0.15s, box-shadow 0.15s;
 }
@@ -72,7 +72,7 @@
   color: var(--foreground);
   font-weight: 600;
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.3);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .searchTools {
   display: flex;
@@ -85,7 +85,7 @@
   gap: 7px;
   align-items: center;
   border: 1px solid var(--news-border);
-  border-radius: 7px;
+  border-radius: 12px;
   height: 30px;
   padding: 0 9px;
   color: var(--muted);
@@ -128,7 +128,7 @@
   align-items: center;
   justify-content: center;
   color: var(--muted);
-  border-radius: 4px;
+  border-radius: 8px;
 }
 .iconButton:hover {
   background: var(--workspace-surface-raised);
@@ -182,7 +182,7 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
   min-height: 28px;
   padding: 0 6px;
-  border-radius: 4px;
+  border-radius: 8px;
 }
 .sourceGrid label:hover {
   background: var(--workspace-surface-raised);
@@ -246,7 +246,7 @@
 }
 .newsItem {
   padding: 14px 15px 12px;
-  border-radius: 14px;
+  border-radius: 18px;
   border: 1px solid var(--news-border);
   background: var(--workspace-surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
@@ -254,12 +254,12 @@
 }
 .newsItem:hover {
   background: var(--workspace-surface-raised);
-  border-color: rgba(129, 140, 248, 0.28);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .selectedNews {
   background: linear-gradient(180deg, var(--accent-soft) 0%, var(--workspace-surface) 100%);
   border-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.25);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 .importantNews {
   border-color: rgba(251, 191, 36, 0.35);
@@ -290,7 +290,7 @@
   background: var(--accent-soft);
   color: var(--accent);
   padding: 1px 4px;
-  border-radius: 3px;
+  border-radius: 6px;
 }
 .listingBadge {
   color: var(--info);
@@ -330,7 +330,7 @@
 .coinRow {
   background: var(--workspace-canvas);
   border: 1px solid var(--news-border);
-  border-radius: 4px;
+  border-radius: 8px;
   min-height: 34px;
   display: flex;
   align-items: center;
@@ -375,7 +375,7 @@
   flex: none;
 }
 .quickActions button {
-  border-radius: 3px;
+  border-radius: 6px;
   border: 1px solid var(--success);
   color: var(--success);
   display: inline-flex;
@@ -420,7 +420,7 @@
   max-width: 100%;
   object-fit: contain;
   border: 1px solid var(--news-border);
-  border-radius: 3px;
+  border-radius: 6px;
 }
 .newMessages {
   position: absolute;
@@ -436,7 +436,7 @@
   border: 1px solid var(--info);
   background: var(--workspace-surface-raised);
   color: var(--info);
-  border-radius: 6px;
+  border-radius: 10px;
   box-shadow: 0 3px 12px #0002;
 }
 .workbench {
@@ -454,9 +454,9 @@
 }
 .kpiCard {
   grid-column: 1 / -1;
-  border-radius: 14px;
-  border: 1px solid rgba(129, 140, 248, 0.18);
-  background: color-mix(in srgb, var(--workspace-surface) 82%, rgba(79, 70, 229, 0.14));
+  border-radius: 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  background: color-mix(in srgb, var(--workspace-surface) 82%, color-mix(in srgb, var(--accent) 14%, transparent));
   backdrop-filter: blur(14px);
   padding: 14px 20px;
   box-shadow:
@@ -491,7 +491,7 @@
   font-weight: 700;
 }
 .chartCard {
-  border-radius: 14px;
+  border-radius: 18px;
   border: 1px solid var(--news-border);
   background: var(--workspace-surface);
   overflow: hidden;
@@ -580,7 +580,7 @@
 }
 .chartToolbar button {
   padding: 4px 6px;
-  border-radius: 3px;
+  border-radius: 6px;
 }
 .chartToolbar button[aria-pressed="true"] {
   color: var(--accent);
@@ -616,7 +616,7 @@
 }
 .chartEmpty button {
   border: 1px solid var(--news-border);
-  border-radius: 4px;
+  border-radius: 8px;
   padding: 5px 12px;
 }
 .selectedStory {
@@ -641,7 +641,7 @@
 }
 .tradeAside {
   min-width: 0;
-  border-radius: 14px;
+  border-radius: 18px;
   border: 1px solid var(--news-border);
   background: var(--workspace-surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
@@ -703,7 +703,7 @@
   grid-template-columns: 1fr 1fr;
   gap: 4px;
   padding: 3px;
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--workspace-surface-raised);
   border: 1px solid var(--news-border);
   margin-block: 12px;
@@ -711,7 +711,7 @@
 .orderMode button {
   color: var(--muted);
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: 10px;
   font-weight: 500;
   transition: background 0.15s, color 0.15s;
 }
@@ -736,7 +736,7 @@
   flex-basis: 100%;
   background: var(--workspace-canvas);
   border: 1px solid var(--news-border);
-  border-radius: 10px;
+  border-radius: 14px;
   padding: 10px 12px;
   color: var(--foreground);
   width: 100%;
@@ -758,13 +758,13 @@
   border: 1px solid var(--news-border);
   background: var(--workspace-surface-raised);
   padding: 6px 0;
-  border-radius: 8px;
+  border-radius: 12px;
   font-family: var(--app-font-mono);
   font-size: 11px;
   transition: border-color 0.15s, background 0.15s, color 0.15s;
 }
 .amountPresets button:hover:not(:disabled) {
-  border-color: rgba(129, 140, 248, 0.4);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   color: var(--foreground);
 }
 .amountPresets button[aria-pressed="true"] {
@@ -787,7 +787,7 @@
 }
 .leverageRow > span {
   border: 1px solid var(--news-border);
-  border-radius: 3px;
+  border-radius: 6px;
   padding: 4px 10px;
 }
 .leverageRow select {
@@ -823,7 +823,7 @@
 .longButton,
 .shortButton {
   padding: 10px;
-  border-radius: 8px;
+  border-radius: 12px;
   font-weight: 600;
   background: var(--success);
   color: #051b13;
@@ -864,14 +864,14 @@
   min-width: 0;
   background: var(--workspace-canvas);
   border: 1px solid var(--news-border);
-  border-radius: 4px;
+  border-radius: 8px;
   padding: 8px;
   outline: none;
 }
 .tradeGate form button {
   flex: none;
   border: 1px solid var(--news-border);
-  border-radius: 4px;
+  border-radius: 8px;
   padding: 6px 10px;
 }
 .lockButton {
@@ -905,7 +905,7 @@
   margin-top: 2px;
 }
 .positions {
-  border-radius: 14px;
+  border-radius: 18px;
   border: 1px solid var(--news-border);
   background: var(--workspace-surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
@@ -1159,7 +1159,7 @@
 .empty button {
   border: 1px solid var(--news-border);
   padding: 5px 10px;
-  border-radius: 4px;
+  border-radius: 8px;
 }
 .emptySmall {
   min-height: 115px;
@@ -1188,7 +1188,7 @@
   height: 12px;
   width: 95%;
   background: var(--news-border);
-  border-radius: 3px;
+  border-radius: 6px;
   animation: skeletonPulse 1.8s ease-in-out infinite;
 }
 .skeleton i:first-child {
@@ -1217,7 +1217,7 @@
   max-width: 100%;
   border: 1px solid var(--news-border);
   background: var(--news-surface);
-  border-radius: 8px;
+  border-radius: 12px;
   padding: 22px;
 }
 .confirmDialog h3 {
@@ -1427,7 +1427,7 @@
     gap: 9px;
     align-items: center;
     border: 1px solid var(--news-border);
-    border-radius: 6px;
+    border-radius: 10px;
     padding: 10px 13px;
     background: var(--workspace-surface-raised);
     box-shadow: 0 3px 18px #0003;

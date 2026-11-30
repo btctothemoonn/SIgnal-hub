@@ -34,7 +34,7 @@ function ReadingNavigationButton({
       aria-label={label}
       title={label}
       onClick={onClick}
-      className={`relative flex h-9 w-9 items-center justify-center rounded-[6px] border border-workspace-line-strong bg-workspace-surface-raised text-foreground transition-colors hover:border-accent/70 hover:bg-workspace-surface ${
+      className={`relative flex h-9 w-9 items-center justify-center rounded-md border border-workspace-line-strong bg-workspace-surface-raised text-foreground transition-colors hover:border-accent/70 hover:bg-workspace-surface ${
         hidden ? "pointer-events-none invisible" : ""
       }`}
     >

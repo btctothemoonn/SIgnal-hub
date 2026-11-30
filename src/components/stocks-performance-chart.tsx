@@ -46,12 +46,12 @@ type DragState = {
 type PerformancePoint = StocksPerformanceSnapshot["series"][number]["points"][number];
 
 const palette = [
-  "#6c5ce7",
-  "#14b8a6",
-  "#2563eb",
-  "#d946ef",
-  "#e11d48",
   "#84cc16",
+  "#06b6d4",
+  "#8b5cf6",
+  "#f97316",
+  "#ec4899",
+  "#3b82f6",
   "#64748b",
 ];
 

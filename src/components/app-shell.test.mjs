@@ -3,9 +3,13 @@ import { readFileSync } from "node:fs";
 
 const source = readFileSync(new URL("./app-shell.tsx", import.meta.url), "utf8");
 
-assert.match(source, /<aside className="[^"]*lg:sticky[^"]*"/);
-assert.match(source, /<aside className="[^"]*lg:top-0[^"]*"/);
-assert.match(source, /<aside className="[^"]*lg:h-screen[^"]*"/);
+// Modular dashboard shell: sticky top bar with a pill navigation rail on desktop.
+assert.doesNotMatch(source, /<aside/);
+assert.match(source, /data-workspace-topbar\s+className="sticky top-0 z-40/);
+assert.match(source, /aria-label="Primary navigation"\s+data-workspace-rail/);
+assert.match(source, /data-workspace-rail\s+className="hidden [^"]*rounded-full[^"]*lg:flex/);
+assert.match(source, /bg-brand text-brand-contrast/);
+assert.match(source, /aria-current=\{active \? "page" : undefined\}/);
 assert.match(source, /<form action="\/api\/logout" method="post"/);
 assert.match(source, /type="submit"/);
 
@@ -18,8 +22,8 @@ assert.doesNotMatch(source, /function ShellGlyph/);
 assert.match(source, /fixed bottom-0/);
 assert.match(source, /lg:hidden/);
 assert.match(source, /pb-\[calc\(4\.25rem\+env\(safe-area-inset-bottom\)\)\]/);
-assert.match(source, /min-h-14 items-center justify-between/);
-assert.match(source, /hidden truncate text-xs text-muted sm:block/);
+assert.match(source, /min-h-16 w-full max-w-\[1780px\] items-center justify-between/);
+assert.match(source, /hidden truncate text-xs text-muted sm:block lg:hidden/);
 assert.match(source, /\{subtitle \? \(/);
 assert.match(source, /router\.prefetch\("\/settings"\)/);
 assert.doesNotMatch(source, /抖音|企业微信|\/douyin|\/wecom/);

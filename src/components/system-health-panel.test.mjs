@@ -11,6 +11,6 @@ assert.match(source, /formatTime\(item\.updatedAt\)/);
 assert.match(source, /window\.setTimeout\(\(\) => void load\(\), 0\)/);
 assert.doesNotMatch(source, /useEffect\(\(\) => \{\s*void load\(\)/);
 assert.match(source, /RefreshCw/);
-assert.match(source, /rounded-\[6px\]/);
+assert.match(source, /rounded-md/);
 
 console.log("ok - system health panel contract");

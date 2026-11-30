@@ -386,7 +386,7 @@ const EventCard = memo(function EventCard({
         className={`hidden min-h-[52px] w-full items-center gap-x-1.5 gap-y-1 px-2.5 py-1.5 text-left transition-colors hover:bg-workspace-surface-raised sm:grid ${ALERT_ROW_COLUMNS}`}
       >
         <span className="flex min-w-0 items-center gap-1.5" title={`${event.symbol} · ${kindLabel}`}>
-          <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] ${squeeze ? "bg-warning-soft text-warning" : rising ? "bg-success-soft text-success" : "bg-danger-soft text-danger"}`}>
+          <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded ${squeeze ? "bg-warning-soft text-warning" : rising ? "bg-success-soft text-success" : "bg-danger-soft text-danger"}`}>
             {squeeze ? <ChevronsUp aria-hidden className="h-3.5 w-3.5" /> : rising ? <ArrowUpRight aria-hidden className="h-3.5 w-3.5" /> : <ArrowDownRight aria-hidden className="h-3.5 w-3.5" />}
           </span>
           <strong className="min-w-0 break-all font-mono text-xs leading-4 text-foreground">{tokenSymbol(event.symbol)}</strong>
@@ -780,7 +780,7 @@ export function MarketAlertsPanel({
                 key={item.key}
                 type="button"
                 onClick={() => setFilter(item.key)}
-                className={`min-w-0 rounded-[5px] border px-2.5 py-1.5 text-xs font-semibold transition-colors ${filter === item.key ? "border-accent/40 bg-accent-soft text-foreground" : "border-transparent text-muted hover:bg-workspace-surface hover:text-foreground"}`}
+                className={`min-w-0 rounded border px-2.5 py-1.5 text-xs font-semibold transition-colors ${filter === item.key ? "border-accent/40 bg-accent-soft text-foreground" : "border-transparent text-muted hover:bg-workspace-surface hover:text-foreground"}`}
               >
                 <span className="truncate">{item.label} {counts[item.key]}</span>
               </button>

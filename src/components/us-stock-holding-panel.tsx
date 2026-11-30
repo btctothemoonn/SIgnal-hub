@@ -255,7 +255,7 @@ function PositionLogo({ card }: { card: UsStockHoldingBriefCard }) {
   return (
     <div
       className={[
-        "flex h-12 w-12 shrink-0 items-center justify-center rounded-[6px] border shadow-sm",
+        "flex h-12 w-12 shrink-0 items-center justify-center rounded-md border shadow-sm",
         positionLogoTone(card.symbol),
       ].join(" ")}
       aria-hidden="true"
@@ -283,7 +283,7 @@ function PositionBriefCards({ snapshot }: { snapshot: DisplaySnapshot }) {
 
   if (cards.length === 0) {
     return (
-      <section className="flex min-h-[10rem] items-center justify-center rounded-[6px] border border-dashed border-line/80 bg-panel-strong p-4 text-sm text-muted">
+      <section className="flex min-h-[10rem] items-center justify-center rounded-md border border-dashed border-line/80 bg-panel-strong p-4 text-sm text-muted">
         暂无美股持仓速览
       </section>
     );
@@ -318,7 +318,7 @@ function PositionBriefCard({ card }: { card: UsStockHoldingBriefCard }) {
   return (
     <article
       data-us-position-card
-      className="min-w-0 rounded-[6px] border border-line/70 bg-panel-strong p-4 shadow-sm"
+      className="min-w-0 rounded-md border border-line/70 bg-panel-strong p-4 shadow-sm"
     >
       <div className="flex min-w-0 flex-col gap-4">
         <div className="flex min-w-0 items-start gap-3">
@@ -617,7 +617,7 @@ export function USStockHoldingPanel() {
             type="button"
             onClick={() => void loadTiger({ force: true })}
             disabled={isBusy}
-            className="inline-flex h-10 w-10 items-center justify-center rounded-[6px] border border-line/70 bg-panel text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-line/70 bg-panel text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60"
             aria-label="刷新 Tiger 持仓"
             title={isBusy ? "刷新中" : "刷新 Tiger"}
           >
@@ -627,14 +627,14 @@ export function USStockHoldingPanel() {
       </div>
 
       {error ? (
-        <div className="rounded-[6px] border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
+        <div className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
           Tiger 实时数据暂不可用：{error} 当前展示本地缓存或截图兜底。
         </div>
       ) : null}
 
       <div
         data-us-holding-summary
-        className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-[6px] border border-line/70 bg-line/70 lg:grid-cols-5"
+        className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-md border border-line/70 bg-line/70 lg:grid-cols-5"
       >
         <UsHoldingSummaryCell
           label={equityMetric.label}
@@ -675,7 +675,7 @@ export function USStockHoldingPanel() {
         <PositionBriefCards snapshot={snapshot} />
       </div>
 
-      <div className="rounded-[6px] border border-line/70 bg-panel px-4 py-3 text-xs font-semibold text-muted">
+      <div className="rounded-md border border-line/70 bg-panel px-4 py-3 text-xs font-semibold text-muted">
         注：以上数据仅供参考，投资有风险，入市需谨慎。
       </div>
     </section>

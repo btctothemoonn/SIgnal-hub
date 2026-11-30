@@ -198,7 +198,7 @@ export function SignalsResponsiveLayout({
     return (
       <div
         data-signal-workspace
-        className="min-h-[24rem] rounded-[6px] border border-workspace-line-strong bg-workspace-surface"
+        className="min-h-[24rem] rounded-md border border-workspace-line-strong bg-workspace-surface"
       />
     );
   }

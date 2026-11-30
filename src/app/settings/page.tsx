@@ -237,7 +237,7 @@ export default function SettingsPage() {
                   {section.count === undefined ? null : (
                     <span
                       className={
-                        "ml-2 rounded-[6px] px-2 py-0.5 text-[11px] " +
+                        "ml-2 rounded-md px-2 py-0.5 text-[11px] " +
                         (isActive
                           ? "bg-accent/15 text-accent"
                           : "bg-line/60 text-muted")
@@ -336,7 +336,7 @@ function ConfigurationStatusPanel({
         <h2 className="text-base font-semibold text-foreground">{title}</h2>
         <p className="mt-1 text-xs leading-5 text-muted">{description}</p>
       </div>
-      <div className="mt-4 divide-y divide-line/70 rounded-[6px] border border-line/70 bg-panel">
+      <div className="mt-4 divide-y divide-line/70 rounded-md border border-line/70 bg-panel">
         {items.map((item) => (
           <div
             key={item.label}
@@ -345,7 +345,7 @@ function ConfigurationStatusPanel({
             <span className="text-sm font-medium text-foreground">{item.label}</span>
             <span
               className={
-                "shrink-0 rounded-[6px] border px-2 py-1 text-xs font-semibold " +
+                "shrink-0 rounded-md border px-2 py-1 text-xs font-semibold " +
                 (item.configured
                   ? "border-success/35 bg-success-soft text-success"
                   : "border-line/70 bg-background text-muted")
@@ -476,7 +476,7 @@ function WatchListPanel({
           placeholder="搜索 名称 / tag"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          className="w-full rounded-[6px] border border-line/70 bg-background/55 px-3 py-1.5 text-xs text-foreground focus:border-accent focus:outline-none sm:w-48"
+          className="w-full rounded-md border border-line/70 bg-background/55 px-3 py-1.5 text-xs text-foreground focus:border-accent focus:outline-none sm:w-48"
         />
         </div>
       </div>
@@ -491,7 +491,7 @@ function WatchListPanel({
             if (e.key === "Enter") void addSingle();
           }}
           disabled={busy}
-          className="min-w-0 flex-1 rounded-[6px] border border-line/70 bg-background/55 px-4 py-2 text-sm text-foreground focus:border-accent focus:outline-none"
+          className="min-w-0 flex-1 rounded-md border border-line/70 bg-background/55 px-4 py-2 text-sm text-foreground focus:border-accent focus:outline-none"
         />
         <button
           onClick={addSingle}
@@ -503,7 +503,7 @@ function WatchListPanel({
         </button>
         <button
           onClick={() => setBatchOpen((v) => !v)}
-          className="inline-flex items-center justify-center gap-1.5 rounded-[6px] border border-line/70 bg-panel px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-accent/35 hover:bg-accent-soft hover:text-accent"
+          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-line/70 bg-panel px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-accent/35 hover:bg-accent-soft hover:text-accent"
         >
           <ListPlus aria-hidden="true" size={15} />
           {batchOpen ? "收起批量" : "批量粘贴"}
@@ -511,7 +511,7 @@ function WatchListPanel({
       </div>
 
       {batchOpen ? (
-        <div className="mt-3 rounded-[6px] border border-line/70 bg-panel p-3">
+        <div className="mt-3 rounded-md border border-line/70 bg-panel p-3">
           <textarea
             value={batchInput}
             onChange={(e) => setBatchInput(e.target.value)}
@@ -522,7 +522,7 @@ function WatchListPanel({
                 ? "多个频道用逗号/换行分隔\n@channel1, @channel2\n@channel3"
                 : "多个账号用逗号/换行分隔\nelonmusk, VitalikButerin\ncz_binance"
             }
-            className="w-full resize-y rounded-[6px] border border-line/70 bg-background/60 px-3 py-2 text-sm text-foreground focus:border-accent focus:outline-none"
+            className="w-full resize-y rounded-md border border-line/70 bg-background/60 px-3 py-2 text-sm text-foreground focus:border-accent focus:outline-none"
           />
           <div className="mt-2 flex items-center justify-between gap-2">
             <p className="text-xs text-muted">
@@ -543,17 +543,17 @@ function WatchListPanel({
       ) : null}
 
       {error ? (
-        <p className="mt-3 rounded-[6px] bg-danger-soft px-3 py-2 text-xs text-danger">
+        <p className="mt-3 rounded-md bg-danger-soft px-3 py-2 text-xs text-danger">
           {error}
         </p>
       ) : null}
       {warning ? (
-        <p className="mt-3 rounded-[6px] bg-warning-soft px-3 py-2 text-xs text-warning">
+        <p className="mt-3 rounded-md bg-warning-soft px-3 py-2 text-xs text-warning">
           {warning}
         </p>
       ) : null}
       {failedSyncs.length > 0 ? (
-        <details className="mt-3 rounded-[6px] bg-warning-soft px-3 py-2 text-xs text-warning">
+        <details className="mt-3 rounded-md bg-warning-soft px-3 py-2 text-xs text-warning">
           <summary className="cursor-pointer font-medium">
             {failedSyncs.length} 条已保存但采集同步失败,点开查看
           </summary>
@@ -569,7 +569,7 @@ function WatchListPanel({
 
       <div className="mt-4 flex flex-col gap-2">
         {filtered.length === 0 ? (
-          <p className="rounded-[6px] border border-dashed border-line/70 bg-panel px-3 py-6 text-center text-xs text-muted">
+          <p className="rounded-md border border-dashed border-line/70 bg-panel px-3 py-6 text-center text-xs text-muted">
             {items.length === 0
               ? `还没添加 ${label}。`
               : "没有匹配的条目。"}
@@ -626,7 +626,7 @@ function CopyWatchListButton({
         });
       }}
       disabled={disabled || !text.trim()}
-      className="inline-flex items-center gap-1.5 rounded-[6px] border border-line/70 bg-panel px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-accent/35 hover:bg-accent-soft hover:text-accent disabled:opacity-40"
+      className="inline-flex items-center gap-1.5 rounded-md border border-line/70 bg-panel px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-accent/35 hover:bg-accent-soft hover:text-accent disabled:opacity-40"
     >
       {status === "copied" ? (
         <ClipboardCheck aria-hidden="true" size={14} />
@@ -668,7 +668,7 @@ function WatchItemRow({
   }
 
   return (
-    <div className="flex flex-col gap-2 rounded-[6px] border border-line/70 bg-panel px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+    <div className="flex flex-col gap-2 rounded-md border border-line/70 bg-panel px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-sm text-foreground">{displayName}</span>
         {editing ? null : item.tags.length === 0 ? (
@@ -677,7 +677,7 @@ function WatchItemRow({
           item.tags.map((tag) => (
             <span
               key={tag}
-              className="inline-flex items-center rounded-[6px] bg-accent-soft px-2 py-0.5 text-[11px] text-accent"
+              className="inline-flex items-center rounded-md bg-accent-soft px-2 py-0.5 text-[11px] text-accent"
             >
               {tag}
             </span>
@@ -705,7 +705,7 @@ function WatchItemRow({
                 }
               }}
               placeholder="多个 tag 用逗号分隔"
-              className="min-w-0 w-full rounded-[6px] border border-line/70 bg-background/60 px-3 py-1.5 text-xs text-foreground focus:border-accent focus:outline-none sm:w-48"
+              className="min-w-0 w-full rounded-md border border-line/70 bg-background/60 px-3 py-1.5 text-xs text-foreground focus:border-accent focus:outline-none sm:w-48"
               autoFocus
             />
             <button
@@ -736,7 +736,7 @@ function WatchItemRow({
                 setEditing(true);
               }}
               disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-[6px] border border-line/70 bg-panel-strong px-3 py-1.5 text-xs text-muted hover:border-accent/35 hover:bg-accent-soft hover:text-accent"
+              className="inline-flex items-center gap-1.5 rounded-md border border-line/70 bg-panel-strong px-3 py-1.5 text-xs text-muted hover:border-accent/35 hover:bg-accent-soft hover:text-accent"
             >
               <Pencil aria-hidden="true" size={14} />
               编辑 tag
@@ -744,7 +744,7 @@ function WatchItemRow({
             <button
               onClick={() => void onRemove()}
               disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-[6px] border border-line/70 bg-panel-strong px-3 py-1.5 text-xs text-muted hover:bg-danger-soft hover:text-danger"
+              className="inline-flex items-center gap-1.5 rounded-md border border-line/70 bg-panel-strong px-3 py-1.5 text-xs text-muted hover:bg-danger-soft hover:text-danger"
             >
               <Trash2 aria-hidden="true" size={14} />
               删除

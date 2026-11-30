@@ -40,7 +40,7 @@ export function ImportantPushSettings({ client: supplied }: { client?: WebPushCl
     {status.state === 'home_screen' ? <p className="mt-2 text-sm leading-6 text-muted">iPhone 需要 iOS 16.4 或更新版本。在 Chrome 的分享菜单中选择“添加到主屏幕”，从新图标打开网站并登录，然后在这里开启通知。</p> : null}
     {status.state === 'denied' ? <p className="mt-2 text-sm text-muted">请在浏览器或系统设置中允许本站通知，再刷新状态。</p> : null}
     <div className="mt-4 flex flex-wrap gap-2">
-      {status.state === 'ready' ? <button type="button" className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white" onClick={() => change(() => client.enableFromUserGesture(), 'enabling')}>开启通知</button> : null}
+      {status.state === 'ready' ? <button type="button" className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-contrast" onClick={() => change(() => client.enableFromUserGesture(), 'enabling')}>开启通知</button> : null}
       {status.enabled && !['enabling', 'disabling'].includes(status.state) ? <>
         <button type="button" className="rounded-lg border border-line px-4 py-2 text-sm text-foreground disabled:opacity-50" disabled={testing} onClick={async () => { setTesting(true); try { const result = await client.sendTest(); setMessage(result.accepted ? '测试通知已提交，请确认当前设备能看到提醒。' : '测试通知未发送，请重试。'); } catch { setMessage('测试通知未发送，请重试。'); } finally { setTesting(false); } }}>发送测试通知</button>
         <button type="button" className="rounded-lg border border-line px-4 py-2 text-sm text-foreground" onClick={() => change(() => client.disable(), 'disabling')}>关闭通知</button>

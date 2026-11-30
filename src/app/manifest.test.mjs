@@ -13,8 +13,8 @@ assert.equal(
 assert.equal(appManifest.start_url, "/");
 assert.equal(appManifest.scope, "/");
 assert.equal(appManifest.display, "standalone");
-assert.equal(appManifest.background_color, "#0f1115");
-assert.equal(appManifest.theme_color, "#0f1115");
+assert.equal(appManifest.background_color, "#14161a");
+assert.equal(appManifest.theme_color, "#14161a");
 assert.deepEqual(appManifest.icons, [
   {
     src: "/brand/signal-purple-192.png",

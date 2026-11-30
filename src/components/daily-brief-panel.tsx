@@ -148,7 +148,7 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
   const cardTickers = resolveCardTickers(item);
   const directionTone =
     item.impactDirection === "bullish"
-      ? { label: "利多", className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-500" }
+      ? { label: "利多", className: "border-success/30 bg-success-soft text-success" }
       : item.impactDirection === "bearish"
         ? { label: "利空", className: "border-danger/30 bg-danger-soft text-danger" }
         : item.impactDirection === "neutral"

@@ -148,7 +148,7 @@ export function MarketAlertBrief({ briefs, nowMs }: MarketAlertBriefProps) {
               key={value}
               type="button"
               onClick={() => setScope(value)}
-              className={`h-8 rounded-[4px] border px-2.5 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${scope === value ? "border-accent/40 bg-accent-soft text-foreground" : "border-transparent text-muted hover:bg-workspace-surface hover:text-foreground"}`}
+              className={`h-8 rounded border px-2.5 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${scope === value ? "border-accent/40 bg-accent-soft text-foreground" : "border-transparent text-muted hover:bg-workspace-surface hover:text-foreground"}`}
               aria-pressed={scope === value}
             >{value === "3h" ? "跟踪清单" : "24h 回顾"}</button>
           ))}

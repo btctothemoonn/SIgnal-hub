@@ -29,56 +29,62 @@ const unifiedNewsPanel = await readFile(
   "utf8",
 );
 
-await test("global theme keeps a Linear Minimal dark & light workspace palette", () => {
-  assert.match(globals, /:root\s*\{[\s\S]*--background:\s*#f7f8fb;/);
-  assert.match(globals, /:root\s*\{[\s\S]*--foreground:\s*#0f1219;/);
+await test("global theme keeps the modular dashboard dark & light palette", () => {
+  assert.match(globals, /:root\s*\{[\s\S]*--background:\s*#f2f3ef;/);
+  assert.match(globals, /:root\s*\{[\s\S]*--foreground:\s*#15171b;/);
   assert.match(globals, /:root\s*\{[\s\S]*--panel:\s*#ffffff;/);
-  assert.match(globals, /:root\s*\{[\s\S]*--accent:\s*#4f46e5;/);
+  assert.match(globals, /:root\s*\{[\s\S]*--accent:\s*#4d7c0f;/);
   assert.match(globals, /:root\s*\{[\s\S]*--accent-contrast:\s*#ffffff;/);
-  assert.match(globals, /:root\s*\{[\s\S]*--success:\s*#059669;/);
-  assert.match(globals, /:root\s*\{[\s\S]*--workspace-rail:\s*#fbfcfe;/);
-  assert.match(globals, /:root\s*\{[\s\S]*--workspace-toolbar:\s*#ffffff;/);
-  assert.match(globals, /html\.dark\s*\{[\s\S]*--background:\s*#0d0e12;/);
-  assert.match(globals, /html\.dark\s*\{[\s\S]*--foreground:\s*#f3f4f8;/);
-  assert.match(globals, /html\.dark\s*\{[\s\S]*--accent:\s*#818cf8;/);
-  assert.match(globals, /html\.dark\s*\{[\s\S]*--accent-contrast:\s*#0d0e12;/);
-  assert.match(globals, /html\.dark\s*\{[\s\S]*--success:\s*#34d399;/);
-  assert.match(globals, /html\.dark\s*\{[\s\S]*--workspace-rail:\s*#101218;/);
+  assert.match(globals, /:root\s*\{[\s\S]*--brand:\s*#c6f432;/);
+  assert.match(globals, /:root\s*\{[\s\S]*--success:\s*#15803d;/);
+  assert.match(globals, /:root\s*\{[\s\S]*--workspace-surface:\s*#ffffff;/);
+  assert.match(globals, /html\.dark\s*\{[\s\S]*--background:\s*#14161a;/);
+  assert.match(globals, /html\.dark\s*\{[\s\S]*--foreground:\s*#eef0f3;/);
+  assert.match(globals, /html\.dark\s*\{[\s\S]*--accent:\s*#c6f432;/);
+  assert.match(globals, /html\.dark\s*\{[\s\S]*--accent-contrast:\s*#111317;/);
+  assert.match(globals, /html\.dark\s*\{[\s\S]*--success:\s*#4ade80;/);
+  assert.match(globals, /html\.dark\s*\{[\s\S]*--workspace-surface:\s*#1d2026;/);
+  assert.match(globals, /html\.dark\s*\{[\s\S]*--workspace-surface-raised:\s*#252931;/);
+  assert.match(globals, /--app-font-sans:\s*var\(--font-manrope\)/);
   assert.match(globals, /--app-font-serif:/);
   assert.match(globals, /--font-serif:\s*var\(--app-font-serif\);/);
   assert.match(globals, /--color-accent-contrast:\s*var\(--accent-contrast\);/);
-  assert.match(globals, /linear-gradient\(180deg,\s*#fbfcfe 0%,\s*#f7f8fb 48%,\s*#f1f3f8 100%\)/);
-  assert.match(globals, /linear-gradient\(180deg,\s*#0f1118 0%,\s*#0d0e12 45%,\s*#0a0b0f 100%\)/);
+  assert.match(globals, /--color-brand:\s*var\(--brand\);/);
+  assert.match(globals, /--color-brand-contrast:\s*var\(--brand-contrast\);/);
+  assert.match(globals, /@theme\s*\{[\s\S]*--radius-lg:\s*1rem;/);
   assert.doesNotMatch(globals, /radial-gradient/);
-  assert.doesNotMatch(globals, /#111817|#131c1a|#17211f|#1b2725|#2c3b38|#00e887|rgba\(0,\s*232,\s*135/);
+  assert.doesNotMatch(globals, /#4f46e5|#818cf8|#0d0e12|rgba\(129,\s*140,\s*248/);
   assert.doesNotMatch(globals, /28px 28px/);
 });
 
-await test("command workspace tokens define Linear Minimal product surfaces", () => {
+await test("command workspace tokens define modular dashboard product surfaces", () => {
   assert.match(globals, /--workspace-canvas:/);
   assert.match(globals, /--workspace-rail:/);
   assert.match(globals, /--workspace-surface:/);
   assert.match(globals, /--workspace-surface-raised:/);
   assert.match(globals, /--workspace-toolbar:/);
   assert.match(globals, /--workspace-line-strong:/);
-  assert.match(globals, /--workspace-radius:\s*10px;/);
+  assert.match(globals, /--workspace-radius:\s*18px;/);
   assert.match(globals, /--workspace-gutter:/);
   assert.match(
     globals,
-    /html\.dark\s*\{[\s\S]*--workspace-canvas:\s*#0d0e12;/,
+    /html\.dark\s*\{[\s\S]*--workspace-canvas:\s*#14161a;/,
   );
   assert.match(globals, /--color-workspace-canvas:/);
+  assert.match(appLayout, /localFont\(\{[\s\S]*manrope-latin-variable\.woff2[\s\S]*variable: "--font-manrope"/);
+  assert.match(appLayout, /\$\{manrope\.variable\}/);
 });
 
-await test("app shell exposes product sidebar and toolbar surfaces", () => {
-  assert.match(appShell, /bg-workspace-rail/);
+await test("app shell exposes pill navigation and toolbar surfaces", () => {
   assert.match(appShell, /bg-workspace-toolbar/);
-  assert.match(appShell, /w-\[13\.25rem\]/);
-  assert.match(appShell, /justify-start/);
-  assert.match(appShell, /border-accent\/30 bg-accent-soft text-foreground/);
-  assert.match(appShell, /hover:border-line hover:bg-workspace-surface-raised\/80 hover:text-foreground/);
-  assert.match(appShell, /Signal Hub/);
+  assert.match(appShell, /data-workspace-rail/);
+  assert.match(appShell, /rounded-full border border-workspace-line-strong bg-workspace-surface-raised\/60 p-1/);
+  assert.match(appShell, /bg-brand text-brand-contrast/);
+  assert.match(appShell, /text-muted hover:bg-workspace-surface hover:text-foreground/);
+  assert.match(appShell, /SignalWordmark/);
+  assert.match(appShell, /aria-label="Signal Hub"/);
   assert.doesNotMatch(appShell, /font-black|rgba\(0,232,135/);
+  assert.doesNotMatch(appShell, /bg-indigo-500|bg-violet-500/);
   assert.match(
     appShell,
     /className="flex shrink-0 items-center gap-2"/,
@@ -89,7 +95,7 @@ await test("app shell exposes product sidebar and toolbar surfaces", () => {
 });
 
 await test("interactive selections use accent while status stays semantic", () => {
-  assert.match(appShell, /border-accent\/30 bg-accent-soft text-foreground/);
+  assert.match(appShell, /hover:border-accent\/40 hover:bg-accent-soft hover:text-accent/);
   assert.match(themeToggle, /hover:border-accent\/40 hover:bg-accent-soft hover:text-accent/);
   assert.match(settingsPage, /border-accent\/45 bg-accent-soft text-foreground shadow-sm/);
   assert.match(settingsPage, /bg-accent px-4 py-2 text-sm font-semibold text-accent-contrast/);
@@ -99,7 +105,7 @@ await test("interactive selections use accent while status stays semantic", () =
   assert.doesNotMatch(unifiedNewsPanel, /bg-success text-background|bg-success-soft text-foreground|border-l-success|focus:ring-success/);
 });
 
-await test("app shell gives sidebar navigation immediate optimistic feedback", () => {
+await test("app shell gives pill navigation immediate optimistic feedback", () => {
   assert.match(appShell, /"use client";/);
   assert.match(appShell, /const \[pendingNav, setPendingNav\] = useState/);
   assert.match(
@@ -170,11 +176,11 @@ await test("stocks performance chart uses the light product surface", () => {
 
 await test("hynix premium chart uses the dark product chart theme", () => {
   assert.match(stocksHynixPremiumCurve, /data-testid="stocks-hynix-premium-curve"/);
-  assert.match(stocksHynixPremiumCurve, /CHART_SURFACE = "#14161e"/);
-  assert.match(stocksHynixPremiumCurve, /CHART_TEXT = "#8f96a8"/);
-  assert.match(stocksHynixPremiumCurve, /CHART_ACCENT = "#818cf8"/);
-  assert.match(stocksHynixPremiumCurve, /PREMIUM_UP_COLOR = "#34d399"/);
-  assert.match(stocksHynixPremiumCurve, /PREMIUM_DOWN_COLOR = "#fb7185"/);
+  assert.match(stocksHynixPremiumCurve, /CHART_SURFACE = "#1d2026"/);
+  assert.match(stocksHynixPremiumCurve, /CHART_TEXT = "#8b929e"/);
+  assert.match(stocksHynixPremiumCurve, /CHART_ACCENT = "#c6f432"/);
+  assert.match(stocksHynixPremiumCurve, /PREMIUM_UP_COLOR = "#4ade80"/);
+  assert.match(stocksHynixPremiumCurve, /PREMIUM_DOWN_COLOR = "#f87171"/);
   assert.match(stocksHynixPremiumCurve, /labelBackgroundColor: CHART_ACCENT/);
   assert.match(stocksHynixPremiumCurve, /rounded-lg border border-line\/60 bg-panel-strong/);
   assert.doesNotMatch(stocksHynixPremiumCurve, /CHART_SURFACE = "#ffffff"|CHART_SURFACE = "#17211f"|CHART_TEXT = "#647370"|CHART_ACCENT = "#2dd4bf"|rgba\(45, 212, 191|rounded-\[6px\] border border-line\/60 bg-background\/35/);

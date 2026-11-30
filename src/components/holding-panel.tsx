@@ -388,7 +388,7 @@ function FuturesEquityCurve({
   return (
     <section
       data-binance-equity-compact
-      className="min-w-0 rounded-[6px] border border-line/70 bg-panel-strong p-3"
+      className="min-w-0 rounded-md border border-line/70 bg-panel-strong p-3"
     >
       <div className="flex min-w-0 items-start justify-between gap-3">
         <div className="min-w-0">
@@ -467,7 +467,7 @@ function FuturesEquityCurve({
         <span>{points.length} 个本地快照</span>
         <span>{formatChartTime(lastPoint.at)}</span>
       </div>
-      <div className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded-[5px] bg-line/70">
+      <div className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded bg-line/70">
         <div className="bg-background/55 px-2.5 py-2">
           <div className="text-[10px] font-semibold text-muted">钱包余额</div>
           <div className="mt-1 font-mono text-xs font-bold text-foreground">
@@ -519,7 +519,7 @@ function AssetLogo({
   return (
     <div
       className={[
-        "flex shrink-0 items-center justify-center rounded-[6px] border font-mono font-bold uppercase shadow-sm",
+        "flex shrink-0 items-center justify-center rounded-md border font-mono font-bold uppercase shadow-sm",
         compact ? "h-9 w-9 text-[10px]" : "h-12 w-12 text-sm",
         assetLogoTone(asset),
       ].join(" ")}
@@ -585,7 +585,7 @@ function BinanceSummaryGrid({ snapshot }: { snapshot: BinanceHoldingSnapshot }) 
   return (
     <div
       data-holding-metric-strip
-      className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-[6px] border border-line/70 bg-line/70 lg:grid-cols-5"
+      className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-md border border-line/70 bg-line/70 lg:grid-cols-5"
     >
       <SummaryTile
         label="总权益"
@@ -658,7 +658,7 @@ function FuturesPositionCards({
         <div
           data-binance-futures-exposure-list
           data-holding-position-grid
-          className="min-w-0 overflow-hidden rounded-[6px] border border-line/70 bg-panel-strong"
+          className="min-w-0 overflow-hidden rounded-md border border-line/70 bg-panel-strong"
         >
           <div className="hidden min-h-9 border-b border-line/70 bg-background/60 px-3 text-[10px] font-bold uppercase tracking-normal text-muted lg:grid lg:grid-cols-[minmax(9rem,1.15fr)_minmax(5rem,.55fr)_minmax(7rem,.75fr)_minmax(7rem,.8fr)_minmax(8rem,.9fr)_minmax(7rem,.7fr)] lg:items-center lg:gap-3">
             <span>合约</span>
@@ -714,14 +714,14 @@ function FuturesPositionCards({
                       </h4>
                       <span
                         className={[
-                          "rounded-[4px] border px-1 py-0.5 text-[9px] font-bold leading-none",
+                          "rounded border px-1 py-0.5 text-[9px] font-bold leading-none",
                           directionTone,
                         ].join(" ")}
                       >
                         {row.direction}
                       </span>
                       {row.isTopExposure ? (
-                        <span className="rounded-[4px] border border-warning/35 bg-warning-soft px-1 py-0.5 text-[9px] font-bold leading-none text-warning">
+                        <span className="rounded border border-warning/35 bg-warning-soft px-1 py-0.5 text-[9px] font-bold leading-none text-warning">
                           Top {row.rank}
                         </span>
                       ) : null}
@@ -865,7 +865,7 @@ function FuturesPositionCards({
           <FuturesEquityCurve snapshot={snapshot} history={history} />
           <aside
           data-binance-exposure-compact
-          className="min-w-0 rounded-[6px] border border-line/70 bg-panel-strong p-3"
+          className="min-w-0 rounded-md border border-line/70 bg-panel-strong p-3"
           >
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -900,7 +900,7 @@ function FuturesPositionCards({
             <span className="text-success">多 {formatPercent(exposure.longPercent)}</span>
             <span className="text-danger">空 {formatPercent(exposure.shortPercent)}</span>
           </div>
-          <div className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded-[5px] bg-line/70">
+          <div className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded bg-line/70">
             <div className="bg-background/55 px-2.5 py-2">
               <div className="text-[10px] font-semibold text-muted">多头名义</div>
               <div className="mt-1 font-mono text-xs font-bold text-foreground">
@@ -955,14 +955,14 @@ function SpotBalanceCards({ balances }: { balances: BinanceSpotBalance[] }) {
     <section className="space-y-3">
       <div className="flex items-center justify-between gap-3">
         <h3 className="text-base font-semibold text-foreground">现货资产</h3>
-        <span className="rounded-[5px] border border-line/70 bg-background px-2 py-1 text-[11px] font-semibold text-muted">
+        <span className="rounded border border-line/70 bg-background px-2 py-1 text-[11px] font-semibold text-muted">
           {valuedBalances.length} 个币种 · {formatUsd(totalUsdtValue)}
         </span>
       </div>
       <div
         data-binance-spot-strip
         data-holding-position-grid
-        className="grid min-w-0 gap-px overflow-hidden rounded-[6px] border border-line/70 bg-line/70 sm:grid-cols-2 xl:grid-cols-4"
+        className="grid min-w-0 gap-px overflow-hidden rounded-md border border-line/70 bg-line/70 sm:grid-cols-2 xl:grid-cols-4"
       >
         {valuedBalances.map((balance) => {
           const value = balance.usdtValue ?? 0;
@@ -1051,7 +1051,7 @@ function TrackedPositionCards({
           return (
             <article
               key={`${position.coin}-${position.side}`}
-              className="min-w-0 overflow-hidden rounded-[6px] border border-line/75 bg-panel-strong p-4 shadow-sm"
+              className="min-w-0 overflow-hidden rounded-md border border-line/75 bg-panel-strong p-4 shadow-sm"
             >
               <div className="grid min-w-0 gap-4">
                 <div className="flex min-w-0 items-center gap-3">
@@ -1167,7 +1167,7 @@ function TrackedAccountsPanel({
       : 0;
 
   return (
-    <section className="min-w-0 overflow-hidden rounded-[6px] border border-line/70 bg-panel">
+    <section className="min-w-0 overflow-hidden rounded-md border border-line/70 bg-panel">
       <div className="flex flex-col gap-3 border-b border-line/70 px-4 py-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <div className="text-xs font-semibold uppercase tracking-normal text-info">
@@ -1194,7 +1194,7 @@ function TrackedAccountsPanel({
             href={profile.externalUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex h-9 items-center justify-center rounded-[6px] border border-line/70 bg-panel px-3 text-xs font-semibold text-foreground shadow-sm transition-colors hover:bg-panel-strong"
+            className="inline-flex h-9 items-center justify-center rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-foreground shadow-sm transition-colors hover:bg-panel-strong"
           >
             打开 Hyperdash
           </a>
@@ -1202,7 +1202,7 @@ function TrackedAccountsPanel({
             type="button"
             onClick={onRefresh}
             disabled={isBusy}
-            className="inline-flex h-9 items-center justify-center gap-2 rounded-[6px] border border-line/70 bg-panel px-3 text-xs font-semibold text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex h-9 items-center justify-center gap-2 rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60"
           >
             <RefreshIcon />
             {isBusy ? "刷新中" : "刷新"}
@@ -1212,7 +1212,7 @@ function TrackedAccountsPanel({
 
       <div className="space-y-4 p-4">
         {error ? (
-          <div className="rounded-[6px] border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger">
+          <div className="rounded-md border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger">
             {error}
           </div>
         ) : null}
@@ -1223,7 +1223,7 @@ function TrackedAccountsPanel({
               (key) => (
                 <div
                   key={key}
-                  className="h-28 animate-pulse rounded-[6px] border border-line/70 bg-panel"
+                  className="h-28 animate-pulse rounded-md border border-line/70 bg-panel"
                 />
               ),
             )}
@@ -1234,7 +1234,7 @@ function TrackedAccountsPanel({
           <>
             <div
               data-holding-metric-strip
-              className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-[6px] border border-line/70 bg-line/70 lg:grid-cols-5"
+              className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-md border border-line/70 bg-line/70 lg:grid-cols-5"
             >
               <SummaryTile
                 label="账户权益"
@@ -1265,7 +1265,7 @@ function TrackedAccountsPanel({
               />
             </div>
             <TrackedPositionCards positions={snapshot.positions} />
-            <div className="rounded-[6px] border border-line/70 bg-background/45 px-4 py-3 text-xs font-semibold leading-5 text-muted">
+            <div className="rounded-md border border-line/70 bg-background/45 px-4 py-3 text-xs font-semibold leading-5 text-muted">
               注：该模块读取公开地址数据，仅用于观察别人持仓变化，不代表可复制交易建议。
             </div>
           </>
@@ -1516,7 +1516,7 @@ export function HoldingPanel() {
       {activeHoldingView === "binance" ? (
         <section
           id="holding-panel-binance"
-          className="min-w-0 overflow-hidden rounded-[6px] border border-line/70 bg-panel"
+          className="min-w-0 overflow-hidden rounded-md border border-line/70 bg-panel"
           role="tabpanel"
           aria-labelledby="holding-tab-binance"
         >
@@ -1552,7 +1552,7 @@ export function HoldingPanel() {
               setSaveError(null);
               setApiDialogOpen(true);
             }}
-            className="inline-flex h-8 items-center justify-center gap-2 rounded-[6px] border border-info/30 bg-info-soft px-3 text-xs font-semibold text-info shadow-sm transition-colors hover:border-info/50 hover:bg-info-soft/80 sm:h-9"
+            className="inline-flex h-8 items-center justify-center gap-2 rounded-md border border-info/30 bg-info-soft px-3 text-xs font-semibold text-info shadow-sm transition-colors hover:border-info/50 hover:bg-info-soft/80 sm:h-9"
           >
             <PlusIcon />
             添加 API
@@ -1561,7 +1561,7 @@ export function HoldingPanel() {
             type="button"
             onClick={() => void load({ force: true })}
             disabled={isBusy}
-            className="inline-flex h-8 items-center justify-center gap-2 rounded-[6px] border border-line/70 bg-panel px-3 text-xs font-semibold text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60 sm:h-9"
+            className="inline-flex h-8 items-center justify-center gap-2 rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60 sm:h-9"
           >
             <RefreshIcon />
             {isBusy ? "刷新中" : "刷新"}
@@ -1572,13 +1572,13 @@ export function HoldingPanel() {
       <div className="space-y-3 p-3 sm:space-y-4 sm:p-4">
 
       {error ? (
-        <div className="rounded-[6px] border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger">
+        <div className="rounded-md border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger">
           {error}
         </div>
       ) : null}
 
       {snapshot?.warnings.length ? (
-        <div className="rounded-[6px] border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">
+        <div className="rounded-md border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">
           <div className="font-semibold">部分数据</div>
           <div className="mt-1 space-y-1 text-xs leading-5">
             {snapshot.warnings.map((warning) => (
@@ -1597,7 +1597,7 @@ export function HoldingPanel() {
           {["a", "b", "c", "d", "e"].map((key) => (
             <div
               key={key}
-              className="h-28 animate-pulse rounded-[6px] border border-line/70 bg-panel"
+              className="h-28 animate-pulse rounded-md border border-line/70 bg-panel"
             />
           ))}
         </div>
@@ -1613,7 +1613,7 @@ export function HoldingPanel() {
             history={equityHistory}
           />
           <SpotBalanceCards balances={snapshot.spotBalances} />
-          <div className="rounded-[6px] border border-line/70 bg-background/45 px-4 py-3 text-xs font-semibold leading-5 text-muted">
+          <div className="rounded-md border border-line/70 bg-background/45 px-4 py-3 text-xs font-semibold leading-5 text-muted">
             注：以上数据仅用于持仓观察；币安接口可能存在延迟，交易和风控以交易所账户为准。
           </div>
         </div>
@@ -1623,7 +1623,7 @@ export function HoldingPanel() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/72 px-3 backdrop-blur-sm">
           <form
             onSubmit={saveApiCredentials}
-            className="w-full max-w-lg rounded-[6px] border border-line/80 bg-panel-strong shadow-2xl"
+            className="w-full max-w-lg rounded-md border border-line/80 bg-panel-strong shadow-2xl"
           >
             <div className="flex items-center justify-between gap-3 border-b border-line/70 px-4 py-3">
               <div>
@@ -1637,7 +1637,7 @@ export function HoldingPanel() {
               <button
                 type="button"
                 onClick={() => setApiDialogOpen(false)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-[6px] border border-line/70 bg-panel text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line/70 bg-panel text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
                 aria-label="关闭"
               >
                 <CloseIcon />
@@ -1652,7 +1652,7 @@ export function HoldingPanel() {
                   onChange={(event) => setApiKey(event.target.value)}
                   autoComplete="off"
                   spellCheck={false}
-                  className="selectable-text h-10 w-full rounded-[6px] border border-line/80 bg-background px-3 font-mono text-sm font-normal text-foreground outline-none transition-colors focus:border-info/60"
+                  className="selectable-text h-10 w-full rounded-md border border-line/80 bg-background px-3 font-mono text-sm font-normal text-foreground outline-none transition-colors focus:border-info/60"
                   placeholder="输入 Binance API Key"
                 />
               </label>
@@ -1664,18 +1664,18 @@ export function HoldingPanel() {
                   type="password"
                   autoComplete="off"
                   spellCheck={false}
-                  className="selectable-text h-10 w-full rounded-[6px] border border-line/80 bg-background px-3 font-mono text-sm font-normal text-foreground outline-none transition-colors focus:border-info/60"
+                  className="selectable-text h-10 w-full rounded-md border border-line/80 bg-background px-3 font-mono text-sm font-normal text-foreground outline-none transition-colors focus:border-info/60"
                   placeholder="输入 Binance API Secret"
                 />
               </label>
 
-              <div className="rounded-[6px] border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
+              <div className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
                 建议只开启读取权限，不开启交易和提现。密钥会保存到本机
                 .signal-hub/binance-api.json。
               </div>
 
               {saveError ? (
-                <div className="rounded-[6px] border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
+                <div className="rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
                   {saveError}
                 </div>
               ) : null}
@@ -1685,14 +1685,14 @@ export function HoldingPanel() {
               <button
                 type="button"
                 onClick={() => setApiDialogOpen(false)}
-                className="inline-flex h-9 items-center justify-center rounded-[6px] border border-line/70 bg-panel px-3 text-xs font-semibold text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
+                className="inline-flex h-9 items-center justify-center rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
               >
                 取消
               </button>
               <button
                 type="submit"
                 disabled={saveState === "saving"}
-                className="inline-flex h-9 items-center justify-center rounded-[6px] border border-info/30 bg-info px-3 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-info/90 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex h-9 items-center justify-center rounded-md border border-info/30 bg-info px-3 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-info/90 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {saveState === "saving" ? "保存中..." : "保存并刷新"}
               </button>

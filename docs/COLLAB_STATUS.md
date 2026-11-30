@@ -8,6 +8,7 @@
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
 | Codex | `codex/holding-position-monitor` | `.worktrees/holding-position-monitor` | Holding 持仓后台监控与 Web Push；用户已授权由 Codex 合并上线 | `holding-monitor*`、Holding/API、Web Push、Binance 超时、部署服务清单；不改交易下单 | 实现与复核完成：328 个测试文件、生产构建、桌面/手机布局通过；准备合并发布 | 2026-11-30 |
+| Claude Code | `claude/ui-redesign-dashboard` | RackNerd `signal-hub-ui-redesign` | 全站 UI 改版（用户选定方案 C「模块仪表盘」）：石墨深色 + 荧光绿品牌色，保留浅色模式；顶部胶囊导航替代侧边栏；Manrope 本地字体；圆角放大 | `src/app/globals.css`、`src/app/layout.tsx`、`src/app/fonts/`、`app-shell.tsx`、`signal-logo.tsx`、`theme-toggle.tsx`、登录页、图表配色（新闻 K 线、海力士溢价、STOCKS），以及各组件的 `rounded-[4-6px]` 圆角；相关 UI 契约测试。不改数据、API、Worker、schema、lockfile | 开发中，只推 feature 分支；未经用户授权不合并 `main` | 2026-11-30 |
 
 
 ## 已完成 / 待合并分支

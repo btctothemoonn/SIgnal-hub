@@ -54,7 +54,7 @@ assert.doesNotMatch(source, /持仓雷达/);
 assert.match(source, /多空名义敞口/);
 assert.match(source, /强平距离/);
 assert.match(source, /占比/);
-assert.match(source, /rounded-\[6px\]/);
+assert.match(source, /rounded-md/);
 assert.match(source, /getBinanceDisplayTotalEquity/);
 assert.match(source, /label="浮盈 \/ 合约权益"/);
 assert.match(source, /label="浮盈 \/ 账户权益"/);
