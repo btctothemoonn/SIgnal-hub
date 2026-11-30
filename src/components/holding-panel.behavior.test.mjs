@@ -44,6 +44,10 @@ export function USStockHoldingPanel() {
   return React.createElement("div", { "data-us-stock-holding-stub": true });
 }
 
+export function HoldingMonitorPanel() {
+  return React.createElement("div", { "data-holding-monitor-stub": true });
+}
+
 export function analyzeFuturesPositions() {
   return { biasLabel: "Neutral", netExposureLeverage: 0 };
 }
@@ -210,6 +214,14 @@ export function writeBrowserStorage() {}
   assert.match(peakDrawdownText, /峰值回撤/);
   assert.match(peakDrawdownText, /15\.4%/);
   assert.match(peakDrawdownText, /最高.*\$130\.00/);
+
+  assert.equal(renderer.root.findAllByProps({ "data-holding-monitor-stub": true }).length, 1);
+  await act(async () => renderer.root.findByProps({ id: "holding-tab-us-stocks" }).props.onClick());
+  assert.equal(renderer.root.findAllByProps({ "data-holding-monitor-stub": true }).length, 0);
+  await act(async () => renderer.root.findByProps({ id: "holding-tab-tracked-accounts" }).props.onClick());
+  assert.equal(renderer.root.findAllByProps({ "data-holding-monitor-stub": true }).length, 0);
+  await act(async () => renderer.root.findByProps({ id: "holding-tab-binance" }).props.onClick());
+  assert.equal(renderer.root.findAllByProps({ "data-holding-monitor-stub": true }).length, 1);
 
   console.log("ok - holding panel defaults to Binance and keeps tabs interactive");
 } finally {

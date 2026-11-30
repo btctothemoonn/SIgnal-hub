@@ -17,6 +17,7 @@ import {
   summarizeFuturesExposure,
 } from "@/lib/holding-layout";
 import { USStockHoldingPanel } from "@/components/us-stock-holding-panel";
+import { HoldingMonitorPanel } from "@/components/holding-monitor-panel";
 import { writeBrowserStorage } from "@/lib/browser-storage-store";
 import type {
   BinanceFuturesEquityPoint,
@@ -1605,6 +1606,7 @@ export function HoldingPanel() {
       {snapshot ? (
         <div className="space-y-4">
           <BinanceSummaryGrid snapshot={snapshot} />
+          <HoldingMonitorPanel />
           <FuturesPositionCards
             positions={snapshot.futuresPositions}
             snapshot={snapshot}
