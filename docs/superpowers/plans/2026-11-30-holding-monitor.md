@@ -13,7 +13,7 @@
 - [x] Collector: bounded read-only snapshot, cached market/news matching, per-position metrics, failed scan health; worker/runtime/service integration. No foreground page fetch dependency.
 - [x] Delivery: extend push source and device baseline, revalidate current position and health; test delivery/closed-position expiry and legacy compatibility.
 - [x] UI: cached API and compact Holding monitor with positions, updated time, status, recent events, and existing phone push controls; mobile accessible.
-- [ ] Verification: targeted tests, whole suite, lint/typecheck/build, browser check, review; push feature then merge main and deploy with service/version checks. Real phone receipt cannot be claimed without device evidence.
+- [x] Verification: targeted tests, whole suite, lint/typecheck/build, browser check, review; push feature then merge main and deploy with service/version checks. Real phone receipt cannot be claimed without device evidence.
 
 ## Decisions
 - Two consecutive successful distinct snapshots missing a position confirm close; errors reset the close-confirmation streak.
@@ -28,3 +28,12 @@
 - Production build and type checking passed; ESLint has zero errors and two existing unrelated warnings.
 - Playwright Holding monitor fixture passed at 1440, 390 and 320 px with no page errors or horizontal panel overflow.
 - Independent follow-up review cleared all three deadline/candle identity findings. VPS activation and real device receipt remain separate verification steps.
+
+## Production Acceptance
+- GitHub main and live version API: `c7f07b2995132f0bce9ca7e17adde885b5959f4e`; VPS passed all 328 tests and production build.
+- Seven relevant services active; public login and authenticated monitor API return 200.
+- Two completed scans observed 10 futures positions; second scan was live with complete funding/OI metrics.
+- Web Push has two enabled devices; two holding deliveries were accepted at 22:20 China time. Physical phone receipt remains unverified.
+- Existing news upstream reports intermittent `cz MCP unavailable`; monitor surfaces source degradation rather than inventing freshness.
+- Deployment script reported ready. The outer PowerShell/SSH wrapper returned an exit-code quoting error after completion; independent service, version and API checks confirmed successful activation.
+- This acceptance-only documentation update follows the deployed application commit; no further runtime changes.
