@@ -249,12 +249,17 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
             if content.get('displayType')!='VerticalConversation' or not isinstance(focal,str) or not IDENTIFIER.fullmatch(focal) or not isinstance(values,list):
                 identifiers=metadata.get('allTweetIds') if isinstance(metadata,dict) else None
                 if content.get('displayType')=='VerticalConversation' and isinstance(identifiers,list) and identifiers and len(identifiers)<=50 and all(isinstance(value,str) and IDENTIFIER.fullmatch(value) for value in identifiers):
-                    inline={}
+                    inline={}; inline_deleted=set()
                     for module_item in values if isinstance(values,list) else []:
-                        raw=nested(module_item,'item','itemContent','tweet_results','result')
+                        item_content=nested(module_item,'item','itemContent') or {}
+                        raw=nested(item_content,'tweet_results','result')
                         unwrapped=raw.get('tweet') if isinstance(raw,dict) and raw.get('__typename')=='TweetPreviewDisplay' else unwrap(raw)
                         if isinstance(unwrapped,dict): inline[str(unwrapped.get('rest_id',''))]=raw
-                    required=[identifier for identifier in dict.fromkeys(identifiers) if not candidate_outside_window(inline.get(identifier),identifier,user_id,lower,upper) and not (identifier not in inline and snowflake_outside_window(identifier,lower,upper))]
+                        item_entry_id=str(module_item.get('entryId','')) if isinstance(module_item,dict) else ''
+                        match=re.search(r'-tweet-([1-9][0-9]{0,24})$',item_entry_id)
+                        if match and deleted_tombstone_exclusion(item_content,match[1]) is not None:
+                            inline_deleted.add(match[1])
+                    required=[identifier for identifier in dict.fromkeys(identifiers) if identifier not in inline_deleted and not candidate_outside_window(inline.get(identifier),identifier,user_id,lower,upper) and not (identifier not in inline and snowflake_outside_window(identifier,lower,upper))]
                     if not required: continue
                     output['resolutions'].append({'entryId':entry_id,'identifiers':required})
                 output['quarantined']+=1; output['reason']='unknown_conversation_module'; continue
@@ -276,6 +281,7 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
             if not result:
                 match=re.fullmatch(r'tweet-([1-9][0-9]{0,24})',entry_id)
                 if match and entry_type=='TimelineTimelineItem':
+                    if deleted_tombstone_exclusion(item_content,match[1]) is not None: continue
                     if candidate_outside_window(raw_result,match[1],user_id,lower,upper): continue
                     output['resolutions'].append({'entryId':entry_id,'identifiers':[match[1]]})
                 output['quarantined']+=1; output['reason']='unparsed_entry'; continue
@@ -322,6 +328,31 @@ def subscriber_exclusion(result,identifier):
     return {'_excluded':'subscriber_content_excluded','id':identifier,'userId':author['userId'],'username':author['username'],
             'createdAt':created.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00','Z')}
 
+DELETED_TOMBSTONE_PHRASES = (
+    'this post was deleted by the post author',
+    'this tweet was deleted by the tweet author',
+)
+
+def deleted_tombstone_exclusion(item_content,identifier):
+    # Called only for an exact matched entry ID. Never infer deletion from empty
+    # responses, generic unavailability, protected-account tombstones, or untyped nodes.
+    if not isinstance(item_content,dict) or not IDENTIFIER.fullmatch(identifier): return None
+    text=None
+    item_type=item_content.get('itemType') or item_content.get('__typename')
+    if item_type=='TimelineTombstone':
+        text=nested(item_content,'tombstoneInfo','richText','text') or nested(item_content,'tombstoneInfo','text')
+    else:
+        raw=nested(item_content,'tweet_results','result')
+        if isinstance(raw,dict) and raw.get('__typename')=='TweetTombstone':
+            tombstone=raw.get('tombstone')
+            if isinstance(tombstone,dict):
+                text=nested(tombstone,'text','text') or nested(tombstone,'richText','text')
+                if text is None and isinstance(tombstone.get('text'),str): text=tombstone.get('text')
+    if not isinstance(text,str): return None
+    normalized=' '.join(text.lower().split())
+    if not any(phrase in normalized for phrase in DELETED_TOMBSTONE_PHRASES): return None
+    return {'_excluded':'deleted_tweet','id':identifier}
+
 def record_subscriber_exclusions(output,identifiers):
     output['subscriberExcludedTweetIds']=list(dict.fromkeys([*output.get('subscriberExcludedTweetIds',[]),*identifiers]))
     output['subscriberContentExcluded']=len(output['subscriberExcludedTweetIds'])
@@ -336,9 +367,10 @@ def canonical_tweet(body,identifier):
         if not isinstance(entries,list): continue
         for entry in entries:
             if not isinstance(entry,dict) or nested(entry,'content','entryType')!='TimelineTimelineItem': continue
-            raw=nested(entry,'content','itemContent','tweet_results','result')
+            item_content=nested(entry,'content','itemContent')
+            raw=nested(item_content,'tweet_results','result')
             if entry.get('entryId')=='tweet-'+identifier:
-                excluded=subscriber_exclusion(raw,identifier)
+                excluded=subscriber_exclusion(raw,identifier) or deleted_tombstone_exclusion(item_content,identifier)
                 if excluded is not None: results.append(excluded); continue
             result=unwrap(raw)
             tweet_id=str(result.get('rest_id',''))
@@ -346,7 +378,7 @@ def canonical_tweet(body,identifier):
             if entry.get('entryId')=='tweet-'+identifier and tweet_id==identifier: results.append(result)
     if len(results)!=1: raise ValueError('canonical_focal_unconfirmed')
     result=results[0]; legacy=result.get('legacy') or {}
-    if result.get('_excluded')=='subscriber_content_excluded': return result
+    if result.get('_excluded') in ('subscriber_content_excluded','deleted_tweet'): return result
     if result.get('retweeted_status_result') or legacy.get('retweeted_status_result') or legacy.get('retweeted_status_id_str'): return None
     return tweet_feed(result,parents)
 
@@ -360,6 +392,7 @@ async def resolve_timeline_page(page,account,fetch_detail,cache):
             feed=cache[identifier]
             if feed is False or (feed is None and group.get('requireAuthor')): confirmed=False; continue
             if feed is None: continue
+            if feed.get('_excluded')=='deleted_tweet': continue
             if feed['userId']!=str(account['userId']) or feed['username'].lower()!=account['username'].lower():
                 if group.get('requireAuthor'): confirmed=False
                 continue

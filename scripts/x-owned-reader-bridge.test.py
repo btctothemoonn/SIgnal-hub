@@ -72,6 +72,16 @@ def subscriber_detail(result):
     body=detail(result); body['data']['threaded_conversation_with_injections_v2']['instructions'][0]['entries'][0]=subscriber_item(result)
     return body
 
+def tombstone_item(identifier, text='This Post was deleted by the Post author. Learn more', style='timeline'):
+    if style=='timeline':
+        item_content={'itemType':'TimelineTombstone','__typename':'TimelineTombstone','tombstoneDisplayType':'Inline','tombstoneInfo':{'text':text,'richText':{'text':text}}}
+    else:
+        item_content={'itemType':'TimelineTweet','tweetDisplayType':'Tweet','tweet_results':{'result':{'__typename':'TweetTombstone','tombstone':{'__typename':'TextTombstone','text':{'text':text}}}}}
+    return {'entryId':'tweet-'+identifier,'content':{'entryType':'TimelineTimelineItem','itemContent':item_content}}
+
+def tombstone_detail(identifier, text='This Post was deleted by the Post author. Learn more', style='timeline'):
+    return {'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':'TimelineAddEntries','entries':[tombstone_item(identifier,text,style)]}]}}}
+
 class Parsing(unittest.TestCase):
     def setUp(self): self.c = load_core()
     def parse(self, body): return self.c.parse_timeline_page(body, 'Alice', '7', '2026-10-03T00:00:00Z', '2026-10-04T01:00:00Z')
@@ -358,6 +368,54 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
         async def canonical(identifier): return detail(root)
         result=await self.c.scan_account(fetch,{'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'},5,fetch_detail=canonical)
         self.assertFalse(result['complete']); self.assertEqual(result['tweets'],[])
+    async def test_deleted_parent_in_conversation_module_resolves_via_canonical_tombstone(self):
+        reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
+        for style,text in (('timeline','This Post was deleted by the Post author. Learn more'),('tweet','This Tweet was deleted by the Tweet author.')):
+            with self.subTest(style=style):
+                module=conversation([reply]); module['content']['metadata']['conversationMetadata']['allTweetIds']=['90','100']
+                async def fetch(cur): return page([module,cursor('')])
+                requests=[]
+                async def canonical(identifier):
+                    requests.append(identifier)
+                    return tombstone_detail('90',text,style) if identifier=='90' else detail(reply)
+                result=await self.c.scan_account(fetch,{'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'},5,fetch_detail=canonical)
+                self.assertTrue(result['complete']); self.assertEqual(result['quarantined'],0); self.assertIsNone(result['reason'])
+                self.assertEqual(result['subscriberContentExcluded'],0); self.assertEqual(requests,['90','100'])
+                self.assertEqual([event['feedItem']['id'] for event in result['tweets']],['100'])
+    async def test_inline_deleted_tombstone_in_conversation_skips_parent_detail_without_boundary(self):
+        reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
+        for style in ('timeline','tweet'):
+            with self.subTest(style=style):
+                module=conversation([reply]); module['content']['metadata']['conversationMetadata']['allTweetIds']=['90','100']
+                deleted_content=tombstone_item('90',style=style)['content']['itemContent']
+                module['content']['items'].insert(0,{'entryId':'profile-conversation-999-tweet-90','item':{'itemContent':deleted_content}})
+                parsed=self.c.parse_timeline_page(page([module,cursor()]),'Alice','7','2026-10-03T00:00:00Z','2026-10-04T01:00:00Z')
+                self.assertFalse(parsed['boundary']); self.assertEqual(parsed['resolutions'][0]['identifiers'],['100'])
+                async def fetch(cur): return page([module,cursor('')])
+                requests=[]
+                async def canonical(identifier): requests.append(identifier); return detail(reply)
+                result=await self.c.scan_account(fetch,{'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'},5,fetch_detail=canonical)
+                self.assertTrue(result['complete']); self.assertEqual(requests,['100']); self.assertEqual(result['accepted'],1)
+    async def test_non_deleted_tombstones_and_unavailable_nodes_remain_quarantined(self):
+        reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
+        cases=[
+            ('protected', tombstone_detail('90',"You’re unable to view this Post because this account owner limits who can view their Posts.",'timeline')),
+            ('generic_unavailable', tombstone_detail('90','This Post is unavailable.','tweet')),
+            ('wrong_entry_id', tombstone_detail('99','This Post was deleted by the Post author. Learn more','timeline')),
+            ('tweet_unavailable', {'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':'TimelineAddEntries','entries':[{'entryId':'tweet-90','content':{'entryType':'TimelineTimelineItem','itemContent':{'itemType':'TimelineTweet','tweet_results':{'result':{'__typename':'TweetUnavailable','reason':'Protected'}}}}}]}]}}}),
+            ('empty_results', {'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':'TimelineAddEntries','entries':[{'entryId':'tweet-90','content':{'entryType':'TimelineTimelineItem','itemContent':{'itemType':'TimelineTweet','tweet_results':{}}}}]}]}}}),
+        ]
+        for name,body in cases:
+            with self.subTest(case=name):
+                module=conversation([reply]); module['content']['metadata']['conversationMetadata']['allTweetIds']=['90','100']
+                async def fetch(cur): return page([module,cursor('')])
+                async def canonical(identifier): return body if identifier=='90' else detail(reply)
+                result=await self.c.scan_account(fetch,{'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'},5,fetch_detail=canonical)
+                self.assertFalse(result['complete']); self.assertEqual(result['reason'],'unknown_conversation_module')
+                self.assertEqual([event['feedItem']['id'] for event in result['tweets']],['100'])
+    def test_standalone_deleted_tombstone_is_skipped_without_boundary(self):
+        parsed=self.c.parse_timeline_page(page([tombstone_item('90'),cursor()]),'Alice','7','2026-10-03T00:00:00Z','2026-10-04T01:00:00Z')
+        self.assertEqual(parsed['quarantined'],0); self.assertFalse(parsed['boundary']); self.assertFalse(parsed['complete']); self.assertEqual(parsed['tweets'],[])
     async def test_canonical_request_pause_retains_incomplete_scan(self):
         async def fetch(cur): return page([conversation([tweet('100')]),cursor('')])
         async def canonical(identifier): raise self.c.ReaderStop('request_budget_reached')

@@ -1,4 +1,4 @@
-const SKIP_TRANSLATION_CHANNELS = new Set(["bwetradfi", "bwenews"]);
+const SKIP_TRANSLATION_CHANNELS = new Set(["bwetradfi", "bwenews", "equationnews"]);
 
 function normalizeChannelKey(value: string | null | undefined) {
   return (value || "").trim().replace(/^@+/, "").toLowerCase();
