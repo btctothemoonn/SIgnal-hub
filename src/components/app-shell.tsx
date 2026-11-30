@@ -97,13 +97,19 @@ function ShellNavItem({
       }}
       onPointerEnter={() => onWarm?.(item)}
       className={[
-        "flex h-10 w-full items-center justify-start gap-2 rounded-lg border px-3 text-sm font-semibold transition-all duration-75 active:scale-[0.99] active:border-accent/55 active:bg-accent-soft active:text-foreground",
+        "group relative flex h-9 w-full items-center justify-start gap-2.5 rounded-lg border px-2.5 text-[13px] font-medium transition-all duration-150 active:scale-[0.99]",
         active
-          ? "border-accent/45 bg-accent-soft text-foreground shadow-sm"
-          : "border-transparent text-muted hover:border-accent/30 hover:bg-accent-soft/70 hover:text-foreground",
+          ? "border-accent/30 bg-accent-soft text-foreground font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+          : "border-transparent text-muted hover:border-line hover:bg-workspace-surface-raised/80 hover:text-foreground",
       ].join(" ")}
     >
-      <Icon aria-hidden className="h-4 w-4 shrink-0" />
+      <Icon
+        aria-hidden
+        className={[
+          "h-4 w-4 shrink-0 transition-colors",
+          active ? "text-accent" : "text-muted group-hover:text-foreground",
+        ].join(" ")}
+      />
       <span className="truncate">{item.label}</span>
     </Link>
   );
@@ -185,19 +191,22 @@ export function AppShell({
       className="min-h-screen bg-workspace-canvas pb-[calc(4.25rem+env(safe-area-inset-bottom))] text-foreground lg:pb-0"
     >
       <div className="flex min-h-screen">
-        <aside className="hidden w-[13.5rem] shrink-0 border-r border-workspace-line-strong bg-workspace-rail px-3 py-4 shadow-[8px_0_28px_-24px_rgba(15,23,42,0.28)] lg:sticky lg:top-0 lg:flex lg:h-screen lg:flex-col lg:items-stretch lg:overflow-y-auto lg:overscroll-contain" data-workspace-rail>
-          <div className="mb-5 flex w-full items-center gap-2 rounded-lg border border-line/70 bg-workspace-surface px-2.5 py-2 shadow-sm">
-            <SignalLogo className="h-8 w-8" />
-            <div className="min-w-0">
-              <div className="truncate text-sm font-semibold leading-tight text-foreground">
-                Signal Hub
+        <aside className="hidden w-[13.25rem] shrink-0 border-r border-workspace-line-strong bg-workspace-rail/95 px-2.5 py-3.5 lg:sticky lg:top-0 lg:flex lg:h-screen lg:flex-col lg:items-stretch lg:overflow-y-auto lg:overscroll-contain" data-workspace-rail>
+          <div className="mb-4 flex w-full items-center gap-2.5 rounded-xl border border-line bg-workspace-surface/85 px-2.5 py-2 shadow-[0_1px_2px_rgba(0,0,0,0.06)]">
+            <SignalLogo className="h-7 w-7 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+                  Signal Hub
+                </span>
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" aria-hidden />
               </div>
-              <div className="truncate text-[11px] font-medium text-muted">
-                Alpha desk
+              <div className="truncate text-[10px] font-medium tracking-wide text-muted">
+                ALPHA DESK
               </div>
             </div>
           </div>
-          <nav className="flex w-full flex-1 flex-col gap-1">
+          <nav className="flex w-full flex-1 flex-col gap-0.5">
             {primaryShellNavItems.map((item) => (
               <ShellNavItem
                 key={item.key}
@@ -209,7 +218,7 @@ export function AppShell({
             ))}
           </nav>
           {settingsShellNavItem ? (
-            <div className="w-full">
+            <div className="mt-2 w-full border-t border-line pt-2">
               <ShellNavItem
                 item={settingsShellNavItem}
                 active={displayedActiveNav === "settings"}
@@ -223,19 +232,22 @@ export function AppShell({
         <div className="min-w-0 flex-1">
           <header
             data-workspace-topbar
-            className="sticky top-0 z-40 border-b border-workspace-line-strong bg-workspace-toolbar/95 backdrop-blur-xl"
+            className="sticky top-0 z-40 border-b border-workspace-line-strong bg-workspace-toolbar/80 backdrop-blur-xl"
           >
-            <div className="flex min-h-14 items-center justify-between gap-2 px-3 py-2 sm:min-h-[4.25rem] sm:px-5 lg:min-h-[4.75rem] lg:py-3">
-              <div className="flex min-w-0 items-center gap-3">
-                <SignalLogo className="h-9 w-9 lg:hidden" />
-                <div className="min-w-0">
-                  <h1 className="text-lg font-semibold leading-tight text-foreground">
+            <div className="flex min-h-14 items-center justify-between gap-2 px-3 py-2 sm:px-5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <SignalLogo className="h-8 w-8 lg:hidden" />
+                <div className="flex min-w-0 items-baseline gap-2.5">
+                  <h1 className="text-[15px] font-semibold tracking-tight text-foreground sm:text-base">
                     Signal Hub
                   </h1>
                   {subtitle ? (
-                    <p className="mt-0.5 hidden truncate text-xs text-muted sm:block">
-                      {subtitle}
-                    </p>
+                    <>
+                      <span className="hidden text-muted/40 sm:inline">/</span>
+                      <p className="font-medium hidden truncate text-xs text-muted sm:block">
+                        {subtitle}
+                      </p>
+                    </>
                   ) : null}
                 </div>
               </div>

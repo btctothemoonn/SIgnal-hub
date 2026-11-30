@@ -1,34 +1,34 @@
 @import "tailwindcss";
 
 :root {
-  --background: #f5f6f8;
-  --foreground: #10151b;
+  --background: #f7f8fb;
+  --foreground: #0f1219;
   --panel: #ffffff;
   --panel-strong: #ffffff;
-  --muted: #626976;
-  --line: rgba(16, 21, 27, 0.12);
-  --accent: #b6813c;
-  --accent-contrast: #11151a;
-  --accent-soft: rgba(182, 129, 60, 0.12);
-  --success: #159a73;
-  --success-soft: rgba(21, 154, 115, 0.11);
-  --warning: #b6813c;
-  --warning-soft: rgba(182, 129, 60, 0.12);
-  --danger: #c94b5c;
-  --danger-soft: rgba(201, 75, 92, 0.1);
-  --info: #4666d8;
-  --info-soft: rgba(70, 102, 216, 0.09);
-  --workspace-canvas: #f5f6f8;
-  --workspace-rail: #f9fafb;
+  --muted: #646b7d;
+  --line: rgba(15, 18, 25, 0.09);
+  --accent: #4f46e5;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgba(79, 70, 229, 0.1);
+  --success: #059669;
+  --success-soft: rgba(5, 150, 105, 0.1);
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.1);
+  --danger: #e11d48;
+  --danger-soft: rgba(225, 29, 72, 0.09);
+  --info: #3b82f6;
+  --info-soft: rgba(59, 130, 246, 0.1);
+  --workspace-canvas: #f7f8fb;
+  --workspace-rail: #fbfcfe;
   --workspace-surface: #ffffff;
-  --workspace-surface-raised: #ffffff;
+  --workspace-surface-raised: #f4f5f9;
   --workspace-toolbar: #ffffff;
-  --workspace-line-strong: #dde1e7;
-  --workspace-radius: 8px;
+  --workspace-line-strong: #e5e7ef;
+  --workspace-radius: 10px;
   --workspace-gutter: 20px;
   --app-font-sans:
-    -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "PingFang SC",
-    "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei",
     "Source Han Sans SC", "Noto Sans SC", system-ui, sans-serif;
   --app-font-mono:
     "JetBrains Mono", "Cascadia Mono", "IBM Plex Mono", "Consolas", ui-monospace,
@@ -39,30 +39,30 @@
 }
 
 html.dark {
-  --background: #0f1115;
-  --foreground: #eef0f4;
-  --panel: #17191f;
-  --panel-strong: #1d2027;
-  --muted: #a1a7b3;
-  --line: rgba(207, 213, 225, 0.14);
-  --accent: #d6a85b;
-  --accent-contrast: #101216;
-  --accent-soft: rgba(214, 168, 91, 0.14);
-  --success: #49c68d;
-  --success-soft: rgba(73, 198, 141, 0.13);
-  --warning: #e0b15f;
-  --warning-soft: rgba(224, 177, 95, 0.12);
-  --danger: #ef6b73;
-  --danger-soft: rgba(239, 107, 115, 0.13);
-  --info: #7aa2ff;
-  --info-soft: rgba(122, 162, 255, 0.12);
-  --workspace-canvas: #0f1115;
-  --workspace-rail: #121419;
-  --workspace-surface: #17191f;
-  --workspace-surface-raised: #1d2027;
-  --workspace-toolbar: #121419;
-  --workspace-line-strong: #2a2e37;
-  --workspace-radius: 8px;
+  --background: #0d0e12;
+  --foreground: #f3f4f8;
+  --panel: #14161e;
+  --panel-strong: #1b1e28;
+  --muted: #8f96a8;
+  --line: rgba(255, 255, 255, 0.08);
+  --accent: #818cf8;
+  --accent-contrast: #0d0e12;
+  --accent-soft: rgba(129, 140, 248, 0.14);
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.12);
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.12);
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, 0.12);
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.12);
+  --workspace-canvas: #0d0e12;
+  --workspace-rail: #101218;
+  --workspace-surface: #14161e;
+  --workspace-surface-raised: #1b1e28;
+  --workspace-toolbar: #101218;
+  --workspace-line-strong: rgba(255, 255, 255, 0.1);
+  --workspace-radius: 10px;
   --workspace-gutter: 20px;
 }
 
@@ -112,7 +112,7 @@ body {
   min-height: 100vh;
   overflow-x: hidden;
   background: var(--background);
-  background-image: linear-gradient(180deg, #fafbfc 0%, #f5f6f8 44%, #eef1f4 100%);
+  background-image: linear-gradient(180deg, #fbfcfe 0%, #f7f8fb 48%, #f1f3f8 100%);
   background-attachment: fixed;
   color: var(--foreground);
   font-family: var(--font-sans);
@@ -121,10 +121,33 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-  letter-spacing: 0;
+  letter-spacing: -0.005em;
   line-height: 1.55;
   -webkit-user-select: none !important;
   user-select: none !important;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(129, 140, 248, 0.22) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(143, 150, 168, 0.25);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(143, 150, 168, 0.45);
 }
 
 input,
@@ -137,7 +160,7 @@ textarea,
 
 html.dark body {
   background: var(--background);
-  background-image: linear-gradient(180deg, #101216 0%, #11141a 48%, #0f1115 100%);
+  background-image: linear-gradient(180deg, #0f1118 0%, #0d0e12 45%, #0a0b0f 100%);
 }
 
 a {

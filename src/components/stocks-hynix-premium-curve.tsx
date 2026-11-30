@@ -59,13 +59,13 @@ const PREMIUM_ALERT_SETTINGS_POLL_MS = 60 * 1000;
 const PREMIUM_CHART_HEIGHT = 360;
 const PREMIUM_KLINE_PAGE_LIMIT = 1500;
 const PREMIUM_MAX_POINTS = 20000;
-const CHART_SURFACE = "#17191f";
-const CHART_TEXT = "#a1a7b3";
-const CHART_GRID = "rgba(207, 213, 225, 0.08)";
-const CHART_AXIS = "rgba(207, 213, 225, 0.16)";
-const CHART_ACCENT = "#d6a85b";
-const PREMIUM_UP_COLOR = "#49c68d";
-const PREMIUM_DOWN_COLOR = "#ef6b73";
+const CHART_SURFACE = "#14161e";
+const CHART_TEXT = "#8f96a8";
+const CHART_GRID = "rgba(255, 255, 255, 0.06)";
+const CHART_AXIS = "rgba(255, 255, 255, 0.14)";
+const CHART_ACCENT = "#818cf8";
+const PREMIUM_UP_COLOR = "#34d399";
+const PREMIUM_DOWN_COLOR = "#fb7185";
 const PREMIUM_INTERVAL_OPTIONS = [
   { value: "5m", label: "5分钟" },
   { value: "1h", label: "1小时" },

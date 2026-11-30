@@ -178,7 +178,7 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
       id={item.pushEventId ? `news-push-${item.pushEventId}` : undefined}
       data-daily-brief-card
       className={[
-        "min-w-0 overflow-hidden rounded-lg border border-l-2 border-workspace-line-strong bg-workspace-surface shadow-sm",
+        "min-w-0 overflow-hidden rounded-xl border border-l-2 border-workspace-line-strong bg-workspace-surface shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-colors hover:border-accent/35",
         tone.border,
       ].join(" ")}
     >

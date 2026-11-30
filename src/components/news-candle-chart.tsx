@@ -34,10 +34,10 @@ export function NewsCandleChart({ market, news, selected, fills = [] }: {
     const chart = createChart(container.current, {
       autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: colors.getPropertyValue("--workspace-surface").trim() || "#17191f" },
-        textColor: colors.getPropertyValue("--muted").trim() || "#a1a7b3", fontFamily: "Arial, sans-serif", fontSize: 11,
+        background: { type: ColorType.Solid, color: colors.getPropertyValue("--workspace-surface").trim() || "#14161e" },
+        textColor: colors.getPropertyValue("--muted").trim() || "#8f96a8", fontFamily: "Inter, Arial, sans-serif", fontSize: 11,
       },
-      grid: { vertLines: { color: "rgba(128,128,128,0.07)" }, horzLines: { color: "rgba(128,128,128,0.1)" } },
+      grid: { vertLines: { color: "rgba(143,150,168,0.06)" }, horzLines: { color: "rgba(143,150,168,0.08)" } },
       rightPriceScale: { borderVisible: false, scaleMargins: { top: .12, bottom: .24 } },
       timeScale: {
         timeVisible: true, secondsVisible: false, borderVisible: false, rightOffset: 4,
@@ -46,7 +46,7 @@ export function NewsCandleChart({ market, news, selected, fills = [] }: {
       localization: { locale: "zh-CN", priceFormatter: formatNewsPrice, timeFormatter: chartTime },
     });
     const candles = chart.addSeries(CandlestickSeries, {
-      upColor: "#49c68d", downColor: "#ef6b73", borderVisible: false, wickUpColor: "#49c68d", wickDownColor: "#ef6b73",
+      upColor: "#34d399", downColor: "#fb7185", borderVisible: false, wickUpColor: "#34d399", wickDownColor: "#fb7185",
     });
     const volume = chart.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" }, priceScaleId: "", priceLineVisible: false, lastValueVisible: false,
@@ -78,7 +78,7 @@ export function NewsCandleChart({ market, news, selected, fills = [] }: {
     const bars = market.candles;
     const last = bars.at(-1)!;
     const volumePoint = (candle: NewsCandle) => ({ time: candle.time as UTCTimestamp, value: candle.volume,
-      color: candle.close >= candle.open ? "rgba(73,198,141,.25)" : "rgba(239,107,115,.25)" });
+      color: candle.close >= candle.open ? "rgba(52,211,153,.24)" : "rgba(251,113,133,.24)" });
     const tailOnly = previous.length > 0 && previous.length <= bars.length && bars.length <= previous.length + 1
       && previous.slice(0, -1).every((candle, index) => candle === bars[index])
       && previous.at(-1)!.time <= last.time;
@@ -112,13 +112,13 @@ export function NewsCandleChart({ market, news, selected, fills = [] }: {
     const markers: SeriesMarker<UTCTimestamp>[] = chartNewsMarkers(news, market.symbol, bars).map(marker => ({ ...marker, time: marker.time as UTCTimestamp }));
     if (selected?.coins.some(coin => coin.symbol === market.symbol)) {
       const bar = candleAt(selected.publishedAt);
-      if (bar) markers.push({ time: bar.time as UTCTimestamp, position: "aboveBar", shape: "circle", color: "#7aa2ff", text: "选中新闻" });
+      if (bar) markers.push({ time: bar.time as UTCTimestamp, position: "aboveBar", shape: "circle", color: "#818cf8", text: "选中新闻" });
     }
     const nativeSymbol = newsExecutionSymbol(market.pair || "", market.venue);
     for (const fill of fills) {
       if (fill.venue !== market.venue || fill.symbol !== nativeSymbol) continue;
       const bar = candleAt(fill.createdAt);
-      if (bar) markers.push({ time: bar.time as UTCTimestamp, position: fill.side === "buy" ? "belowBar" : "aboveBar", shape: fill.side === "buy" ? "arrowUp" : "arrowDown", color: fill.side === "buy" ? "#49c68d" : "#ef6b73", text: `${fill.side === "buy" ? "B" : "S"} ${formatNewsPrice(fill.price)}` });
+      if (bar) markers.push({ time: bar.time as UTCTimestamp, position: fill.side === "buy" ? "belowBar" : "aboveBar", shape: fill.side === "buy" ? "arrowUp" : "arrowDown", color: fill.side === "buy" ? "#34d399" : "#fb7185", text: `${fill.side === "buy" ? "B" : "S"} ${formatNewsPrice(fill.price)}` });
     }
     markerRef.current?.setMarkers(markers.sort((a, b) => Number(a.time) - Number(b.time)));
   }, [market, news, selected, fills]);
