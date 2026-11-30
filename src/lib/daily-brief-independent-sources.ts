@@ -144,9 +144,12 @@ function sourceFromNewsUrl(url: string) {
   return null;
 }
 
+const GOOGLE_RSS_INVESTMENT_FILTER =
+  "(AI OR semiconductor OR Nvidia OR Fed OR inflation OR stocks OR crypto OR bitcoin OR oil OR earnings OR tariff OR economy OR market OR tech)";
+
 function googleNewsRssUrl(domain: string) {
   const params = new URLSearchParams({
-    q: `site:${domain} when:2d`,
+    q: `site:${domain} ${GOOGLE_RSS_INVESTMENT_FILTER} when:2d`,
     hl: "en-US",
     gl: "US",
     ceid: "US:en",

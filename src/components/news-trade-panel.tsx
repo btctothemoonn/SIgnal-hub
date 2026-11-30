@@ -20,6 +20,13 @@ export type OrderDraft = {
   takeProfit: string;
 };
 
+function formatLimitInput(price: number) {
+  if (!Number.isFinite(price) || price <= 0) return "";
+  if (price >= 1000) return price.toFixed(2);
+  if (price >= 1) return price.toFixed(4);
+  return price.toPrecision(5);
+}
+
 export function NewsTradePanel({
   symbol,
   venue,
@@ -109,20 +116,68 @@ export function NewsTradePanel({
           </button>
         ))}
       </div>
+      {account?.availableBalance != null && account.availableBalance > 0 ? (
+        <div className={styles.amountPresets} aria-label="按可用保证金比例快选">
+          {[0.1, 0.25, 0.5].map((ratio) => {
+            const maxNotional = status?.limits.maxOrderNotional || 500;
+            const computed = Math.min(
+              maxNotional,
+              Math.max(1, Math.floor(account.availableBalance! * ratio * Math.max(1, draft.leverage))),
+            );
+            return (
+              <button
+                key={ratio}
+                type="button"
+                title={`按可用保证金的 ${Math.round(ratio * 100)}%（约 ${computed} ${venue === "binance" ? "USDT" : "USDC"}）`}
+                aria-pressed={draft.notional === computed}
+                onClick={() => setDraft({ ...draft, notional: computed })}
+              >
+                {Math.round(ratio * 100)}%
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
       {draft.type === "limit" ? (
-        <label className={styles.field}>
-          限价
-          <input
-            aria-label="限价"
-            type="number"
-            min="0"
-            step="any"
-            value={draft.limitPrice}
-            onChange={(event) =>
-              setDraft({ ...draft, limitPrice: event.target.value })
-            }
-          />
-        </label>
+        <>
+          <label className={styles.field}>
+            限价
+            <input
+              aria-label="限价"
+              type="number"
+              min="0"
+              step="any"
+              value={draft.limitPrice}
+              onChange={(event) =>
+                setDraft({ ...draft, limitPrice: event.target.value })
+              }
+            />
+          </label>
+          {market?.price != null && market.price > 0 ? (
+            <div className={styles.amountPresets} aria-label="限价快填">
+              {(
+                [
+                  [-0.005, "-0.5%"],
+                  [0, "当前价"],
+                  [0.005, "+0.5%"],
+                ] as const
+              ).map(([offset, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      limitPrice: formatLimitInput(market.price! * (1 + offset)),
+                    })
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </>
       ) : null}
       <div className={styles.leverageRow}>
         <label>
@@ -177,6 +232,31 @@ export function NewsTradePanel({
           />
         </label>
       </div>
+      {(() => {
+        const refPrice =
+          draft.type === "limit" && Number(draft.limitPrice) > 0
+            ? Number(draft.limitPrice)
+            : market?.price ?? null;
+        const slPct = Number(draft.stopLoss);
+        const tpPct = Number(draft.takeProfit);
+        const hasSl = Number.isFinite(slPct) && slPct > 0;
+        const hasTp = Number.isFinite(tpPct) && tpPct > 0;
+        if (!refPrice || refPrice <= 0 || (!hasSl && !hasTp)) return null;
+        return (
+          <div className={styles.orderEstimate}>
+            <span>触发参考</span>
+            <span>
+              {hasSl
+                ? `止损 多 ${formatNewsPrice(refPrice * (1 - slPct / 100))} / 空 ${formatNewsPrice(refPrice * (1 + slPct / 100))}`
+                : ""}
+              {hasSl && hasTp ? " · " : ""}
+              {hasTp
+                ? `止盈 多 ${formatNewsPrice(refPrice * (1 + tpPct / 100))} / 空 ${formatNewsPrice(refPrice * (1 - tpPct / 100))}`
+                : ""}
+            </span>
+          </div>
+        );
+      })()}
       <div className={styles.orderEstimate}>
         <span>预计保证金</span>
         <span className={marginInsufficient ? styles.negative : undefined}>
