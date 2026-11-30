@@ -8,6 +8,7 @@ import {
   isMiniMaxBaseUrl,
 } from "./alpha-summary.ts";
 import {
+  aiChatResponseError,
   runWithAiProviderFallback,
   type AiProviderConfig,
 } from "./ai-provider-fallback.ts";
@@ -887,9 +888,13 @@ function sanitizeBriefForCandidates(
 
       const assessment = normalizePushAssessment(item.pushAssessment);
       const assessmentCandidates = (assessment?.candidateIndexes ?? []).map(index => candidates[index - 1]);
-      const trustedDomains = [...getAllowedDailyBriefDomains(options.env), "theblockbeats.info", "theblockbeats.news"];
-      const validReferences = assessmentCandidates.length > 0 && assessmentCandidates.every(candidate => candidate &&
-        matchedCandidates.some(match => match.id === candidate.id) && isTrustedNewsPushUrl(candidate.url, trustedDomains));
+      const trustedDomains = [
+        ...getAllowedDailyBriefDomains(options.env),
+        ...EXTRA_TRUSTED_NEWS_PUSH_DOMAINS,
+      ];
+      const validReferences = assessmentCandidates.length > 0 && assessmentCandidates.every(candidate =>
+        isTrustedDailyBriefPushCandidate(candidate, trustedDomains) &&
+        matchedCandidates.some(match => match.id === candidate.id));
       const fabricatedUrls = item.sourceUrls.some(url => !candidates.some(candidate => canonicalUrl(candidate.url) === canonicalUrl(url)));
       const previousMatch = options.previous?.items.find(previous => normalizedNewsPushTitle(previous.title) === normalizedNewsPushTitle(item.title));
       const unrelatedOldTitle = previousMatch && !previousMatch.sourceUrls.some(url => matchedCandidates.some(candidate => canonicalNewsPushUrl(candidate.url) === canonicalNewsPushUrl(url)));
@@ -923,6 +928,58 @@ function sanitizeBriefForCandidates(
 
   return { ...brief, items };
 }
+
+const EXTRA_TRUSTED_NEWS_PUSH_DOMAINS = [
+  "theblockbeats.info",
+  "theblockbeats.news",
+  "bloomberg.com",
+  "cnbc.com",
+  "wsj.com",
+  "ft.com",
+  "marketwatch.com",
+  "finance.yahoo.com",
+  "seekingalpha.com",
+  "benzinga.com",
+  "coindesk.com",
+  "cointelegraph.com",
+  "theblock.co",
+  "decrypt.co",
+  "finnhub.io",
+  "financialmodelingprep.com",
+] as const;
+
+const TRUSTED_GOOGLE_RSS_SOURCES = new Set(["reuters", "ap news"]);
+
+function isTrustedDailyBriefPushCandidate(
+  candidate: DailyBriefCandidate | undefined,
+  trustedDomains: string[],
+): candidate is DailyBriefCandidate {
+  if (!candidate) return false;
+  if (isTrustedNewsPushUrl(candidate.url, trustedDomains)) return true;
+  const canonical = canonicalNewsPushUrl(candidate.url);
+  if (!canonical) return false;
+  try {
+    const parsed = new URL(canonical);
+    if (
+      parsed.hostname === "news.google.com" &&
+      parsed.pathname.startsWith("/rss/articles/") &&
+      TRUSTED_GOOGLE_RSS_SOURCES.has(candidate.source.trim().toLowerCase())
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+const DAILY_BRIEF_IMPORTANCE_WEIGHT: Record<DailyBriefItem["importance"], number> = {
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+const inflightDailyBriefRequests = new Map<string, Promise<DailyBriefSnapshot>>();
 
 function normalizedDailyBriefTitle(title: string) {
   return title
@@ -1003,10 +1060,12 @@ function mergeDailyBriefContent(
   const selected = [...entries]
     .sort(
       (left, right) =>
-        Number(right.fromPrevious) - Number(left.fromPrevious) ||
-        left.previousOrder - right.previousOrder ||
+        DAILY_BRIEF_IMPORTANCE_WEIGHT[right.item.importance] -
+          DAILY_BRIEF_IMPORTANCE_WEIGHT[left.item.importance] ||
+        Number(right.currentOrder !== null) - Number(left.currentOrder !== null) ||
         (left.currentOrder ?? Number.MAX_SAFE_INTEGER) -
-          (right.currentOrder ?? Number.MAX_SAFE_INTEGER),
+          (right.currentOrder ?? Number.MAX_SAFE_INTEGER) ||
+        left.previousOrder - right.previousOrder,
     )
     .filter((entry) => {
       const group = getDailyBriefGroup(entry.item);
@@ -1253,13 +1312,9 @@ async function requestDailyBrief({
   });
 
   const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!response.ok) {
-    const error = payload.error as Record<string, unknown> | undefined;
-    throw new Error(
-      typeof error?.message === "string"
-        ? error.message
-        : `Daily brief AI HTTP ${response.status}`,
-    );
+  const responseError = aiChatResponseError(payload, response.status, "Daily brief AI");
+  if (responseError) {
+    throw responseError;
   }
 
   const choices = Array.isArray(payload.choices) ? payload.choices : [];
@@ -1447,9 +1502,52 @@ export async function getOrCreateDailyInvestmentBrief({
   env?: EnvLike;
 } & DailyBriefRequestDeps = {}): Promise<DailyBriefSnapshot> {
   const period = getDailyBriefPeriod({ now, env });
+  const dbPath = getDailyBriefDbPath(env);
+  const flightKey = `${dbPath}:${period.dateKey}`;
+  const existingFlight = inflightDailyBriefRequests.get(flightKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const run = runGetOrCreateDailyInvestmentBrief({
+    force,
+    now,
+    env,
+    period,
+    dbPath,
+    collectCandidates,
+    requestBrief,
+  });
+  inflightDailyBriefRequests.set(flightKey, run);
+  try {
+    return await run;
+  } finally {
+    if (inflightDailyBriefRequests.get(flightKey) === run) {
+      inflightDailyBriefRequests.delete(flightKey);
+    }
+  }
+}
+
+async function runGetOrCreateDailyInvestmentBrief({
+  force,
+  now,
+  env,
+  period,
+  dbPath,
+  collectCandidates,
+  requestBrief,
+}: {
+  force: boolean;
+  now: Date;
+  env: EnvLike;
+  period: DailyBriefPeriod;
+  dbPath: string;
+  collectCandidates: NonNullable<DailyBriefRequestDeps["collectCandidates"]>;
+  requestBrief?: DailyBriefRequestDeps["requestBrief"];
+}): Promise<DailyBriefSnapshot> {
   const providers = getAlphaSummaryProviderCandidates(env);
   const maxItemsPerGroup = maxItemsPerGroupFromEnv(env);
-  const db = openDailyBriefDb(getDailyBriefDbPath(env));
+  const db = openDailyBriefDb(dbPath);
   try {
     const cached = readCachedBrief(period.dateKey, db);
     const fallbackWithContent = cached?.brief ? cached : readLatestBriefWithContent(db);

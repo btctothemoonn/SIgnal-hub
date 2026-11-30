@@ -47,8 +47,14 @@ export function NewsTradePanel({
 }) {
   const [pin, setPin] = useState("");
   const account = status?.accounts.find((account) => account.venue === venue);
+  const estimatedMargin = draft.leverage > 0 ? draft.notional / draft.leverage : draft.notional;
+  const marginInsufficient =
+    account?.availableBalance != null &&
+    Number.isFinite(estimatedMargin) &&
+    estimatedMargin > account.availableBalance;
   const canSubmit =
     !busy &&
+    !marginInsufficient &&
     status?.enabled &&
     status.mode === "live" &&
     status.unlocked &&
@@ -173,9 +179,10 @@ export function NewsTradePanel({
       </div>
       <div className={styles.orderEstimate}>
         <span>预计保证金</span>
-        <span>
-          {formatNewsPrice(draft.notional / draft.leverage)}{" "}
+        <span className={marginInsufficient ? styles.negative : undefined}>
+          {formatNewsPrice(estimatedMargin)}{" "}
           {venue === "binance" ? "USDT" : "USDC"}
+          {marginInsufficient ? "（余额不足）" : ""}
         </span>
       </div>
       <div className={styles.sideButtons}>
@@ -280,6 +287,8 @@ export function NewsPositions({
   status,
   venue,
   busy,
+  confirmationKey,
+  getOrderKey,
   onOrder,
   onCancel,
   onCloseAll,
@@ -287,6 +296,8 @@ export function NewsPositions({
   status: TradeStatus | null;
   venue: TradeVenue;
   busy: boolean;
+  confirmationKey?: string | null;
+  getOrderKey?: (order: Partial<TradeRequest>) => string;
   onOrder: (order: Partial<TradeRequest>) => void;
   onCancel: (symbol: string, id: string) => void;
   onCloseAll: () => void;
@@ -384,38 +395,46 @@ export function NewsPositions({
                     </td>
                     <td>
                       <div className={styles.rowActions}>
-                        <button
-                          disabled={!canTrade}
-                          onClick={() =>
-                            onOrder({
-                              symbol: position.symbol,
-                              side: position.side === "long" ? "sell" : "buy",
-                              type: "market",
-                              reduceOnly: true,
-                              closeFraction: 0.5,
-                              notional: position.notional / 2,
-                              leverage: position.leverage,
-                            })
-                          }
-                        >
-                          平一半
-                        </button>
-                        <button
-                          disabled={!canTrade}
-                          onClick={() =>
-                            onOrder({
-                              symbol: position.symbol,
-                              side: position.side === "long" ? "sell" : "buy",
-                              type: "market",
-                              reduceOnly: true,
-                              closeFraction: 1,
-                              notional: position.notional,
-                              leverage: position.leverage,
-                            })
-                          }
-                        >
-                          平仓
-                        </button>
+                        {(() => {
+                          const halfOrder: Partial<TradeRequest> = {
+                            symbol: position.symbol,
+                            side: position.side === "long" ? "sell" : "buy",
+                            type: "market",
+                            reduceOnly: true,
+                            closeFraction: 0.5,
+                            notional: position.notional / 2,
+                            leverage: position.leverage,
+                          };
+                          const fullOrder: Partial<TradeRequest> = {
+                            symbol: position.symbol,
+                            side: position.side === "long" ? "sell" : "buy",
+                            type: "market",
+                            reduceOnly: true,
+                            closeFraction: 1,
+                            notional: position.notional,
+                            leverage: position.leverage,
+                          };
+                          const confirmingHalf = Boolean(confirmationKey && getOrderKey && confirmationKey === getOrderKey(halfOrder));
+                          const confirmingFull = Boolean(confirmationKey && getOrderKey && confirmationKey === getOrderKey(fullOrder));
+                          return (
+                            <>
+                              <button
+                                disabled={!canTrade}
+                                className={confirmingHalf ? styles.negative : undefined}
+                                onClick={() => onOrder(halfOrder)}
+                              >
+                                {confirmingHalf ? "确认平一半" : "平一半"}
+                              </button>
+                              <button
+                                disabled={!canTrade}
+                                className={confirmingFull ? styles.negative : undefined}
+                                onClick={() => onOrder(fullOrder)}
+                              >
+                                {confirmingFull ? "确认平仓" : "平仓"}
+                              </button>
+                            </>
+                          );
+                        })()}
                       </div>
                     </td>
                   </tr>

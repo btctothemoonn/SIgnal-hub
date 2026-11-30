@@ -491,4 +491,94 @@ assert.deepEqual(indexedSourceSnapshot.brief?.items[0].sourceUrls, [
   "https://www.reuters.com/technology/nvidia-ai-story",
 ]);
 
+// Regression: single-flight deduplicates concurrent force refreshes for the same dateKey
+const singleFlightDir = await mkdtemp(join(tmpdir(), "daily-brief-single-flight-"));
+let concurrentAiCalls = 0;
+let releaseAi;
+const aiGate = new Promise((resolve) => {
+  releaseAi = resolve;
+});
+const sfEnv = {
+  DAILY_BRIEF_DB: join(singleFlightDir, "brief.sqlite"),
+  MINIMAX_API_KEY: "test-key",
+  AI_SUMMARY_BASE_URL: "https://api.minimaxi.com/v1",
+  AI_SUMMARY_MODEL: "MiniMax-M2.7",
+};
+const sfRequest = async ({ provider }) => {
+  concurrentAiCalls += 1;
+  await aiGate;
+  return { brief: parsed, provider };
+};
+const firstFlight = getOrCreateDailyInvestmentBrief({
+  force: true,
+  now: afterEight,
+  env: sfEnv,
+  collectCandidates: async () => candidates,
+  requestBrief: sfRequest,
+});
+const secondFlight = getOrCreateDailyInvestmentBrief({
+  force: true,
+  now: afterEight,
+  env: sfEnv,
+  collectCandidates: async () => candidates,
+  requestBrief: sfRequest,
+});
+releaseAi();
+const [sfResult1, sfResult2] = await Promise.all([firstFlight, secondFlight]);
+assert.equal(concurrentAiCalls, 1, "concurrent refreshes should share one in-flight AI request");
+assert.equal(sfResult1.status, "generated");
+assert.equal(sfResult2.status, "generated");
+
+// Regression: intraday merge keeps high-importance breaking news over earlier low-importance items when group is full
+const mergeDir = await mkdtemp(join(tmpdir(), "daily-brief-merge-priority-"));
+const mergeEnv = {
+  DAILY_BRIEF_DB: join(mergeDir, "brief.sqlite"),
+  DAILY_BRIEF_MAX_ITEMS_PER_GROUP: "2",
+  MINIMAX_API_KEY: "test-key",
+  AI_SUMMARY_BASE_URL: "https://api.minimaxi.com/v1",
+  AI_SUMMARY_MODEL: "MiniMax-M2.7",
+};
+const mergeCandidates = [
+  { ...candidates[0], id: "https://www.reuters.com/tech/low-1", url: "https://www.reuters.com/tech/low-1", title: "Low 1" },
+  { ...candidates[0], id: "https://www.reuters.com/tech/low-2", url: "https://www.reuters.com/tech/low-2", title: "Low 2" },
+  { ...candidates[0], id: "https://www.reuters.com/tech/breaking-high", url: "https://www.reuters.com/tech/breaking-high", title: "Breaking High" },
+];
+await getOrCreateDailyInvestmentBrief({
+  force: true,
+  now: afterEight,
+  env: mergeEnv,
+  collectCandidates: async () => mergeCandidates.slice(0, 2),
+  requestBrief: async ({ provider }) => ({
+    brief: {
+      ...parsed,
+      items: [
+        { ...parsed.items[0], rank: 1, importance: "low", title: "早间低优一", topic: "AI / 科技产业链", sourceUrls: [mergeCandidates[0].url] },
+        { ...parsed.items[0], rank: 2, importance: "low", title: "早间低优二", topic: "AI / 科技产业链", sourceUrls: [mergeCandidates[1].url] },
+      ],
+    },
+    provider,
+  }),
+});
+const eveningMerged = await getOrCreateDailyInvestmentBrief({
+  force: true,
+  now: new Date(afterEight.getTime() + 8 * 3600_000),
+  env: mergeEnv,
+  collectCandidates: async () => mergeCandidates,
+  requestBrief: async ({ provider }) => ({
+    brief: {
+      ...parsed,
+      items: [
+        { ...parsed.items[0], rank: 1, importance: "high", title: "晚间重磅突发", topic: "AI / 科技产业链", sourceUrls: [mergeCandidates[2].url] },
+      ],
+    },
+    provider,
+  }),
+});
+assert.equal(eveningMerged.brief?.items.length, 2);
+assert.equal(
+  eveningMerged.brief?.items.some((entry) => entry.title === "晚间重磅突发"),
+  true,
+  "high-importance breaking news should displace earlier low-importance items",
+);
+
 console.log("ok - daily investment brief cache and generation");
