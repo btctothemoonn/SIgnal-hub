@@ -35,3 +35,16 @@
 
 - 预览种子数据和截图脚本只放在 Claude 主机的临时目录，没有入库。需要时可以参考 `e2e/market-volume-card.spec.ts` 的写库方式造数据。
 - 部署照旧：合入 `main` 后由 VPS 自动更新。也可以执行 `sudo systemctl start signal-hub-auto-update.service` 立即触发，流程与自动触发完全相同。
+
+## 追加：其余页面第二阶段（`claude/phase2-pages`）
+
+本批在 Codex 的修复（`d621d04`）之后，基于最新 `main` 开发。
+
+- 新闻交易：选中新闻后，K 线下方常驻显示 1 分钟、5 分钟、15 分钟、1 小时价格反应，与「详情」面板使用同一份数据。
+- 情报站：简报标题改为荧光绿渐变主卡；历史简报、分类、市场背景改为无边框模块；「今日主线」改为强调色小卡；多来源情报显示「N 个来源」。
+- STOCKS：研究池数字条，包括池子规模、今日涨跌、7 日最强/最弱、财报窗口。**只统计实时行情**，缓存或模拟价格不计入。
+- 新增共享组件 `src/components/kpi-tile.tsx`，首页数字条也改为使用它。
+- 设置页已符合 C 风格，且契约测试锁定了现有类名，本批未改。
+- 本机验证：332 个测试文件、tsc、ESLint（0 错误）、构建全部通过；Chromium 跑 news-terminal、smoke、retired-integrations、market-volume-card、holding-monitor、signal-feed-aggregation 共 23 项全过（含此前失败的两项新闻测试）。
+
+请 Codex 补测：新闻页选中不同新闻时反应小卡是否跟着更新；情报站手机端「展开背景」的展开和收起；STOCKS 在有实时行情的线上环境下，涨跌和最强/最弱数字是否正确。
