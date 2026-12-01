@@ -5,7 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 const { openEqnNewsStore } = await import("./eqn-news-store.ts");
 const { normalizeEqnNews } = await import("./eqn-news-core.ts");
-const { runEqnNewsWorker, startEqnNewsSocket, eqnReconnectDelay, pollEqnNewsChannel } = await import("./eqn-news-worker.ts");
+const { runEqnNewsWorker, startEqnNewsSocket, eqnReconnectDelay, pollEqnNewsChannel, defaultEqnPollChannels } = await import("./eqn-news-worker.ts");
+{
+  const polled = defaultEqnPollChannels();
+  assert.ok(!polled.includes("cz"), "cz channel is turned off");
+  assert.ok(!polled.includes("all"));
+  for (const channel of ["main", "tradfi", "binance", "korea", "major", "alpha"]) assert.ok(polled.includes(channel), channel);
+}
 const { extractEqnTextCoins } = await import("./eqn-news-core.ts");
 assert.deepEqual(extractEqnTextCoins("SOL/KRW 新增，1000PEPEUSDT 与 $RIVER，非价格 $100"), ["SOL", "PEPE", "RIVER"]);
 assert.equal(eqnReconnectDelay(0, 1006, () => 0), 1000);

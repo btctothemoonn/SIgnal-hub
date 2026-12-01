@@ -1,4 +1,15 @@
 import { EQN_CHANNELS, normalizeEqnNews } from "./eqn-news-core.ts";
+
+/**
+ * Channels the worker no longer polls. `cz` failed upstream continuously from
+ * 2026-11-30 and the owner turned it off on 2026-12-01. Items tagged `cz` that
+ * arrive through other channels are still stored and scored normally.
+ */
+export const EQN_POLL_DISABLED_CHANNELS: readonly string[] = ["cz"];
+
+export function defaultEqnPollChannels() {
+  return EQN_CHANNELS.filter((ch) => ch !== "all" && !EQN_POLL_DISABLED_CHANNELS.includes(ch));
+}
 import { createEqnClient, fillEqnChannelGap, eqnWait } from "./eqn-news-client.ts";
 import type { EqnClient } from "./eqn-news-client.ts";
 import { eqnNewsEnabled, openEqnNewsStore } from "./eqn-news-store.ts";
@@ -181,7 +192,7 @@ export async function runEqnNewsWorker(options: {
     do {
       errors = [];
       const started = Date.now();
-      const channels = options.channels ?? EQN_CHANNELS.filter((ch) => ch !== "all");
+      const channels = options.channels ?? defaultEqnPollChannels();
       // Rotate non-main channels so an upstream failure cannot permanently starve the last channel.
       const rotated = [...channels.slice(channelOffset), ...channels.slice(0, channelOffset)];
       const ordered = rotated.sort((left, right) => pollInterval(left) - pollInterval(right));

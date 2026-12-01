@@ -915,7 +915,6 @@ export function NewsTerminal({
               ["major", "主流币"],
               ["tier2", "二线币"],
               ["tier3", "小币"],
-              ["cz", "CZ"],
               ["earn", "理财"],
             ].map(([key, label]) => (
               <option key={key} value={key}>
