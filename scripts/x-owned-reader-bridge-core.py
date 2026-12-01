@@ -586,7 +586,22 @@ class RequestGate:
             self.stopped=state['reason']; self.next_retry_at=self.to_iso(state['until'])
     @staticmethod
     def to_iso(value): return datetime.fromtimestamp(value,timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z') if value is not None else None
-    def stop(self,reason,until=None,persist=True):
+    PAUSE_DIAGNOSTIC_KEYS=('check','status','operation','codes','hasData')
+    def record_pause(self,reason,until,detail):
+        # Operator evidence for persisted pauses: which check tripped and what the
+        # upstream returned. Never URLs, query values, bodies, messages or credentials.
+        try:
+            path=self.cooldown_path.with_name('owned-reader-pause-diagnostics.jsonl')
+            if path.exists() and path.stat().st_size>256_000:
+                kept=path.read_text(encoding='utf-8').splitlines()[-200:]
+                path.write_text('\n'.join(kept)+'\n',encoding='utf-8')
+            record={'at':self.to_iso(time.time()),'reason':reason,'until':self.to_iso(until)}
+            if isinstance(detail,dict):
+                record.update({key:detail[key] for key in self.PAUSE_DIAGNOSTIC_KEYS if key in detail})
+            with path.open('a',encoding='utf-8') as handle: handle.write(json.dumps(record,separators=(',',':'))+'\n')
+            path.chmod(0o600)
+        except Exception: pass
+    def stop(self,reason,until=None,persist=True,detail=None):
         if self.stopped: raise ReaderStop(self.stopped,self.next_retry_at)
         if persist:
             previous=cooldown_state(self.cooldown_path)
@@ -598,6 +613,7 @@ class RequestGate:
                 temporary=self.cooldown_path.with_suffix(self.cooldown_path.suffix+'.tmp')
                 temporary.write_text(json.dumps({'reason':reason,'until':until}),encoding='utf-8'); temporary.chmod(0o600); os.replace(temporary,self.cooldown_path)
             except OSError: reason='cooldown_write_failed'; until=None
+            self.record_pause(reason,until,detail)
         self.stopped=reason; self.next_retry_at=self.to_iso(until); raise ReaderStop(reason,self.next_retry_at)
     def check(self):
         if self.stopped: raise ReaderStop(self.stopped,self.next_retry_at)
@@ -628,7 +644,8 @@ class RequestGate:
                 except asyncio.CancelledError: raise
                 except Exception: self.stop('network_error_paused',time.time()+300)
                 status=response.status_code
-                if status in (401,403): self.stop('login_or_access_challenge')
+                operation=re.sub(r'[^A-Za-z0-9_]','',address.path.rsplit('/',1)[-1])[:64] or None
+                if status in (401,403): self.stop('login_or_access_challenge',detail={'check':'http_auth','status':status,'operation':operation})
                 reset=response.headers.get('x-rate-limit-reset','0'); reset=int(reset) if str(reset).isdigit() else 0
                 retry_after=response.headers.get('retry-after')
                 if retry_after is not None:
@@ -649,16 +666,17 @@ class RequestGate:
                     url=target_url; kwargs={key:value for key,value in kwargs.items() if key not in {'params','data','json','content','headers','cookies'}}
                     if status in (301,302,303): method='GET'
                     continue
-                if status!=200: self.stop('unexpected_api_response',time.time()+300)
+                if status!=200: self.stop('unexpected_api_response',time.time()+300,detail={'check':'http_status','status':status,'operation':operation})
                 if '/graphql/' in address.path:
                     try: body=response.json()
-                    except Exception: self.stop('unexpected_api_response',time.time()+300)
-                    if not isinstance(body,dict): self.stop('unexpected_api_response',time.time()+300)
+                    except Exception: self.stop('unexpected_api_response',time.time()+300,detail={'check':'invalid_json','status':status,'operation':operation})
+                    if not isinstance(body,dict): self.stop('unexpected_api_response',time.time()+300,detail={'check':'body_not_object','status':status,'operation':operation})
                     errors=body.get('errors',[])
-                    if not isinstance(errors,list) or any(not isinstance(error,dict) or type(error.get('code')) is not int for error in errors): self.stop('unexpected_api_response',time.time()+300)
+                    if not isinstance(errors,list) or any(not isinstance(error,dict) or type(error.get('code')) is not int for error in errors): self.stop('unexpected_api_response',time.time()+300,detail={'check':'errors_shape','status':status,'operation':operation,'hasData':isinstance(body.get('data'),dict)})
                     codes=[error['code'] for error in errors]
-                    if 88 in codes: self.stop('rate_limited',max(reset,time.time()+60))
-                    if any(code in (32,326) for code in codes): self.stop('login_or_access_challenge')
-                    if codes or not isinstance(body.get('data'),dict): self.stop('unexpected_api_response',time.time()+300)
+                    graphql_detail={'status':status,'operation':operation,'codes':codes[:10],'hasData':isinstance(body.get('data'),dict)}
+                    if 88 in codes: self.stop('rate_limited',max(reset,time.time()+60),detail={'check':'graphql_rate_limit',**graphql_detail})
+                    if any(code in (32,326) for code in codes): self.stop('login_or_access_challenge',detail={'check':'graphql_auth',**graphql_detail})
+                    if codes or not isinstance(body.get('data'),dict): self.stop('unexpected_api_response',time.time()+300,detail={'check':'graphql_errors' if codes else 'graphql_no_data',**graphql_detail})
                 return response
             self.stop('redirect_limit_reached',time.time()+300)

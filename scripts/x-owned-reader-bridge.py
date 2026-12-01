@@ -127,10 +127,10 @@ async def run(task,emit):
                         response=await api.user_by_login_raw(account['username'])
                         body=response.json() if response else {}
                         profile=core.nested(body,'data','user','result')
-                        if not isinstance(profile,dict): gate.stop('unexpected_api_response',time.time()+300)
+                        if not isinstance(profile,dict): gate.stop('unexpected_api_response',time.time()+300,detail={'check':'user_profile_missing'})
                         user_id=str(profile.get('rest_id',''))
                         username=core.nested(profile,'core','screen_name') or core.nested(profile,'legacy','screen_name')
-                        if not core.IDENTIFIER.fullmatch(user_id) or not isinstance(username,str) or username.lower()!=account['username'].lower(): gate.stop('unexpected_api_response',time.time()+300)
+                        if not core.IDENTIFIER.fullmatch(user_id) or not isinstance(username,str) or username.lower()!=account['username'].lower(): gate.stop('unexpected_api_response',time.time()+300,detail={'check':'user_profile_mismatch'})
                         account['userId']=user_id
                         if core.nested(profile,'privacy','protected') is True or core.nested(profile,'legacy','protected') is True: account['_skip_reason']='protected_account'
                     return account
@@ -140,11 +140,11 @@ async def run(task,emit):
                     else: variables['withCommunity']=True; operation=api_module.OP_UserTweetsAndReplies
                     if cursor is not None: variables['cursor']=cursor
                     response=await api._gql_item(operation,variables)
-                    if response is None: gate.stop('unexpected_api_response',time.time()+300)
+                    if response is None: gate.stop('unexpected_api_response',time.time()+300,detail={'check':'timeline_response_none'})
                     return response.json()
                 async def detail(account,identifier):
                     response=await api.tweet_details_raw(int(identifier),kv={'includePromotedContent':False})
-                    if response is None: gate.stop('unexpected_api_response',time.time()+300)
+                    if response is None: gate.stop('unexpected_api_response',time.time()+300,detail={'check':'detail_response_none'})
                     return response.json()
                 def finish(result):
                     nonlocal completed,completed_owned

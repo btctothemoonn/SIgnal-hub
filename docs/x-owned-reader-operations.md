@@ -80,3 +80,10 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 迁移名单位于生产SQLite，跨重启和部署保留，不改Cookie或env作者列表，不自动反复切回985。迟到的985事件仍按原始ID合并。覆盖API逐作者audit包含最后尝试、完整检查、状态、具体缺帖ID、迁移时间。若985收到但本站没入库，记local_processing，不把作者错误转入VPS。运维可调用 `request985PostRecheck` 提交已核实的公开帖子 ID，下一次常规轮转优先检查一次。人工报告不计为独立确认，也不增加每轮请求预算。
 
 6551已关闭请求中央入口，前台积分/授权/补漏控件隐藏，部署停旧hybrid/pipeline服务；历史数据不删除，标注6551历史。此前可用缓存仍参与引用合并和翻译，不继续请求6551补全文。
+
+## 暂停诊断（2026-12-01）
+
+`unexpected_api_response` 涵盖多种情况：非 200 状态、非 JSON、GraphQL errors 结构异常、带任意错误码、缺 `data`、SDK 返回空。bridge 的 stderr 不保留，所以每次**持久化的**暂停（写入冷却文件的那种）都会在冷却文件同目录追加一行 `owned-reader-pause-diagnostics.jsonl`（权限 600，超过 256KB 时只保留最近 200 行）。
+
+记录字段只有：`at`、`reason`、`until`、`check`（触发的检查项，如 `http_status`、`graphql_errors`、`graphql_no_data`、`detail_response_none`）、`status`、`operation`（GraphQL 操作名）、`codes`（最多 10 个错误码）、`hasData`。不含 URL、查询参数、响应正文、错误消息或凭据。本地预算、截止时间这类不持久化的停止不会写入。worker 不读取这个文件，因此不影响协议和就绪判定。
+

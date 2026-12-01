@@ -681,6 +681,35 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upstream.exception.reason,'rate_limited')
         self.assertEqual(len(self.received),2)
         self.assertTrue(self.path.exists(),'an actual upstream rate limit must still persist')
+    async def test_pause_diagnostics_record_check_codes_and_operation_without_messages(self):
+        diagnostics=self.path.with_name('owned-reader-pause-diagnostics.jsonl')
+        cases=[
+            ((200,{},b'{"errors":[{"code":144,"message":"secret-value"}],"data":{"user":{}}}'),{'check':'graphql_errors','codes':[144],'hasData':True,'status':200}),
+            ((503,{},b'upstream'),{'check':'http_status','status':503}),
+            ((200,{},b'{"data":null}'),{'check':'graphql_no_data','codes':[],'hasData':False}),
+        ]
+        for reply,want in cases:
+            with self.subTest(want=want['check']):
+                for file in (self.path,diagnostics):
+                    if file.exists(): file.unlink()
+                self.replies=[reply]; gate=self.gate()
+                with self.assertRaises(self.c.ReaderStop) as stopped: await self.get(gate)
+                self.assertEqual(stopped.exception.reason,'unexpected_api_response')
+                lines=diagnostics.read_text(encoding='utf-8').splitlines()
+                self.assertEqual(len(lines),1)
+                record=json.loads(lines[0])
+                self.assertEqual(record['reason'],'unexpected_api_response')
+                self.assertEqual(record['operation'],'test')
+                for key,value in want.items(): self.assertEqual(record[key],value)
+                self.assertNotIn('secret-value',lines[0]); self.assertNotIn('127.0.0.1',lines[0])
+                self.assertEqual(diagnostics.stat().st_mode & 0o777,0o600)
+    async def test_local_budget_stops_write_no_pause_diagnostics(self):
+        diagnostics=self.path.with_name('owned-reader-pause-diagnostics.jsonl')
+        self.replies=[(200,{},b'{"data":{"ok":true}}')]
+        gate=self.gate(max_requests=1); await self.get(gate)
+        with self.assertRaises(self.c.ReaderStop) as stopped: await self.get(gate)
+        self.assertEqual(stopped.exception.reason,'request_budget_reached')
+        self.assertFalse(diagnostics.exists(),'non-persisted local stops are not upstream evidence')
     async def test_auth_rate_limit_errors_and_malformed_json_pause_no_second_wire(self):
         cases=[(401,{},b'', 'login_or_access_challenge'),(403,{},b'', 'login_or_access_challenge'),(429,{'x-rate-limit-reset':str(int(time.time())+900)},b'', 'rate_limited'),(200,{},b'{"errors":[{"code":88}],"data":{}}','rate_limited'),(200,{},b'not json','unexpected_api_response'),(200,{},b'{"errors":[{"message":"secret-value"}],"data":{}}','unexpected_api_response')]
         for status,headers,body,want in cases:
