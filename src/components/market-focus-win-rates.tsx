@@ -24,7 +24,7 @@ function HorizonCell({ wins, settled, medianPct }: { wins: number; settled: numb
 
 export function MarketFocusWinRates({ rates }: { rates: MarketSignalsBoardData["focusWinRates"] }) {
   return (
-    <section aria-labelledby="focus-win-rate-heading" className="min-w-0 rounded-lg border border-line bg-workspace-surface px-3 py-3 sm:px-4">
+    <section aria-labelledby="focus-win-rate-heading" className="min-w-0 rounded-xl bg-workspace-surface px-4 py-3.5">
       <header className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <h2 id="focus-win-rate-heading" className="text-base font-semibold text-foreground">信号胜率</h2>
         <span className="text-xs text-muted">近 {rates.windowDays} 天 · 当前市场全部重点触发</span>

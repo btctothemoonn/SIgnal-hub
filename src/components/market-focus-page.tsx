@@ -28,10 +28,10 @@ export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
       }]}
     >
       <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
-        <nav aria-label="观察市场" className="inline-flex gap-1 rounded-lg border border-line bg-workspace-canvas p-1">
+        <nav aria-label="观察市场" className="inline-flex gap-1 rounded-full border border-workspace-line-strong bg-workspace-surface p-1">
           {markets.map(item => <Link key={item.market} href={item.href} prefetch={false}
             aria-current={market === item.market ? "page" : undefined}
-            className={`rounded-md px-3 py-1.5 text-sm font-semibold ${market === item.market ? "bg-workspace-surface text-foreground shadow-sm" : "text-muted hover:text-foreground"}`}>
+            className={`rounded-full px-3.5 py-1.5 text-sm font-semibold transition-colors ${market === item.market ? "bg-workspace-surface-raised text-foreground" : "text-muted hover:text-foreground"}`}>
             {item.label}
           </Link>)}
         </nav>
