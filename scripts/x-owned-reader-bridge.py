@@ -149,7 +149,7 @@ async def run(task,emit):
                     return response.json()
                 def finish(result):
                     nonlocal completed,completed_owned
-                    emit('account_complete',**{key:value for key,value in result.items() if key not in ('tweets','fromAt') and not key.startswith('_')})
+                    emit('account_complete',**{key:value for key,value in result.items() if key not in ('tweets','fromAt','deletedTweetIds') and not key.startswith('_')})
                     completed+=int(result['complete'])
                     completed_owned+=int(result['complete'] and result['username'].lower() in required_owned)
                 await core.scan_cycle(task['accounts'],resolve,fetch,task['maxPages'],lambda event:emit('tweet',**event),finish,detail,

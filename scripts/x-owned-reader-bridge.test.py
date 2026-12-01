@@ -421,6 +421,39 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(unresolved[0]['itemType'],'TimelineTombstone')
             self.assertEqual(unresolved[0]['tombstoneText'],'此帖已被作者删除。了解更多')
             self.assertNotIn('body 100',json.dumps(records,ensure_ascii=False))
+    async def test_empty_detail_counts_as_deleted_only_with_recorded_delete_for_that_id(self):
+        # Mirrors @kovainvest 2026-11-28: self-reply kept, parent deleted; TweetDetail returns the
+        # exact parent entry with an empty result and no tombstone.
+        reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
+        module=conversation([reply]); module['content']['metadata']['conversationMetadata']['allTweetIds']=['90','100']
+        empty_parent={'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':'TimelineAddEntries','entries':[
+            {'entryId':'tweet-90','content':{'entryType':'TimelineTimelineItem','itemContent':{'itemType':'TimelineTweet','tweetDisplayType':'Tweet','tweet_results':{}}}},
+            item(reply)]}]}}}
+        async def fetch(cur): return page([module,cursor('')])
+        def account(**extra): return {'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z',**extra}
+        async def scan(acct,parent_body=empty_parent):
+            async def canonical(identifier): return parent_body if identifier=='90' else detail(reply)
+            with tempfile.TemporaryDirectory() as directory:
+                gate=self.c.RequestGate(Path(directory)/'cooldown.json')
+                previous=self.c.DIAGNOSTIC_SINK; self.c.DIAGNOSTIC_SINK=gate.record_structure
+                try: result=await self.c.scan_account(fetch,acct,5,fetch_detail=canonical)
+                finally: self.c.DIAGNOSTIC_SINK=previous
+                path=Path(directory)/'owned-reader-pause-diagnostics.jsonl'
+                kinds=[json.loads(line)['kind'] for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
+            return result,kinds
+        result,kinds=await scan(account())
+        self.assertFalse(result['complete']); self.assertEqual(result['reason'],'unknown_conversation_module')
+        self.assertIn('canonical_unresolved',kinds)
+        result,kinds=await scan(account(deletedTweetIds=['55']))
+        self.assertFalse(result['complete'],'evidence for another tweet must not count')
+        result,kinds=await scan(account(deletedTweetIds=['90']))
+        self.assertTrue(result['complete']); self.assertEqual(result['quarantined'],0); self.assertIsNone(result['reason'])
+        self.assertEqual([event['feedItem']['id'] for event in result['tweets']],['100'])
+        self.assertIn('deleted_by_recorded_evidence',kinds); self.assertNotIn('canonical_unresolved',kinds)
+        parent=tweet('90')
+        result,kinds=await scan(account(deletedTweetIds=['90']),detail(parent))
+        self.assertTrue(result['complete'])
+        self.assertNotIn('deleted_by_recorded_evidence',kinds,'evidence never overrides a tweet X actually returns')
     async def test_inline_deleted_tombstone_in_conversation_skips_parent_detail_without_boundary(self):
         reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
         for style in ('timeline','tweet'):
@@ -593,6 +626,14 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
 
 class Protocol(unittest.TestCase):
     def setUp(self): self.c = load_core()
+    def test_deleted_evidence_must_be_unique_bounded_identifiers(self):
+        base={'version':1,'runId':'r','sessionDbPath':'/s','cooldownFilePath':'/c','maxRequests':10,'deadlineMs':1000,'minIntervalMs':2000,'maxPages':1}
+        def task(deleted): return {**base,'accounts':[{'username':'alice','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T00:00:00Z','deletedTweetIds':deleted}]}
+        self.c.validate_task(task(['90','91']))
+        for bad in ('90',[90],['x'],['90','90'],[str(1000+i) for i in range(201)]):
+            with self.subTest(bad=str(bad)[:20]):
+                with self.assertRaises(ValueError): self.c.validate_task(task(bad))
+
     def test_invalid_task_bounds_rejected(self):
         valid = {'version':1,'runId':'r','sessionDbPath':'/private/db','cooldownFilePath':'/private/cooldown','maxRequests':80,'deadlineMs':180000,'minIntervalMs':2000,'maxPages':5,'accounts':[{'username':'Alice','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}]}
         self.c.validate_task(valid)

@@ -153,6 +153,21 @@ export function shouldIsolateOwnedReaderAccount(state: XOwnedReaderAccountState 
   return true;
 }
 
+export const X_OWNED_DELETED_EVIDENCE_LIMIT = 200;
+/** Tweet IDs our pipeline recorded as DELETE events for this author around the scan window. */
+export function recordedDeletedTweetIds(usernameKey: string, fromAt: string, throughAt: string, db: DatabaseSync): string[] {
+  if (!tableExists(db, "x_feed")) return [];
+  const from = new Date(Date.parse(fromAt) - 24 * 60 * 60_000).toISOString();
+  const through = new Date(Date.parse(throughAt) + 24 * 60 * 60_000).toISOString();
+  const rows = db.prepare("select id from x_feed where account_username_key=? and event_type='DELETE' and created_at>=? and created_at<=? order by created_at desc limit ?")
+    .all(usernameKey, from, through, X_OWNED_DELETED_EVIDENCE_LIMIT) as Row[];
+  return [...new Set(rows.map(row => String(row.id)).filter(id => /^[1-9]\d{0,19}$/.test(id)))];
+}
+function withDeletedEvidence<T extends {username:string;fromAt:string;throughAt:string}>(account: T, db: DatabaseSync): T & {deletedTweetIds?:string[]} {
+  const deletedTweetIds = recordedDeletedTweetIds(account.username, account.fromAt, account.throughAt, db);
+  return deletedTweetIds.length ? { ...account, deletedTweetIds } : account;
+}
+
 export function prepareXOwnedReaderAccounts(usernames: readonly string[], config: XOwnedReaderConfig, db: DatabaseSync, nowMs: number) {
   initXOwnedReaderStateDb(db);
   const nowAt = new Date(nowMs).toISOString();
@@ -180,11 +195,11 @@ export function prepareXOwnedReaderAccounts(usernames: readonly string[], config
     if (expiredWindow) {
       db.prepare("update x_owned_reader_state set pending_through_at=?, history_gap_from_at=coalesce(history_gap_from_at,?), history_gap_through_at=?, incomplete_count=0, last_incomplete_reason=null, next_retry_at=null where username_key=?")
         .run(nowAt, checkedThrough, horizonAt, key);
-      return [{username:key, ...(existing?.userId ? {userId:existing.userId} : {}), fromAt:horizonAt, throughAt:nowAt}];
+      return [withDeletedEvidence({username:key, ...(existing?.userId ? {userId:existing.userId} : {}), fromAt:horizonAt, throughAt:nowAt}, db)];
     }
     db.prepare("update x_owned_reader_state set pending_through_at=? where username_key=?").run(throughAt,key);
     const fromAt = new Date(Math.max(gapEndMs, checkedThroughMs - (existing?.coveredThroughAt ? 15 * 60_000 : 0))).toISOString();
-    return [{ username:key, ...(existing?.userId ? {userId:existing.userId} : {}), fromAt, throughAt }];
+    return [withDeletedEvidence({ username:key, ...(existing?.userId ? {userId:existing.userId} : {}), fromAt, throughAt }, db)];
   });
 }
 

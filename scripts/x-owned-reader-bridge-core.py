@@ -43,6 +43,10 @@ def validate_task(task):
         names.add(name)
         if account.get('userId') is not None and not IDENTIFIER.fullmatch(str(account['userId'])): raise ValueError('invalid_user_id')
         if instant(account.get('fromAt')) >= instant(account.get('throughAt')): raise ValueError('invalid_window')
+        if 'deletedTweetIds' in account:
+            deleted = account['deletedTweetIds']
+            if not isinstance(deleted, list) or len(deleted) > 200 or any(not isinstance(value, str) or not IDENTIFIER.fullmatch(value) for value in deleted) or len(set(deleted)) != len(deleted):
+                raise ValueError('invalid_deleted_evidence')
     return task
 
 def unwrap(result):
@@ -436,8 +440,17 @@ async def resolve_timeline_page(page,account,fetch_detail,cache):
                     body=await fetch_detail(identifier)
                     cache[identifier]=canonical_tweet(body,identifier)
                 except ValueError as error:
-                    cache[identifier]=False
-                    record_diagnostic('canonical_unresolved',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**canonical_failure_shape(body,identifier,error)})
+                    shape=canonical_failure_shape(body,identifier,error)
+                    # X sometimes answers TweetDetail for a deleted post with the exact entry and an
+                    # empty result, without a tombstone. That alone is never proof of deletion; accept
+                    # it only when our own pipeline recorded a DELETE for this exact tweet by this author.
+                    if (shape['exactEntry'] and shape['itemType']=='TimelineTweet' and shape['resultType'] is None
+                            and shape['tombstoneText'] is None and identifier in set(account.get('deletedTweetIds') or ())):
+                        cache[identifier]={'_excluded':'deleted_tweet','id':identifier}
+                        record_diagnostic('deleted_by_recorded_evidence',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
+                    else:
+                        cache[identifier]=False
+                        record_diagnostic('canonical_unresolved',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
             feed=cache[identifier]
             if feed is False or (feed is None and group.get('requireAuthor')): confirmed=False; continue
             if feed is None: continue

@@ -91,3 +91,9 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 
 首条暂停证据（2026-12-01 16:02 CST）：`check: http_status, status: 503, operation: UserTweets`，即 X 服务端暂时不可用。当前的 5 分钟退避符合预期。
 
+## 已删除父帖的证据规则（2026-12-01）
+
+@kovainvest 自 11-28 起卡在 `unknown_conversation_module`。诊断显示：时间线里的对话模块列了 2 个 ID，只带了作者的自回复；用 TweetDetail 查另一个 ID（被删的父帖）时，X 返回了对应条目，但结果为空，也**没有**删除提示（`exactEntry: true, itemType: TimelineTweet, resultType: null, tombstoneText: null`）。
+
+规则不变：空结果本身永远不算删除。新增的唯一例外：worker 把该作者在扫描窗口前后各 1 天内、由我们自己的管线记录过的 `DELETE` 事件 ID（`deletedTweetIds`，最多 200 个），随任务一起传给 bridge。只有当「条目存在、类型为 TimelineTweet、结果为空、没有删除提示」**并且**该 ID 在这份证据里时，才按已删除处理，并写一行 `kind: deleted_by_recorded_evidence`。证据不会覆盖 X 实际返回的推文，其他 ID 的证据也不会生效。`deletedTweetIds` 不会出现在 `account_complete` 回传里。
+
