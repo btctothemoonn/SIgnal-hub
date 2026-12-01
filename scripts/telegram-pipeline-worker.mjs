@@ -17,6 +17,7 @@ import {
 import {
   normalizeTelegramRefKey,
 } from "../src/lib/telegram-ref.ts";
+import { shouldSkipTelegramChannelTranslation } from "../src/lib/telegram-translation-policy.ts";
 import {
   extractTelegramButtonLinks,
 } from "../src/lib/telegram-message-buttons.ts";
@@ -334,6 +335,10 @@ async function toTranslatedMessageInput(client, entity, message, channel, origin
   const quotedMessage = await resolveQuotedMessage(client, entity, message, channel);
   const input = toMessageInput(message, channel, origin, media, quotedMessage);
   if (!input) return null;
+  // No-translate channels (EquationNews, BWE) publish Chinese already. The
+  // missing-translation backfill skips them; ingest must too, otherwise every
+  // channel backfill sends their posts to MiniMax and logs unusable_output.
+  if (shouldSkipTelegramChannelTranslation(input)) return { ...input, translation: null };
   if (quotedMessage?.text) {
     quotedMessage.translation = await translateTelegramText(quotedMessage.text);
   }

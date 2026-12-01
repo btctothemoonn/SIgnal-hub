@@ -29,14 +29,23 @@ assert.equal(convert({ channels: [], feed: [{ ...message, quotedMessage: { ...me
 const worker = await readFile(new URL("../../scripts/telegram-pipeline-worker.mjs", import.meta.url), "utf8");
 const workerFunction = worker.slice(worker.indexOf("async function toTranslatedMessageInput("), worker.indexOf("async function backfillMissingTranslations("));
 const calls = [];
-const build = new Function("resolveQuotedMessage", "toMessageInput", "translateTelegramText", `${workerFunction}\nreturn toTranslatedMessageInput;`)(
+const policyRuntime = ts.transpileModule(policy, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+const policyModule = { exports: {} };
+new Function("exports", "module", policyRuntime)(policyModule.exports, policyModule);
+const makeBuild = (channel) => new Function("resolveQuotedMessage", "toMessageInput", "translateTelegramText", "shouldSkipTelegramChannelTranslation", `${workerFunction}\nreturn toTranslatedMessageInput;`)(
   async () => ({ ...message.quotedMessage, translation: null }),
-  (_message, _channel, _origin, _media, quote) => ({ text: message.text, quotedMessage: quote }),
+  (_message, _channel, _origin, _media, quote) => ({ text: message.text, quotedMessage: quote, ...channel }),
   async (text) => { calls.push(text); return translation; },
+  policyModule.exports.shouldSkipTelegramChannelTranslation,
 );
-const result = await build(null, null, {}, {}, "live", null);
+const result = await makeBuild({ channelUsername: "au_call", channelRef: "@au_call", channelTitle: "AU" })(null, null, {}, {}, "live", null);
 assert.deepEqual(result.quotedMessage.translation, translation);
 assert.deepEqual(calls, [message.quotedMessage.text, message.text]);
+// Ingest honours the no-translate list too: EquationNews posts are never sent to the provider.
+calls.length = 0;
+const skipped = await makeBuild({ channelUsername: "EquationNews", channelRef: "@EquationNews", channelTitle: "EquationNews" })(null, null, {}, {}, "live", null);
+assert.equal(skipped.translation, null);
+assert.deepEqual(calls, [], "no-translate channels make no translation requests at ingest");
 const backfillSource = worker.slice(worker.indexOf("let translationBackfillOffset"), worker.indexOf("async function createClient("));
 const queue = [
   { id: "fail-1", text: "failed text one" },
