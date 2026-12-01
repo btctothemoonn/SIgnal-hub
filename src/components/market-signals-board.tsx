@@ -13,7 +13,7 @@ import { MarketBoardKpis, MarketMovers, MarketWorkerStatus, SignalGradeBadge } f
 import { signalGrade, summarizeBoardRows } from "@/lib/market-board-overview";
 import { findMarketSymbols } from "./market-symbol-search";
 import {
-  buildCardRows, directionOf, eventTime, lifecycleLabels, triggerLabel, type CardRow,
+  buildCardRows, directionOf, eventTime, triggerLabel, type CardRow,
 } from "./market-signal-card-model";
 
 type Ticker = MarketSignalsBoardData["tickers"][number];
@@ -22,9 +22,8 @@ type WindowKey = "1h" | "4h" | "24h";
 
 const WATCHLIST_KEY = "market-alert-watchlist";
 const WINDOW_MS: Record<WindowKey, number> = { "1h": 3_600_000, "4h": 4 * 3_600_000, "24h": 24 * 3_600_000 };
-const SIGNALS_STALE_MS = 15 * 60_000;
 const REFRESH_MIN_GAP_MS = 15_000;
-const INITIAL_CARD_LIMITS = { special: 2, startup: 2, weakening: 2, up: 2, down: 2 };
+const INITIAL_CARD_LIMITS = { up: 2, down: 2 };
 const DESKTOP_QUERY = "(min-width: 1024px)";
 function subscribeDesktop(listener: () => void) {
   const query = window.matchMedia(DESKTOP_QUERY);
@@ -34,12 +33,6 @@ function subscribeDesktop(listener: () => void) {
 const isDesktop = () => window.matchMedia(DESKTOP_QUERY).matches;
 const serverIsDesktop = () => false;
 const SEARCH_PAGE_SIZE = 12;
-const FOCUS_GROUPS = [
-  { key: "special", label: "突发异动" },
-  { key: "startup", label: lifecycleLabels.startup },
-  { key: "weakening", label: lifecycleLabels.weakening },
-] as const;
-
 const EQUITY_GROUPS = [
   { key: "up", label: "强暴涨" },
   { key: "down", label: "强暴跌" },
@@ -108,13 +101,6 @@ function price(value: number | null | undefined) {
   return Number(value.toPrecision(4)).toString();
 }
 
-function money(value: number | null | undefined) {
-  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return "—";
-  return new Intl.NumberFormat("zh-CN", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 1 })
-    .format(value)
-    .replace(/\.0(?=\D|$)/g, "");
-}
-
 function tone(value: number | null | undefined) {
   if (value === null || value === undefined || !Number.isFinite(value) || value === 0) return "text-muted";
   return value > 0 ? "text-success" : "text-danger";
@@ -122,10 +108,7 @@ function tone(value: number | null | undefined) {
 
 const OUTCOME_HORIZONS = ["1h", "4h", "24h"] as const;
 
-const badgeStyles = {
-  up: "bg-info-soft text-info", down: "bg-danger-soft text-danger", squeeze: "bg-warning-soft text-warning",
-  startup: "bg-info-soft text-info", pumped: "bg-warning-soft text-warning", weakening: "bg-danger-soft text-danger",
-};
+const badgeStyles = { up: "bg-info-soft text-info", down: "bg-danger-soft text-danger" };
 
 function Metric({ label, value, title, compact = false }: { label: string; value: string; title?: string; compact?: boolean }) {
   return <div title={title}><dt className="text-[11px] leading-5 text-muted">{label}</dt>
@@ -151,28 +134,13 @@ function quoteVolume(value: number | null | undefined) {
 }
 
 function TriggerHistory({ row, outcomes }: { row: CardRow; outcomes: RecentOutcomes }) {
-  const { episode, symbol } = row;
+  const { symbol } = row;
   const timeline = row.events.map(event => ({
-    id: event.id, at: eventTime(event), color: directionOf(event) === "down" ? "text-danger" : directionOf(event) === "squeeze" ? "text-warning" : "text-info",
+    id: event.id, at: eventTime(event), color: directionOf(event) === "down" ? "text-danger" : "text-info",
     title: triggerLabel(event),
     detail: [event.trigger, `触发价 ${price(event.price)}`, event.changePct == null ? null : pct(event.changePct), event.volumeRatio == null ? null : `量比 ${event.volumeRatio.toFixed(2)} 倍`].filter(Boolean).join(" · "),
     outcome: outcomes[event.id] as RecentOutcomes[string] | undefined,
   }));
-  for (const item of row.lifecycleEvents) {
-    timeline.push({ id: item.id, at: item.at, color: item.kind === "weakening" ? "text-danger" : "text-info",
-      title: lifecycleLabels[item.kind], detail: `收盘价 ${price(item.price)} USDT`, outcome: undefined });
-    if (item.kind === "weakening") {
-      if (!row.lifecycleEvents.some(prior => prior.kind === "pumped" && prior.at === item.pumpAt)) {
-        timeline.push({ id: `pump-${item.id}`, at: item.pumpAt, color: "text-warning", title: "已大涨", detail: "进入跟踪", outcome: undefined });
-      }
-      if (item.retestAt != null && item.retestPrice != null) {
-        timeline.push({ id: `retest-${item.id}`, at: item.retestAt, color: "text-muted",
-          title: "反抽失败", detail: `收盘价 ${price(item.retestPrice)} USDT`, outcome: undefined });
-      }
-    }
-  }
-  if (episode) timeline.push({ id: "first-burst", at: episode.firstAt, color: "text-muted",
-    title: "首次爆量", detail: `${episode.firstRatio.toFixed(2)} 倍 · 1 分钟成交额 ${quoteVolume(episode.firstQuoteVolume)}`, outcome: undefined });
   timeline.sort((a, b) => a.at - b.at);
   return (
     <ol aria-label={`${base(symbol)} 触发时间线`} className="mt-3 grid max-h-64 gap-1.5 overflow-y-auto border-t border-line pt-2.5 text-xs">
@@ -186,20 +154,16 @@ function TriggerHistory({ row, outcomes }: { row: CardRow; outcomes: RecentOutco
   );
 }
 
-function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expanded, onToggle, starred, onStar, outcomes, equities }: {
+function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expanded, onToggle, starred, onStar, outcomes }: {
   row: CardRow; ticker?: Ticker; candles: MarketSignalsBoardData["cardCandles"][string];
   latestMinute?: MarketSignalsBoardData["cardLatestMinutes"][string]; metrics?: MarketSignalsBoardData["cardMetrics"][string]; nowMs: number; expanded: boolean; onToggle: () => void;
-  starred: boolean; onStar: () => void; outcomes: RecentOutcomes; equities: boolean;
+  starred: boolean; onStar: () => void; outcomes: RecentOutcomes;
 }) {
-  const { symbol, episode, focus } = row;
-  const last = row.events[0];
-  const phase = focus.kind === "special" ? undefined : focus.phase;
-  const special = focus.kind === "special" ? focus.event : undefined;
-  const label = focus.kind === "special"
-    ? `${focus.event.type === "short_squeeze" ? "轧空" : focus.event.side === "SHORT" ? "突发暴跌" : "突发暴涨"} L${focus.event.level}`
-    : lifecycleLabels[focus.kind];
-  const style = badgeStyles[focus.kind === "special" ? directionOf(focus.event) : focus.kind];
-  const signalPrice = focus.kind === "special" ? focus.event.price : focus.phase.price;
+  const { symbol, focus } = row;
+  const direction = directionOf(focus);
+  const label = `${direction === "down" ? "突发暴跌" : "突发暴涨"} L${focus.level}`;
+  const style = badgeStyles[direction];
+  const signalPrice = focus.price;
   let current = ticker?.price;
   let quoteAt = ticker ? Date.parse(ticker.updatedAt) : 0;
   const lastCandle = candles.at(-1);
@@ -215,13 +179,12 @@ function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expand
   const chartUrl = expanded ? row.events.find(event => event.chartUrl)?.chartUrl : undefined;
   const detailsId = `details-${symbol}`;
   const funding = metrics?.fundingRate;
-  const strength = special?.metrics?.strengthPct;
+  const strength = focus.metrics?.strengthPct;
   return (
     <li id={`coin-${symbol}`} className="@container min-w-0 scroll-mt-24 rounded-xl border border-transparent bg-workspace-surface px-4 py-3.5 transition-colors hover:border-accent/35">
       <header className="grid min-w-0 gap-x-2 gap-y-0.5 @min-[440px]:grid-cols-[minmax(0,1fr)_auto]">
         <div className="flex min-w-0 items-center gap-2">
-          <SignalGradeBadge grade={special ? signalGrade(special.level) : null}
-            lifecycle={focus.kind === "special" ? undefined : focus.kind} />
+          <SignalGradeBadge grade={signalGrade(focus.level)} />
           <MarketSymbolLink symbol={symbol} className="min-w-0 truncate text-base font-bold tracking-tight text-foreground" />
           <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${style}`}>{label}</span>
           <button type="button" aria-pressed={starred} aria-label={`${starred ? "取消自选" : "加入自选"} ${base(symbol)}`} onClick={onStar}
@@ -247,9 +210,8 @@ function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expand
           </button>
           <Link
             href={buildNewsLinkHref(symbol, {
-              alertAt: focus.kind === "special" ? eventTime(focus.event) : focus.phase.at,
-              alertDir: focus.kind === "special" ? (directionOf(focus.event) === "down" ? "down" : "up")
-                : focus.kind === "weakening" ? "down" : "up",
+              alertAt: eventTime(focus),
+              alertDir: direction,
               alertPct: since,
             })}
             prefetch={false}
@@ -268,27 +230,15 @@ function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expand
         {expanded ? <>
           <dl aria-label="触发指标" className="mt-2 grid grid-cols-2 gap-x-2 gap-y-2 border-t border-line pt-2 @min-[440px]:grid-cols-3">
             <Metric label="触发价（USDT）" value={price(signalPrice)} />
-            {phase?.kind === "startup" ? <>
-              <Metric label="1h 涨幅" value={pct(phase.hourPct, 2)} />
-              <Metric label="1h 领先市场" value={`${phase.relativePct.toFixed(2)} 个百分点`} compact />
-              <Metric label="距 24h 低位" value={pct(phase.gainFromLowPct, 2)} />
-            </> : phase?.kind === "weakening" ? <>
-              <Metric label="本轮最高涨幅" value={pct(phase.peakGainPct, 2)} />
-              <Metric label="距高位回撤" value={pct(-Math.abs(phase.drawdownPct), 2)} />
-              <Metric label="失守支撑价" value={price(phase.supportPrice)} />
-            </> : special?.type === "volatility" ? <>
-              <Metric label="触发时近 25m 涨跌" value={pct(special.changePct, 2)} />
-              <Metric label="触发强度" title="快速变动与近 25 分钟滚动变动中，幅度较大的一项"
-                value={typeof strength === "number" && Number.isFinite(strength) ? `${Math.abs(strength).toFixed(2)}%` : "—"} />
-              <Metric label="触发量比" value={special.volumeRatio == null ? "—" : `${special.volumeRatio.toFixed(2)} 倍`} />
-            </> : special?.type === "short_squeeze" ? <Metric label="轧空阶段" value={special.stage} /> : null}
-            {episode ? <Metric label="首爆量比" value={`${episode.firstRatio.toFixed(2)} 倍`} title={`首爆 ${cardTime(episode.firstAt)}`} /> : null}
-            {equities ? <Metric label="24h 合约成交额" value={quoteVolume(ticker?.quoteVolume)} compact /> :
-              <Metric label="1h 持仓量变化" value={pct(metrics?.oi1hPct, 2)} title="最近两个已完成整点之间，未平仓合约数量的变化" />}
+            <Metric label="触发时近 25m 涨跌" value={pct(focus.changePct, 2)} />
+            <Metric label="触发强度" title="快速变动与近 25 分钟滚动变动中，幅度较大的一项"
+              value={typeof strength === "number" && Number.isFinite(strength) ? `${Math.abs(strength).toFixed(2)}%` : "—"} />
+            <Metric label="触发量比" value={focus.volumeRatio == null ? "—" : `${focus.volumeRatio.toFixed(2)} 倍`} />
+            <Metric label="24h 合约成交额" value={quoteVolume(ticker?.quoteVolume)} compact />
             <Metric label="资金费率" value={funding == null ? "—" : pct(funding * 100, 3)} />
             <Metric label="15m 空头强平（采样）" value={quoteVolume(metrics?.shortLiquidations15m)} title="最近 15 分钟实际采集到的空头强平成交额" compact />
           </dl>
-          <p className="mt-2 text-[11px] text-muted">24h 涨跌 {pct(ticker?.pct24h, 2)}{equities ? null : <> · 流通市值 {money(ticker?.marketCapUsd ?? last?.marketCapUsd)} · FDV {money(ticker?.fdvUsd ?? last?.fdvUsd)}</>}</p>
+          <p className="mt-2 text-[11px] text-muted">24h 涨跌 {pct(ticker?.pct24h, 2)}</p>
           <TriggerHistory row={row} outcomes={outcomes} />
           {chartUrl ? <Image unoptimized src={chartUrl} alt={`${base(symbol)} 最近触发时的 K 线快照`} width={1200} height={630} className="mt-2 h-auto w-full max-w-lg rounded border border-line" /> : null}
         </> : null}
@@ -299,8 +249,6 @@ function SignalCard({ row, ticker, candles, latestMinute, metrics, nowMs, expand
 
 export function MarketSignalsBoard({ initialData }: { initialData: MarketSignalsBoardData }) {
   const [data, setData] = useState(initialData);
-  const market = initialData.market;
-  const equities = market === "equities";
   const [nowMs, setNowMs] = useState(() => Date.parse(initialData.generatedAt));
   const [connection, setConnection] = useState<"live" | "retrying">("live");
   const [watchOnly, setWatchOnly] = useState(false);
@@ -316,7 +264,7 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
 
   const load = useCallback(async () => {
     try {
-      const response = await fetch(`/api/market-signals?market=${market}`, { cache: "no-store" });
+      const response = await fetch("/api/market-signals?market=equities", { cache: "no-store" });
       if (!response.ok) throw new Error(String(response.status));
       const next = (await response.json()) as MarketSignalsBoardData;
       setData(next);
@@ -325,7 +273,7 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
     } catch {
       setConnection("retrying");
     }
-  }, [market]);
+  }, []);
 
   useEffect(() => {
     let lastLoad = Date.now();
@@ -379,7 +327,7 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
   }), [data, nowMs, windowKey]);
   const summary = useMemo(() => summarizeBoardRows(rows), [rows]);
   const searching = query.trim().length > 0;
-  const searchLabel = data.market === "equities" ? "搜索股票代码" : "搜索币种";
+  const searchLabel = "搜索股票代码";
   const hasMarketFavorites = watchlist.some(symbol => data.searchSymbols.includes(symbol));
   const searchMatches = useMemo(() => {
     if (!searching) return [];
@@ -395,9 +343,9 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
     setSearchLimit(SEARCH_PAGE_SIZE);
     setFocusRequest(null);
   }
-  const groups = (equities ? EQUITY_GROUPS : FOCUS_GROUPS).map(group => ({
+  const groups = EQUITY_GROUPS.map(group => ({
     ...group,
-    rows: filtered.filter(({ focus }) => group.key === (equities && focus.kind === "special" ? directionOf(focus.event) : focus.kind)),
+    rows: filtered.filter(({ focus }) => group.key === directionOf(focus)),
   }));
   const visibleGroups = groups.map(group => {
     const visibleRows = group.rows.slice(0, cardLimits[group.key] + (desktop ? 2 : 0));
@@ -410,20 +358,15 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
     if (focusRequest && canScroll) document.getElementById(`coin-${focusRequest.symbol}`)?.scrollIntoView({ block: "center" });
   }, [focusRequest, canScroll]);
 
-  const { online, total } = getBoardWorkerHealth(data.health, market, nowMs);
-  const signalsStale = !equities && (!data.signals.meta.lastSuccessAt || nowMs - Date.parse(data.signals.meta.lastSuccessAt) > SIGNALS_STALE_MS);
-  const btc24h = tickers.get("BTCUSDT")?.pct24h;
+  const { online, total } = getBoardWorkerHealth(data.health, "equities", nowMs);
 
   return (
     <div className="grid min-w-0 gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
-          <span className={`inline-block h-2 w-2 rounded-full ${connection === "live" && online === total && !signalsStale ? "bg-success" : "bg-warning"}`} />
+          <span className={`inline-block h-2 w-2 rounded-full ${connection === "live" && online === total ? "bg-success" : "bg-warning"}`} />
           <span>行情 {online}/{total} 在线</span>
           <span>· 数据 {age(data.latestUpdatedAt, nowMs)}</span>
-          {!equities ? <span className={signalsStale ? "text-warning" : undefined}>
-            · 信号计算 {data.signals.meta.lastSuccessAt ? age(data.signals.meta.lastSuccessAt, nowMs) : "尚未运行"}
-          </span> : null}
           {connection === "retrying" ? <span className="text-warning">· 连接重试中</span> : null}
         </p>
         <div className="flex max-w-full flex-wrap items-center gap-1.5">
@@ -450,15 +393,10 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
         </div>
       </div>
 
-      {!equities && btc24h != null && btc24h <= data.signals.rules.btcShortWarningPct ? (
-        <p role="status" className="rounded-md border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning">
-          BTC 24h {pct(btc24h)}，已触及 {pct(data.signals.rules.btcShortWarningPct)} 警戒线。历史回测中，这种行情下追空山寨币在前后两个时段均亏损。
-        </p>
-      ) : null}
-      <MarketBoardKpis summary={summary} windowKey={windowKey} rates={data.focusWinRates} btc24h={btc24h} equities={equities} />
+      <MarketBoardKpis summary={summary} windowKey={windowKey} rates={data.focusWinRates} />
       <div className="grid min-w-0 items-start gap-3 xl:grid-cols-[minmax(0,1fr)_19rem]">
       <div className="grid min-w-0 gap-3">
-      <div className={`grid min-w-0 items-start gap-3 lg:grid-cols-2 ${equities ? "" : "2xl:grid-cols-3"}`}>
+      <div className="grid min-w-0 items-start gap-3 lg:grid-cols-2">
         {visibleGroups.filter(group => !searching || group.rows.length > 0).map(({ key: groupKey, label: groupLabel, rows: groupRows, visibleRows }) => <section key={groupLabel} className="min-w-0" aria-label={groupLabel}>
           <header className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3">
             <h2 className="text-base font-bold text-foreground">{groupLabel}</h2>
@@ -468,7 +406,7 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
             <ul className="grid min-w-0 gap-3">
               {visibleRows.map(row => {
                 const ticker = tickers.get(row.symbol);
-                return <SignalCard key={row.symbol} equities={equities} row={row} ticker={ticker} nowMs={nowMs}
+                return <SignalCard key={row.symbol} row={row} ticker={ticker} nowMs={nowMs}
                   metrics={data.cardMetrics?.[row.symbol]} candles={data.cardCandles?.[row.symbol] ?? []}
                   latestMinute={data.cardLatestMinutes[row.symbol]}
                   expanded={expanded === row.symbol} onToggle={() => setExpanded(current => current === row.symbol ? null : row.symbol)}
@@ -502,8 +440,8 @@ export function MarketSignalsBoard({ initialData }: { initialData: MarketSignals
       </section> : null}
       </div>
       <aside aria-label="市场概况" className="grid min-w-0 gap-3 xl:sticky xl:top-[5.5rem]">
-        <MarketMovers tickers={data.tickers} symbols={data.searchSymbols} equities={equities} />
-        <MarketWorkerStatus health={data.health} equities={equities} nowMs={nowMs} />
+        <MarketMovers tickers={data.tickers} symbols={data.searchSymbols} />
+        <MarketWorkerStatus health={data.health} nowMs={nowMs} />
       </aside>
       </div>
       <MarketFocusWinRates rates={data.focusWinRates} />

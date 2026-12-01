@@ -16,7 +16,9 @@ assert.match(source, /观察市场/);
 const board = readFileSync(new URL("../../components/market-signals-board.tsx", import.meta.url), "utf8");
 assert.match(board, /\/api\/market-signals/);
 assert.doesNotMatch(board, /\/alerts\/legacy|全部异动|完整记录入口/);
-assert.match(board, /突发异动/);
+assert.match(board, /强暴涨/);
+assert.match(board, /\/api\/market-signals\?market=equities/, "the minute-alert board now serves US equities only");
+assert.doesNotMatch(board, /lifecycle|启动候选|大涨后转弱|突发异动/);
 assert.match(board, /market-alert-watchlist/, "keeps the existing watchlist storage key");
 assert.doesNotMatch(board, /仅美股|含美股商品/);
 

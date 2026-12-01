@@ -31,7 +31,7 @@ type FocusWinRateStats = {
   horizons: Record<AlertOutcomeHorizon, HorizonStats>;
 };
 export type FocusWinRateRow = {
-  kind: AlertCategory | "startup" | "weakening";
+  kind: AlertCategory;
   triggers?: (FocusWinRateStats & { label: string })[];
 } & FocusWinRateStats;
 

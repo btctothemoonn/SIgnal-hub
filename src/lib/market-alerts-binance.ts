@@ -1493,10 +1493,8 @@ export async function startVolatilityWebSocketWorker(input: {
     const subscribedSymbols = new Set(subscribedMarkets.map((m) => m.symbol));
     const nowMs = Date.now();
     const since = nowMs - 24 * 60 * 60_000;
-    const cardSymbols = input.once ? new Set<string>() : new Set([
-      ...store.getRecentlyTriggeredSymbols(new Date(since).toISOString()),
-      ...store.listLifecycleEvents(since, nowMs).map(event => event.symbol),
-    ]);
+    const cardSymbols = input.once ? new Set<string>()
+      : new Set(store.getRecentlyTriggeredSymbols(new Date(since).toISOString()));
     const spareStreams = Math.max(0, 1024 - subscribedMarkets.length * 3 - 1);
     const chartOnlyMarkets = allMarkets.filter((m) => cardSymbols.has(m.symbol) && !subscribedSymbols.has(m.symbol))
       .slice(0, Math.min(32, spareStreams));

@@ -9,19 +9,9 @@ assert.equal(signalGrade(0), null);
 assert.equal(signalGrade(undefined), null);
 assert.equal(signalGrade(Number.NaN), null);
 
-const special = (type, side, level) => ({ focus: { kind: "special", event: { type, side, level } } });
-const summary = summarizeBoardRows([
-  special("volatility", "LONG", 3),
-  special("volatility", "SHORT", 2),
-  special("volatility", "SHORT", 1),
-  special("short_squeeze", "LONG", 3),
-  { focus: { kind: "startup" } },
-  { focus: { kind: "weakening" } },
-]);
-assert.deepEqual(summary, {
-  total: 6, special: 4, up: 1, down: 2, squeeze: 1, startup: 1, weakening: 1,
-  grades: { S: 2, A: 1, B: 1 },
-});
+const card = (side, level) => ({ focus: { side, level } });
+const summary = summarizeBoardRows([card("LONG", 3), card("SHORT", 2), card("SHORT", 1), card("LONG", 3)]);
+assert.deepEqual(summary, { total: 4, up: 2, down: 2, grades: { S: 2, A: 1, B: 1 } });
 assert.deepEqual(summarizeBoardRows([]).grades, { S: 0, A: 0, B: 0 });
 
 const rates = [

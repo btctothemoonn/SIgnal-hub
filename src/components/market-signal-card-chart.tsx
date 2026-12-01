@@ -11,7 +11,7 @@ export function cardTime(at: number) {
   return Number.isFinite(at) ? timeFormatter.format(at) : "—";
 }
 
-const MARK_COLOR = { burst: "text-warning", startup: "text-success", pumped: "text-warning", weakening: "text-danger", up: "text-info", down: "text-danger", squeeze: "text-warning" };
+const MARK_COLOR = { up: "text-info", down: "text-danger" };
 
 export function MarketSignalCardChart({ row, candles, endMs, compact = false }: {
   row: CardRow; candles: Parameters<typeof getCardChart>[0]; endMs: number; compact?: boolean;

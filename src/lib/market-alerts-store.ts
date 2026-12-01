@@ -24,7 +24,6 @@ import type {
 } from "./market-opportunity-core.ts";
 import type { MarketOpportunityCandidateState } from "./market-opportunity-selection.ts";
 import { focusAlertTrigger, specialAlertCategory, type FocusAlertCandidate } from "./market-focus-win-rates.ts";
-import { createMarketLifecycleStore } from "./market-lifecycle.ts";
 import { createVolumeObservationStore } from "./market-volume-observations.ts";
 import { createMarketBriefStore } from "./market-alert-brief-store.ts";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
@@ -263,7 +262,6 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   const briefStore = createMarketBriefStore(db);
   initializeAlertsRetention(db);
   const { prune: pruneVolumeObservations, ...volumeObservations } = createVolumeObservationStore(db, transaction);
-  const lifecycle = createMarketLifecycleStore(db, transaction);
   const pushOutbox = createImportantPushOutbox(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS market_volatility_state (
@@ -472,8 +470,6 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     INSERT OR IGNORE INTO market_alert_revision (id, revision) VALUES (1, 0);
   `);
   const revisionTables = [
-    "market_volume_hits",
-    "market_lifecycle_events",
     "market_alert_brief",
     "market_volatility_state",
     "market_squeeze_active",
@@ -2010,7 +2006,6 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     reserveVolatilityAlert,
     ...briefStore,
     ...volumeObservations,
-    ...lifecycle,
     commitVolatilityAlert,
     commitVolatilityAlertUncertain,
     releaseVolatilityAlert,

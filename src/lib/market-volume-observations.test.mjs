@@ -22,33 +22,24 @@ try {
   const revision = store.getMarketAlertsRevision();
   const seed = run(20, (i) => bar(i, i < 10 ? 8_000 : 12_000));
   store.recordCardMinutes(seed, closeTime(19));
-  assert.equal(store.getMarketAlertsRevision(), revision);
   store.recordCardMinutes([bar(20, 50_000), bar(21, 59_999), bar(22, 66_000)], closeTime(22));
-  // The 21st minute has prior median 10k, the 22nd and 23rd have median 12k.
-  const episode = { symbol: "BTCUSDT", firstAt: closeTime(20), firstPrice: 101,
-    firstRatio: 5, firstQuoteVolume: 50_000, lastAt: closeTime(22), count: 2 };
-  assert.deepEqual(store.listVolumeEpisodes(0, closeTime(20) - 1), []);
-  assert.deepEqual(store.listVolumeEpisodes(closeTime(22), closeTime(22)), [episode]);
-  assert.deepEqual(store.listVolumeEpisodes(0, closeTime(21)), [{ ...episode, lastAt: closeTime(20), count: 1 }]);
-  const after = store.getMarketAlertsRevision();
-  assert.ok(after > revision);
+  // Card minutes are chart data only: even a 5x volume minute does not wake the board stream.
+  assert.equal(store.getMarketAlertsRevision(), revision);
   store.close();
   store = openMarketAlertsStore(path);
   store.recordCardMinutes([...seed, bar(20, 99_000), bar(22, 66_000)], closeTime(22));
-  assert.equal(store.getMarketAlertsRevision(), after, "duplicate closes survive worker restart");
-  assert.deepEqual(store.listVolumeEpisodes(0, closeTime(22)), [episode]);
-  const mixed = ["GAPUSDT", "TRADUSDT", "XUSDC", "ZEROUSDT", "THINUSDT"].flatMap((s) =>
-    run(21, (i) => bar(i, i === 20 ? (s === "THINUSDT" ? 49_999 : 60_000) : s === "ZEROUSDT" ? 0 : 2_000, s, s !== "TRADUSDT"))
-      .filter((b) => !(s === "GAPUSDT" && b.at === at(11))));
-  store.recordCardMinutes(mixed, closeTime(20));
-  assert.deepEqual(store.listVolumeEpisodes(0, closeTime(22)), [episode]);
-  store.recordCardMinutes([bar(11, 2000, "GAPUSDT")], closeTime(22));
-  assert.equal(store.listVolumeEpisodes(0, closeTime(22)).find((e) => e.symbol === "GAPUSDT").firstRatio, 30);
-  store.recordCardMinutes(run(22, (i) => bar(119 + i, i >= 20 ? 60_000 : 10_000)), closeTime(140));
-  const split = store.listVolumeEpisodes(at(139), closeTime(140));
-  assert.deepEqual(split.map((e) => [e.firstAt, e.lastAt, e.count]), [
-    [closeTime(140), closeTime(140), 1], [closeTime(20), closeTime(139), 3],
-  ]);
+  {
+    const reader = new DatabaseSync(path);
+    try {
+      assert.equal(reader.prepare("SELECT quote_volume AS q FROM market_card_minutes WHERE symbol='BTCUSDT' AND at=?").get(at(20)).q,
+        50_000, "duplicate closes survive worker restart");
+      assert.equal(reader.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name='market_volume_hits'").get().n, 0,
+        "the retired burst detector no longer creates its table");
+    } finally { reader.close(); }
+  }
+  store.recordCardMinutes([bar(21, 1_000, "XUSDC"), { ...bar(21, 1_000, "BADUSDT"), low: 103 }], closeTime(22));
+  assert.deepEqual(store.getCardCandles(["XUSDC", "BADUSDT"], closeTime(22)), {});
+  assert.equal(store.getCardCandles(["BTCUSDT"], closeTime(22)).BTCUSDT.length, 23);
   store.recordCardMinutes(run(61, (i) => bar(140 + i, 10_000, "AAPLUSDT", false)), closeTime(200));
   const cards = store.getCardCandles(["AAPLUSDT"], closeTime(200));
   assert.equal(cards.AAPLUSDT.length, 60);
@@ -62,7 +53,6 @@ try {
     assert.deepEqual(db.prepare("SELECT minute_at FROM market_liquidation_coverage ORDER BY minute_at").all().map(r => r.minute_at), [at(2), at(3)]);
     store.pruneMarketAlertsRetention(at(200) + 31 * 86_400_000);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM market_liquidation_coverage").get().n, 0);
-    assert.deepEqual(store.listVolumeEpisodes(0, at(201)), []);
     assert.deepEqual(store.getCardCandles(["AAPLUSDT"], closeTime(200)).AAPLUSDT ?? [], []);
   } finally { db.close(); }
 } finally {
@@ -169,7 +159,6 @@ try {
   const btcFive = wsStore.getCardFiveMinuteCandles(["BTCUSDT"], wall).BTCUSDT.find(bar => bar.at === fiveAt);
   assert.equal(btcFive.close, 106, "the normal WS seed retains the native five-minute close");
   assert.equal(btcFive.quoteVolume, 77_000);
-  assert.deepEqual(wsStore.listVolumeEpisodes(0, wall).map(e => [e.symbol, e.firstRatio, e.count]), [["BTCUSDT", 5, 1]]);
   assert.deepEqual(wsStore.getCardCandles(["BTCUSDT"], wall).BTCUSDT.slice(-2).map(c => c.at), [at(180), at(181)]);
   assert.equal(wsStore.getCardCandles(["AAPLUSDT"], wall).AAPLUSDT.at(-1).at, at(180));
   const reader = new DatabaseSync(wsPath);
@@ -217,4 +206,4 @@ try {
   wsStore.close();
   rmSync(wsDir, { recursive: true, force: true });
 }
-console.log("ok - closed minute candles, volume episodes and liquidation stream coverage");
+console.log("ok - closed minute candles and liquidation stream coverage");

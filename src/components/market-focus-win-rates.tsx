@@ -6,8 +6,6 @@ const SIGNALS = {
   pump: { label: "强暴涨", direction: "看涨" },
   crash: { label: "强暴跌", direction: "看跌" },
   squeeze: { label: "轧空", direction: "看涨" },
-  startup: { label: "启动候选", direction: "看涨" },
-  weakening: { label: "大涨后转弱", direction: "看跌" },
 } as const;
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 const signedPercent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1, signDisplay: "exceptZero" });

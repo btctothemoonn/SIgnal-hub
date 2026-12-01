@@ -396,7 +396,6 @@ try {
     assert.deepEqual(equityStore.getOpportunitySeedData({ since }), []);
     assert.deepEqual(equityStore.getMarketAlertsSnapshot().marketRanking, []);
     assert.ok(equityStore.getCardCandles(["SNDKUSDT"], startedAt + 120_000).SNDKUSDT.length >= 40);
-    assert.deepEqual(equityStore.listVolumeEpisodes(startedAt - 3_600_000, startedAt + 120_000), []);
     let subscription;
     await assert.rejects(startVolatilityWebSocketWorker({
       store: equityStore, client: clientAt(startedAt), config: { wsTopN: 1 },

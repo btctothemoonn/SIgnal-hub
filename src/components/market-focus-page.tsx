@@ -15,7 +15,7 @@ const markets = [
 export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
   const equities = market === "equities";
   // Crypto shows the multi-day run lifecycle; US equities keep the minute-alert focus board.
-  const data = equities ? getMarketSignalsBoardData(undefined, market) : getMarketRunnerBoardData();
+  const data = equities ? getMarketSignalsBoardData() : getMarketRunnerBoardData();
   const { online, total } = getBoardWorkerHealth(data.health, market, Date.parse(data.generatedAt));
 
   return (

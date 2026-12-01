@@ -31,35 +31,23 @@ function KpiTile({ label, value, hint, valueClassName = "text-foreground" }: {
   );
 }
 
-export function MarketBoardKpis({ summary, windowKey, rates, btc24h, equities }: {
+export function MarketBoardKpis({ summary, windowKey, rates }: {
   summary: BoardSummary;
   windowKey: string;
   rates: MarketSignalsBoardData["focusWinRates"];
-  btc24h: number | null | undefined;
-  equities: boolean;
 }) {
   const hit = aggregateWinRate(rates.rows, "1h");
-  const winRate = (
-    <KpiTile key="win" label={`近 ${rates.windowDays} 天胜率`}
-      value={hit.rate == null ? "—" : percent.format(hit.rate)}
-      valueClassName={hit.rate == null ? "text-muted" : hit.rate >= 0.5 ? "text-success" : "text-danger"}
-      hint={hit.settled ? `1h 口径 · ${hit.wins}/${hit.settled}` : "1h 口径 · 暂无结算"} />
-  );
   return (
     <dl data-market-board-kpis aria-label="异动总览"
-      className={`-mx-3 flex min-w-0 snap-x gap-2.5 overflow-x-auto px-3 [scrollbar-width:none] sm:mx-0 sm:grid sm:grid-cols-3 sm:gap-3 sm:overflow-visible sm:px-0 [&::-webkit-scrollbar]:hidden ${equities ? "xl:grid-cols-4" : "xl:grid-cols-5"}`}>
+      className="-mx-3 flex min-w-0 snap-x gap-2.5 overflow-x-auto px-3 [scrollbar-width:none] sm:mx-0 sm:grid sm:grid-cols-3 sm:gap-3 sm:overflow-visible sm:px-0 xl:grid-cols-4 [&::-webkit-scrollbar]:hidden">
       <KpiTile label={`活跃信号 · ${windowKey}`} value={String(summary.total)}
         hint={`S 级 ${summary.grades.S} · A 级 ${summary.grades.A} · B 级 ${summary.grades.B}`} />
-      {equities ? <>
-        <KpiTile label="强暴涨" value={String(summary.up)} valueClassName={summary.up ? "text-success" : "text-foreground"} hint="合约价格快速拉升" />
-        <KpiTile label="强暴跌" value={String(summary.down)} valueClassName={summary.down ? "text-danger" : "text-foreground"} hint="合约价格快速下挫" />
-        {winRate}
-      </> : <>
-        <KpiTile label="突发异动" value={String(summary.special)} hint={`暴涨 ${summary.up} · 暴跌 ${summary.down} · 轧空 ${summary.squeeze}`} />
-        <KpiTile label="启动 / 转弱" value={`${summary.startup} / ${summary.weakening}`} hint="启动候选 · 大涨后转弱" />
-        {winRate}
-        <KpiTile label="BTC 24h" value={signed(btc24h, 2)} valueClassName={toneOf(btc24h)} hint="市场方向参考" />
-      </>}
+      <KpiTile label="强暴涨" value={String(summary.up)} valueClassName={summary.up ? "text-success" : "text-foreground"} hint="合约价格快速拉升" />
+      <KpiTile label="强暴跌" value={String(summary.down)} valueClassName={summary.down ? "text-danger" : "text-foreground"} hint="合约价格快速下挫" />
+      <KpiTile label={`近 ${rates.windowDays} 天胜率`}
+        value={hit.rate == null ? "—" : percent.format(hit.rate)}
+        valueClassName={hit.rate == null ? "text-muted" : hit.rate >= 0.5 ? "text-success" : "text-danger"}
+        hint={hit.settled ? `1h 口径 · ${hit.wins}/${hit.settled}` : "1h 口径 · 暂无结算"} />
     </dl>
   );
 }
@@ -70,21 +58,17 @@ const gradeStyles: Record<SignalGrade, string> = {
   B: "bg-workspace-surface-raised text-muted",
 };
 
-export function SignalGradeBadge({ grade, lifecycle }: { grade: SignalGrade | null; lifecycle?: "startup" | "weakening" }) {
-  const text = grade ?? (lifecycle === "weakening" ? "弱" : lifecycle === "startup" ? "启" : "·");
-  const style = grade ? gradeStyles[grade]
-    : lifecycle === "weakening" ? "bg-danger-soft text-danger" : "bg-info-soft text-info";
-  const title = grade ? `${grade} 级信号` : lifecycle === "weakening" ? "大涨后转弱" : "启动候选";
+export function SignalGradeBadge({ grade }: { grade: SignalGrade | null }) {
+  const title = grade ? `${grade} 级信号` : "未分级";
   return (
-    // Lifecycle cards already show their stage in the label pill, so their badge is decorative.
-    <span data-signal-grade={grade ?? lifecycle} title={title} aria-hidden={grade ? undefined : true}
-      className={`grid size-9 shrink-0 place-items-center rounded-md text-sm font-extrabold ${style}`}>
-      <span aria-hidden>{text}</span>{grade ? <span className="sr-only">{title}</span> : null}
+    <span data-signal-grade={grade} title={title}
+      className={`grid size-9 shrink-0 place-items-center rounded-md text-sm font-extrabold ${grade ? gradeStyles[grade] : "bg-workspace-surface-raised text-muted"}`}>
+      <span aria-hidden>{grade ?? "·"}</span><span className="sr-only">{title}</span>
     </span>
   );
 }
 
-export function MarketMovers({ tickers, symbols, equities }: { tickers: Ticker[]; symbols: string[]; equities: boolean }) {
+export function MarketMovers({ tickers, symbols }: { tickers: Ticker[]; symbols: string[] }) {
   const movers = rankMovers(tickers, symbols, 8);
   const max = Math.max(1, ...movers.map(ticker => Math.abs(ticker.pct24h ?? 0)));
   return (
@@ -117,27 +101,23 @@ export function MarketMovers({ tickers, symbols, equities }: { tickers: Ticker[]
             );
           })}
         </ol>
-      ) : <p className="py-6 text-center text-xs text-muted">{equities ? "暂无合约行情" : "暂无行情"}</p>}
+      ) : <p className="py-6 text-center text-xs text-muted">暂无合约行情</p>}
     </section>
   );
 }
 
+// The equities board only depends on the two price-alert workers.
 const WORKERS = [
   { key: "volatilityWs", label: "波动 · 实时" },
   { key: "volatilityRest", label: "波动 · 补扫" },
-  { key: "squeeze", label: "轧空扫描" },
-  { key: "opportunity", label: "机会扫描" },
 ] as const;
 
-export function MarketWorkerStatus({ health, equities, nowMs }: {
-  health: MarketSignalsBoardData["health"]; equities: boolean; nowMs: number;
-}) {
-  const workers = equities ? WORKERS.slice(0, 2) : WORKERS;
+export function MarketWorkerStatus({ health, nowMs }: { health: MarketSignalsBoardData["health"]; nowMs: number }) {
   return (
     <section aria-label="服务状态" className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <h2 className="mb-2.5 text-sm font-bold text-foreground">服务状态</h2>
       <ul className="flex flex-wrap gap-1.5">
-        {workers.map(worker => {
+        {WORKERS.map(worker => {
           const view = getMarketAlertWorkerView(health[worker.key], nowMs);
           const tone = view.online ? "bg-success-soft text-success" : view.tone === "danger" ? "bg-danger-soft text-danger" : "bg-warning-soft text-warning";
           return (

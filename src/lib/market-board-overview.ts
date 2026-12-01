@@ -12,38 +12,22 @@ export function signalGrade(level: number | null | undefined): SignalGrade | nul
   return "B";
 }
 
-type SummaryEvent = { type: string; side?: string | null; level?: number | null };
-type SummaryRow = { focus: { kind: string; event?: SummaryEvent } };
+type SummaryRow = { focus: { side?: string | null; level?: number | null } };
 
 export type BoardSummary = {
   total: number;
-  special: number;
   up: number;
   down: number;
-  squeeze: number;
-  startup: number;
-  weakening: number;
   grades: Record<SignalGrade, number>;
 };
 
 export function summarizeBoardRows(rows: readonly SummaryRow[]): BoardSummary {
-  const summary: BoardSummary = {
-    total: rows.length, special: 0, up: 0, down: 0, squeeze: 0, startup: 0, weakening: 0,
-    grades: { S: 0, A: 0, B: 0 },
-  };
-  for (const row of rows) {
-    const focus = row.focus;
-    if (focus.kind === "startup") summary.startup++;
-    else if (focus.kind === "weakening") summary.weakening++;
-    else if (focus.kind === "special" && focus.event) {
-      summary.special++;
-      const event = focus.event;
-      if (event.type === "short_squeeze") summary.squeeze++;
-      else if (event.side === "SHORT") summary.down++;
-      else summary.up++;
-      const grade = signalGrade(event.level);
-      if (grade) summary.grades[grade]++;
-    }
+  const summary: BoardSummary = { total: rows.length, up: 0, down: 0, grades: { S: 0, A: 0, B: 0 } };
+  for (const { focus } of rows) {
+    if (focus.side === "SHORT") summary.down++;
+    else summary.up++;
+    const grade = signalGrade(focus.level);
+    if (grade) summary.grades[grade]++;
   }
   return summary;
 }
