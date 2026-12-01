@@ -5,7 +5,7 @@ import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
-import type { RunnerBar, RunnerCoin, RunnerSnapshot } from "./market-runners.ts";
+import type { RunnerBar, RunnerCheck, RunnerCoin, RunnerEvent, RunnerSnapshot } from "./market-runners.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
 // Rules come from the 2026-08-31..11-11 backtest documented in docs/market-signals.md.
@@ -410,6 +410,17 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       universe INTEGER NOT NULL,
       coins_json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS market_runner_events (
+      symbol TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      event_json TEXT NOT NULL,
+      PRIMARY KEY(symbol, kind, at)
+    );
+    CREATE TABLE IF NOT EXISTS market_runner_quarter (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      checked_ms INTEGER NOT NULL
+    );
   `);
 
   function transaction<T>(fn: () => T): T {
@@ -421,6 +432,10 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
   if (!hasOiQuantity()) transaction(() => {
     // Another process opening the same database can complete the migration before we get the lock.
     if (!hasOiQuantity()) db.exec("ALTER TABLE market_positioning_hourly ADD COLUMN oi_quantity REAL");
+  });
+  const hasRunnerChecks = () => db.prepare("PRAGMA table_info(market_runner_snapshot)").all().some(row => row.name === "checks_json");
+  if (!hasRunnerChecks()) transaction(() => {
+    if (!hasRunnerChecks()) db.exec("ALTER TABLE market_runner_snapshot ADD COLUMN checks_json TEXT");
   });
   const hasBoardEligibility = () => db.prepare("PRAGMA table_info(market_symbol_class)").all().some(row => row.name === "active_usdt_perpetual");
   if (!hasBoardEligibility()) transaction(() => {
@@ -523,10 +538,10 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       return Number(row?.n ?? 0);
     },
     writeRunnerSnapshot(snapshot: RunnerSnapshot) {
-      db.prepare(`INSERT INTO market_runner_snapshot(id,hour_ms,computed_at,universe,coins_json) VALUES (1,?,?,?,?)
+      db.prepare(`INSERT INTO market_runner_snapshot(id,hour_ms,computed_at,universe,coins_json,checks_json) VALUES (1,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET hour_ms=excluded.hour_ms, computed_at=excluded.computed_at,
-          universe=excluded.universe, coins_json=excluded.coins_json`)
-        .run(snapshot.hourMs, snapshot.computedAt, snapshot.universe, JSON.stringify(snapshot.coins));
+          universe=excluded.universe, coins_json=excluded.coins_json, checks_json=excluded.checks_json`)
+        .run(snapshot.hourMs, snapshot.computedAt, snapshot.universe, JSON.stringify(snapshot.coins), JSON.stringify(snapshot.checks));
     },
     readRunnerSnapshot(): RunnerSnapshot | null {
       const row = db.prepare("SELECT * FROM market_runner_snapshot WHERE id=1").get() as Row | undefined;
@@ -534,7 +549,32 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       return {
         hourMs: Number(row.hour_ms), computedAt: String(row.computed_at), universe: Number(row.universe),
         coins: parseJson<RunnerCoin[]>(row.coins_json, []),
+        checks: parseJson<RunnerCheck[]>(row.checks_json, []),
       };
+    },
+    listRunnerEvents(fromMs: number): RunnerEvent[] {
+      return db.prepare("SELECT event_json FROM market_runner_events WHERE at>=? ORDER BY at, symbol, kind").all(fromMs)
+        .map(row => parseJson<RunnerEvent | null>((row as Row).event_json, null)).filter((event): event is RunnerEvent => event !== null);
+    },
+    /** Records new 15-minute confirmations; returns how many were not already stored. */
+    insertRunnerEvents(events: readonly RunnerEvent[]) {
+      return transaction(() => {
+        const stmt = db.prepare("INSERT OR IGNORE INTO market_runner_events(symbol,kind,at,event_json) VALUES (?,?,?,?)");
+        let added = 0;
+        for (const event of events) added += Number(stmt.run(event.symbol, event.kind, event.at, JSON.stringify(event)).changes);
+        return added;
+      });
+    },
+    pruneRunnerEvents(beforeMs: number) {
+      return Number(db.prepare("DELETE FROM market_runner_events WHERE at<?").run(beforeMs).changes);
+    },
+    readRunnerQuarterChecked() {
+      const row = db.prepare("SELECT checked_ms FROM market_runner_quarter WHERE id=1").get() as Row | undefined;
+      return row ? Number(row.checked_ms) : null;
+    },
+    markRunnerQuarterChecked(boundaryMs: number) {
+      db.prepare(`INSERT INTO market_runner_quarter(id,checked_ms) VALUES (1,?)
+        ON CONFLICT(id) DO UPDATE SET checked_ms=excluded.checked_ms`).run(boundaryMs);
     },
     prunePositioning(beforeMs: number) {
       return Number(db.prepare("DELETE FROM market_positioning_hourly WHERE hour_ms<?").run(beforeMs).changes);

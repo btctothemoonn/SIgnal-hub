@@ -153,7 +153,7 @@ function RunCard({ coin, ticker }: { coin: RunnerRunning; ticker?: Ticker }) {
       <div className="flex justify-between gap-2 text-[11.5px] text-muted">
         <span>离场线 <b className="font-mono text-foreground">{price(coin.trail)}</b></span>
         {live < coin.trail
-          ? <b className="text-danger">现价已跌破离场线，整点收盘确认</b>
+          ? <b className="text-danger">现价已跌破离场线，15 分钟收盘确认</b>
           : <span>还有 <b className="text-foreground">{room.toFixed(1)}%</b> 空间</span>}
         <span>高点 <b className="font-mono text-foreground">{price(coin.peak)}</b></span>
       </div>
@@ -293,7 +293,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
         <span className={`inline-block size-2 rounded-full ${connection === "live" && online === total && !stale ? "bg-success" : "bg-warning"}`} />
         <span>行情 {online}/{total} 在线</span>
         <span className={stale ? "text-warning" : undefined}>
-          · 阶段 {data.runners ? `${age(computedAt, nowMs)}更新，每小时收盘后重算` : "尚未计算，等待下一个整点"}
+          · 阶段 {data.runners ? `${age(computedAt, nowMs)}更新 · 整点重算，离场与撤退每 15 分钟确认` : "尚未计算，等待下一个整点"}
         </span>
         {data.runners ? <span>· 覆盖 {data.runners.universe} 个合约</span> : null}
         {connection === "retrying" ? <span className="text-warning">· 连接重试中</span> : null}
@@ -309,7 +309,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
         <Column label="主升中" dot="bg-success" count={`${running.length} 个 · 按涨幅排序`}
-          rule={`跟住，直到跌破离场线（最高收盘价回撤 ${R.trailPct}%）。距高点回撤 ≥${R.toppingDrawdownPct}% 变为「见顶迹象」。`}
+          rule={`跟住，直到 15 分钟收盘跌破离场线（最高小时收盘价回撤 ${R.trailPct}%）。距高点回撤 ≥${R.toppingDrawdownPct}% 变为「见顶迹象」。`}
           empty="当前没有处于主升段的币"
           more={running.length > RUN_CARD_LIMIT ? <button type="button" aria-expanded={showAllRuns} onClick={() => setShowAllRuns(value => !value)}
             className="mt-3 w-full rounded-lg border border-line bg-workspace-surface px-3 py-2 text-xs font-medium text-muted hover:text-foreground">
@@ -320,7 +320,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
         </Column>
         <div className="grid min-w-0 gap-4">
           <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
-            rule={`前期涨幅 ≥${R.exitPumpPct}%，从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
+            rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
             empty="当前没有大涨后破位的币"
             note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向）。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的只有 {B.exitMedium.winRatePct}%，仅作提醒。</>}>
             {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} />)}

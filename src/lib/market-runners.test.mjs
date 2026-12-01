@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { RUNNER_RULES, buildRunnerSnapshot, classifyRunner } from "./market-runners.ts";
+import { RUNNER_RULES, buildRunnerSnapshot, classifyRunner, quarterTriggers } from "./market-runners.ts";
 
 const H = 3_600_000;
 const origin = Date.UTC(2026, 10, 1);
@@ -109,4 +109,57 @@ test("the snapshot ignores coins without the latest hour and orders exits first"
   assert.equal(snapshot.universe, 3);
   assert.deepEqual(snapshot.coins.map(coin => [coin.symbol, coin.stage]), [["EXITUSDT", "exit"], ["RUNUSDT", "running"]]);
   assert.equal(buildRunnerSnapshot(new Map(), 0), null);
+});
+
+test("a 15-minute trail break ends a run even if the hourly close recovers", () => {
+  // The last hourly close, 1.85, is above the 1.5 trail but 7.5% under the high, so the run cannot restart.
+  const closes = [...flat(200), ...ramp(48, 1, 2), ...flat(9, 1.95), 1.85];
+  const bars = series(closes);
+  const lastClose = origin + closes.length * H;
+  assert.equal(classifyRunner("RUNUSDT", bars)?.stage, "running");
+  // Between the last two hourly closes the price closed a quarter at 1.45, under the 1.5 trail.
+  const breakAt = lastClose - 30 * 60_000;
+  assert.equal(classifyRunner("RUNUSDT", bars, [{ symbol: "RUNUSDT", kind: "trail", at: breakAt, price: 1.45 }]), null);
+  // As in the replay, an hourly close back within 5% of the high starts a new run from the next hour.
+  const back = classifyRunner("RUNUSDT", series([...closes.slice(0, -1), 1.95]), [{ symbol: "RUNUSDT", kind: "trail", at: breakAt, price: 1.45 }]);
+  assert.equal(back?.stage, "running");
+  assert.equal(back.startedAt, lastClose);
+  // A break recorded after the latest hourly close applies too; one before the run started does not.
+  assert.equal(classifyRunner("RUNUSDT", bars, [{ symbol: "RUNUSDT", kind: "trail", at: lastClose + 15 * 60_000, price: 1.45 }]), null);
+  assert.equal(classifyRunner("RUNUSDT", bars, [{ symbol: "RUNUSDT", kind: "trail", at: origin + 230 * H, price: 1.45 }])?.stage, "running");
+  // Another coin's event is ignored.
+  assert.equal(classifyRunner("RUNUSDT", bars, [{ symbol: "OTHERUSDT", kind: "trail", at: breakAt, price: 1.45 }])?.stage, "running");
+});
+
+test("a 15-minute exit opens the exit at its quarter close and keeps it until the peak is reclaimed", () => {
+  // +100% pump, then 1.5 hourly closes: 25% off the peak, so no hourly exit.
+  const closes = [...flat(210), ...ramp(24, 1, 2), ...flat(12, 1.5)];
+  const at = origin + closes.length * H + 15 * 60_000;
+  const event = { symbol: "EXITUSDT", kind: "exit", at, price: 1.35, peak: 2, peakAt: origin + 234 * H, base: 1, baseAt: origin + 66 * H };
+  assert.equal(classifyRunner("EXITUSDT", series(closes)), null);
+  const coin = classifyRunner("EXITUSDT", series(closes), [event]);
+  assert.equal(coin?.stage, "exit");
+  assert.equal(coin.strength, "medium");
+  assert.equal(coin.triggeredAt, at);
+  assert.equal(coin.triggerPrice, 1.35);
+  assert.equal(coin.peak, 2);
+  assert.equal(coin.pumpPct, 100);
+  // Later hours keep it; a close above the peak cancels it.
+  assert.equal(classifyRunner("EXITUSDT", series([...closes, 1.4, 1.42]), [event])?.stage, "exit");
+  assert.notEqual(classifyRunner("EXITUSDT", series([...closes, 1.4, 2.05]), [event])?.stage, "exit");
+});
+
+test("the hourly check carries the trail and the exit thresholds for the next 15-minute closes", () => {
+  const run = buildRunnerSnapshot(new Map([["RUNUSDT", series([...flat(200), ...ramp(48, 1, 2), ...flat(10, 1.95)])]]), 0);
+  // The run is also a +100% pump within 72h, so both thresholds are watched.
+  assert.deepEqual(run.checks, [{ symbol: "RUNUSDT", trail: 1.5,
+    exit: { peak: 2, peakAt: origin + 248 * H, base: 1, baseAt: origin + 80 * H, priorLow: 1.95 } }]);
+  const [check] = run.checks;
+  assert.deepEqual(quarterTriggers(check, 1.6, 123), []);
+  assert.deepEqual(quarterTriggers(check, 1.45, 123), [{ symbol: "RUNUSDT", kind: "trail", at: 123, price: 1.45 }]);
+  assert.deepEqual(quarterTriggers(check, 1.4, 123).map(event => event.kind), ["trail", "exit"]);
+  // A flat coin, or one already in exit, is not watched.
+  const quiet = buildRunnerSnapshot(new Map([["FLATUSDT", series(flat(258))],
+    ["EXITUSDT", series([...flat(210), ...ramp(24, 1, 3), ...flat(12, 2.4), 2.0])]]), 0);
+  assert.deepEqual(quiet.checks, []);
 });

@@ -1,6 +1,6 @@
 import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketClient } from "./market-alerts-binance.ts";
 import { isStableOrFiatBase } from "./market-alerts-core.ts";
-import { RUNNER_RULES, buildRunnerSnapshot } from "./market-runners.ts";
+import { RUNNER_RULES, buildRunnerSnapshot, quarterTriggers, type RunnerEvent } from "./market-runners.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { AiProvidersBlockedError, isQuotaExhaustedError } from "./ai-provider-fallback.ts";
@@ -40,6 +40,9 @@ const POSITIONING_SETTLE_MS = 3 * 60_000;
 const RUNNER_HISTORY_MS = 30 * 24 * HOUR_MS;
 const RUNNER_BACKFILL_HOURS = 336;
 const RUNNER_EXCLUDED = new Set(["PAXGUSDT", "XAUTUSDT"]);
+// A 15-minute bar is read one minute after it closes; checks stop if the hourly snapshot is over 2h old.
+const QUARTER_SETTLE_MS = 60_000;
+const QUARTER_STALE_MS = 2 * HOUR_MS;
 // Keep the official classification current for newly listed contracts.
 const SYMBOL_CLASS_REFRESH_MS = 15 * 60_000;
 
@@ -58,6 +61,7 @@ export type MarketSignalsCycleResult = {
   alertOutcomes: { seeded: number; updated: number; symbols: number };
   positioning: { hourMs: number; symbols: number; volatile: number; coil: number } | null;
   runners: { hourMs: number; universe: number; coins: number } | null;
+  runnerChecks: { boundaryMs: number; symbols: number; events: number } | null;
   notes: number;
   errors: string[];
 };
@@ -361,16 +365,59 @@ async function runPositioning(input: {
   result.positioning = { hourMs, symbols: stored, volatile, coil };
 }
 
+function classifyRunners(signals: MarketSignalsStore, latest: number, nowMs: number, coinSymbols: Set<string>) {
+  const eligible = new Set([...coinSymbols].filter(symbol => !excludedSymbol(symbol) && !RUNNER_EXCLUDED.has(symbol)));
+  return buildRunnerSnapshot(signals.readPositioningSeries(latest - RUNNER_HISTORY_MS, eligible), nowMs,
+    signals.listRunnerEvents(latest - RUNNER_HISTORY_MS));
+}
+
 // Classify the multi-day run lifecycle once per new positioning hour. It reads stored closes only.
 function runRunners(input: { signals: MarketSignalsStore; nowMs: number; result: MarketSignalsCycleResult; coinSymbols: Set<string> }) {
   const { signals, nowMs, result, coinSymbols } = input;
   const latest = signals.readMeta().lastPositioningHourMs;
   if (latest === null || (signals.readRunnerSnapshot()?.hourMs ?? -Infinity) >= latest) return;
-  const eligible = new Set([...coinSymbols].filter(symbol => !excludedSymbol(symbol) && !RUNNER_EXCLUDED.has(symbol)));
-  const snapshot = buildRunnerSnapshot(signals.readPositioningSeries(latest - RUNNER_HISTORY_MS, eligible), nowMs);
+  const snapshot = classifyRunners(signals, latest, nowMs, coinSymbols);
   if (!snapshot || snapshot.hourMs < latest) return;
   signals.writeRunnerSnapshot(snapshot);
+  signals.pruneRunnerEvents(latest - RUNNER_HISTORY_MS);
   result.runners = { hourMs: snapshot.hourMs, universe: snapshot.universe, coins: snapshot.coins.length };
+}
+
+// Between hourly recomputes, compare each closed 15-minute bar of the coins on watch (live runs and
+// +100% pumps) with the thresholds fixed at the latest hourly close. A confirmation is recorded and
+// the board is reclassified right away.
+async function runQuarterChecks(input: {
+  signals: MarketSignalsStore; client: BinanceMarketClient; nowMs: number; result: MarketSignalsCycleResult; coinSymbols: Set<string>;
+}) {
+  const { signals, client, nowMs, result, coinSymbols } = input;
+  const Q = RUNNER_RULES.quarterMs;
+  const boundary = Math.floor((nowMs - QUARTER_SETTLE_MS) / Q) * Q;
+  const checked = signals.readRunnerQuarterChecked();
+  if (!client.getKlinesSince || (checked !== null && checked >= boundary)) return;
+  const snapshot = signals.readRunnerSnapshot();
+  // Thresholds come from the latest hourly close; skip a stale snapshot rather than act on old levels.
+  const fresh = snapshot && boundary > snapshot.hourMs + HOUR_MS && boundary - (snapshot.hourMs + HOUR_MS) <= QUARTER_STALE_MS;
+  const checks = fresh ? snapshot.checks.filter(check => coinSymbols.has(check.symbol)) : [];
+  const found: RunnerEvent[] = [];
+  let symbols = 0;
+  for (const check of checks) {
+    try {
+      const bar = normalizeKlines(await client.getKlinesSince(check.symbol, "15m", boundary - Q, 2))
+        .find(row => row.t === boundary - Q);
+      if (!bar) continue;
+      symbols++;
+      found.push(...quarterTriggers(check, bar.c, boundary));
+    } catch (error) {
+      result.errors.push(`runner 15m ${check.symbol}: ${safeError(error)}`);
+    }
+  }
+  const added = found.length ? signals.insertRunnerEvents(found) : 0;
+  if (added && snapshot) {
+    const next = classifyRunners(signals, snapshot.hourMs, nowMs, coinSymbols);
+    if (next && next.hourMs === snapshot.hourMs) signals.writeRunnerSnapshot(next);
+  }
+  signals.markRunnerQuarterChecked(boundary);
+  result.runnerChecks = { boundaryMs: boundary, symbols, events: added };
 }
 
 // One neutral sentence per pullback / coil signal, generated after the signal is recorded so pushes never wait on AI.
@@ -421,7 +468,7 @@ export async function runMarketSignalsCycle(input: {
   const result: MarketSignalsCycleResult = {
     anchors: 0, symbolsChecked: 0, filled: 0, pushed: 0, outcomes: 0,
     alertOutcomes: { seeded: 0, updated: 0, symbols: 0 },
-    positioning: null, runners: null, notes: 0, errors: [],
+    positioning: null, runners: null, runnerChecks: null, notes: 0, errors: [],
   };
   try {
     try {
@@ -446,6 +493,11 @@ export async function runMarketSignalsCycle(input: {
       runRunners({ signals, nowMs, result, coinSymbols });
     } catch (error) {
       result.errors.push(`runners: ${safeError(error)}`);
+    }
+    try {
+      await runQuarterChecks({ signals, client, nowMs, result, coinSymbols });
+    } catch (error) {
+      result.errors.push(`runner checks: ${safeError(error)}`);
     }
     if (rules.aiEnabled) await runNotes({ alerts, signals, nowMs, rules, result, env, generate: input.generateNote });
     signals.markCycle({ nowMs, error: result.errors.length ? result.errors.slice(0, 3).join("; ") : null });

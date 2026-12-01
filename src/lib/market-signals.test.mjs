@@ -311,6 +311,45 @@ store.close();
   assert.deepEqual(snapshot.coins.map(coin => [coin.symbol, coin.stage, coin.trail]), [["RUNUSDT", "running", 1.5]]);
   const again = await runMarketSignalsCycle({ env: {}, nowMs: nowMs + 5 * 60_000, alerts, signals, client });
   assert.equal(again.runners, null);
+  // The hourly close itself is left to the hourly recompute.
+  assert.deepEqual(cycle.runnerChecks, { boundaryMs: last + H, symbols: 0, events: 0 });
+  assert.deepEqual(signals.readRunnerSnapshot().checks.map(check => [check.symbol, check.trail]), [["RUNUSDT", 1.5]]);
+
+  // 15 minutes after the hourly close, the quarter bar closed at 1.45 under the 1.5 trail.
+  const boundary = last + H + 15 * 60_000;
+  const requested = [];
+  const quarterClient = { ...client, async getKlinesSince(symbol, interval, start, limit) {
+    requested.push([symbol, interval, start, limit]);
+    return [[boundary - 15 * 60_000, "1.6", "1.62", "1.44", "1.45", "1", boundary - 1]];
+  } };
+  const quarter = await runMarketSignalsCycle({ env: {}, nowMs: boundary + 60_000 + 30_000, alerts, signals, client: quarterClient });
+  assert.deepEqual(requested, [["RUNUSDT", "15m", boundary - 15 * 60_000, 2]]);
+  assert.deepEqual(quarter.runnerChecks, { boundaryMs: boundary, symbols: 1, events: 1 });
+  assert.deepEqual(signals.listRunnerEvents(0).map(event => [event.symbol, event.kind, event.at, event.price]), [["RUNUSDT", "trail", boundary, 1.45]]);
+  assert.deepEqual(signals.readRunnerSnapshot().coins, [], "the board drops the run without waiting for the next hour");
+  assert.equal(signals.readRunnerSnapshot().hourMs, last);
+  // The same quarter is not checked twice; the next hourly recompute keeps the break.
+  requested.length = 0;
+  assert.equal((await runMarketSignalsCycle({ env: {}, nowMs: boundary + 4 * 60_000, alerts, signals, client: quarterClient })).runnerChecks, null);
+  assert.deepEqual(requested, []);
+  signals.upsertPositioning([{ symbol: "RUNUSDT", hourMs: last + H, close: 1.95, oiValue: null, funding: null }]);
+  signals.markPositioning(last + H, last + 2 * H);
+  const nextHour = await runMarketSignalsCycle({ env: {}, nowMs: last + 2 * H + 10 * 60_000, alerts, signals, client });
+  assert.deepEqual(nextHour.runners, { hourMs: last + H, universe: 1, coins: 1 });
+  assert.equal(signals.readRunnerSnapshot().coins[0].startedAt, last + 2 * H, "back near the high, a new run starts after the break");
+  signals.close();
+}
+
+// A stale hourly snapshot stops the 15-minute checks instead of acting on old levels.
+{
+  const signals = openMarketSignalsStore(":memory:");
+  signals.writeRunnerSnapshot({ hourMs: T, computedAt: new Date(T).toISOString(), universe: 1, coins: [], checks: [{ symbol: "AUSDT", trail: 1 }] });
+  signals.replaceSymbolClasses([{ symbol: "AUSDT", underlyingType: "COIN", activeUsdtPerpetual: true }], T);
+  let calls = 0;
+  const client = { async getKlinesSince() { calls++; return []; }, async getHourlyOpenInterest() { return []; }, async getPremiumIndex() { return []; }, async getTickers24h() { return []; } };
+  const cycle = await runMarketSignalsCycle({ env: {}, nowMs: T + 4 * H, alerts: { listAlertEvents: () => [] }, signals, client });
+  assert.deepEqual(cycle.runnerChecks, { boundaryMs: T + 3 * H + 45 * 60_000, symbols: 0, events: 0 });
+  assert.equal(calls, 0);
   signals.close();
 }
 

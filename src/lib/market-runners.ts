@@ -28,6 +28,8 @@ export const RUNNER_RULES = {
   // History needed before a coin can be classified (10 days of contiguous hours).
   minHours: 240,
   sparkHours: 240,
+  // Trail breaks and exit breakdowns are confirmed on 15-minute closes between the hourly recomputes.
+  quarterMs: 15 * 60_000,
 } as const;
 
 // Replay results shown next to the live signals (fees excluded). Update together with docs/market-runners.md.
@@ -80,12 +82,25 @@ export type RunnerWatch = RunnerBase & {
 
 export type RunnerCoin = RunnerRunning | RunnerExit | RunnerWatch;
 
+/** A 15-minute close confirmation recorded between hourly closes. `at` is the 15-minute close time. */
+export type RunnerEvent =
+  | { symbol: string; kind: "trail"; at: number; price: number }
+  | { symbol: string; kind: "exit"; at: number; price: number; peak: number; peakAt: number; base: number; baseAt: number };
+
+/** Thresholds the next 15-minute closes are compared against, fixed at the latest hourly close. */
+export type RunnerCheck = {
+  symbol: string;
+  trail: number | null;
+  exit?: { peak: number; peakAt: number; base: number; baseAt: number; priorLow: number };
+};
+
 export type RunnerSnapshot = {
   /** Open time of the latest hourly bar included. */
   hourMs: number;
   computedAt: string;
   universe: number;
   coins: RunnerCoin[];
+  checks: RunnerCheck[];
 };
 
 function argMin(closes: number[], from: number, to: number) {
@@ -110,20 +125,48 @@ function contiguousTail(bars: readonly RunnerBar[]) {
   return sorted.slice(Math.max(0, start));
 }
 
-/** Classify one coin from its hourly bars, or return null when it is in none of the board stages. */
-export function classifyRunner(symbol: string, input: readonly RunnerBar[]): RunnerCoin | null {
+type ExitState = { idx: number; triggeredAt: number; triggerPrice: number; peak: number; peakAt: number; base: number; baseAt: number };
+
+/**
+ * Classify one coin from its hourly bars, or return null when it is in none of the board stages.
+ * `events` are the 15-minute confirmations recorded between hourly closes (see `quarterTriggers`);
+ * a trail break ends the run and an exit trigger opens the exit as of the 15-minute close.
+ */
+export function classifyRunner(symbol: string, input: readonly RunnerBar[], events: readonly RunnerEvent[] = []): RunnerCoin | null {
+  return evaluateRunner(symbol, input, events).coin;
+}
+
+function evaluateRunner(symbol: string, input: readonly RunnerBar[], events: readonly RunnerEvent[]): { coin: RunnerCoin | null; check: RunnerCheck | null } {
   const R = RUNNER_RULES;
   const bars = contiguousTail(input);
   const n = bars.length - 1;
-  if (bars.length < R.minHours) return null;
+  if (bars.length < R.minHours) return { coin: null, check: null };
   const closes = bars.map(bar => bar.close);
   const closeAt = (i: number) => bars[i].hourMs + HOUR_MS;
+  const quarter = [...events].filter(event => event.symbol === symbol).sort((a, b) => a.at - b.at);
 
   let run: { startIdx: number; baseIdx: number; peakIdx: number } | null = null;
-  let exit: { idx: number; peakIdx: number; baseIdx: number } | null = null;
+  let exit: ExitState | null = null;
+  let runEndedAt = -Infinity;
+  // 15-minute confirmations inside (from, to] apply before the hourly close at `to`.
+  let nextEvent = 0;
+  const applyEvents = (from: number, to: number, hour: number) => {
+    while (nextEvent < quarter.length && quarter[nextEvent].at <= to) {
+      const event = quarter[nextEvent++];
+      if (event.at <= from) continue;
+      if (event.kind === "trail" && run && event.at > closeAt(run.startIdx)) {
+        run = null;
+        runEndedAt = event.at;
+      }
+      if (event.kind === "exit" && !exit) {
+        exit = { idx: hour, triggeredAt: event.at, triggerPrice: event.price, peak: event.peak, peakAt: event.peakAt, base: event.base, baseAt: event.baseAt };
+      }
+    }
+  };
   // Replay every hour that has a full lookback so a run keeps the peak it set days ago.
   for (let i = R.minHours - 1; i <= n; i++) {
     const close = closes[i];
+    applyEvents(closeAt(i - 1), closeAt(i), i);
     if (!run) {
       const high = closes[argMax(closes, i - (R.runNearHighHours - 1), i)];
       if (close >= high * (1 - R.runNearHighPct / 100)) {
@@ -132,10 +175,14 @@ export function classifyRunner(symbol: string, input: readonly RunnerBar[]): Run
       }
     } else {
       if (close > closes[run.peakIdx]) run.peakIdx = i;
-      if (close < closes[run.peakIdx] * (1 - R.trailPct / 100)) run = null;
+      if (close < closes[run.peakIdx] * (1 - R.trailPct / 100)) {
+        run = null;
+        runEndedAt = closeAt(i);
+      }
     }
 
-    if (exit && (close > closes[exit.peakIdx] || i - exit.idx > R.exitShowHours)) exit = null;
+    const open = exit as ExitState | null;
+    if (open && (close > open.peak || i - open.idx > R.exitShowHours)) exit = null;
     if (!exit) {
       const peakIdx = argMax(closes, i - (R.exitPeakHours - 1), i);
       if (peakIdx < i && close <= closes[peakIdx] * (1 - R.exitDrawdownPct / 100)) {
@@ -143,11 +190,14 @@ export function classifyRunner(symbol: string, input: readonly RunnerBar[]): Run
         let priorLow = Infinity;
         for (let k = i - R.exitBreakHours; k < i; k++) priorLow = Math.min(priorLow, closes[k]);
         if (closes[peakIdx] >= closes[baseIdx] * (1 + R.exitPumpPct / 100) && close < priorLow) {
-          exit = { idx: i, peakIdx, baseIdx };
+          exit = { idx: i, triggeredAt: closeAt(i), triggerPrice: close, peak: closes[peakIdx], peakAt: closeAt(peakIdx),
+            base: closes[baseIdx], baseAt: closeAt(baseIdx) };
         }
       }
     }
   }
+  // Confirmations after the latest hourly close.
+  applyEvents(closeAt(n), Infinity, n);
 
   const price = closes[n];
   const sparkFrom = Math.max(0, n - (R.sparkHours - 1));
@@ -162,52 +212,94 @@ export function classifyRunner(symbol: string, input: readonly RunnerBar[]): Run
     sparkStartMs: closeAt(sparkFrom),
   };
 
-  if (exit) {
-    const peak = closes[exit.peakIdx], low = closes[exit.baseIdx];
-    const pumpPct = 100 * (peak / low - 1);
-    return {
-      ...base, stage: "exit", strength: pumpPct >= R.exitStrongPumpPct ? "strong" : "medium",
-      triggeredAt: closeAt(exit.idx), triggerPrice: closes[exit.idx],
-      base: low, baseAt: closeAt(exit.baseIdx), peak, peakAt: closeAt(exit.peakIdx),
-      pumpPct: round(pumpPct), drawdownPct: round(100 * (1 - price / peak)),
-    };
+  // What the next 15-minute closes are compared against: the run's trail line, and for a coin
+  // that pumped at least +100% within 72h, the exit thresholds from the completed hours.
+  let check: RunnerCheck | null = null;
+  const activeRun = run as { startIdx: number; baseIdx: number; peakIdx: number } | null;
+  const trail = activeRun ? round(closes[activeRun.peakIdx] * (1 - R.trailPct / 100)) : null;
+  if (!exit) {
+    const peakIdx = argMax(closes, n - (R.exitPeakHours - 1), n);
+    const baseIdx = argMin(closes, peakIdx - R.runLookbackHours, peakIdx);
+    const watchExit = closes[peakIdx] >= closes[baseIdx] * (1 + R.exitPumpPct / 100);
+    if (trail !== null || watchExit) {
+      check = { symbol, trail };
+      if (watchExit) {
+        check.exit = { peak: closes[peakIdx], peakAt: closeAt(peakIdx), base: closes[baseIdx], baseAt: closeAt(baseIdx),
+          priorLow: closes[argMin(closes, n - (R.exitBreakHours - 1), n)] };
+      }
+    }
   }
-  if (run) {
-    const peak = closes[run.peakIdx], low = closes[run.baseIdx];
+
+  const done = exit as ExitState | null;
+  if (done) {
+    const pumpPct = 100 * (done.peak / done.base - 1);
+    return { check, coin: {
+      ...base, stage: "exit", strength: pumpPct >= R.exitStrongPumpPct ? "strong" : "medium",
+      triggeredAt: done.triggeredAt, triggerPrice: done.triggerPrice,
+      base: done.base, baseAt: done.baseAt, peak: done.peak, peakAt: done.peakAt,
+      pumpPct: round(pumpPct), drawdownPct: round(100 * (1 - price / done.peak)),
+    } };
+  }
+  if (activeRun) {
+    const peak = closes[activeRun.peakIdx], low = closes[activeRun.baseIdx];
     const drawdownPct = 100 * (1 - price / peak);
-    return {
+    return { check, coin: {
       ...base, stage: drawdownPct >= R.toppingDrawdownPct ? "topping" : "running",
-      startedAt: closeAt(run.startIdx), base: low, baseAt: closeAt(run.baseIdx), peak, peakAt: closeAt(run.peakIdx),
+      startedAt: closeAt(activeRun.startIdx), base: low, baseAt: closeAt(activeRun.baseIdx), peak, peakAt: closeAt(activeRun.peakIdx),
       trail: round(peak * (1 - R.trailPct / 100)),
       gainPct: round(100 * (price / low - 1)), peakGainPct: round(100 * (peak / low - 1)), drawdownPct: round(drawdownPct),
-    };
+    } };
   }
+  // A run that ended within 72h is not a fresh start.
+  if (closeAt(n) - runEndedAt <= R.runNearHighHours * HOUR_MS) return { check, coin: null };
   const lowIdx = argMin(closes, n - 71, n);
   const high = closes[argMax(closes, n - 71, n)];
   if (price > closes[n - 24] && closes[n - 24] > closes[n - 48] && closes[n - 48] > closes[n - 72] &&
       price >= closes[lowIdx] * (1 + R.watchGainPct / 100) && price >= high * (1 - R.watchNearHighPct / 100)) {
-    return { ...base, stage: "watch", low: closes[lowIdx], lowAt: closeAt(lowIdx), gain3dPct: round(100 * (price / closes[lowIdx] - 1)) };
+    return { check, coin: { ...base, stage: "watch", low: closes[lowIdx], lowAt: closeAt(lowIdx), gain3dPct: round(100 * (price / closes[lowIdx] - 1)) } };
   }
-  return null;
+  return { check, coin: null };
+}
+
+/** The 15-minute confirmations a closed 15-minute bar produces against the latest hourly check. */
+export function quarterTriggers(check: RunnerCheck, close: number, at: number): RunnerEvent[] {
+  const R = RUNNER_RULES;
+  const out: RunnerEvent[] = [];
+  if (check.trail !== null && close < check.trail) out.push({ symbol: check.symbol, kind: "trail", at, price: close });
+  const exit = check.exit;
+  if (exit && close <= exit.peak * (1 - R.exitDrawdownPct / 100) && close < exit.priorLow) {
+    out.push({ symbol: check.symbol, kind: "exit", at, price: close, peak: exit.peak, peakAt: exit.peakAt, base: exit.base, baseAt: exit.baseAt });
+  }
+  return out;
 }
 
 const STAGE_ORDER = { exit: 0, running: 1, topping: 1, watch: 2 } as const;
 
 /** Classify every coin whose series reaches the latest hour present in the input. */
-export function buildRunnerSnapshot(series: ReadonlyMap<string, readonly RunnerBar[]>, nowMs: number): RunnerSnapshot | null {
+export function buildRunnerSnapshot(series: ReadonlyMap<string, readonly RunnerBar[]>, nowMs: number,
+  events: readonly RunnerEvent[] = []): RunnerSnapshot | null {
   let hourMs = -Infinity;
   for (const bars of series.values()) for (const bar of bars) if (bar.hourMs > hourMs) hourMs = bar.hourMs;
   if (!Number.isFinite(hourMs)) return null;
+  const bySymbol = new Map<string, RunnerEvent[]>();
+  for (const event of events) {
+    const list = bySymbol.get(event.symbol);
+    if (list) list.push(event);
+    else bySymbol.set(event.symbol, [event]);
+  }
   const coins: RunnerCoin[] = [];
+  const checks: RunnerCheck[] = [];
   let universe = 0;
   for (const [symbol, bars] of series) {
     if (!bars.some(bar => bar.hourMs === hourMs)) continue;
     universe++;
-    const coin = classifyRunner(symbol, bars.filter(bar => bar.hourMs <= hourMs));
+    const { coin, check } = evaluateRunner(symbol, bars.filter(bar => bar.hourMs <= hourMs), bySymbol.get(symbol) ?? []);
     if (coin) coins.push(coin);
+    if (check) checks.push(check);
   }
   coins.sort((a, b) => STAGE_ORDER[a.stage] - STAGE_ORDER[b.stage] || runnerRank(b) - runnerRank(a) || a.symbol.localeCompare(b.symbol));
-  return { hourMs, computedAt: new Date(nowMs).toISOString(), universe, coins };
+  checks.sort((a, b) => a.symbol.localeCompare(b.symbol));
+  return { hourMs, computedAt: new Date(nowMs).toISOString(), universe, coins, checks };
 }
 
 function runnerRank(coin: RunnerCoin) {

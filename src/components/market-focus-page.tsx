@@ -39,7 +39,7 @@ export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
           </Link>)}
         </nav>
         {equities ? <p className="text-xs text-muted">币安美股及 ETF 的 USDT 永续合约，涨跌按合约价格计算。</p>
-          : <p className="text-xs text-muted">妖币雷达：跟住持续上涨的币，在大涨后破位时提示庄撤退。按小时收盘价计算。</p>}
+          : <p className="text-xs text-muted">妖币雷达：跟住持续上涨的币，在大涨后破位时提示庄撤退。阶段按小时收盘价计算，离场与撤退每 15 分钟确认。</p>}
       </div>
       {"cardCandles" in data ? <MarketSignalsBoard key={market} initialData={data} /> : <MarketRunnerBoard initialData={data} />}
     </AppShell>
