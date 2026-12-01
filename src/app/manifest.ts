@@ -13,13 +13,13 @@ export default function manifest(): MetadataRoute.Manifest {
     theme_color: "#14161a",
     icons: [
       {
-        src: "/brand/signal-purple-192.png",
+        src: "/brand/signal-lime-192.png",
         sizes: "192x192",
         type: "image/png",
         purpose: "maskable",
       },
       {
-        src: "/brand/signal-purple-512.png",
+        src: "/brand/signal-lime-512.png",
         sizes: "512x512",
         type: "image/png",
         purpose: "maskable",

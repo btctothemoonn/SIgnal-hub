@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Full-bleed background so the icon is maskable; the pulse stays inside the 80% safe zone. -->
+  <rect width="1024" height="1024" fill="#c6f432"/>
+  <path d="M232 560h134l83-208 131 352 96-262 51 118h105" fill="none" stroke="#111317" stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

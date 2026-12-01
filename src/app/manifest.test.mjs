@@ -17,13 +17,13 @@ assert.equal(appManifest.background_color, "#14161a");
 assert.equal(appManifest.theme_color, "#14161a");
 assert.deepEqual(appManifest.icons, [
   {
-    src: "/brand/signal-purple-192.png",
+    src: "/brand/signal-lime-192.png",
     sizes: "192x192",
     type: "image/png",
     purpose: "maskable",
   },
   {
-    src: "/brand/signal-purple-512.png",
+    src: "/brand/signal-lime-512.png",
     sizes: "512x512",
     type: "image/png",
     purpose: "maskable",

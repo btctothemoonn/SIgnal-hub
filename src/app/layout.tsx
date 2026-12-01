@@ -23,7 +23,7 @@ export const metadata: Metadata = {
   icons: {
     icon: "/favicon.ico",
     shortcut: "/favicon.ico",
-    apple: "/brand/signal-purple-180.png",
+    apple: "/brand/signal-lime-180.png",
   },
 };
 
