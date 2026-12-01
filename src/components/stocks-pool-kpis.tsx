@@ -1,13 +1,16 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { KpiStrip, KpiTile, pctTone, signedPct } from "@/components/kpi-tile";
 import type { AlphaResearchStock } from "@/lib/alpha-research-pool";
+import { browserClockHost, subscribeLiveClock } from "@/lib/live-clock";
 import { summarizeStocksPool } from "@/lib/stocks-pool-kpis";
 
 export function StocksPoolKpis({ stocks, sectorCount }: { stocks: AlphaResearchStock[]; sectorCount: number }) {
-  // Freshness is judged against page load; a newly fetched snapshot is newer than this and stays fresh.
-  const [nowMs] = useState(() => Date.now());
+  // Freshness is judged against a ticking clock, so a page left open notices when
+  // quotes age past the live window (e.g. refreshes keep failing).
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => subscribeLiveClock(setNowMs, browserClockHost()), []);
   const summary = summarizeStocksPool(stocks, nowMs);
   const noLive = summary.live === 0;
   const sevenDayHint = summary.live === 0
