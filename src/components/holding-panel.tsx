@@ -309,19 +309,24 @@ function SummaryTile({
   value,
   detail,
   tone = "text-foreground",
+  hero = false,
 }: {
   label: string;
   value: ReactNode;
   detail: ReactNode;
   tone?: string;
+  hero?: boolean;
 }) {
   return (
-    <div className="min-w-0 bg-panel-strong px-3 py-3">
-      <div className="text-[11px] font-semibold uppercase tracking-normal text-muted">
+    <div
+      data-holding-summary-tile={hero ? "hero" : undefined}
+      className={`min-w-0 rounded-lg px-4 py-3 ${hero ? "col-span-2 bg-[linear-gradient(135deg,var(--brand-soft),var(--workspace-surface-raised)_72%)] lg:col-span-1" : "bg-workspace-surface-raised"}`}
+    >
+      <div className="text-xs font-semibold tracking-normal text-muted">
         {label}
       </div>
       <div
-        className={`mt-1 min-w-0 font-mono text-base font-bold leading-tight [overflow-wrap:anywhere] sm:text-lg ${tone}`}
+        className={`mt-1 min-w-0 font-extrabold tabular-nums leading-tight tracking-tight [overflow-wrap:anywhere] ${hero ? "text-2xl sm:text-[1.75rem]" : "text-xl sm:text-2xl"} ${tone}`}
       >
         {value}
       </div>
@@ -585,9 +590,10 @@ function BinanceSummaryGrid({ snapshot }: { snapshot: BinanceHoldingSnapshot }) 
   return (
     <div
       data-holding-metric-strip
-      className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-md border border-line/70 bg-line/70 lg:grid-cols-5"
+      className="grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-5"
     >
       <SummaryTile
+        hero
         label="总权益"
         value={formatUsd(totalEquity)}
         detail={`合约 ${formatCompactUsd(summary.futuresMarginBalance).replace("+", "")} · 现货 ${formatCompactUsd(spotTotal).replace("+", "")}`}
@@ -1234,9 +1240,10 @@ function TrackedAccountsPanel({
           <>
             <div
               data-holding-metric-strip
-              className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-md border border-line/70 bg-line/70 lg:grid-cols-5"
+              className="grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-5"
             >
               <SummaryTile
+                hero
                 label="账户权益"
                 value={formatUsd(snapshot.summary.accountValue)}
                 detail={`可提现 ${formatUsd(snapshot.summary.withdrawable)}`}
