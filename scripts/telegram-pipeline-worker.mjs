@@ -18,6 +18,7 @@ import {
   normalizeTelegramRefKey,
 } from "../src/lib/telegram-ref.ts";
 import { shouldSkipTelegramChannelTranslation } from "../src/lib/telegram-translation-policy.ts";
+import { hasBuiltInChineseVersion } from "../src/lib/translation-quality.ts";
 import {
   extractTelegramButtonLinks,
 } from "../src/lib/telegram-message-buttons.ts";
@@ -80,6 +81,9 @@ function translationBackfillLimit() {
 }
 
 async function translateTelegramText(text) {
+  // Bilingual posts (Chinese line + English original, e.g. @mmsnews) already
+  // carry their translation; skip them before any provider call.
+  if (hasBuiltInChineseVersion(text)) return null;
   return translateText(text, {
     enabled: isTelegramTranslationEnabled(),
     targetLanguage: getTelegramTranslationTarget(),

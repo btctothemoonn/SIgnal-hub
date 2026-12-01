@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { isUsefulTranslation, shouldTranslateText } from "./translation-quality.ts";
+import { isUsefulTranslation, shouldTranslateTelegramText, shouldTranslateText } from "./translation-quality.ts";
 
 function note(text) {
   return {
@@ -154,5 +154,26 @@ assert.equal(
   shouldTranslateText("🌟监控到新推文\n你关注的用户: Lookonchain(备注:Lookonchain)\n用户所属分组: 默认分组\n推文内容: Whale 0xe271 bought 39,018 $AAVE ($6.3M) from #Kraken 4 hours ago."),
   true,
 );
+
+// Bilingual posts already carry a Chinese version (Telegram @mmsnews, 2026-12-01).
+for (const bilingual of [
+  "WLFI战略钱包已偿还全部债务，另一钱包仅剩约1000万美元负债\n\nWLFI'S STRATEGIC WALLET HAS REPAID ALL ITS DEBT, WITH ONLY ABOUT $10M IN OUTSTANDING DEBT REMAINING IN ITS OTHER WALLET",
+  "Sky Frontier Foundation会宣布，由Galaxy Digital主导的投资集团已签署协议，收购~32亿SKY代币，以偿还最大额的stUSDS借款额:SKY\n\nSky Frontier Foundation Announces Galaxy Digital-Led Investor Group Has Signed Agreement to Acquire ~3.2 Billion SKY Tokens to Enable Repayment of Largest stUSDS Borrowing Position",
+  "英伟达公司——董事会一致投票决定恢复黄仁勋的职务：路透社\n\nNVIDIA CORPORATION - BOARD VOTES UNANIMOUSLY TO REINSTATE JENSEN HUANG: RTRS",
+  "LimeWire收购Cookie，推出InfoFi 2.0\n\nLIMEWIRE ACQUIRES COOKIE, LAUNCHES INFOFI 2.0",
+  "Moca Network和OKX Ventures建立合作伙伴关，OKX Ventures承诺将拨出一部分MOCA Coin (MOCA)储备\n\nMOCA NETWORK AND OKX VENTURES FORM PARTNERSHIP, OKX VENTURES COMMITS TO ALLOCATING PART OF ITS MOCA COIN (MOCA) RESERVES",
+]) {
+  assert.equal(shouldTranslateTelegramText(bilingual), false, bilingual.slice(0, 30));
+  assert.equal(shouldTranslateText(bilingual), true, "X keeps translating mixed-language posts");
+}
+// Still translate: a Chinese comment on an English quote, a short Chinese header,
+// or an English post that only names a CJK-listed token.
+assert.equal(
+  shouldTranslateTelegramText("这篇文章看了真是感同身受。「I still stress about stupid money things. Sometimes I feel poorer than I felt when I had 1% of what I have now.」"),
+  true,
+);
+assert.equal(shouldTranslateTelegramText("【快讯】\nBitcoin rallied 5% today as ETF inflows hit a record and several analysts raised their year-end targets."), true);
+assert.equal(shouldTranslateTelegramText("中文翻译如下：\nBitcoin rallied 5% today as ETF inflows hit a record and several analysts raised their year-end targets."), true);
+assert.equal(shouldTranslateTelegramText("Binance lists 龙虾USDT perpetual with up to 20x leverage starting today."), true);
 
 console.log("ok - translation quality suppresses redundant translations");

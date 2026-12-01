@@ -11,7 +11,7 @@ import type {
 import type { TranslationNote } from "@/lib/translate";
 import { getTelegramPipelineConfig } from "./telegram-pipeline-config.ts";
 import { shouldSkipTelegramChannelTranslation } from "./telegram-translation-policy.ts";
-import { shouldTranslateText } from "./translation-quality.ts";
+import { shouldTranslateTelegramText } from "./translation-quality.ts";
 import { isTelegramXSourceChannel } from "./telegram-x-source-channels.ts";
 
 type DbValue = string | number | null;
@@ -252,7 +252,7 @@ export function initTelegramPipelineDb(db: DatabaseSync) {
   (db as SqliteUserFunctionCapable).function(
     "should_translate",
     { deterministic: true },
-    (text: unknown) => (typeof text === "string" && shouldTranslateText(text) ? 1 : 0),
+    (text: unknown) => (typeof text === "string" && shouldTranslateTelegramText(text) ? 1 : 0),
   );
   db.exec(`
     create table if not exists telegram_channels (

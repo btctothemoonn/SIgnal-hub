@@ -46,6 +46,18 @@ calls.length = 0;
 const skipped = await makeBuild({ channelUsername: "EquationNews", channelRef: "@EquationNews", channelTitle: "EquationNews" })(null, null, {}, {}, "live", null);
 assert.equal(skipped.translation, null);
 assert.deepEqual(calls, [], "no-translate channels make no translation requests at ingest");
+// Ingest skips bilingual posts (Chinese line + English original) before any provider call.
+const { hasBuiltInChineseVersion } = await import("./translation-quality.ts");
+const translateSource = worker.slice(worker.indexOf("async function translateTelegramText("), worker.indexOf("function channelKey("));
+const providerCalls = [];
+const realTranslateTelegramText = new Function("hasBuiltInChineseVersion", "translateText", "isTelegramTranslationEnabled", "getTelegramTranslationTarget",
+  `${translateSource}\nreturn translateTelegramText;`)(
+  hasBuiltInChineseVersion, async (text) => { providerCalls.push(text); return translation; }, () => true, () => "zh-CN",
+);
+assert.equal(await realTranslateTelegramText("USD1脱锚幅度进一步扩大至6%，价格跌至0.94美元\n\nUSD1 DEPEG WIDENS TO 6%, PRICE FALLS TO $0.94"), null);
+assert.deepEqual(providerCalls, [], "bilingual posts make no translation requests at ingest");
+assert.deepEqual(await realTranslateTelegramText("Now wait for the price to drop before buying again."), translation);
+assert.equal(providerCalls.length, 1, "English posts are still translated");
 const backfillSource = worker.slice(worker.indexOf("let translationBackfillOffset"), worker.indexOf("async function createClient("));
 const queue = [
   { id: "fail-1", text: "failed text one" },

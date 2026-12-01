@@ -291,6 +291,11 @@ assert.deepEqual(listTelegramPipelineTranslationCandidates(1, db), [
   { id: "2955560057:123", text: "Don't forget our VW insider info.", kind: "quoted" },
 ], "untranslatable newer messages must not starve historical quote backfill");
 assert.deepEqual(listTelegramPipelineTranslationCandidates(1, db, 1), [], "backfill cursor can advance past failed candidates");
+// Bilingual posts (@mmsnews style) already carry a Chinese version.
+db.prepare("update telegram_messages set text = ? where id = ?")
+  .run("USD1脱锚幅度进一步扩大至6%，价格跌至0.94美元\n\nUSD1 DEPEG WIDENS TO 6%, PRICE FALLS TO $0.94", "2955560057:124");
+assert.deepEqual(listTelegramPipelineTranslationCandidates(10, db).map((c) => c.id), ["2955560057:123"],
+  "bilingual Telegram posts are not translation candidates");
 db.prepare("update telegram_messages set text = ? where id = ?")
   .run("newer rolling-window message", "2955560057:124");
 setTelegramPipelineQuotedTranslation("2955560057:123", "stale quote", quotedTranslation, db);

@@ -137,6 +137,43 @@ export function shouldTranslateText(text: string): boolean {
   return FOREIGN_SCRIPT.test(semantic);
 }
 
+// Telegram only: X authors often mix short English and Chinese lines that are
+// not translations of each other, so X keeps the plain rule above.
+export function shouldTranslateTelegramText(text: string): boolean {
+  return shouldTranslateText(text) && !hasBuiltInChineseVersion(text);
+}
+
+// Bilingual posts (e.g. Telegram @mmsnews) put a Chinese line and its English
+// original on separate lines. English letters outnumber Han there, so the
+// ratio check in shouldTranslateText still sends them to the AI. Treat a post as already
+// translated when every line is either Chinese (English only as names or
+// tickers) or pure English, and the Chinese lines are long enough to cover the
+// English ones. A line that mixes a Chinese prefix with an English sentence
+// (monitor templates, a Chinese comment on an English quote) still needs
+// translation, so it disables the skip.
+export function hasBuiltInChineseVersion(text: string) {
+  let han = 0;
+  let hanUnits = 0;
+  let englishWords = 0;
+  for (const rawLine of text.split(/\n+/)) {
+    const line = rawLine
+      .replace(/https?:\/\/\S+/g, " ")
+      .replace(/#[\p{L}\p{N}_]+/gu, " ")
+      .replace(/\b0x[0-9a-fA-F]{6,}\b/g, " ");
+    const units = lengthUnits(line);
+    if (units.han === 0 && units.latinWords === 0) continue;
+    if (units.han === 0) {
+      englishWords += units.latinWords;
+    } else if (units.han / HAN_CHARS_PER_WORD >= units.latinWords * 0.5) {
+      han += units.han;
+      hanUnits += units.han / HAN_CHARS_PER_WORD;
+    } else {
+      return false;
+    }
+  }
+  return englishWords > 0 && han >= 4 && hanUnits >= englishWords * 0.4;
+}
+
 export function isUsefulTranslation<T extends TranslationQualityNote>(
   sourceText: string,
   translation: T | null | undefined,
