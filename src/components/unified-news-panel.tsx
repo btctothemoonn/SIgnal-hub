@@ -1971,7 +1971,7 @@ export function UnifiedNewsPanel({
                     <span>{authorFilterOptions.length}</span>
                   </button>
                   {!authorSearchKey && favoriteAuthorCount > 0 ? (
-                    <div className="px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-accent/80">
+                    <div className="px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-accent">
                       收藏优先显示
                     </div>
                   ) : null}

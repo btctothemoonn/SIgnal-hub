@@ -99,6 +99,7 @@ await test("interactive selections use accent while status stays semantic", () =
   assert.match(settingsPage, /border-accent\/45 bg-accent-soft text-foreground shadow-sm/);
   assert.match(settingsPage, /bg-accent px-4 py-2 text-sm font-semibold text-accent-contrast/);
   assert.match(unifiedNewsPanel, /border-l-accent\/50/);
+  assert.match(unifiedNewsPanel, /\btext-accent">\s*收藏优先显示/);
   assert.doesNotMatch(appShell, /active:border-success|hover:border-success|border-success\/45 bg-success-soft text-foreground/);
   assert.doesNotMatch(themeToggle, /hover:border-success|hover:bg-success-soft|hover:text-success/);
   assert.doesNotMatch(unifiedNewsPanel, /bg-success text-background|bg-success-soft text-foreground|border-l-success|focus:ring-success/);

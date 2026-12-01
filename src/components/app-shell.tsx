@@ -369,7 +369,7 @@ export function AppShell({
             type="button"
             aria-label="关闭更多菜单"
             onClick={() => setMoreOpen(false)}
-            className="fixed inset-0 z-40 bg-black/30 backdrop-blur-[2px] lg:hidden"
+            className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[2px] lg:hidden"
           />
           <nav
             id="mobile-more-sheet"
