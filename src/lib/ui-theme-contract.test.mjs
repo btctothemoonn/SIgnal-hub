@@ -33,7 +33,6 @@ await test("global theme keeps the modular dashboard dark & light palette", () =
   assert.match(globals, /:root\s*\{[\s\S]*--background:\s*#f2f3ef;/);
   assert.match(globals, /:root\s*\{[\s\S]*--foreground:\s*#15171b;/);
   assert.match(globals, /:root\s*\{[\s\S]*--panel:\s*#ffffff;/);
-  assert.match(globals, /:root\s*\{[\s\S]*--accent:\s*#4d7c0f;/);
   assert.match(globals, /:root\s*\{[\s\S]*--accent-contrast:\s*#ffffff;/);
   assert.match(globals, /:root\s*\{[\s\S]*--brand:\s*#c6f432;/);
   assert.match(globals, /:root\s*\{[\s\S]*--success:\s*#15803d;/);

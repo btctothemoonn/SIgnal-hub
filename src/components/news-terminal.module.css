@@ -1369,6 +1369,10 @@
   .workbench {
     display: none;
   }
+  /* Lift the open sheet above the sticky header and keep the bottom navigation above it. */
+  [data-workspace-shell] > main:has(.workbench.mobileOpen) {
+    z-index: 45;
+  }
   .workbench.mobileOpen {
     display: flex;
     flex-direction: column;
