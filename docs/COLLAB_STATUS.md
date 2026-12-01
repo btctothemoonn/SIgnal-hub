@@ -15,6 +15,8 @@
 | Claude Code | `claude/phase2-shell-home-holding` | RackNerd `signal-hub-phase2` | 第二阶段收尾：手机底栏「更多」菜单、首页数字条、Holding 总览模块卡片、荧光绿 App/推送图标；测试交接见 `docs/codex-test-handoff-2026-12-01.md`（请 Codex 用真实 Chrome 跑全量 e2e） | `app-shell.tsx`、`app-shell-navigation.ts`、`src/app/page.tsx`、新增 `home-kpi-strip.tsx`/`home-kpis.ts`、`holding-panel.tsx`（仅总览卡片样式）、`public/sw.js`（仅图标路径）、`public/brand/signal-lime-*`、`assets/brand/signal-lime-*`、favicon/manifest；不改数据、API、worker、schema、VAPID | 本机 331 个测试文件、tsc、ESLint（0 错误）、生产构建、相关浏览器测试（Chromium）通过；用户本会话授权直接上线 | 2026-12-01 |
 
 
+| Codex | `codex/claude-handoff-verification` | Claude handoff managed worktree | 核查 `ca39b10` 线上版本及 Claude 交接验收 | `e2e/news-terminal.spec.ts` 深浅 K 线画布断言 | Chrome 默认套件 45 通过／1 失败／1 跳过，推送 3 项通过。手机新闻详情返回按钮被顶部导航遮挡，临时解除层叠后验证能返回。浅色橄榄绿小字对比度约 4.48:1。默认跳过的自选清单用例仍期待旧异动摘要界面。VPS `ca39b10` 已上线，16 个常驻服务运行 | 2026-12-01 |
+
 ## 已完成 / 待合并分支
 
 | Agent | 分支 | 改动摘要 | 验证状态 | 是否已合并 `main` & 部署 VPS |

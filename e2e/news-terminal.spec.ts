@@ -90,21 +90,33 @@ test("news desktop links story to chart, verifies nonblank canvas, and submits o
   await expect(page.getByRole("textbox", { name: "行情币种" })).toHaveValue("SOL");
   const chart = page.locator("[data-news-chart]");
   await expect(chart.locator("canvas").first()).toBeVisible();
-  await expect.poll(async () => {
-    expect(errors).toEqual([]);
-    return chart.locator("canvas").evaluateAll(canvases => canvases.some(canvas => {
-    const context = (canvas as HTMLCanvasElement).getContext("2d");
-    if (!context) return false;
-    const pixels = context.getImageData(0, 0, (canvas as HTMLCanvasElement).width, (canvas as HTMLCanvasElement).height).data;
-    let up = 0, down = 0;
-    for (let index = 0; index < pixels.length; index += 4) {
-      if (pixels[index + 3] < 240) continue;
-      if (pixels[index] === 73 && pixels[index + 1] === 198 && pixels[index + 2] === 141) up++;
-      if (pixels[index] === 239 && pixels[index + 1] === 107 && pixels[index + 2] === 115) down++;
-    }
-    return up > 100 && down > 100;
-  }));
-  }).toBe(true);
+  const theme = page.getByRole("button", { name: /^切换主题/ });
+  const palettes = [
+    { name: "dark", up: [74, 222, 128], down: [248, 113, 113] },
+    { name: "light", up: [21, 128, 61], down: [220, 38, 38] },
+  ];
+  for (const palette of palettes) {
+    if (palette.name === "light") await theme.click();
+    await expect.poll(async () => {
+      expect(errors).toEqual([]);
+      return chart.locator("canvas").evaluateAll((canvases, { up, down }) =>
+        canvases.some(canvas => {
+          const chartCanvas = canvas as HTMLCanvasElement;
+          const context = chartCanvas.getContext("2d");
+          if (!context) return false;
+          const pixels = context.getImageData(0, 0, chartCanvas.width, chartCanvas.height).data;
+          let upPixels = 0;
+          let downPixels = 0;
+          for (let index = 0; index < pixels.length; index += 4) {
+            if (pixels[index + 3] < 240) continue;
+            const red = pixels[index], green = pixels[index + 1], blue = pixels[index + 2];
+            if (red === up[0] && green === up[1] && blue === up[2]) upPixels++;
+            if (red === down[0] && green === down[1] && blue === down[2]) downPixels++;
+          }
+          return upPixels > 100 && downPixels > 100;
+        }), palette);
+    }, { message: "Chart candles use the " + palette.name + " theme colors" }).toBe(true);
+  }
   await page.getByLabel("交易 PIN", { exact: true }).fill("123456");
   await page.getByRole("button", { name: "解锁", exact: true }).click();
   const openLong = page.getByRole("button", { name: "开多", exact: true });
