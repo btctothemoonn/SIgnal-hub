@@ -38,7 +38,12 @@ assert.match(
   source,
   /item\.key === "intel"[\s\S]*event\.preventDefault\(\)[\s\S]*window\.location\.assign\(item\.href\)/,
 );
-assert.match(source, /grid-cols-6/);
+assert.match(source, /grid-cols-5/);
+// Four primary destinations plus a 更多 sheet holding the rest (intel, stocks, settings).
+assert.match(source, /overflowMobileNavItems\(shellNavItems\)/);
+assert.match(source, /aria-label="更多"\s+aria-expanded=\{moreOpen\}\s+aria-controls="mobile-more-sheet"/);
+assert.match(source, /id="mobile-more-sheet"\s+aria-label="更多页面"/);
+assert.match(source, /event\.key === "Escape"\) setMoreOpen\(false\)/);
 assert.match(source, /href: "\/news"/);
 assert.match(source, /label: "新闻交易"/);
 assert.match(source, /mobileShellNavItems\.map/);

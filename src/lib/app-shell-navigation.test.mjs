@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { primaryMobileNavItems } from "./app-shell-navigation.ts";
+import { overflowMobileNavItems, primaryMobileNavItems } from "./app-shell-navigation.ts";
 
 const items = [
   { key: "signals", label: "信号" },
@@ -13,16 +13,19 @@ const items = [
 
 assert.deepEqual(
   primaryMobileNavItems(items).map((item) => item.key),
-  ["signals", "alerts", "news", "intel", "holding", "stocks"],
+  ["signals", "alerts", "news", "holding"],
+);
+assert.deepEqual(
+  overflowMobileNavItems(items).map((item) => item.key),
+  ["intel", "stocks", "settings"],
+);
+// Every destination stays reachable: bar + sheet cover the full shell list exactly once.
+assert.deepEqual(
+  [...primaryMobileNavItems(items), ...overflowMobileNavItems(items)].map((item) => item.key).sort(),
+  items.map((item) => item.key).sort(),
 );
 assert.deepEqual(items.map((item) => item.key), [
-  "signals",
-  "alerts",
-  "news",
-  "intel",
-  "holding",
-  "stocks",
-  "settings",
+  "signals", "alerts", "news", "intel", "holding", "stocks", "settings",
 ]);
 
-console.log("ok - app shell mobile navigation keeps primary destinations only");
+console.log("ok - app shell mobile navigation splits primary bar and 更多 sheet");

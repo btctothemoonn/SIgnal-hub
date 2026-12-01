@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   ChartNoAxesCombined,
+  Ellipsis,
   LogOut,
   Newspaper,
   Radar,
@@ -16,7 +17,7 @@ import {
 import { ThemeToggle } from "@/components/theme-toggle";
 import { DeploymentUpdateNotice } from "@/components/deployment-update-notice";
 import { SignalLogo, SignalWordmark } from "@/components/signal-logo";
-import { primaryMobileNavItems } from "@/lib/app-shell-navigation";
+import { overflowMobileNavItems, primaryMobileNavItems } from "@/lib/app-shell-navigation";
 import { getPushLogoutFields } from "@/lib/web-push-client";
 
 export type AppShellNavKey =
@@ -66,6 +67,7 @@ const settingsShellNavItem = shellNavItems.find(
   (item) => item.key === "settings",
 );
 const mobileShellNavItems = primaryMobileNavItems(shellNavItems);
+const mobileOverflowNavItems = overflowMobileNavItems(shellNavItems);
 const NAV_PENDING_TIMEOUT_MS = 1_500;
 
 const shellIconButtonClassName =
@@ -162,6 +164,17 @@ export function AppShell({
   const pendingNavTimerRef = useRef<number | null>(null);
   const displayedActiveNav =
     pendingNav?.origin === activeNav ? pendingNav.target : activeNav;
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreActive = mobileOverflowNavItems.some((item) => item.key === displayedActiveNav);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [moreOpen]);
 
   const setPendingNavigation = (target: AppShellNavKey) => {
     if (pendingNavTimerRef.current !== null) {
@@ -192,6 +205,65 @@ export function AppShell({
 
   const warmSettingsRoute = () => {
     router.prefetch("/settings");
+  };
+
+  // One link renderer for the bottom bar and the 更多 sheet so both keep the
+  // same pending-state, prefetch and intel full-reload behaviour.
+  const renderMobileLink = (item: ShellNavItemConfig, variant: "bar" | "sheet") => {
+    const active = item.key === displayedActiveNav;
+    const mobileLabel = item.mobileLabel ?? item.label;
+    return (
+      <Link
+        href={item.href}
+        prefetch={item.key === "intel" ? false : undefined}
+        title={item.label}
+        aria-label={item.label}
+        aria-current={active ? "page" : undefined}
+        onClick={(event) => {
+          setMoreOpen(false);
+          setPendingNavigation(item.key);
+          if (item.key === "intel") {
+            event.preventDefault();
+            window.location.assign(item.href);
+          }
+        }}
+        onFocus={() => {
+          if (item.key !== "intel") warmRoute(item);
+        }}
+        onPointerDown={() => {
+          if (item.key !== "intel") warmRoute(item);
+        }}
+        onPointerEnter={() => {
+          if (item.key !== "intel") warmRoute(item);
+        }}
+        className={variant === "bar" ? [
+          "group flex h-12 flex-col items-center justify-center gap-1 rounded-xl text-[10.5px] font-semibold transition-all duration-75 active:scale-[0.98]",
+          active ? "text-foreground" : "text-muted hover:text-foreground",
+        ].join(" ") : [
+          "flex h-12 items-center gap-3 rounded-md px-3 text-sm font-semibold transition-colors duration-75 active:scale-[0.99]",
+          active ? "bg-brand text-brand-contrast" : "text-foreground hover:bg-workspace-surface-raised",
+        ].join(" ")}
+      >
+        {variant === "bar" ? (
+          <>
+            <span
+              className={[
+                "flex h-6 w-10 items-center justify-center rounded-full transition-colors",
+                active ? "bg-brand text-brand-contrast" : "group-hover:bg-workspace-surface-raised",
+              ].join(" ")}
+            >
+              <item.icon aria-hidden className="h-4 w-4" />
+            </span>
+            <span>{mobileLabel}</span>
+          </>
+        ) : (
+          <>
+            <item.icon aria-hidden className="h-4 w-4 shrink-0" />
+            <span>{item.label}</span>
+          </>
+        )}
+      </Link>
+    );
   };
 
   return (
@@ -291,55 +363,57 @@ export function AppShell({
 
       <main className={`relative z-10 ${mainClassName}`}>{children}</main>
 
+      {moreOpen ? (
+        <>
+          <button
+            type="button"
+            aria-label="关闭更多菜单"
+            onClick={() => setMoreOpen(false)}
+            className="fixed inset-0 z-40 bg-black/30 backdrop-blur-[2px] lg:hidden"
+          />
+          <nav
+            id="mobile-more-sheet"
+            aria-label="更多页面"
+            className="fixed inset-x-2 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-50 rounded-xl border border-workspace-line-strong bg-workspace-surface p-2 shadow-[0_24px_60px_-24px_rgba(0,0,0,0.55)] lg:hidden"
+          >
+            <ul className="grid gap-1">
+              {mobileOverflowNavItems.map((item) => (
+                <li key={item.key}>{renderMobileLink(item, "sheet")}</li>
+              ))}
+            </ul>
+          </nav>
+        </>
+      ) : null}
+
       <nav
         aria-label="Mobile primary navigation"
         className="fixed bottom-0 left-0 right-0 z-50 border-t border-workspace-line-strong bg-workspace-surface/95 px-2 pb-[calc(env(safe-area-inset-bottom)+0.35rem)] pt-1.5 backdrop-blur-xl lg:hidden"
       >
-        <div className="mx-auto grid max-w-xl grid-cols-6 gap-1">
-          {mobileShellNavItems.map((item) => {
-            const active = item.key === displayedActiveNav;
-            const mobileLabel = item.mobileLabel ?? item.label;
-            return (
-              <Link
-                key={item.key}
-                href={item.href}
-                prefetch={item.key === "intel" ? false : undefined}
-                title={item.label}
-                aria-label={item.label}
-                aria-current={active ? "page" : undefined}
-                onClick={(event) => {
-                  setPendingNavigation(item.key);
-                  if (item.key === "intel") {
-                    event.preventDefault();
-                    window.location.assign(item.href);
-                  }
-                }}
-                onFocus={() => {
-                  if (item.key !== "intel") warmRoute(item);
-                }}
-                onPointerDown={() => {
-                  if (item.key !== "intel") warmRoute(item);
-                }}
-                onPointerEnter={() => {
-                  if (item.key !== "intel") warmRoute(item);
-                }}
-                className={[
-                  "group flex h-12 flex-col items-center justify-center gap-1 rounded-xl text-[10.5px] font-semibold transition-all duration-75 active:scale-[0.98]",
-                  active ? "text-foreground" : "text-muted hover:text-foreground",
-                ].join(" ")}
-              >
-                <span
-                  className={[
-                    "flex h-6 w-10 items-center justify-center rounded-full transition-colors",
-                    active ? "bg-brand text-brand-contrast" : "group-hover:bg-workspace-surface-raised",
-                  ].join(" ")}
-                >
-                  <item.icon aria-hidden className="h-4 w-4" />
-                </span>
-                <span>{mobileLabel}</span>
-              </Link>
-            );
-          })}
+        <div className="mx-auto grid max-w-xl grid-cols-5 gap-1">
+          {mobileShellNavItems.map((item) => (
+            <Fragment key={item.key}>{renderMobileLink(item, "bar")}</Fragment>
+          ))}
+          <button
+            type="button"
+            aria-label="更多"
+            aria-expanded={moreOpen}
+            aria-controls="mobile-more-sheet"
+            onClick={() => setMoreOpen((open) => !open)}
+            className={[
+              "group flex h-12 flex-col items-center justify-center gap-1 rounded-xl text-[10.5px] font-semibold transition-all duration-75 active:scale-[0.98]",
+              moreActive || moreOpen ? "text-foreground" : "text-muted hover:text-foreground",
+            ].join(" ")}
+          >
+            <span
+              className={[
+                "flex h-6 w-10 items-center justify-center rounded-full transition-colors",
+                moreActive ? "bg-brand text-brand-contrast" : moreOpen ? "bg-workspace-surface-raised" : "group-hover:bg-workspace-surface-raised",
+              ].join(" ")}
+            >
+              <Ellipsis aria-hidden className="h-4 w-4" />
+            </span>
+            <span>更多</span>
+          </button>
         </div>
       </nav>
     </div>

@@ -20,7 +20,13 @@ test("retired integrations have no settings, navigation, or active endpoints", a
   }
   const links = page.getByRole("navigation", { name: "Mobile primary navigation" }).getByRole("link");
   expect(await links.evaluateAll(items => items.map(item => item.getAttribute("href"))))
-    .toEqual(["/", "/alerts", "/news", "/intel", "/holding", "/stocks"]);
+    .toEqual(["/", "/alerts", "/news", "/holding"]);
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  const moreLinks = page.getByRole("navigation", { name: "更多页面" }).getByRole("link");
+  expect(await moreLinks.evaluateAll(items => items.map(item => item.getAttribute("href"))))
+    .toEqual(["/intel", "/stocks", "/settings"]);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("navigation", { name: "更多页面" })).toHaveCount(0);
 
   const settings = await page.request.get("/api/settings");
   expect(settings.ok()).toBe(true);
