@@ -29,6 +29,8 @@ const runners = readFileSync(new URL("../../components/market-runner-board.tsx",
 assert.match(runners, /\/api\/market-runners/);
 for (const label of ["主升中", "庄撤退", "启动观察", "实时异动流", "离场线", "失效条件"]) assert.match(runners, new RegExp(label));
 assert.match(runners, /RUNNER_BACKTEST/, "shows the replay results next to the live signals");
+assert.match(runners, /刷新行情/, "a manual refresh reads the board at once");
+assert.match(runners, /data-live-price/, "the hourly chart is extended to the live quote");
 assert.match(read("../api/market-runners/route.ts"), /getMarketRunnerBoardData/);
 
 console.log("ok - alerts page renders the signals board");
