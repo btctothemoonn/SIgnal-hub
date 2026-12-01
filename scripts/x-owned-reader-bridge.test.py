@@ -134,6 +134,25 @@ class Parsing(unittest.TestCase):
         self.assertEqual(parsed['tweets'], [])
         self.assertFalse(parsed['complete'])
         self.assertEqual(parsed['reason'], 'unknown_conversation_module')
+    def test_quarantined_module_records_shape_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gate=self.c.RequestGate(Path(directory)/'cooldown.json')
+            previous=self.c.DIAGNOSTIC_SINK; self.c.DIAGNOSTIC_SINK=gate.record_structure
+            try: parsed=self.parse(page([conversation([tweet('90'),tweet('100')]),cursor('')]))
+            finally: self.c.DIAGNOSTIC_SINK=previous
+            self.assertEqual(parsed['reason'],'unknown_conversation_module')
+            line=(Path(directory)/'owned-reader-pause-diagnostics.jsonl').read_text(encoding='utf-8').strip()
+            record=json.loads(line)
+            self.assertEqual(record['kind'],'conversation_module_quarantined')
+            self.assertEqual(record['username'],'Alice')
+            self.assertEqual(record['displayType'],'VerticalConversation')
+            self.assertFalse(record['hasFocal'])
+            self.assertEqual(record['itemCount'],2)
+            for secret in ('body 90','body 100','"90"','"100"','pbs.twimg.com'): self.assertNotIn(secret,line)
+    def test_parser_without_sink_records_nothing(self):
+        self.assertIsNone(self.c.DIAGNOSTIC_SINK)
+        parsed=self.parse(page([conversation([tweet('90'),tweet('100')]),cursor('')]))
+        self.assertEqual(parsed['reason'],'unknown_conversation_module')
     def test_explicit_focal_old_conversation_never_proves_profile_boundary(self):
         old=tweet('90','Thu Oct 01 00:00:00 +0000 2026')
         parsed=self.parse(page([conversation([old],'90'),cursor()]))

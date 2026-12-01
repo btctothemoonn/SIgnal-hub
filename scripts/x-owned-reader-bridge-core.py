@@ -71,6 +71,26 @@ def nested(obj, *keys):
         obj = obj.get(key)
     return obj
 
+# Optional operator-evidence sink, set by the bridge to RequestGate.record_structure.
+DIAGNOSTIC_SINK=None
+
+def record_diagnostic(kind,detail):
+    sink=DIAGNOSTIC_SINK
+    if sink is None: return
+    try: sink(kind,detail)
+    except Exception: pass
+
+def conversation_module_shape(username,content,metadata,values):
+    # Shape only: never tweet text, IDs, URLs or user data beyond the scanned handle.
+    items=values if isinstance(values,list) else []
+    item_types=sorted({str(nested(item,'item','itemContent','itemType') or nested(item,'item','itemContent','__typename') or type(item).__name__)[:40] for item in items})[:8]
+    identifiers=metadata.get('allTweetIds') if isinstance(metadata,dict) else None
+    return {'username':str(username)[:32],'displayType':str(content.get('displayType'))[:40],
+        'hasFocal':isinstance(metadata,dict) and isinstance(metadata.get('focalTweetId'),str),
+        'allTweetIdCount':len(identifiers) if isinstance(identifiers,list) else None,
+        'itemCount':len(items),'itemTypes':item_types,
+        'metadataKeys':sorted(str(key)[:40] for key in metadata.keys())[:10] if isinstance(metadata,dict) else []}
+
 def timeline_instructions(body):
     # Deliberately follow known timeline paths; never recurse into quoted tweets.
     user = nested(body, 'data', 'user', 'result')
@@ -262,6 +282,7 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
                     required=[identifier for identifier in dict.fromkeys(identifiers) if identifier not in inline_deleted and not candidate_outside_window(inline.get(identifier),identifier,user_id,lower,upper) and not (identifier not in inline and snowflake_outside_window(identifier,lower,upper))]
                     if not required: continue
                     output['resolutions'].append({'entryId':entry_id,'identifiers':required})
+                record_diagnostic('conversation_module_quarantined',{**conversation_module_shape(username,content,metadata,values),'site':'module_shape'})
                 output['quarantined']+=1; output['reason']='unknown_conversation_module'; continue
             selection='focal'
             for module_item in values:
@@ -273,6 +294,7 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
             if len(candidates)!=1:
                 if not candidates:
                     output['resolutions'].append({'entryId':entry_id,'identifiers':[focal],'requireAuthor':True})
+                record_diagnostic('conversation_module_quarantined',{**conversation_module_shape(username,content,metadata,values),'site':'focal_match','focalCandidates':len(candidates)})
                 output['quarantined']+=1; output['reason']='unknown_conversation_module'; continue
         else: output['quarantined']+=1; output['reason']='unparsed_entry'; continue
         for result, item_content in candidates:
@@ -587,20 +609,29 @@ class RequestGate:
     @staticmethod
     def to_iso(value): return datetime.fromtimestamp(value,timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z') if value is not None else None
     PAUSE_DIAGNOSTIC_KEYS=('check','status','operation','codes','hasData')
-    def record_pause(self,reason,until,detail):
-        # Operator evidence for persisted pauses: which check tripped and what the
-        # upstream returned. Never URLs, query values, bodies, messages or credentials.
+    STRUCTURE_DIAGNOSTIC_KEYS=('username','site','displayType','hasFocal','allTweetIdCount','itemCount','itemTypes','metadataKeys','focalCandidates')
+    def append_diagnostic(self,record):
         try:
             path=self.cooldown_path.with_name('owned-reader-pause-diagnostics.jsonl')
             if path.exists() and path.stat().st_size>256_000:
                 kept=path.read_text(encoding='utf-8').splitlines()[-200:]
                 path.write_text('\n'.join(kept)+'\n',encoding='utf-8')
-            record={'at':self.to_iso(time.time()),'reason':reason,'until':self.to_iso(until)}
-            if isinstance(detail,dict):
-                record.update({key:detail[key] for key in self.PAUSE_DIAGNOSTIC_KEYS if key in detail})
             with path.open('a',encoding='utf-8') as handle: handle.write(json.dumps(record,separators=(',',':'))+'\n')
             path.chmod(0o600)
         except Exception: pass
+    def record_pause(self,reason,until,detail):
+        # Operator evidence for persisted pauses: which check tripped and what the
+        # upstream returned. Never URLs, query values, bodies, messages or credentials.
+        record={'at':self.to_iso(time.time()),'reason':reason,'until':self.to_iso(until)}
+        if isinstance(detail,dict):
+            record.update({key:detail[key] for key in self.PAUSE_DIAGNOSTIC_KEYS if key in detail})
+        self.append_diagnostic(record)
+    def record_structure(self,kind,detail):
+        # Shape of timeline structures the parser quarantined (see conversation_module_shape).
+        record={'at':self.to_iso(time.time()),'kind':str(kind)[:64]}
+        if isinstance(detail,dict):
+            record.update({key:detail[key] for key in self.STRUCTURE_DIAGNOSTIC_KEYS if key in detail})
+        self.append_diagnostic(record)
     def stop(self,reason,until=None,persist=True,detail=None):
         if self.stopped: raise ReaderStop(self.stopped,self.next_retry_at)
         if persist:

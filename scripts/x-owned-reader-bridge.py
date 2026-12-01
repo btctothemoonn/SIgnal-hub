@@ -102,6 +102,7 @@ async def run(task,emit):
         emit('doctor',sdkVersion=version,protocolVersion=1,sessionAvailable=status['sessionAvailable'],coolingDown=bool(cooldown or status['until']),nextRetryAt=core.RequestGate.to_iso(until))
         emit('cycle_complete',requests=0,completedAccounts=0,reason=None); return
     gate=core.RequestGate(task['cooldownFilePath'],max_requests=task['maxRequests'],deadline_ms=task['deadlineMs'],min_interval_ms=task['minIntervalMs'])
+    core.DIAGNOSTIC_SINK=gate.record_structure
     completed=0; completed_owned=0
     required_owned={account['username'].lower() for account in task['accounts'] if account.get('purpose') not in ('audit','failover')}
     session_context=ExitStack()

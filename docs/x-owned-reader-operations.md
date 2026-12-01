@@ -87,3 +87,7 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 
 记录字段只有：`at`、`reason`、`until`、`check`（触发的检查项，如 `http_status`、`graphql_errors`、`graphql_no_data`、`detail_response_none`）、`status`、`operation`（GraphQL 操作名）、`codes`（最多 10 个错误码）、`hasData`。不含 URL、查询参数、响应正文、错误消息或凭据。本地预算、截止时间这类不持久化的停止不会写入。worker 不读取这个文件，因此不影响协议和就绪判定。
 
+解析器隔离 `unknown_conversation_module` 时，同一文件还会写一行 `kind: conversation_module_quarantined`，只记录结构：`username`（被扫描的作者）、`site`（`module_shape` 或 `focal_match`）、`displayType`、`hasFocal`、`allTweetIdCount`、`itemCount`、`itemTypes`（最多 8 个类型名）、`metadataKeys`（最多 10 个键名）、`focalCandidates`。不含推文正文、推文 ID、链接或媒体。
+
+首条暂停证据（2026-12-01 16:02 CST）：`check: http_status, status: 503, operation: UserTweets`，即 X 服务端暂时不可用。当前的 5 分钟退避符合预期。
+
