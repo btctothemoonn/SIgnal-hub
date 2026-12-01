@@ -404,13 +404,40 @@ def canonical_tweet(body,identifier):
     if result.get('retweeted_status_result') or legacy.get('retweeted_status_result') or legacy.get('retweeted_status_id_str'): return None
     return tweet_feed(result,parents)
 
+def canonical_failure_shape(body,identifier,error):
+    # Why a TweetDetail lookup could not confirm the requested tweet. Records X's
+    # tombstone boilerplate (capped), never tweet text, other IDs or URLs.
+    shape={'error':str(error)[:40],'exactEntry':False,'itemType':None,'resultType':None,'tombstoneText':None,'entryCount':0}
+    instructions=nested(body,'data','threaded_conversation_with_injections_v2','instructions')
+    for instruction in instructions if isinstance(instructions,list) else []:
+        entries=instruction.get('entries') if isinstance(instruction,dict) and instruction.get('type')=='TimelineAddEntries' else [instruction.get('entry')] if isinstance(instruction,dict) else []
+        for entry in entries if isinstance(entries,list) else []:
+            if not isinstance(entry,dict): continue
+            shape['entryCount']+=1
+            if entry.get('entryId')!='tweet-'+identifier: continue
+            shape['exactEntry']=True
+            item_content=nested(entry,'content','itemContent') or {}
+            shape['itemType']=str(item_content.get('itemType') or item_content.get('__typename'))[:40]
+            raw=nested(item_content,'tweet_results','result')
+            shape['resultType']=str(raw.get('__typename'))[:40] if isinstance(raw,dict) else None
+            text=nested(item_content,'tombstoneInfo','richText','text') or nested(item_content,'tombstoneInfo','text')
+            if text is None and isinstance(raw,dict) and isinstance(raw.get('tombstone'),dict):
+                tombstone=raw['tombstone']; text=nested(tombstone,'text','text') or nested(tombstone,'richText','text') or (tombstone.get('text') if isinstance(tombstone.get('text'),str) else None)
+            shape['tombstoneText']=' '.join(text.split())[:100] if isinstance(text,str) else None
+    return shape
+
 async def resolve_timeline_page(page,account,fetch_detail,cache):
     for group in page['resolutions']:
         events=[]; confirmed=True
         for identifier in group['identifiers']:
             if identifier not in cache:
-                try: cache[identifier]=canonical_tweet(await fetch_detail(identifier),identifier)
-                except ValueError: cache[identifier]=False
+                body=None
+                try:
+                    body=await fetch_detail(identifier)
+                    cache[identifier]=canonical_tweet(body,identifier)
+                except ValueError as error:
+                    cache[identifier]=False
+                    record_diagnostic('canonical_unresolved',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**canonical_failure_shape(body,identifier,error)})
             feed=cache[identifier]
             if feed is False or (feed is None and group.get('requireAuthor')): confirmed=False; continue
             if feed is None: continue
@@ -609,7 +636,7 @@ class RequestGate:
     @staticmethod
     def to_iso(value): return datetime.fromtimestamp(value,timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z') if value is not None else None
     PAUSE_DIAGNOSTIC_KEYS=('check','status','operation','codes','hasData')
-    STRUCTURE_DIAGNOSTIC_KEYS=('username','site','displayType','hasFocal','allTweetIdCount','itemCount','itemTypes','metadataKeys','focalCandidates')
+    STRUCTURE_DIAGNOSTIC_KEYS=('username','site','displayType','hasFocal','allTweetIdCount','itemCount','itemTypes','metadataKeys','focalCandidates','requireAuthor','error','exactEntry','itemType','resultType','tombstoneText','entryCount')
     def append_diagnostic(self,record):
         try:
             path=self.cooldown_path.with_name('owned-reader-pause-diagnostics.jsonl')

@@ -401,6 +401,26 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result['complete']); self.assertEqual(result['quarantined'],0); self.assertIsNone(result['reason'])
                 self.assertEqual(result['subscriberContentExcluded'],0); self.assertEqual(requests,['90','100'])
                 self.assertEqual([event['feedItem']['id'] for event in result['tweets']],['100'])
+    async def test_unrecognized_deleted_parent_stays_quarantined_and_records_tombstone_text(self):
+        reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
+        module=conversation([reply]); module['content']['metadata']['conversationMetadata']['allTweetIds']=['90','100']
+        async def fetch(cur): return page([module,cursor('')])
+        async def canonical(identifier):
+            return tombstone_detail('90','此帖已被作者删除。了解更多','timeline') if identifier=='90' else detail(reply)
+        with tempfile.TemporaryDirectory() as directory:
+            gate=self.c.RequestGate(Path(directory)/'cooldown.json')
+            previous=self.c.DIAGNOSTIC_SINK; self.c.DIAGNOSTIC_SINK=gate.record_structure
+            try: result=await self.c.scan_account(fetch,{'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'},5,fetch_detail=canonical)
+            finally: self.c.DIAGNOSTIC_SINK=previous
+            self.assertFalse(result['complete']); self.assertEqual(result['reason'],'unknown_conversation_module')
+            records=[json.loads(line) for line in (Path(directory)/'owned-reader-pause-diagnostics.jsonl').read_text(encoding='utf-8').splitlines()]
+            unresolved=[record for record in records if record['kind']=='canonical_unresolved']
+            self.assertEqual(len(unresolved),1)
+            self.assertEqual(unresolved[0]['error'],'canonical_focal_unconfirmed')
+            self.assertTrue(unresolved[0]['exactEntry'])
+            self.assertEqual(unresolved[0]['itemType'],'TimelineTombstone')
+            self.assertEqual(unresolved[0]['tombstoneText'],'此帖已被作者删除。了解更多')
+            self.assertNotIn('body 100',json.dumps(records,ensure_ascii=False))
     async def test_inline_deleted_tombstone_in_conversation_skips_parent_detail_without_boundary(self):
         reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
         for style in ('timeline','tweet'):
