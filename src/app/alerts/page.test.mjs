@@ -20,4 +20,13 @@ assert.match(board, /突发异动/);
 assert.match(board, /market-alert-watchlist/, "keeps the existing watchlist storage key");
 assert.doesNotMatch(board, /仅美股|含美股商品/);
 
+// Crypto shows the run lifecycle board; equities keep the minute-alert board above.
+assert.match(source, /MarketRunnerBoard/);
+assert.match(source, /getMarketRunnerBoardData/);
+const runners = readFileSync(new URL("../../components/market-runner-board.tsx", import.meta.url), "utf8");
+assert.match(runners, /\/api\/market-runners/);
+for (const label of ["主升中", "庄撤退", "启动观察", "实时异动流", "离场线", "失效条件"]) assert.match(runners, new RegExp(label));
+assert.match(runners, /RUNNER_BACKTEST/, "shows the replay results next to the live signals");
+assert.match(read("../api/market-runners/route.ts"), /getMarketRunnerBoardData/);
+
 console.log("ok - alerts page renders the signals board");

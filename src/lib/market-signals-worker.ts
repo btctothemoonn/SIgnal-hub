@@ -1,6 +1,7 @@
 import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketClient } from "./market-alerts-binance.ts";
 import { isStableOrFiatBase } from "./market-alerts-core.ts";
 import { runLifecycleObservations } from "./market-lifecycle.ts";
+import { RUNNER_RULES, buildRunnerSnapshot } from "./market-runners.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { AiProvidersBlockedError, isQuotaExhaustedError } from "./ai-provider-fallback.ts";
@@ -36,6 +37,10 @@ const ALERT_OUTCOME_SEED_PAGES = 20;
 const ALERT_OUTCOME_FINAL_MS = 24 * HOUR_MS;
 // Positioning is read a few minutes after each hour so the 1h bar and OI point have settled.
 const POSITIONING_SETTLE_MS = 3 * 60_000;
+// Run lifecycle: classify from 30 days of stored closes; a coin new to the universe gets 14 days once.
+const RUNNER_HISTORY_MS = 30 * 24 * HOUR_MS;
+const RUNNER_BACKFILL_HOURS = 336;
+const RUNNER_EXCLUDED = new Set(["PAXGUSDT", "XAUTUSDT"]);
 // Keep the official classification current for newly listed contracts.
 const SYMBOL_CLASS_REFRESH_MS = 15 * 60_000;
 
@@ -53,6 +58,7 @@ export type MarketSignalsCycleResult = {
   outcomes: number;
   alertOutcomes: { seeded: number; updated: number; symbols: number };
   positioning: { hourMs: number; symbols: number; volatile: number; coil: number } | null;
+  runners: { hourMs: number; universe: number; coins: number } | null;
   notes: number;
   errors: string[];
 };
@@ -297,8 +303,13 @@ async function runPositioning(input: {
   let volatile = 0, coil = 0, stored = 0;
   for (const symbol of universe) {
     try {
+      // A coin new to the universe (or back after a gap) gets two weeks of closes once, so the run lifecycle
+      // can classify it right away instead of ten hours-of-history later.
+      const missing = signals.countPositioningHours(symbol, hourMs - (RUNNER_RULES.minHours - 1) * HOUR_MS, hourMs - HOUR_MS) <
+        RUNNER_RULES.minHours - 1;
+      const bars = missing ? RUNNER_BACKFILL_HOURS : 26;
       const [klineRows, oiRows] = await Promise.all([
-        client.getKlinesSince(symbol, "1h", hourMs - 25 * HOUR_MS, 26),
+        client.getKlinesSince(symbol, "1h", hourMs - (bars - 1) * HOUR_MS, bars),
         client.getHourlyOpenInterest(symbol, 26),
       ]);
       const oiByHour = new Map<number, number>();
@@ -351,6 +362,18 @@ async function runPositioning(input: {
   result.positioning = { hourMs, symbols: stored, volatile, coil };
 }
 
+// Classify the multi-day run lifecycle once per new positioning hour. It reads stored closes only.
+function runRunners(input: { signals: MarketSignalsStore; nowMs: number; result: MarketSignalsCycleResult; coinSymbols: Set<string> }) {
+  const { signals, nowMs, result, coinSymbols } = input;
+  const latest = signals.readMeta().lastPositioningHourMs;
+  if (latest === null || (signals.readRunnerSnapshot()?.hourMs ?? -Infinity) >= latest) return;
+  const eligible = new Set([...coinSymbols].filter(symbol => !excludedSymbol(symbol) && !RUNNER_EXCLUDED.has(symbol)));
+  const snapshot = buildRunnerSnapshot(signals.readPositioningSeries(latest - RUNNER_HISTORY_MS, eligible), nowMs);
+  if (!snapshot || snapshot.hourMs < latest) return;
+  signals.writeRunnerSnapshot(snapshot);
+  result.runners = { hourMs: snapshot.hourMs, universe: snapshot.universe, coins: snapshot.coins.length };
+}
+
 // One neutral sentence per pullback / coil signal, generated after the signal is recorded so pushes never wait on AI.
 async function runNotes(input: {
   alerts: AlertsStore;
@@ -399,7 +422,7 @@ export async function runMarketSignalsCycle(input: {
   const result: MarketSignalsCycleResult = {
     anchors: 0, symbolsChecked: 0, filled: 0, pushed: 0, outcomes: 0,
     alertOutcomes: { seeded: 0, updated: 0, symbols: 0 },
-    positioning: null, notes: 0, errors: [],
+    positioning: null, runners: null, notes: 0, errors: [],
   };
   try {
     try {
@@ -419,6 +442,11 @@ export async function runMarketSignalsCycle(input: {
       await runPositioning({ signals, client, nowMs, cycleStartedAt, rules, result, coinSymbols });
     } catch (error) {
       result.errors.push(`positioning: ${safeError(error)}`);
+    }
+    try {
+      runRunners({ signals, nowMs, result, coinSymbols });
+    } catch (error) {
+      result.errors.push(`runners: ${safeError(error)}`);
     }
     if (alerts.lifecycle && typeof client.getKlines === "function") {
       try {

@@ -188,9 +188,11 @@ test("a sharp crypto crash and a separate equity board open the chosen Binance m
   const orders = await setup(page);
   await page.evaluate(() => localStorage.setItem("signal-hub:news-terminal:v1", JSON.stringify({ symbol: "ETH", venue: "hyperliquid" })));
   await page.goto("/alerts");
-  const crashes = page.getByRole("region", { name: "突发异动", exact: true });
-  await expect(page.locator("#coin-AAOIUSDT, #coin-XAUUSDT")).toHaveCount(0);
-  const symbolLink = crashes.locator("#coin-DOGEUSDT").getByRole("link", { name: "查看 DOGE 实时行情" });
+  // The crypto board lists minute alerts in its collapsed flow; equities and commodities stay off it.
+  const flow = page.getByRole("region", { name: "实时异动流", exact: true });
+  await flow.getByText("实时异动流").click();
+  await expect(flow.getByRole("link", { name: /查看 (AAOI|XAU) 实时行情/ })).toHaveCount(0);
+  const symbolLink = flow.getByRole("link", { name: "查看 DOGE 实时行情" });
   await expect(symbolLink).toHaveAttribute("href", "/news?symbol=DOGEUSDT");
   await symbolLink.click();
   await expect(page).toHaveURL(/\/news\?symbol=DOGEUSDT$/);

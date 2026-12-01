@@ -1,0 +1,91 @@
+import { expect, test } from "@playwright/test";
+import { join } from "node:path";
+import { openMarketAlertsStore } from "../src/lib/market-alerts-store";
+import { buildRunnerSnapshot } from "../src/lib/market-runners";
+import { marketSignalsDbPath, openMarketSignalsStore } from "../src/lib/market-signals";
+
+const H = 3_600_000;
+const flat = (n: number, value = 1) => Array.from({ length: n }, () => value);
+const ramp = (n: number, from: number, to: number) => Array.from({ length: n }, (_, i) => from + (to - from) * (i + 1) / n);
+
+test("the crypto board shows each coin once in its run stage, with merged minute alerts", async ({ page }) => {
+  const runtime = process.env.SIGNAL_E2E_RUNTIME_DIR!;
+  const store = openMarketAlertsStore(join(runtime, "market.sqlite"));
+  const signals = openMarketSignalsStore(marketSignalsDbPath({ SIGNAL_HUB_RUNTIME_DIR: runtime }));
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    const now = Date.now();
+    const last = Math.floor(now / H) * H - H;
+    const coins = {
+      RUNNERUSDT: [...flat(200), ...ramp(48, 1, 2), ...flat(10, 1.95)],
+      // Pumped +200% and broke down on the latest hour.
+      DUMPUSDT: [...flat(221), ...ramp(24, 1, 3), ...flat(12, 2.4), 2.0],
+      CLIMBUSDT: [...flat(186), ...ramp(24, 1, 1.05), ...ramp(24, 1.05, 1.15), ...ramp(24, 1.15, 1.3)],
+      QUIETUSDT: flat(258),
+    };
+    signals.replaceSymbolClasses([...Object.keys(coins), "SWINGUSDT"].map(symbol => ({ symbol, underlyingType: "COIN", activeUsdtPerpetual: true })), now);
+    for (const [symbol, closes] of Object.entries(coins)) {
+      signals.upsertPositioning(closes.map((close, i) => ({
+        symbol, hourMs: last - (closes.length - 1 - i) * H, close,
+        oiValue: i === closes.length - 1 ? 150 : i === closes.length - 25 ? 100 : null, funding: null,
+      })));
+    }
+    signals.markPositioning(last, now);
+    signals.writeRunnerSnapshot(buildRunnerSnapshot(signals.readPositioningSeries(last - 30 * 24 * H, new Set(Object.keys(coins))), now)!);
+    // The live price is under RUNNER's 1.5 trail, before the hourly close confirms it.
+    store.upsertMarketTickers([{ symbol: "RUNNERUSDT", price: 1.45, pct24h: -20, quoteVolume: 8e7, updatedAt: new Date(now).toISOString() }]);
+    const alert = (id: string, symbol: string, side: "LONG" | "SHORT", level: number, minutesAgo: number) => store.insertMarketAlertEvent({
+      id, symbol, type: "volatility", side, level, stage: side === "LONG" ? "暴涨预警" : "暴跌预警", trigger: "A趋势·实时", source: "ws",
+      price: 1, changePct: side === "LONG" ? 6 * level : -6 * level, volumeRatio: 3, score: null, metrics: {}, reasons: [],
+      occurredAt: new Date(now - minutesAgo * 60_000).toISOString(), createdAt: new Date(now - minutesAgo * 60_000).toISOString(),
+    });
+    alert("runner-flow-1", "RUNNERUSDT", "LONG", 1, 50);
+    alert("runner-flow-2", "RUNNERUSDT", "LONG", 2, 48);
+    alert("runner-flow-3", "RUNNERUSDT", "LONG", 3, 46);
+    alert("runner-flow-4", "SWINGUSDT", "LONG", 2, 40);
+    alert("runner-flow-5", "SWINGUSDT", "SHORT", 2, 20);
+  } finally {
+    signals.close();
+    store.close();
+  }
+
+  await page.goto("/login?next=%2Falerts");
+  await page.locator('input[name="password"]').fill(process.env.SIGNAL_E2E_PASSWORD!);
+  await page.locator('button[type="submit"]').click();
+  await expect(page).toHaveURL(/\/alerts$/);
+
+  const running = page.getByRole("region", { name: "主升中", exact: true });
+  const exits = page.getByRole("region", { name: "庄撤退", exact: true });
+  const watch = page.getByRole("region", { name: "启动观察", exact: true });
+  const runner = running.locator("#coin-RUNNERUSDT");
+  await expect(runner).toBeVisible();
+  // The live price is 27.5% under the peak, so the pill reads topping and the trail warning shows.
+  await expect(runner).toContainText("见顶迹象");
+  await expect(runner).toContainText("现价已跌破离场线");
+  await expect(runner).toContainText("离场线 1.5000");
+  await expect(runner).toContainText("OI 24h+50.0%");
+  await expect(runner.getByRole("img", { name: "RUNNER 近 10 天小时收盘价" })).toBeVisible();
+  await expect(runner.getByRole("link", { name: "查看 RUNNER 实时行情" })).toHaveAttribute("href", "/news?symbol=RUNNERUSDT");
+  const dump = exits.locator("#coin-DUMPUSDT");
+  await expect(dump).toContainText("庄撤退 · 强");
+  await expect(dump).toContainText("失效条件：收盘收复高点 3.0000");
+  await expect(watch.locator("#coin-CLIMBUSDT")).toContainText("连涨 3 天");
+  await expect(page.locator("#coin-QUIETUSDT")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "突发异动" })).toHaveCount(0);
+
+  const flow = page.getByRole("region", { name: "实时异动流", exact: true });
+  await expect(flow).toContainText("24h 3 波 · 原始 5 条预警");
+  await expect(flow.getByText("3 条合并")).toBeHidden();
+  await flow.getByText("实时异动流").click();
+  await expect(flow.getByText(/急涨 L3 · 3 条合并/)).toBeVisible();
+  await expect(flow.getByText("多空反复")).toBeVisible();
+
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }
+  await page.getByRole("link", { name: "美股与 ETF", exact: true }).click();
+  await expect(page).toHaveURL(/\/alerts\/equities$/);
+  expect(errors).toEqual([]);
+});

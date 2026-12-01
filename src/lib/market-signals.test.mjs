@@ -245,8 +245,9 @@ store.close();
         { symbol: "XPTUSDT", underlyingType: "COMMODITY" },
       ] };
     },
-    async getKlinesSince(symbol, interval) {
+    async getKlinesSince(symbol, interval, start, limit) {
       assert.equal(symbol, "AUSDT");
+      if (interval === "1h") requested.push({ start, limit });
       return interval === "1h" ? klines : [];
     },
     async getHourlyOpenInterest() { return oi; },
@@ -261,13 +262,55 @@ store.close();
     },
   };
   const alerts = { listAlertEvents: () => [] };
+  const requested = [];
   const cycle = await runMarketSignalsCycle({ env: {}, nowMs: hourNow, alerts, signals, client });
+  // No stored history yet: two weeks of closes are fetched once for the run lifecycle.
+  assert.deepEqual(requested, [{ start: lastClosed - 335 * H, limit: 336 }]);
   assert.equal(cycle.positioning.symbols, 1);
   assert.equal(cycle.positioning.coil, 1);
   assert.equal(cycle.positioning.volatile, 1);
+  // The run lifecycle follows the new hour; 26 bars are too short to place AUSDT in any stage.
+  assert.deepEqual(cycle.runners, { hourMs: lastClosed, universe: 1, coins: 0 });
+  assert.equal(signals.readRunnerSnapshot().hourMs, lastClosed);
   // Same hour again: skipped.
   const again = await runMarketSignalsCycle({ env: {}, nowMs: hourNow + 5 * 60_000, alerts, signals, client });
   assert.equal(again.positioning, null);
+  assert.equal(again.runners, null);
+  signals.close();
+  // With ten days already stored, the hourly read stays at 26 bars.
+  const seeded = openMarketSignalsStore(":memory:");
+  seeded.upsertPositioning(Array.from({ length: 239 }, (_, i) => ({ symbol: "AUSDT", hourMs: lastClosed - (239 - i) * H, close: 1, oiValue: null, funding: null })));
+  requested.length = 0;
+  await runMarketSignalsCycle({ env: {}, nowMs: hourNow, alerts, signals: seeded, client });
+  assert.deepEqual(requested, [{ start: lastClosed - 25 * H, limit: 26 }]);
+  seeded.close();
+}
+
+// Run lifecycle: classified from stored closes for coins only, once per positioning hour.
+{
+  const signals = openMarketSignalsStore(":memory:");
+  const start = T - 300 * H;
+  signals.replaceSymbolClasses([
+    { symbol: "RUNUSDT", underlyingType: "COIN", activeUsdtPerpetual: true },
+    { symbol: "BTCUSDT", underlyingType: "COIN", activeUsdtPerpetual: true },
+    { symbol: "NVDAUSDT", underlyingType: "EQUITY", activeUsdtPerpetual: true },
+  ], T);
+  const closes = [...Array(200).fill(1), ...Array.from({ length: 48 }, (_, i) => 1 + (i + 1) / 48), ...Array(10).fill(1.95)];
+  for (const symbol of ["RUNUSDT", "BTCUSDT", "NVDAUSDT"]) {
+    signals.upsertPositioning(closes.map((close, i) => ({ symbol, hourMs: start + i * H, close, oiValue: null, funding: null })));
+  }
+  const last = start + 257 * H;
+  signals.markPositioning(last, last + H);
+  const client = { async getKlinesSince() { return []; }, async getHourlyOpenInterest() { return []; }, async getPremiumIndex() { return []; }, async getTickers24h() { return []; } };
+  const alerts = { listAlertEvents: () => [] };
+  const nowMs = last + H + 10 * 60_000;
+  const cycle = await runMarketSignalsCycle({ env: {}, nowMs, alerts, signals, client });
+  assert.deepEqual(cycle.runners, { hourMs: last, universe: 1, coins: 1 });
+  const snapshot = signals.readRunnerSnapshot();
+  assert.equal(snapshot.computedAt, new Date(nowMs).toISOString());
+  assert.deepEqual(snapshot.coins.map(coin => [coin.symbol, coin.stage, coin.trail]), [["RUNUSDT", "running", 1.5]]);
+  const again = await runMarketSignalsCycle({ env: {}, nowMs: nowMs + 5 * 60_000, alerts, signals, client });
+  assert.equal(again.runners, null);
   signals.close();
 }
 

@@ -5,6 +5,7 @@ import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
+import type { RunnerBar, RunnerCoin, RunnerSnapshot } from "./market-runners.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
 // Rules come from the 2026-08-31..11-11 backtest documented in docs/market-signals.md.
@@ -402,6 +403,13 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       last_error_at TEXT
     );
     INSERT OR IGNORE INTO market_signal_meta(id) VALUES (1);
+    CREATE TABLE IF NOT EXISTS market_runner_snapshot (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      hour_ms INTEGER NOT NULL,
+      computed_at TEXT NOT NULL,
+      universe INTEGER NOT NULL,
+      coins_json TEXT NOT NULL
+    );
   `);
 
   function transaction<T>(fn: () => T): T {
@@ -492,6 +500,41 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
             funding=COALESCE(excluded.funding, market_positioning_hourly.funding)`);
         for (const row of rows) stmt.run(row.symbol, row.hourMs, row.close, row.oiValue, row.oiQuantity ?? null, row.funding);
       });
+    },
+    // Hourly closes with OI and funding per symbol, oldest first, for the multi-day run lifecycle.
+    readPositioningSeries(fromMs: number, symbols: ReadonlySet<string>) {
+      const out = new Map<string, RunnerBar[]>();
+      for (const row of db.prepare("SELECT symbol, hour_ms, close, oi_value, funding FROM market_positioning_hourly WHERE hour_ms>=? ORDER BY symbol, hour_ms").all(fromMs) as Row[]) {
+        const symbol = String(row.symbol);
+        if (!symbols.has(symbol)) continue;
+        let bars = out.get(symbol);
+        if (!bars) out.set(symbol, bars = []);
+        bars.push({
+          hourMs: Number(row.hour_ms), close: Number(row.close),
+          oiValue: row.oi_value === null ? null : Number(row.oi_value),
+          funding: row.funding === null ? null : Number(row.funding),
+        });
+      }
+      return out;
+    },
+    countPositioningHours(symbol: string, fromMs: number, toMs: number) {
+      const row = db.prepare("SELECT COUNT(*) AS n FROM market_positioning_hourly WHERE symbol=? AND hour_ms BETWEEN ? AND ?")
+        .get(symbol, fromMs, toMs) as Row;
+      return Number(row?.n ?? 0);
+    },
+    writeRunnerSnapshot(snapshot: RunnerSnapshot) {
+      db.prepare(`INSERT INTO market_runner_snapshot(id,hour_ms,computed_at,universe,coins_json) VALUES (1,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET hour_ms=excluded.hour_ms, computed_at=excluded.computed_at,
+          universe=excluded.universe, coins_json=excluded.coins_json`)
+        .run(snapshot.hourMs, snapshot.computedAt, snapshot.universe, JSON.stringify(snapshot.coins));
+    },
+    readRunnerSnapshot(): RunnerSnapshot | null {
+      const row = db.prepare("SELECT * FROM market_runner_snapshot WHERE id=1").get() as Row | undefined;
+      if (!row) return null;
+      return {
+        hourMs: Number(row.hour_ms), computedAt: String(row.computed_at), universe: Number(row.universe),
+        coins: parseJson<RunnerCoin[]>(row.coins_json, []),
+      };
     },
     prunePositioning(beforeMs: number) {
       return Number(db.prepare("DELETE FROM market_positioning_hourly WHERE hour_ms<?").run(beforeMs).changes);
