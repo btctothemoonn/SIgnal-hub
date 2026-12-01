@@ -62,6 +62,11 @@ export function StocksTodayChanges() {
   return null;
 }
 
+export function StocksPoolKpis(props) {
+  globalThis.__stocksPoolKpisProps = props;
+  return null;
+}
+
 export function useBrowserJsonCache() {
   return [null, noop];
 }

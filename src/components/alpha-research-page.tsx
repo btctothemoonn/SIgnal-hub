@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlphaSummaryCard } from "@/components/alpha-summary-card";
 import { StocksResearchLayout } from "@/components/stocks-research-layout";
+import { StocksPoolKpis } from "@/components/stocks-pool-kpis";
 import { StocksTodayChanges } from "@/components/stocks-today-changes";
 import { useBrowserJsonCache } from "@/components/use-browser-json-cache";
 import {
@@ -323,6 +324,7 @@ export function AlphaResearchPage() {
 
       {activeTab === "research" ? (
         <section data-stocks-chart-band className="grid min-w-0 gap-3">
+          <StocksPoolKpis stocks={stocks} sectorCount={ALPHA_RESEARCH_SECTORS.length} />
           <StocksTodayChanges
             changes={todayChanges}
             selectedTicker={selectedTicker}
