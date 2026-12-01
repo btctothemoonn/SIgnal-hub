@@ -178,7 +178,7 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
       id={item.pushEventId ? `news-push-${item.pushEventId}` : undefined}
       data-daily-brief-card
       className={[
-        "min-w-0 overflow-hidden rounded-xl border border-l-2 border-workspace-line-strong bg-workspace-surface shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-colors hover:border-accent/35",
+        "min-w-0 overflow-hidden rounded-xl border border-l-2 border-transparent bg-workspace-surface transition-colors hover:border-accent/35",
         tone.border,
       ].join(" ")}
     >
@@ -191,7 +191,7 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
             </span>
             <span
               className={[
-                "rounded-md border px-1.5 py-0.5 text-[10px] font-semibold",
+                "rounded-full border px-2 py-0.5 text-[10px] font-semibold",
                 tone.badge,
               ].join(" ")}
             >
@@ -200,7 +200,7 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
             {directionTone ? (
               <span
                 className={[
-                  "rounded-md border px-1.5 py-0.5 text-[10px] font-semibold",
+                  "rounded-full border px-2 py-0.5 text-[10px] font-semibold",
                   directionTone.className,
                 ].join(" ")}
               >
@@ -210,6 +210,11 @@ function BriefItemCard({ item }: { item: DailyBriefItem }) {
             <span className="min-w-0 truncate text-[11px] font-semibold text-muted">
               {item.topic}
             </span>
+            {item.sourceNames.length > 1 ? (
+              <span data-daily-brief-source-count className="ml-auto shrink-0 rounded-full bg-workspace-surface-raised px-2 py-0.5 text-[10px] font-semibold text-muted">
+                {item.sourceNames.length} 个来源
+              </span>
+            ) : null}
           </div>
 
           <h3 className="mt-2 text-[15px] font-semibold leading-snug text-foreground">
@@ -421,17 +426,17 @@ export function DailyBriefPanel({
 
   return (
     <section data-daily-brief className="mx-auto w-full max-w-[1400px]">
-      <div className="mb-3 flex flex-col gap-2.5 rounded-lg border border-workspace-line-strong bg-workspace-surface p-3 shadow-sm sm:p-4 lg:flex-row lg:items-center lg:justify-between">
+      <div data-daily-brief-hero className="mb-3 flex flex-col gap-3 rounded-xl bg-[linear-gradient(135deg,var(--brand-soft),var(--workspace-surface)_62%)] p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded-md border border-line bg-workspace-surface-raised px-2.5 py-1 text-xs font-semibold text-muted">
+            <span className="rounded-full bg-workspace-surface-raised px-2.5 py-1 text-xs font-semibold text-muted">
               DAILY BRIEF
             </span>
-            <span className="rounded-md border border-line bg-accent-soft px-2.5 py-1 text-xs font-semibold text-accent">
+            <span className="rounded-full bg-accent-soft px-2.5 py-1 text-xs font-semibold text-accent">
               {statusLabel(snapshot, pending)}
             </span>
           </div>
-          <h2 className="mt-2 text-lg font-semibold leading-tight text-foreground sm:mt-2.5 sm:text-2xl">
+          <h2 className="mt-2.5 text-xl font-extrabold leading-tight tracking-tight text-foreground sm:text-[1.75rem]">
             {snapshot.brief?.title || "每日投资简报"}
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-muted sm:text-sm">
@@ -443,7 +448,7 @@ export function DailyBriefPanel({
           type="button"
           onClick={regenerate}
           disabled={pending}
-          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md border border-accent/35 bg-accent-soft px-3 text-sm font-semibold text-accent transition-colors hover:border-accent/60 disabled:cursor-wait disabled:opacity-60"
+          className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full bg-brand px-4 text-sm font-bold text-brand-contrast transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-60"
         >
           <RefreshCw
             aria-hidden
@@ -454,7 +459,7 @@ export function DailyBriefPanel({
       </div>
 
       {history.length > 0 ? (
-        <div className="mb-3 flex min-w-0 flex-col gap-2 rounded-lg border border-workspace-line-strong bg-workspace-toolbar px-3 py-2.5 shadow-sm sm:flex-row sm:items-center">
+        <div className="mb-3 flex min-w-0 flex-col gap-2 rounded-xl bg-workspace-surface px-4 py-3 sm:flex-row sm:items-center">
           <div className="flex shrink-0 items-center gap-2 text-xs font-semibold text-muted">
             <CalendarDays aria-hidden className="h-4 w-4" />
             <span>历史简报</span>
@@ -476,7 +481,7 @@ export function DailyBriefPanel({
                     disabled={historyPendingDate !== null}
                     onClick={() => selectHistoryDate(entry.dateKey)}
                     className={[
-                      "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold transition-colors disabled:cursor-wait disabled:opacity-60",
+                      "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors disabled:cursor-wait disabled:opacity-60",
                       selected
                         ? "border-accent/40 bg-accent-soft text-foreground"
                         : "border-line bg-workspace-surface text-muted hover:border-workspace-line-strong hover:text-foreground",
@@ -510,7 +515,7 @@ export function DailyBriefPanel({
       ) : null}
 
       {!snapshot.brief ? (
-        <div className="rounded-lg border border-workspace-line-strong bg-workspace-surface p-8 text-center shadow-sm">
+        <div className="rounded-xl border border-dashed border-line bg-workspace-surface p-8 text-center">
           <div className="text-lg font-semibold text-foreground">
             暂无每日投资简报缓存
           </div>
@@ -522,7 +527,7 @@ export function DailyBriefPanel({
         <div className="space-y-3">
           <div
             data-mobile-market-context
-            className="rounded-lg border border-workspace-line-strong bg-workspace-surface shadow-sm"
+            className="overflow-hidden rounded-xl bg-workspace-surface"
           >
             <div className="grid min-w-0 lg:grid-cols-[minmax(0,1fr)_20rem]">
               <div className="min-w-0 p-3 sm:p-4">
@@ -543,11 +548,11 @@ export function DailyBriefPanel({
               {snapshot.brief.priorityLine ? (
                 <div
                   className={[
-                    "border-t border-line px-3 py-3 sm:px-4 lg:border-l lg:border-t-0",
+                    "m-3 mt-0 rounded-lg bg-accent-soft px-3 py-3 sm:m-4 sm:mt-0 lg:ml-0 lg:mt-4",
                     marketContextExpanded ? "" : "hidden lg:block",
                   ].join(" ")}
                 >
-                  <div className="mb-1.5 text-[11px] font-semibold text-muted">
+                  <div className="mb-1.5 text-[11px] font-bold text-accent">
                     今日主线
                   </div>
                   <p className="text-sm font-semibold leading-relaxed text-foreground">
@@ -566,7 +571,7 @@ export function DailyBriefPanel({
                 {snapshot.brief.watchVariables.map((variable) => (
                   <span
                     key={variable}
-                    className="rounded-md border border-line bg-workspace-surface-raised px-2 py-1 text-[11px] font-semibold text-muted"
+                    className="rounded-full bg-workspace-surface-raised px-2.5 py-1 text-[11px] font-semibold text-muted"
                   >
                     {variable}
                   </span>
@@ -588,7 +593,7 @@ export function DailyBriefPanel({
             </button>
           </div>
 
-          <div className="rounded-lg border border-workspace-line-strong bg-workspace-toolbar p-1 shadow-sm">
+          <div className="rounded-xl bg-workspace-surface p-1">
             <div
               role="tablist"
               aria-label="投资情报分类"
