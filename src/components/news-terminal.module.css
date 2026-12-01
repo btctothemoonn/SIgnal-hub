@@ -639,6 +639,33 @@
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
+/* Price reaction after the selected story, always visible under the chart. */
+.chartReactions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.chartReactions li {
+  display: grid;
+  gap: 1px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: var(--workspace-surface-raised);
+  text-align: center;
+}
+.chartReactions li span {
+  justify-content: center;
+  color: var(--muted);
+  font-size: 10px;
+}
+.chartReactions li b {
+  font-size: 13px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
 .tradeAside {
   min-width: 0;
   border-radius: 18px;

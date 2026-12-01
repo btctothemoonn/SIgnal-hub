@@ -1475,6 +1475,18 @@ export function NewsTerminal({
                   {newsTime(selected.publishedAt)}
                 </span>
                 <strong>{selected.title}</strong>
+                <ul className={styles.chartReactions} data-news-chart-reactions aria-label="新闻后价格反应">
+                  {[1, 5, 15, 60].map((minutes) => {
+                    const value = currentDetail?.reactions.find((reaction) => reaction.minutes === minutes)?.change;
+                    const tone = value != null && value < 0 ? styles.negative : value != null ? styles.positive : styles.muted;
+                    return (
+                      <li key={minutes}>
+                        <span>{minutes === 60 ? "1 小时" : `${minutes} 分钟`}</span>
+                        <b className={tone}>{value == null ? "--" : `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`}</b>
+                      </li>
+                    );
+                  })}
+                </ul>
               </div>
             ) : null}
             </div>
