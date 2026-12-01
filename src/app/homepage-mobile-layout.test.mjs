@@ -60,6 +60,7 @@ try {
     "react/jsx-runtime": jsxRuntime,
     "@/components/app-shell": { AppShell: "app-shell" },
     "@/components/signals-responsive-layout": { SignalsResponsiveLayout: "signals-responsive-layout" },
+    "@/components/home-kpi-strip": { HomeKpiStrip: "home-kpi-strip", loadHomeKpis: (input) => input },
     "@/lib/signal-feed-range": signalFeedRange,
     "@/lib/telegram-client-snapshot": { prepareTelegramSnapshotForClient },
     "@/lib/telegram-pipeline-store": { getTelegramPipelineSnapshot: () => emptyTelegramSnapshot },
@@ -76,7 +77,12 @@ try {
     return dependencies[name];
   }, compiledModule.exports, compiledModule);
   const home = await compiledModule.exports.default();
-  const snapshot = home.props.children.props.initialXSnapshot;
+  const children = [home.props.children].flat();
+  const kpis = children.find(child => child?.type === "home-kpi-strip");
+  assert.ok(kpis, "the homepage renders the KPI strip above the feed");
+  assert.equal(kpis.props.data.xFeed.length, 200, "KPI strip counts from the same local X snapshot");
+  const layout = children.find(child => child?.type === "signals-responsive-layout");
+  const snapshot = layout.props.initialXSnapshot;
   assert.equal(snapshot.feed.length, 200, "the server-rendered homepage must include its bounded local X feed");
   assert.equal(snapshot.feed[0].id, "post-204");
   assert.equal(snapshot.feed[199].id, "post-5");
