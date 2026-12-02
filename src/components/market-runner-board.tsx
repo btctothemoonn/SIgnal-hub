@@ -327,6 +327,9 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   };
 
   const tickers = useMemo(() => new Map(data.tickers.map(ticker => [ticker.symbol, ticker])), [data.tickers]);
+  // The newest quote among the board's coins, not the time the board was read: a refresh with no new
+  // quotes leaves it unchanged.
+  const quoteAt = data.tickers.reduce((latest, ticker) => Math.max(latest, Date.parse(ticker.updatedAt) || 0), 0);
   const coins = data.runners?.coins ?? [];
   const running = coins.filter((coin): coin is RunnerRunning => coin.stage === "running" || coin.stage === "topping");
   const exits = coins.filter((coin): coin is RunnerExit => coin.stage === "exit");
@@ -342,7 +345,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
       <p className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
         <span className={`inline-block size-2 rounded-full ${connection === "live" && online === total && !stale ? "bg-success" : "bg-warning"}`} />
         <span>行情 {online}/{total} 在线</span>
-        <span>· 价格 <time dateTime={data.generatedAt} className="font-mono tabular-nums">{secondFormatter.format(Date.parse(data.generatedAt))}</time></span>
+        <span>· 报价 {quoteAt ? <time data-quote-time dateTime={new Date(quoteAt).toISOString()} className="font-mono tabular-nums">{secondFormatter.format(quoteAt)}</time> : "—"}</span>
         <span className={stale ? "text-warning" : undefined}>
           · 阶段 {data.runners ? `${age(computedAt, nowMs)}更新 · 整点重算，离场与撤退每 15 分钟确认` : "尚未计算，等待下一个整点"}
         </span>

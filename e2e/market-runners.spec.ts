@@ -91,11 +91,15 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   await expect(flow.getByText(/急涨 L3 · 3 条合并/)).toBeVisible();
   await expect(flow.getByText("多空反复")).toBeVisible();
 
-  // Refresh reads the board again at once instead of waiting for the next poll.
+  // Refresh reads the board again at once instead of waiting for the next poll. The quote time is the
+  // newest quote's own time, so a refresh without a new quote leaves it unchanged.
+  const quoteTime = page.locator("[data-quote-time]");
+  const before = await quoteTime.getAttribute("datetime");
   const refreshed = page.waitForResponse(response => response.url().endsWith("/api/market-runners") && response.ok());
   await page.getByRole("button", { name: "刷新行情" }).click();
   await refreshed;
   await expect(page.getByRole("button", { name: "刷新行情" })).toBeEnabled();
+  await expect(quoteTime).toHaveAttribute("datetime", before!);
 
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);

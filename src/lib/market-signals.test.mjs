@@ -360,6 +360,30 @@ store.close();
   }
 }
 
+// The quarter that ends on the hour is left to the hourly recompute, even when the cycle runs before
+// that hour's snapshot exists (Codex 2026-12-02: about 90s after the hour).
+{
+  const signals = openMarketSignalsStore(":memory:");
+  signals.replaceSymbolClasses([{ symbol: "AUSDT", underlyingType: "COIN", activeUsdtPerpetual: true }], T);
+  signals.writeRunnerSnapshot({ hourMs: T, computedAt: new Date(T + H).toISOString(), universe: 1, coins: [], checks: [{ symbol: "AUSDT", trail: 10 }] });
+  signals.markPositioning(T, T + H);
+  const quarters = [];
+  const client = {
+    async getKlinesSince(symbol, interval, start) { if (interval === "15m") quarters.push(start); return [[start, "5", "5", "5", "5", "1", start + 15 * 60_000 - 1]]; },
+    async getHourlyOpenInterest() { return []; }, async getPremiumIndex() { return []; }, async getTickers24h() { return []; },
+  };
+  const alerts = { listAlertEvents: () => [] };
+  const onHour = await runMarketSignalsCycle({ env: {}, nowMs: T + 2 * H + 90_000, alerts, signals, client });
+  assert.deepEqual(onHour.runnerChecks, { boundaryMs: T + 2 * H, symbols: 0, events: 0 });
+  assert.deepEqual(quarters, [], "the old hour's levels are not applied to the hourly close");
+  assert.deepEqual(signals.listRunnerEvents(0), []);
+  // The next quarter is checked as usual.
+  const next = await runMarketSignalsCycle({ env: {}, nowMs: T + 2 * H + 16 * 60_000, alerts, signals, client });
+  assert.deepEqual(quarters, [T + 2 * H]);
+  assert.deepEqual(next.runnerChecks, { boundaryMs: T + 2 * H + 15 * 60_000, symbols: 1, events: 1 });
+  signals.close();
+}
+
 // A stale hourly snapshot stops the 15-minute checks instead of acting on old levels.
 {
   const signals = openMarketSignalsStore(":memory:");

@@ -396,7 +396,10 @@ async function runQuarterChecks(input: {
   if (!client.getKlinesSince || (checked !== null && checked >= boundary)) return;
   const snapshot = signals.readRunnerSnapshot();
   // Thresholds come from the latest hourly close; skip a stale snapshot rather than act on old levels.
-  const fresh = snapshot && boundary > snapshot.hourMs + HOUR_MS && boundary - (snapshot.hourMs + HOUR_MS) <= QUARTER_STALE_MS;
+  // The quarter that ends on the hour is that hour's close: the hourly recompute judges it with fresh
+  // thresholds, even if this cycle runs before that hour's snapshot exists.
+  const fresh = snapshot && boundary % HOUR_MS !== 0 && boundary > snapshot.hourMs + HOUR_MS &&
+    boundary - (snapshot.hourMs + HOUR_MS) <= QUARTER_STALE_MS;
   const checks = fresh ? snapshot.checks.filter(check => coinSymbols.has(check.symbol)) : [];
   const found: RunnerEvent[] = [];
   let symbols = 0;
