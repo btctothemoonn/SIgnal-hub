@@ -65,16 +65,28 @@ test("project and listing pages cannot merge unrelated stories while concrete pe
   }
 });
 
-test("multiple possible originals remain separate and quoted opinion is retained in its member", () => {
+test("multiple possible originals remain separate and a quote is its own post carrying the quoted one", () => {
   const multi = item({ id: "x:multi", text: "Compare https://news.example/articles/one and https://news.example/articles/two" });
   assert.equal(signalFeedOriginalUrl(multi), null);
-  const opinion = item({ id: "x:opinion", text: "I disagree with this interpretation", quotedTweet: { relation: "quote", link: "https://twitter.com/author/status/123", text: "A claim" }, translation: { text: "我不同意这一解读" } });
-  const rows = aggregateSignalFeed([item({ id: "x:original", text: "A claim", link: "https://x.com/author/status/123" }), opinion, multi]);
-  assert.equal(rows.length, 2);
-  assert.deepEqual(rows[0].members.map((member) => member.id), ["x:original", "x:opinion"]);
-  assert.equal(rows[0].members[1].text, "I disagree with this interpretation");
-  assert.equal(rows[0].members[1].translation.text, "我不同意这一解读");
-  assert.equal(rows[0].members[1].quotedTweet.text, "A claim");
+  const original = item({ id: "x:original", text: "A claim", link: "https://x.com/author/status/123", createdAt: "2026-10-02T01:00:00Z" });
+  const opinion = item({ id: "x:opinion", text: "I disagree with this interpretation", link: "https://x.com/critic/status/124", createdAt: "2026-10-02T01:05:00Z",
+    quotedTweet: { relation: "quote", link: "https://twitter.com/author/status/123", text: "A claim" }, translation: { text: "我不同意这一解读" } });
+  // Some sources expand the quoted post's link into the text; that does not fold it in either.
+  const expanded = item({ id: "x:expanded", text: "Wrong again https://x.com/author/status/123", link: "https://x.com/critic/status/125", createdAt: "2026-10-02T01:06:00Z",
+    quotedTweet: { relation: "quote", link: "https://x.com/author/status/123", text: "A claim" } });
+  const rows = aggregateSignalFeed([original, opinion, expanded, multi]);
+  assert.equal(rows.length, 4);
+  const quote = rows.find((row) => row.representativeId === "x:opinion");
+  assert.deepEqual(quote.members.map((member) => member.id), ["x:opinion"]);
+  assert.equal(quote.createdAt, "2026-10-02T01:05:00Z", "the quote keeps its own time instead of the original's");
+  assert.equal(quote.text, "I disagree with this interpretation");
+  assert.equal(quote.translation.text, "我不同意这一解读");
+  assert.equal(quote.quotedTweet.text, "A claim");
+  assert.deepEqual(rows.find((row) => row.representativeId === "x:original").members.map((member) => member.id), ["x:original"]);
+  assert.deepEqual(rows.find((row) => row.representativeId === "x:expanded").members.map((member) => member.id), ["x:expanded"]);
+  // A quote that also links a story still groups with that story's other copies.
+  assert.equal(signalFeedOriginalUrl(item({ text: "Read https://news.example/articles/one", quotedTweet: { relation: "quote", link: "https://x.com/author/status/123" } })),
+    "https://news.example/articles/one");
   assert.equal(signalFeedOriginalUrl(item({ text: "A reply", quotedTweet: { relation: "reply", link: "https://x.com/author/status/123" } })), "https://x.com/i/status/100");
 });
 

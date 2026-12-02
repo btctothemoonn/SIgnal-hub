@@ -85,14 +85,14 @@ export function telegramOriginalAction(message: { messageUrl?: string | null; ch
 }
 
 export function signalFeedOriginalUrl(item: SignalFeedAggregationItem): string | null {
+  // A quote is the author's own new post, shown with the post it quotes. Grouping it under that
+  // original folded it into an older card where a new comment was easy to miss (Fang, 2026-12-02),
+  // so neither the quoted post nor its link in the text identifies a group.
+  const quoted = item.quotedTweet?.relation === "quote" ? canonicalSignalOriginalUrl(item.quotedTweet.link) : null;
   const candidates = new Set<string>();
   for (const raw of item.text.match(/https?:\/\/[^\s<>"']+/g) || []) {
     const canonical = canonicalSignalOriginalUrl(raw.replace(/[.,;:!?)\]}，。；！]+$/, ""));
-    if (canonical) candidates.add(canonical);
-  }
-  if (item.quotedTweet?.relation === "quote") {
-    const quotedUrl = canonicalSignalOriginalUrl(item.quotedTweet.link);
-    if (quotedUrl) candidates.add(quotedUrl);
+    if (canonical && canonical !== quoted) candidates.add(canonical);
   }
   if (candidates.size > 1) return null;
   if (candidates.size === 1) return [...candidates][0];
