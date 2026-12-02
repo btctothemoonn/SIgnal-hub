@@ -7,16 +7,13 @@ import { AiProvidersBlockedError, isQuotaExhaustedError } from "./ai-provider-fa
 import { generateSignalNote } from "./market-signals-ai.ts";
 import { ALERT_OUTCOME_BAR_MS, fillAlertOutcome, seedFromEvent, type AlertOutcomeRow } from "./market-alert-outcomes.ts";
 import {
-  buildPullbackPushEvent,
   classifyPositioning,
   computeTradeOutcome,
   computeWatchOutcome,
-  evaluatePullback,
   getMarketSignalRules,
   marketSignalsDbPath,
   normalizeKlines,
   openMarketSignalsStore,
-  type MarketSignal,
   type MarketSignalKind,
   type MarketSignalRules,
   type MarketSignalsStore,
@@ -25,7 +22,6 @@ import {
 
 const HOUR_MS = 60 * 60_000;
 const BAR_15M_MS = 15 * 60_000;
-const MAX_PULLBACK_SYMBOLS_PER_CYCLE = 40;
 const MAX_OUTCOMES_PER_CYCLE = 20;
 // Alert follow-up tracking: one 5m kline request per symbol, bounded per cycle to stay well inside Binance weight.
 const MAX_ALERT_OUTCOME_SYMBOLS_PER_CYCLE = 20;
@@ -53,10 +49,6 @@ function safeError(error: unknown) {
 }
 
 export type MarketSignalsCycleResult = {
-  anchors: number;
-  symbolsChecked: number;
-  filled: number;
-  pushed: number;
   outcomes: number;
   alertOutcomes: { seeded: number; updated: number; symbols: number };
   positioning: { hourMs: number; symbols: number; volatile: number; coil: number } | null;
@@ -65,87 +57,6 @@ export type MarketSignalsCycleResult = {
   notes: number;
   errors: string[];
 };
-
-async function runPullbackChecks(input: {
-  alerts: AlertsStore;
-  signals: MarketSignalsStore;
-  client: BinanceMarketClient;
-  nowMs: number;
-  rules: MarketSignalRules;
-  result: MarketSignalsCycleResult;
-  coinSymbols: Set<string>;
-}) {
-  const { alerts, signals, client, nowMs, rules, result, coinSymbols } = input;
-  if (!client.getKlinesSince || !coinSymbols.size) return;
-  const since = new Date(nowMs - rules.pullbackWindowMs - HOUR_MS).toISOString();
-  const events = alerts
-    .listAlertEvents({ type: "volatility", from: since, limit: 200, to: new Date(nowMs).toISOString() })
-    .filter((event) => event.side === "LONG" && coinSymbols.has(event.symbol));
-  const statuses = signals.anchorStatuses(events.map((event) => event.id));
-  const open = events.filter((event) => !statuses.has(event.id));
-  result.anchors = open.length;
-  const bySymbol = new Map<string, typeof open>();
-  for (const event of open) bySymbol.set(event.symbol, [...(bySymbol.get(event.symbol) ?? []), event]);
-  const symbols = [...bySymbol.keys()].slice(0, MAX_PULLBACK_SYMBOLS_PER_CYCLE);
-  for (const symbol of symbols) {
-    const anchors = (bySymbol.get(symbol) ?? []).sort((a, b) => a.occurredAt.localeCompare(b.occurredAt));
-    const earliest = Date.parse(anchors[0].occurredAt);
-    let bars;
-    try {
-      const start = earliest - 24 * HOUR_MS - 2 * BAR_15M_MS;
-      const limit = Math.min(1500, Math.ceil((nowMs - start) / BAR_15M_MS) + 2);
-      bars = normalizeKlines(await client.getKlinesSince(symbol, "15m", start, limit));
-    } catch (error) {
-      result.errors.push(`${symbol}: ${safeError(error)}`);
-      continue;
-    }
-    result.symbolsChecked += 1;
-    for (const anchor of anchors) {
-      const triggerAtMs = Date.parse(anchor.occurredAt);
-      const last = signals.latestSignalAt("pullback_long", symbol);
-      // One open trade per symbol: a trigger during an active 24h hold does not start another.
-      if (last !== null && triggerAtMs < last + rules.holdMs) {
-        signals.setAnchorStatus(anchor.id, symbol, "skipped_active", nowMs);
-        continue;
-      }
-      const evaluation = evaluatePullback({ triggerAtMs, bars15m: bars, nowMs, rules });
-      if (evaluation.status === "waiting") continue;
-      if (evaluation.status !== "filled") {
-        signals.setAnchorStatus(anchor.id, symbol, evaluation.status === "rejected" ? `rejected_${evaluation.reason}` : "expired", nowMs);
-        continue;
-      }
-      const signalAt = new Date(evaluation.entryAtMs).toISOString();
-      const signal: MarketSignal = {
-        id: `pullback_long:${symbol}:${signalAt}`,
-        kind: "pullback_long",
-        symbol,
-        signalAt,
-        refPrice: evaluation.entryPrice,
-        detail: {
-          triggerEventId: anchor.id,
-          triggerAt: anchor.occurredAt,
-          triggerPrice: anchor.price,
-          triggerLevel: anchor.level,
-          triggerName: anchor.trigger,
-          pre24hPct: Math.round(evaluation.pre24hPct * 100) / 100,
-          highSinceTrigger: evaluation.highSinceTrigger,
-          stopPrice: evaluation.stopPrice,
-          pullbackPct: rules.pullbackPct,
-        },
-        outcome: null,
-        pushed: false,
-      };
-      // Late discoveries (e.g. after a restart) are still recorded for statistics but never pushed.
-      const fresh = nowMs - evaluation.entryAtMs <= rules.fillFreshMs;
-      const event = fresh ? buildPullbackPushEvent(signal, rules) : null;
-      if (signals.recordSignal(signal, nowMs, event)) {
-        result.filled += 1;
-        if (event) result.pushed += 1;
-      }
-      signals.setAnchorStatus(anchor.id, symbol, "filled", nowMs);
-    }
-  }
-}
 
 async function runOutcomes(input: {
   signals: MarketSignalsStore;
@@ -469,7 +380,7 @@ export async function runMarketSignalsCycle(input: {
   const signals = input.signals ?? openMarketSignalsStore(marketSignalsDbPath(env));
   const client = input.client ?? createBinanceFuturesClient({}, { rateLimitStore: alerts });
   const result: MarketSignalsCycleResult = {
-    anchors: 0, symbolsChecked: 0, filled: 0, pushed: 0, outcomes: 0,
+    outcomes: 0,
     alertOutcomes: { seeded: 0, updated: 0, symbols: 0 },
     positioning: null, runners: null, runnerChecks: null, notes: 0, errors: [],
   };
@@ -480,7 +391,8 @@ export async function runMarketSignalsCycle(input: {
       result.errors.push(`symbol classes: ${safeError(error)}`);
     }
     const coinSymbols = signals.readCoinSymbols();
-    await runPullbackChecks({ alerts, signals, client, nowMs, rules, result, coinSymbols });
+    // Pullback entries belonged to the retired minute board; 2026-12-01 Fang dropped their pushes.
+    // Outcomes of signals already recorded still settle below.
     await runOutcomes({ signals, client, nowMs, rules, result });
     try {
       await runAlertOutcomes({ alerts, signals, client, nowMs, result });

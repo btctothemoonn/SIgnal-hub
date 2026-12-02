@@ -43,7 +43,7 @@ const briefTask = isMarketLegacyAiEnabled() ? (async () => {
   } while (!once && !controller.signal.aborted);
 })() : null;
 
-// Rule-based signals (pullback entries, positioning watches, outcome tracking) on their own cadence.
+// Rule-based signals (positioning watches, run lifecycle, outcome tracking) on their own cadence.
 const SIGNALS_INTERVAL_MS = 5 * 60_000;
 const signalsTask = (async () => {
   do {

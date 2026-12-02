@@ -18,7 +18,10 @@
 
 按时间分段验证：前 48 天找规则、后 24 天只验证；止损 8%、持有 24h、扣 0.1% 往返手续费，未计资金费。
 
-### 1. 回调买点（推送）
+### 1. 回调买点（2026-12-01 已停用）
+
+加密货币页改为妖币雷达后，旧分钟看板连同回调买点的展示一起下线；Fang 决定同时停掉检测和推送。已记录信号的 24h 结果照常补算完。下文保留当初的规则和回测，供参考。
+
 
 暴涨触发，且触发前 24h 涨幅 < 10%；触发后 12h 内，价格从触发以来最高点回调 12% 时提示。参考价即回调价，止损 -8%，持有 24h。
 
@@ -46,8 +49,7 @@
 
 - `src/lib/market-signals.ts`：纯规则（`evaluatePullback`、`classifyPositioning`、`computeTradeOutcome`、`computeWatchOutcome`、`summarizeSignals`）与 `market-alerts/signals.sqlite` 存储，自带 Web Push outbox。
 - `src/lib/market-signals-worker.ts`：挂在现有 `signal-hub-market-opportunity` 进程里，每 5 分钟一轮，不新增 systemd 服务：
-  - 读最近 13h 的暴涨事件，每个币取一次 15m K 线判断是否回调到位（每轮最多 40 个币）。同一币 24h 内只开一笔。
-  - 回调成交 30 分钟内被发现才推送；重启后补发现的只记录、不推送。
+  - 回调买点检测已停用（见上），不再读取 15m K 线判断回调，也不再推送。
   - 补算 24h（回调买点）和 12h（两类预警）后的实际结果，每轮最多 20 个。
   - 每小时整点 3 分钟后，对日成交额 ≥ 500 万美元的合约取 1h K 线与 1h OI（约 160 个币、320 次请求，与其他行情 worker 共用限流），存入 `market_positioning_hourly`，保留 180 天。Binance 自身只保留 30 天，这份数据用于以后重新验证规则。
 - Web Push 新增 `signals` 来源，接法与海力士溢价一致：独立 outbox、设备登记后才收到、TTL 30 分钟、`target=/alerts`。

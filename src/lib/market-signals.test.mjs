@@ -173,7 +173,7 @@ assert.equal(snapshot.signals.length, 1);
 assert.equal(snapshot.stats.pullback_long.n, 1);
 store.close();
 
-// Worker cycle with a fake client: one trigger, a pullback fill that is fresh enough to push.
+// Worker cycle: pullback entries are retired, so a fresh LONG trigger no longer fetches bars, records or pushes.
 {
   const signals = openMarketSignalsStore(":memory:");
   const nowMs = T + 8 * M15;
@@ -204,22 +204,9 @@ store.close();
     ],
   };
   const cycle = await runMarketSignalsCycle({ env: {}, nowMs, alerts, signals, client });
-  assert.equal(cycle.filled, 1);
-  assert.equal(cycle.pushed, 1);
-  assert.deepEqual(calls[0], ["AUSDT", "15m"], "short triggers are ignored");
-  assert.ok(!calls.some(([symbol, interval]) => interval === "15m" && symbol !== "AUSDT"), "TradFi and unknown anchors must not fetch pullback bars");
-  assert.equal(signals.readAfter(0, 10).length, 1);
-  // A second cycle does not duplicate the signal or the push.
-  const again = await runMarketSignalsCycle({ env: {}, nowMs: nowMs + 5 * 60_000, alerts, signals, client });
-  assert.equal(again.filled, 0);
-  assert.equal(signals.readAfter(0, 10).length, 1);
-  // A fill discovered late (e.g. after downtime) is recorded but not pushed.
-  const late = openMarketSignalsStore(":memory:");
-  const lateCycle = await runMarketSignalsCycle({ env: {}, nowMs: T + 3 * H, alerts, signals: late, client });
-  assert.equal(lateCycle.filled, 1);
-  assert.equal(lateCycle.pushed, 0);
-  assert.equal(late.readAfter(0, 10).length, 0);
-  late.close();
+  assert.equal("filled" in cycle, false);
+  assert.ok(!calls.some(([, interval]) => interval === "15m"), "no pullback bars are fetched");
+  assert.equal(signals.readAfter(0, 10).length, 0, "no pullback push");
   signals.close();
 }
 
