@@ -3,8 +3,6 @@ import { isStableOrFiatBase } from "./market-alerts-core.ts";
 import { RUNNER_RULES, buildRunnerSnapshot, quarterTriggers, type RunnerEvent } from "./market-runners.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 import type { EnvLike } from "./important-push-types.ts";
-import { AiProvidersBlockedError, isQuotaExhaustedError } from "./ai-provider-fallback.ts";
-import { generateSignalNote } from "./market-signals-ai.ts";
 import { ALERT_OUTCOME_BAR_MS, fillAlertOutcome, seedFromEvent, type AlertOutcomeRow } from "./market-alert-outcomes.ts";
 import {
   classifyPositioning,
@@ -51,10 +49,9 @@ function safeError(error: unknown) {
 export type MarketSignalsCycleResult = {
   outcomes: number;
   alertOutcomes: { seeded: number; updated: number; symbols: number };
-  positioning: { hourMs: number; symbols: number; volatile: number; coil: number } | null;
+  positioning: { hourMs: number; symbols: number; volatile: number } | null;
   runners: { hourMs: number; universe: number; coins: number } | null;
   runnerChecks: { boundaryMs: number; symbols: number; events: number } | null;
-  notes: number;
   errors: string[];
 };
 
@@ -214,7 +211,7 @@ async function runPositioning(input: {
     .map((row) => String(row.symbol))
     .filter((symbol) => coinSymbols.has(symbol) && !excludedSymbol(symbol));
 
-  let volatile = 0, coil = 0, stored = 0;
+  let volatile = 0, stored = 0;
   for (const symbol of universe) {
     try {
       // A coin new to the universe (or back after a gap) gets two weeks of closes once, so the run lifecycle
@@ -257,23 +254,22 @@ async function runPositioning(input: {
         px4hPct: state.px4hPct === null ? null : Math.round(state.px4hPct * 10) / 10,
         px24hPct: state.px24hPct === null ? null : Math.round(state.px24hPct * 10) / 10,
       };
-      for (const kind of ["coil_watch", "volatile_watch"] as const) {
-        if (kind === "coil_watch" ? !state.coil : !state.volatile) continue;
-        const last = signals.latestSignalAt(kind, symbol);
-        if (last !== null && nowMs - last < rules.watchCooldownMs) continue;
-        const recorded = signals.recordSignal({
-          id: `${kind}:${symbol}:${signalAt}`,
-          kind, symbol, signalAt, refPrice: state.close, detail, outcome: null, pushed: false,
-        }, nowMs, null);
-        if (recorded) { if (kind === "coil_watch") coil += 1; else volatile += 1; }
-      }
+      // 蓄力 (coil) watches were retired with the old board on 2026-12-01; only volatility watches remain.
+      const kind = "volatile_watch";
+      if (!state.volatile) continue;
+      const last = signals.latestSignalAt(kind, symbol);
+      if (last !== null && nowMs - last < rules.watchCooldownMs) continue;
+      if (signals.recordSignal({
+        id: `${kind}:${symbol}:${signalAt}`,
+        kind, symbol, signalAt, refPrice: state.close, detail, outcome: null, pushed: false,
+      }, nowMs, null)) volatile += 1;
     } catch (error) {
       result.errors.push(`positioning ${symbol}: ${safeError(error)}`);
     }
   }
   signals.prunePositioning(nowMs - rules.positioningRetentionMs);
   signals.markPositioning(hourMs, nowMs);
-  result.positioning = { hourMs, symbols: stored, volatile, coil };
+  result.positioning = { hourMs, symbols: stored, volatile };
 }
 
 function classifyRunners(signals: MarketSignalsStore, latest: number, nowMs: number, coinSymbols: Set<string>) {
@@ -334,43 +330,12 @@ async function runQuarterChecks(input: {
   result.runnerChecks = { boundaryMs: boundary, symbols, events: added };
 }
 
-// One neutral sentence per pullback / coil signal, generated after the signal is recorded so pushes never wait on AI.
-async function runNotes(input: {
-  alerts: AlertsStore;
-  signals: MarketSignalsStore;
-  nowMs: number;
-  rules: MarketSignalRules;
-  result: MarketSignalsCycleResult;
-  env: EnvLike;
-  generate?: typeof generateSignalNote;
-}) {
-  const { alerts, signals, nowMs, rules, result } = input;
-  const generate = input.generate ?? generateSignalNote;
-  const pending = signals.pendingNotes(nowMs, nowMs - rules.aiNoteWindowMs, rules.aiMaxAttempts, rules.aiNotesPerCycle);
-  for (const signal of pending) {
-    let note: string | null = null;
-    try {
-      const recentEvents = alerts
-        .listAlertEvents({ symbol: signal.symbol, from: new Date(nowMs - 24 * HOUR_MS).toISOString(), limit: 12, to: new Date(nowMs).toISOString() })
-        .map((event) => ({ occurredAt: event.occurredAt, stage: event.stage, level: event.level, changePct: event.changePct === null ? null : Math.round(event.changePct * 10) / 10 }));
-      note = await generate({ context: { signal, recentEvents }, env: input.env });
-      if (note === null) break;
-    } catch (error) {
-      if (error instanceof AiProvidersBlockedError || isQuotaExhaustedError(error) || /\bHTTP 429\b/.test(safeError(error))) break;
-      result.errors.push("note " + signal.symbol + ": " + safeError(error));
-    }
-    signals.recordNoteAttempt(signal.id, note);
-    if (note) result.notes += 1;
-  }
-}
-
 export async function runMarketSignalsCycle(input: {
   env?: EnvLike;
   nowMs?: number;
   alerts?: AlertsStore;
   signals?: MarketSignalsStore;
   client?: BinanceMarketClient;
-  generateNote?: typeof generateSignalNote;
 } = {}): Promise<MarketSignalsCycleResult> {
   const env = input.env ?? process.env;
   const cycleStartedAt = Date.now();
@@ -382,7 +347,7 @@ export async function runMarketSignalsCycle(input: {
   const result: MarketSignalsCycleResult = {
     outcomes: 0,
     alertOutcomes: { seeded: 0, updated: 0, symbols: 0 },
-    positioning: null, runners: null, runnerChecks: null, notes: 0, errors: [],
+    positioning: null, runners: null, runnerChecks: null, errors: [],
   };
   try {
     try {
@@ -414,7 +379,6 @@ export async function runMarketSignalsCycle(input: {
     } catch (error) {
       result.errors.push(`runner checks: ${safeError(error)}`);
     }
-    if (rules.aiEnabled) await runNotes({ alerts, signals, nowMs, rules, result, env, generate: input.generateNote });
     signals.markCycle({ nowMs, error: result.errors.length ? result.errors.slice(0, 3).join("; ") : null });
     return result;
   } catch (error) {
