@@ -35,6 +35,8 @@ try {
    const symbols=[...new Set(positions.map(p=>p.symbol))];
    const privateEvents=[];
    let sourceError=null;
+   // Price scan gaps stop holding alerts, so only they may raise a system notification.
+   let priceScanFailed=false;
    if(symbols.length && Date.now()-premiumsAt>60000) {
     try {premiumCache=await client.getPremiumIndex();premiumsAt=Date.now();} catch {sourceError='资金费率暂不可用';}
    }
@@ -56,7 +58,7 @@ try {
       const candle=(signal.chartInterval==='5m'?closedFive:closedOne).at(-1);
       privateEvents.push({id:`holding:${symbol}:${signal.side}:${signal.chartInterval}:${candle[0]}`,symbol,type:'volatility',side:signal.side,level:signal.level,occurredAt:new Date(Number(candle[6])).toISOString(),changePct:signal.changePct,reasons:[signal.statusText]});
      }
-    } catch {sourceError='部分持仓价格扫描暂不可用';}
+    } catch {sourceError='部分持仓价格扫描暂不可用';priceScanFailed=true;}
    }
    for(const symbol of metricCache.keys()) if(!symbols.includes(symbol)) metricCache.delete(symbol);
    const now=Date.now();const since=new Date(now-600000).toISOString();
@@ -70,14 +72,14 @@ try {
    const newsStatus=news.status(now,true);
    // A single failing upstream channel is not an outage; see holding-news-health.ts.
    const newsError=holdingNewsSourceError(newsStatus,now);
-   if(symbols.length && newsError) sourceError=newsError;
+   if(symbols.length && newsError) sourceError ??= newsError;
    const squeezeHealth=market.getMarketAlertsSnapshot({limit:1}).health.squeeze;
-   if(symbols.length && !getMarketAlertWorkerView(squeezeHealth,now).online) sourceError='轧空扫描延迟或离线';
+   if(symbols.length && !getMarketAlertWorkerView(squeezeHealth,now).online) sourceError ??= '轧空扫描延迟或离线';
    const enriched=positions.map(p=>({...p,...readHoldingMetrics(premiumCache.find(v=>v.symbol===p.symbol)??null,metricCache.get(p.symbol)?.rows??[],now)}));
    if(enriched.some(p=>p.fundingRate===null || p.oiChangePct===null)) sourceError ??= '部分行情数据暂不可用';
    if(account!==fingerprint(await getBinanceConfig())) throw new Error('account_changed');
    scanSignal.throwIfAborted();
-   if(!controller.signal.aborted) monitor.applyScan({account,observedAt:new Date(started).toISOString(),positions:enriched,observations:collectHoldingObservations(enriched,events,[...items.values()]),nowMs:now,sourceError});
+   if(!controller.signal.aborted) monitor.applyScan({account,observedAt:new Date(started).toISOString(),positions:enriched,observations:collectHoldingObservations(enriched,events,[...items.values()]),nowMs:now,sourceError:priceScanFailed?'部分持仓价格扫描暂不可用':sourceError,sourceCritical:priceScanFailed});
    logWorker('holding.monitor.cycle',{positions:positions.length,status:sourceError?'degraded':'live'});
   } catch {
    monitor.fail('持仓读取失败，已保留上次持仓',Date.now());

@@ -15,4 +15,9 @@ const rows=[0,1,2,3].map(i=>({timestamp:now-(3-i)*300000,sumOpenInterestValue:10
 assert.equal(readHoldingMetrics({lastFundingRate:'0.0001',time:now},rows,now).oiChangePct,6.000000000000005);
 assert.equal(readHoldingMetrics({lastFundingRate:'0.0001',time:now-3600000},rows,now).fundingRate,null);
 assert.equal(readHoldingMetrics(null,rows.map(r=>({...r,timestamp:r.timestamp-3600000})),now).oiChangePct,null);
-console.log('ok - holding monitor exact news symbols, direction-aware alerts, metric freshness');
+const titleOf=(side,changePct)=>collectHoldingObservations([p],[{...events[0],side,changePct}],[])[0].title;
+assert.equal(titleOf('SHORT',-8),'快速下跌');
+assert.equal(titleOf('LONG',6),'快速上涨');
+assert.equal(titleOf('LONG',-6.52),'急跌后反弹','a 1m bounce inside a drop is not 快速上涨');
+assert.equal(titleOf('SHORT',4),'急涨后回落');
+console.log('ok - holding monitor exact news symbols, direction-aware alerts, metric freshness, move titles');

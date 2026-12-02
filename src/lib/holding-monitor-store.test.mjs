@@ -47,12 +47,12 @@ try {
 const directory=mkdtempSync(join(tmpdir(),'holding-monitor-'));
 let durable=openHoldingMonitorStore(join(directory,'monitor.sqlite'));
 try {
- const update=(t,sourceError=null)=>durable.applyScan({account:'a',positions:[position],observedAt:new Date(t).toISOString(),observations:[event(t-1000,'durable')],nowMs:t,sourceError});
+ const update=(t,sourceError=null)=>durable.applyScan({account:'a',positions:[position],observedAt:new Date(t).toISOString(),observations:[event(t-1000,'durable')],nowMs:t,sourceError,sourceCritical:Boolean(sourceError)});
  update(now);update(now+60000);
  durable.close();durable=openHoldingMonitorStore(join(directory,'monitor.sqlite'));
  update(now+120000);
  assert.equal(durable.readAfter(0,100).length,1,'restart retains deduplication');
- for(const t of [180000,240000,300000]) update(now+t,'新闻离线');
+ for(const t of [180000,240000,300000]) update(now+t,'部分持仓价格扫描暂不可用');
  const failure=durable.readAfter(0,100).find(x=>x.event.stage==='holding_health');
  assert.ok(failure,'source outage must notify after three scans');
  assert.equal(durable.revalidate(failure.event,now+300000),true);
@@ -60,10 +60,46 @@ try {
  assert.equal(durable.revalidate(failure.event,now+360000),false);
  const healthEvents=()=>durable.readAfter(0,100).filter(x=>x.event.stage==='holding_health');
  // Flapping: one healthy scan between failures keeps the same outage, no second push.
- for(const t of [420000,480000,540000]) update(now+t,'新闻离线');
+ for(const t of [420000,480000,540000]) update(now+t,'部分持仓价格扫描暂不可用');
  assert.equal(healthEvents().length,1,'a single healthy scan must not reopen the outage');
  // Three consecutive healthy scans clear it; a later outage notifies again.
  for(const t of [600000,660000,720000]) update(now+t);
- for(const t of [780000,840000,900000]) update(now+t,'新闻离线');
- assert.equal(healthEvents().length,2,'a recovered source notifies again on the next outage');
+ for(const t of [780000,840000,900000]) update(now+t,'部分持仓价格扫描暂不可用');
+ assert.equal(healthEvents().length,1,'a second outage inside the cooldown stays on the page only');
+ assert.ok(durable.snapshot(now+900000).events.some(e=>e.kind==='health'),'suppressed outage is still recorded');
+ const later=now+900000+2*60*60_000;
+ for(const t of [0,60000,120000]) update(later+t);
+ for(const t of [180000,240000,300000]) update(later+t,'部分持仓价格扫描暂不可用');
+ assert.equal(healthEvents().length,2,'after the cooldown a new outage notifies again');
 } finally {durable.close();rmSync(directory,{recursive:true,force:true});}
+
+{
+ // Non-critical gaps (funding/OI/news) never page; a later critical gap in the same outage does.
+ const s2=openHoldingMonitorStore(':memory:');
+ try {
+  const up=(t,sourceError=null,sourceCritical=false)=>s2.applyScan({account:'a',positions:[position],observedAt:new Date(t).toISOString(),observations:[],nowMs:t,sourceError,sourceCritical});
+  const health=()=>s2.readAfter(0,100).filter(x=>x.event.stage==='holding_health');
+  for(let i=0;i<10;i++) up(now+i*60000,'部分行情数据暂不可用');
+  assert.equal(health().length,0,'missing funding/OI must not raise a system notification');
+  assert.equal(s2.snapshot(now+540000).error,'部分行情数据暂不可用','the gap stays visible on the page');
+  for(let i=10;i<13;i++) up(now+i*60000,'部分持仓价格扫描暂不可用',true);
+  assert.equal(health().length,1,'a sustained price-scan gap inside an open outage notifies once');
+  assert.equal(s2.revalidate(health()[0].event,now+12*60000),true);
+  up(now+13*60000,'部分行情数据暂不可用');
+  assert.equal(s2.revalidate(health()[0].event,now+13*60000),false,'drops once the critical gap ends');
+ } finally {s2.close();}
+}
+{
+ // Cooldown is per direction: a favourable move must not swallow the adverse one.
+ const s3=openHoldingMonitorStore(':memory:');
+ try {
+  const ev=(t,id,direction)=>({id,symbol:'BTCUSDT',kind:'price',direction,title:'x',body:'y',occurredAt:new Date(t).toISOString(),important:true});
+  const up=(t,obs)=>s3.applyScan({account:'a',positions:[position],observedAt:new Date(t).toISOString(),observations:obs,nowMs:t});
+  up(now,[]);
+  up(now+60000,[ev(now+30000,'up','LONG')]);
+  up(now+120000,[ev(now+90000,'down','SHORT')]);
+  up(now+180000,[ev(now+150000,'down2','SHORT')]);
+  assert.deepEqual(s3.readAfter(0,100).map(x=>x.event.id.split(':').at(-1)),['up','down'],'adverse move after a favourable one still notifies; same direction stays cooled down');
+ } finally {s3.close();}
+}
+console.log('ok - holding health only pages for price-scan gaps, with cooldown; alert cooldown per direction');

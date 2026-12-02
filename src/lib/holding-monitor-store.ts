@@ -9,11 +9,14 @@ type Side = 'LONG' | 'SHORT';
 export type HoldingMonitorPositionInput = {symbol:string;side:Side;amount:number;markPrice:number;fundingRate?:number|null;oiChangePct?:number|null;metricsAt?:string|null};
 export type HoldingMonitorObservation = {id:string;symbol:string;kind:string;direction?:Side;title:string;body:string;occurredAt:string;important:boolean};
 type Position = {key:string;symbol:string;side:Side;openedAt:string;markPrice:number;fundingRate:number|null;oiChangePct:number|null;metricsAt:string|null;missing:number;epoch:string};
-type State = {account:string|null;updatedAt:string|null;lastSuccessAt:string|null;error:string|null;failures:number;sourceFailures?:number;healthyScans?:number;outage:string|null;positions:Position[]};
+type State = {account:string|null;updatedAt:string|null;lastSuccessAt:string|null;error:string|null;failures:number;sourceFailures?:number;criticalSourceFailures?:number;healthyScans?:number;outage:string|null;outageNotified?:boolean;lastHealthPushAt?:number|null;positions:Position[]};
 const freshMs = 180_000;
 const ttlMs = 600_000;
 const cooldownMs = 30 * 60_000;
 const HEALTHY_SCANS_TO_CLEAR_OUTAGE = 3;
+// Health notifications are about the monitor itself, not the market. A source that
+// flaps for hours must not page the user every time it recovers and breaks again.
+export const HOLDING_HEALTH_PUSH_COOLDOWN_MS = 2 * 60 * 60_000;
 const emptyState = ():State => ({account:null,updatedAt:null,lastSuccessAt:null,error:null,failures:0,outage:null,positions:[]});
 const finite = (value:unknown):value is number => typeof value === 'number' && Number.isFinite(value);
 
@@ -33,21 +36,30 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
   function record(id:string,position:Position|null,kind:string,title:string,body:string,at:number,important:boolean) {
     return db.prepare('INSERT OR IGNORE INTO holding_monitor_events VALUES(?,?,?,?,?,?)').run(id,position?.key??null,position?.epoch??null,kind,at,JSON.stringify({id,symbol:position?.symbol??null,side:position?.side??null,kind,title,body,occurredAt:new Date(at).toISOString(),important})).changes>0;
   }
+  function openOutage(state:State,title:string,body:string,nowMs:number,notify:boolean) {
+    state.outage=randomUUID();state.outageNotified=false;
+    record('holding:health:'+state.outage,null,'health',title,body,nowMs,notify);
+    if(notify) notifyOutage(state,title,body,nowMs);
+  }
+  function notifyOutage(state:State,title:string,body:string,nowMs:number) {
+    if(!state.outage || state.outageNotified) return;
+    state.outageNotified=true;
+    if(state.lastHealthPushAt && nowMs-state.lastHealthPushAt<HOLDING_HEALTH_PUSH_COOLDOWN_MS) return;
+    state.lastHealthPushAt=nowMs;
+    const id='holding:health:'+state.outage;
+    const at=new Date(nowMs).toISOString();
+    append({id,source:'holding',stage:'holding_health',episodeId:id,priority:0,title,body,target:'/holding',occurredAt:at,sourcePublishedAt:at,expiresAt:new Date(nowMs+ttlMs).toISOString(),ruleVersion:'holding-v2',evidence:[state.outage]});
+  }
   function fail(error:string,nowMs=Date.now()) {
     transaction(()=>{
       const state=read(); state.failures++;state.updatedAt=new Date(nowMs).toISOString();state.error=error;
       state.positions=state.positions.map(p=>({...p,missing:0}));
-      if(state.failures>=3 && !state.outage) {
-        state.outage=randomUUID();
-        const id='holding:health:'+state.outage;
-        const title='持仓监控暂时中断'; const body='连续读取失败，保留原持仓；行情提醒暂停，请打开 Holding 检查。';
-        record(id,null,'health',title,body,nowMs,true);
-        append({id,source:'holding',stage:'holding_health',episodeId:id,priority:0,title,body,target:'/holding',occurredAt:state.updatedAt,sourcePublishedAt:state.updatedAt,expiresAt:new Date(nowMs+ttlMs).toISOString(),ruleVersion:'holding-v1',evidence:[state.outage]});
-      }
+      const title='持仓监控暂时中断',body='连续读取失败，保留原持仓；行情提醒暂停，请打开 Holding 检查。';
+      if(state.failures>=3) {if(!state.outage) openOutage(state,title,body,nowMs,true); else notifyOutage(state,title,body,nowMs);}
       save(state);
     });
   }
-  function applyScan(input:{account:string;observedAt:string;positions:HoldingMonitorPositionInput[];observations:HoldingMonitorObservation[];nowMs:number;sourceError?:string|null}) {
+  function applyScan(input:{account:string;observedAt:string;positions:HoldingMonitorPositionInput[];observations:HoldingMonitorObservation[];nowMs:number;sourceError?:string|null;sourceCritical?:boolean}) {
     const {nowMs}=input; const sampleAt=Date.parse(input.observedAt);
     if(!input.account || !Number.isFinite(sampleAt) || sampleAt>nowMs+1000 || nowMs-sampleAt>freshMs || input.positions.some(p=>!p.symbol || !['LONG','SHORT'].includes(p.side) || !finite(p.amount) || !finite(p.markPrice) || p.markPrice<=0)) throw new Error('invalid_holding_snapshot');
     transaction(()=>{
@@ -76,17 +88,18 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
       }
       state.positions=next;state.lastSuccessAt=input.observedAt;state.updatedAt=new Date(nowMs).toISOString();state.error=input.sourceError??null;state.failures=0;
       state.sourceFailures=input.sourceError?(state.sourceFailures??0)+1:0;
+      // Only a gap that stops price alerts is worth a system notification. Missing
+      // funding/OI figures or a delayed news feed stay visible on the page only.
+      const critical=Boolean(input.sourceError && input.sourceCritical);
+      state.criticalSourceFailures=critical?(state.criticalSourceFailures??0)+1:0;
       // Clear an outage only after consecutive healthy scans, so a flapping source
       // does not open a new outage (and send another push) every few minutes.
       state.healthyScans=input.sourceError?0:(state.healthyScans??0)+1;
-      if(state.healthyScans>=HEALTHY_SCANS_TO_CLEAR_OUTAGE) state.outage=null;
-      if(state.sourceFailures>=3 && !state.outage) {
-        state.outage=randomUUID();
-        const id='holding:health:'+state.outage;
-        const title='持仓监控数据不完整';const body=`${input.sourceError}，请打开 Holding 查看。`;
-        record(id,null,'health',title,body,nowMs,true);
-        append({id,source:'holding',stage:'holding_health',episodeId:id,priority:0,title,body,target:'/holding',occurredAt:state.updatedAt,sourcePublishedAt:state.updatedAt,expiresAt:new Date(nowMs+ttlMs).toISOString(),ruleVersion:'holding-v1',evidence:[state.outage]});
-      }
+      if(state.healthyScans>=HEALTHY_SCANS_TO_CLEAR_OUTAGE) {state.outage=null;state.outageNotified=false;}
+      const notifySource=critical && state.criticalSourceFailures>=3;
+      const sourceTitle='持仓监控数据不完整',sourceBody=`${input.sourceError}，请打开 Holding 查看。`;
+      if(state.sourceFailures>=3 && !state.outage) openOutage(state,sourceTitle,sourceBody,nowMs,notifySource);
+      else if(notifySource) notifyOutage(state,sourceTitle,sourceBody,nowMs);
       for(const observation of input.observations) {
         const at=Date.parse(observation.occurredAt);
         if(!Number.isFinite(at) || at>nowMs || nowMs-at>ttlMs) continue;
@@ -98,7 +111,8 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
           const body=`${adverse?'与持仓方向相反。':''}${observation.body}`.slice(0,320);
           if(!record(id,position,observation.kind,title,body,at,observation.important)) continue;
           if(!observation.important) continue;
-          const cooldownKey=`${position.epoch}:${observation.kind}`;
+          // Per direction: a favourable move must not silence the adverse one that follows.
+          const cooldownKey=`${position.epoch}:${observation.kind}:${observation.direction??''}`;
           const last=Number(db.prepare('SELECT at FROM holding_monitor_cooldowns WHERE key=?').get(cooldownKey)?.at??0);
           if(last && nowMs-last<cooldownMs) continue;
           append({id,source:'holding',stage:'holding_alert',episodeId:id,priority:adverse?0:1,title,body,target:'/holding',occurredAt:new Date(nowMs).toISOString(),sourcePublishedAt:observation.occurredAt,expiresAt:new Date(at+ttlMs).toISOString(),ruleVersion:'holding-v1',evidence:[position.key,position.epoch]});
@@ -125,7 +139,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
     revalidate(event:PushEvent,nowMs:number) {
       if(event.source!=='holding' || Date.parse(event.expiresAt)<=nowMs) return false;
       const state=read();
-      if(event.stage==='holding_health') return state.outage===event.evidence[0] && (state.failures>=3 || (state.sourceFailures??0)>=3);
+      if(event.stage==='holding_health') return state.outage===event.evidence[0] && (state.failures>=3 || (state.criticalSourceFailures??0)>=3);
       if(state.failures || !state.lastSuccessAt || nowMs-Date.parse(state.lastSuccessAt)>freshMs) return false;
       return state.positions.some(p=>!p.missing && p.key===event.evidence[0] && p.epoch===event.evidence[1]);
     },

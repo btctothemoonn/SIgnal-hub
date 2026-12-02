@@ -17,6 +17,13 @@ export function readHoldingMetrics(premium:Record<string,unknown>|null,oi:Record
   return {fundingRate,oiChangePct,metricsAt:fundingRate!==null||oiChangePct!==null?new Date(Math.min(...[fundingRate!==null?fundingAt:null,oiChangePct!==null?oiAt:null].filter((v):v is number=>v!==null))).toISOString():null};
 }
 
+// A 1m bounce inside a larger drop fires as LONG while the window change is still
+// negative; calling that 快速上涨 next to "-6.52%" reads as a contradiction.
+function priceMoveTitle(side:string|null,changePct:number|null) {
+  if(side==='LONG') return changePct!==null && changePct<0?'急跌后反弹':'快速上涨';
+  return changePct!==null && changePct>0?'急涨后回落':'快速下跌';
+}
+
 export function collectHoldingObservations(positions:HoldingMonitorPositionInput[],events:MarketEvent[],news:News[]):HoldingMonitorObservation[] {
   const symbols=new Set(positions.map(p=>p.symbol));
   const observations:HoldingMonitorObservation[]=[];
@@ -24,7 +31,7 @@ export function collectHoldingObservations(positions:HoldingMonitorPositionInput
     if(!symbols.has(event.symbol)) continue;
     const adverse=positions.some(p=>p.symbol===event.symbol && p.side!==event.side);
     const squeeze=event.type==='short_squeeze';
-    observations.push({id:'market:'+event.id,symbol:event.symbol,kind:squeeze?'squeeze':'price',direction:event.side??undefined,title:squeeze?'轧空异动':event.side==='LONG'?'快速上涨':'快速下跌',body:[event.changePct!==null?`触发涨跌 ${event.changePct.toFixed(2)}%`:null,...event.reasons.slice(0,2)].filter(Boolean).join('；'),occurredAt:event.occurredAt,important:adverse || event.level>=2 || squeeze});
+    observations.push({id:'market:'+event.id,symbol:event.symbol,kind:squeeze?'squeeze':'price',direction:event.side??undefined,title:squeeze?'轧空异动':priceMoveTitle(event.side,event.changePct),body:[event.changePct!==null?`触发涨跌 ${event.changePct.toFixed(2)}%`:null,...event.reasons.slice(0,2)].filter(Boolean).join('；'),occurredAt:event.occurredAt,important:adverse || event.level>=2 || squeeze});
   }
   for(const item of news) for(const symbol of symbols) {
     // Exact provider tags only: no substring matching of short ticker symbols.
