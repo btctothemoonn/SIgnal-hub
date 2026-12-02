@@ -647,8 +647,36 @@ export function getAlphaSummaryProviderCandidates(
   return providers;
 }
 
+// Optional dedicated provider for the homepage signal summary and the STOCKS
+// research summary only. Every other AI feature keeps the shared AI_SUMMARY_*
+// provider, which also stays behind it as the fallback.
+export function getAlphaSummaryRequestProviders(
+  env: EnvLike = process.env,
+): AiProviderConfig[] {
+  const shared = getAlphaSummaryProviderCandidates(env);
+  const apiKey = env.ALPHA_SUMMARY_API_KEY?.trim() || "";
+  const model = env.ALPHA_SUMMARY_MODEL?.trim() || "";
+  if (!apiKey || !model) return shared;
+  const baseUrl = (env.ALPHA_SUMMARY_BASE_URL?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const dedicated: AiProviderConfig = { id: getAiProviderId(baseUrl), baseUrl, apiKey, model };
+  return [
+    dedicated,
+    ...shared.filter(
+      (provider) =>
+        provider.baseUrl !== baseUrl || provider.apiKey !== apiKey || provider.model !== model,
+    ),
+  ];
+}
+
+// OpenAI reasoning models (gpt-5 and later, o-series) reject any temperature
+// other than the default.
+function isOpenAiReasoningModel(provider: AiProviderConfig) {
+  return new URL(provider.baseUrl).hostname === "api.openai.com" &&
+    !/^gpt-(?:3|4)/i.test(provider.model);
+}
+
 function getPreferredAlphaSummaryProvider(env: EnvLike = process.env) {
-  const providers = getAlphaSummaryProviderCandidates(env);
+  const providers = getAlphaSummaryRequestProviders(env);
   return getAvailableAiProviders(providers)[0] ?? providers[0] ?? null;
 }
 
@@ -1353,11 +1381,13 @@ export async function requestAiSummary({
     return error;
   };
   const result = await runWithAiProviderFallback({
-    providers: getAlphaSummaryProviderCandidates(env),
+    providers: getAlphaSummaryRequestProviders(env),
     cooldownMs: positiveInt(env.AI_SUMMARY_PROVIDER_COOLDOWN_MS, 6 * 60 * 60 * 1000),
     request: async (provider) => {
       const useMiniMaxM3FastMode = provider.model === "MiniMax-M3" &&
         ["api.minimax.io", "api.minimaxi.com"].includes(new URL(provider.baseUrl).hostname);
+      const openAiReasoning = isOpenAiReasoningModel(provider);
+      const reasoningEffort = env.ALPHA_SUMMARY_REASONING_EFFORT?.trim();
       const messages = [
         { role: "system", content: "You produce concise Chinese market intelligence summaries from supplied messages only. Return valid JSON only." },
         { role: "user", content: prompt },
@@ -1378,7 +1408,8 @@ export async function requestAiSummary({
           body: JSON.stringify({
             model: provider.model,
             messages,
-            temperature: 0.2,
+            ...(openAiReasoning ? {} : { temperature: 0.2 }),
+            ...(openAiReasoning && reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
             ...(isDeepSeekBaseUrl(provider.baseUrl)
               ? { thinking: { type: "disabled" }, max_tokens: 16_384 }
               : {}),
@@ -1473,7 +1504,7 @@ async function getOrCreateAlphaSummaryInternal({
     scope: normalizedScope,
     audience: normalizedAudience,
   });
-  const providers = getAlphaSummaryProviderCandidates(env);
+  const providers = getAlphaSummaryRequestProviders(env);
   const model = getPreferredAlphaSummaryProvider(env)?.model ?? getAlphaSummaryModel(env);
   const db = openAlphaSummaryDb(getAlphaSummaryDbPath(env, normalizedAudience), normalizedAudience);
   try {
