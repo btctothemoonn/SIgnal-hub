@@ -1,11 +1,11 @@
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
+import { MarketEquityBoard } from "@/components/market-equity-board";
 import { MarketRunnerBoard } from "@/components/market-runner-board";
-import { MarketSignalsBoard } from "@/components/market-signals-board";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import type { MarketBoardMarket } from "@/lib/market-signals";
+import { getMarketEquityBoardData } from "@/lib/market-equities-view";
 import { getMarketRunnerBoardData } from "@/lib/market-runners-view";
-import { getMarketSignalsBoardData } from "@/lib/market-signals-view";
 
 const markets = [
   { market: "crypto", href: "/alerts", label: "加密货币" },
@@ -14,8 +14,8 @@ const markets = [
 
 export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
   const equities = market === "equities";
-  // Crypto shows the multi-day run lifecycle; US equities keep the minute-alert focus board.
-  const data = equities ? getMarketSignalsBoardData() : getMarketRunnerBoardData();
+  // Crypto shows the multi-day run lifecycle; US equities the session board (off-hours moves, gaps, breakdowns).
+  const data = equities ? getMarketEquityBoardData() : getMarketRunnerBoardData();
   const { online, total } = getBoardWorkerHealth(data.health, market, Date.parse(data.generatedAt));
 
   return (
@@ -38,10 +38,10 @@ export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
             {item.label}
           </Link>)}
         </nav>
-        {equities ? <p className="text-xs text-muted">币安美股及 ETF 的 USDT 永续合约，涨跌按合约价格计算。</p>
+        {equities ? <p className="text-xs text-muted">币安美股及 ETF 的 USDT 永续合约：休市异动、开盘跳空、大涨后破位，杠杆 ETF 归到对应正股。</p>
           : <p className="text-xs text-muted">妖币雷达：跟住持续上涨的币，在大涨后破位时提示庄撤退。阶段按小时收盘价计算，离场与撤退每 15 分钟确认。</p>}
       </div>
-      {"cardCandles" in data ? <MarketSignalsBoard key={market} initialData={data} /> : <MarketRunnerBoard initialData={data} />}
+      {"offHours" in data ? <MarketEquityBoard initialData={data} /> : <MarketRunnerBoard initialData={data} />}
     </AppShell>
   );
 }

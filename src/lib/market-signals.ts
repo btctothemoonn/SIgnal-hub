@@ -5,6 +5,7 @@ import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
+import type { EquityBar, EquitySnapshot, EquitySymbolState } from "./market-equities.ts";
 import type { RunnerBar, RunnerCheck, RunnerCoin, RunnerEvent, RunnerSnapshot } from "./market-runners.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
@@ -421,6 +422,21 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       id INTEGER PRIMARY KEY CHECK (id = 1),
       checked_ms INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS market_equity_hourly (
+      symbol TEXT NOT NULL,
+      hour_ms INTEGER NOT NULL,
+      close REAL NOT NULL,
+      quote_volume REAL NOT NULL,
+      PRIMARY KEY(symbol, hour_ms)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_market_equity_hourly_hour ON market_equity_hourly(hour_ms);
+    CREATE TABLE IF NOT EXISTS market_equity_snapshot (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      hour_ms INTEGER NOT NULL,
+      computed_at TEXT NOT NULL,
+      last_session TEXT,
+      symbols_json TEXT NOT NULL
+    );
   `);
 
   function transaction<T>(fn: () => T): T {
@@ -567,6 +583,46 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
     },
     pruneRunnerEvents(beforeMs: number) {
       return Number(db.prepare("DELETE FROM market_runner_events WHERE at<?").run(beforeMs).changes);
+    },
+    upsertEquityBars(rows: Array<{ symbol: string } & EquityBar>) {
+      transaction(() => {
+        const stmt = db.prepare(`INSERT INTO market_equity_hourly(symbol,hour_ms,close,quote_volume) VALUES (?,?,?,?)
+          ON CONFLICT(symbol,hour_ms) DO UPDATE SET close=excluded.close, quote_volume=excluded.quote_volume`);
+        for (const row of rows) stmt.run(row.symbol, row.hourMs, row.close, row.quoteVolume);
+      });
+    },
+    latestEquityBar(symbol: string) {
+      const row = db.prepare("SELECT MAX(hour_ms) AS at FROM market_equity_hourly WHERE symbol=?").get(symbol) as Row;
+      return row?.at === null || row?.at === undefined ? null : Number(row.at);
+    },
+    readEquitySeries(fromMs: number, symbols: ReadonlySet<string>) {
+      const out = new Map<string, EquityBar[]>();
+      for (const row of db.prepare("SELECT symbol, hour_ms, close, quote_volume FROM market_equity_hourly WHERE hour_ms>=? ORDER BY symbol, hour_ms").all(fromMs) as Row[]) {
+        const symbol = String(row.symbol);
+        if (!symbols.has(symbol)) continue;
+        let bars = out.get(symbol);
+        if (!bars) out.set(symbol, bars = []);
+        bars.push({ hourMs: Number(row.hour_ms), close: Number(row.close), quoteVolume: Number(row.quote_volume) });
+      }
+      return out;
+    },
+    pruneEquityBars(beforeMs: number) {
+      return Number(db.prepare("DELETE FROM market_equity_hourly WHERE hour_ms<?").run(beforeMs).changes);
+    },
+    writeEquitySnapshot(snapshot: EquitySnapshot) {
+      db.prepare(`INSERT INTO market_equity_snapshot(id,hour_ms,computed_at,last_session,symbols_json) VALUES (1,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET hour_ms=excluded.hour_ms, computed_at=excluded.computed_at,
+          last_session=excluded.last_session, symbols_json=excluded.symbols_json`)
+        .run(snapshot.hourMs, snapshot.computedAt, snapshot.lastSession, JSON.stringify(snapshot.symbols));
+    },
+    readEquitySnapshot(): EquitySnapshot | null {
+      const row = db.prepare("SELECT * FROM market_equity_snapshot WHERE id=1").get() as Row | undefined;
+      if (!row) return null;
+      return {
+        hourMs: Number(row.hour_ms), computedAt: String(row.computed_at),
+        lastSession: row.last_session === null ? null : String(row.last_session),
+        symbols: parseJson<EquitySymbolState[]>(row.symbols_json, []),
+      };
     },
     readRunnerQuarterChecked() {
       const row = db.prepare("SELECT checked_ms FROM market_runner_quarter WHERE id=1").get() as Row | undefined;

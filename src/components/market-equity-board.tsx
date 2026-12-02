@@ -1,0 +1,352 @@
+"use client";
+
+import Link from "next/link";
+import { RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { KpiStrip, KpiTile } from "@/components/kpi-tile";
+import type { AlertWave } from "@/lib/market-alert-flow";
+import { getMarketAlertWorkerView } from "@/lib/market-alerts-health";
+import { EQUITY_BACKTEST, EQUITY_RULES } from "@/lib/market-equities";
+import type { MarketEquityBoardData } from "@/lib/market-equities-view";
+
+type Leveraged = { symbol: string; multiple: number }[];
+type Row = MarketEquityBoardData["offHours"][number];
+type GapRow = MarketEquityBoardData["gaps"][number];
+type BreakdownRow = MarketEquityBoardData["breakdowns"][number];
+type StrongRow = MarketEquityBoardData["strong"][number];
+
+const HOUR_MS = 3_600_000;
+const REFRESH_MIN_GAP_MS = 15_000;
+const OFF_HOURS_LIMIT = 12;
+const GAP_LIMIT = 8;
+
+const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
+const secondFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
+
+const PHASE_LABEL = { open: "美股盘中", pre: "美股盘前", post: "美股盘后", overnight: "美股夜间休市", closed: "美股休市（周末或假日）" } as const;
+
+function base(symbol: string) {
+  return symbol.replace(/USDT$/, "");
+}
+
+function price(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(value) || value <= 0) return "—";
+  if (value >= 100) return value.toFixed(2);
+  if (value >= 1) return value.toFixed(3);
+  return Number(value.toPrecision(4)).toString();
+}
+
+function pct(value: number | null | undefined, digits = 1) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}%`;
+}
+
+function money(value: number) {
+  if (value >= 1e9) return `$${(value / 1e9).toFixed(1)}B`;
+  if (value >= 1e6) return `$${(value / 1e6).toFixed(1)}M`;
+  return `$${Math.round(value / 1e3)}K`;
+}
+
+function tone(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(value) || value === 0) return "text-muted";
+  return value > 0 ? "text-success" : "text-danger";
+}
+
+function duration(ms: number) {
+  const hours = Math.floor(ms / HOUR_MS), minutes = Math.floor((ms % HOUR_MS) / 60_000);
+  return hours >= 24 ? `${Math.floor(hours / 24)} 天 ${hours % 24} 小时` : `${hours} 小时 ${minutes} 分`;
+}
+
+function SymbolCell({ symbol, leveraged }: { symbol: string; leveraged: Leveraged }) {
+  return (
+    <span className="min-w-0">
+      <Link href={`/news?symbol=${encodeURIComponent(symbol)}`} prefetch={false} aria-label={`查看 ${base(symbol)} 实时行情`}
+        className="block truncate font-extrabold text-foreground hover:text-accent hover:underline">{base(symbol)}</Link>
+      {leveraged.length ? <span className="block truncate text-[10.5px] font-bold text-info">
+        {leveraged.map(l => `${base(l.symbol)} ${l.multiple > 0 ? `${l.multiple}x` : `反向 ${-l.multiple}x`}`).join(" · ")}
+      </span> : null}
+    </span>
+  );
+}
+
+function SessionSpark({ symbol, closes, live }: { symbol: string; closes: number[]; live: number }) {
+  const W = 120, H = 34, P = 3;
+  if (closes.length < 2) return <span />;
+  const values = [...closes, live];
+  const lo = Math.min(...values), hi = Math.max(...values);
+  const x = (i: number) => P + (W - 2 * P) * i / (values.length - 1);
+  const y = (v: number) => P + (H - 2 * P) * (1 - (v - lo) / (hi - lo || 1));
+  const last = closes.length - 1;
+  const path = closes.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("");
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${base(symbol)} 近 ${closes.length} 个交易日收盘价，现价 ${price(live)}`}
+      className={`hidden h-[34px] w-[120px] sm:block ${live >= closes[last] ? "text-success" : "text-danger"}`}>
+      <path d={path} fill="none" stroke="var(--muted)" strokeWidth={1.5} />
+      <line x1={x(last)} y1={y(closes[last])} x2={x(last + 1)} y2={y(live)} stroke="currentColor" strokeWidth={2} strokeDasharray="3 2" />
+      <circle cx={x(last + 1)} cy={y(live)} r={3} fill="currentColor" />
+    </svg>
+  );
+}
+
+function Num({ value, label, digits = 1 }: { value: number | null; label: string; digits?: number }) {
+  return (
+    <span className="text-right">
+      <b className={`block text-[15px] font-extrabold tabular-nums ${tone(value)}`}>{pct(value, digits)}</b>
+      <small className="text-[11px] text-muted">{label}</small>
+    </span>
+  );
+}
+
+function OffHoursRow({ row }: { row: Row }) {
+  return (
+    <li id={`equity-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_120px_110px_90px]">
+      <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
+      <SessionSpark symbol={row.symbol} closes={row.spark} live={row.price} />
+      <span className="text-right">
+        <b className={`block text-[15px] font-extrabold tabular-nums ${tone(row.movePct)}`}>{pct(row.movePct)}</b>
+        <small className="font-mono text-[11px] text-muted">{price(row.lastClose)} → {price(row.price)}</small>
+      </span>
+      <span className={`text-right text-xs tabular-nums ${row.thin ? "text-warning" : "text-foreground"}`}>
+        {money(row.offVolume)}{row.thin ? <small className="block text-[10.5px]">成交薄</small> : null}
+      </span>
+    </li>
+  );
+}
+
+function GapList({ rows, live }: { rows: GapRow[]; live: boolean }) {
+  return (
+    <ul>
+      {rows.map(row => (
+        <li key={row.symbol} id={`equity-gap-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_100px_110px] items-center gap-3 border-t border-line py-2">
+          <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
+          <Num value={row.gapPct} label={live && row.sinceOpenPct === null ? "相对昨收（实时）" : "跳空"} />
+          {row.sinceOpenPct === null ? <span className="text-right text-[11px] text-muted">开盘 30 分钟后计算</span>
+            : <Num value={row.sinceOpenPct} label={live ? "开盘后（实时）" : "开盘后到收盘"} />}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function BreakdownCard({ row }: { row: BreakdownRow }) {
+  const b = row.breakdown!;
+  return (
+    <li id={`equity-${row.symbol}`} className="rounded-xl border border-danger/25 bg-workspace-surface-raised p-3.5">
+      <header className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
+          <span className="rounded-full bg-danger-soft px-2.5 py-0.5 text-[11px] font-bold text-danger">大涨后破位 · {b.strong ? "强" : "中"}</span>
+        </div>
+        <b className="font-mono text-base font-extrabold tabular-nums text-foreground">{price(row.price)}</b>
+      </header>
+      <p className="mt-1.5 text-[13px] text-muted">
+        前期 <b className="text-success">{pct(b.pumpPct, 0)}</b> <span className="font-mono text-[11px]">{price(b.base)} → {price(b.peak)}（{b.peakSession.slice(5)}）</span>
+        {" · "}距高点 <b className="text-danger">-{row.drawdownPct.toFixed(1)}%</b>
+      </p>
+      <p className="mt-1.5 flex flex-wrap justify-between gap-x-3 gap-y-1 rounded-lg bg-workspace-surface px-2.5 py-1.5 text-xs text-muted">
+        <span>触发 <b className="text-foreground">{b.triggerSession.slice(5)} 收盘</b> 跌破前 3 日收盘 @ <b className="font-mono text-foreground">{price(b.triggerPrice)}</b></span>
+        <span>触发后 <b className={tone(-row.sincePct)}>{pct(row.sincePct)}</b></span>
+      </p>
+      <p className="mt-1.5 text-[11.5px] text-muted">结束条件：收盘回到高点 {price(b.peak)} 之上，或从最低收盘 {price(b.lowSince)} 反弹 {EQUITY_RULES.breakdownBouncePct}%</p>
+    </li>
+  );
+}
+
+function StrongList({ rows }: { rows: StrongRow[] }) {
+  return (
+    <ul>
+      {rows.map(row => (
+        <li key={row.symbol} className="grid grid-cols-[minmax(0,1fr)_100px_90px] items-center gap-3 border-t border-line py-2">
+          <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
+          <Num value={row.strong!.gainPct} label="5 个交易日" />
+          <span className="text-right"><b className="block font-mono text-[15px] font-extrabold tabular-nums">{price(row.price)}</b><small className="text-[11px] text-muted">现价</small></span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function FlowRow({ wave }: { wave: AlertWave }) {
+  const up = wave.direction === "up";
+  return (
+    <li className="grid grid-cols-[2.75rem_minmax(4rem,auto)_minmax(0,1fr)_auto] items-center gap-2 py-1.5 text-[13px]">
+      <time dateTime={new Date(wave.lastAt).toISOString()} className="font-mono text-xs text-muted">{timeFormatter.format(wave.lastAt)}</time>
+      <Link href={`/news?symbol=${encodeURIComponent(wave.symbol)}`} prefetch={false} aria-label={`查看 ${base(wave.symbol)} 实时行情`} className="font-extrabold text-foreground hover:text-accent">{base(wave.symbol)}</Link>
+      <span className="min-w-0 truncate text-xs text-muted">
+        {[`${up ? "急涨" : "急跌"} L${wave.level}`, wave.count > 1 ? `${wave.count} 条合并` : null].filter(Boolean).join(" · ")}
+        {wave.changePct != null ? <> · <span className={tone(wave.changePct)}>{pct(wave.changePct)}</span></> : null}
+      </span>
+      <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${wave.choppy ? "bg-workspace-surface-raised text-foreground" : up ? "bg-success-soft text-success" : "bg-danger-soft text-danger"}`}>
+        {wave.choppy ? "多空反复" : up ? "急涨" : "急跌"}
+      </span>
+    </li>
+  );
+}
+
+function MoreButton({ total, limit, open, onToggle }: { total: number; limit: number; open: boolean; onToggle: () => void }) {
+  if (total <= limit) return null;
+  return (
+    <button type="button" aria-expanded={open} onClick={onToggle}
+      className="mt-2 w-full rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-muted hover:text-foreground">
+      {open ? "收起" : `显示全部 ${total} 个`}
+    </button>
+  );
+}
+
+function Section({ label, dot, count, rule, note, empty, children }: {
+  label: string; dot: string; count: string; rule: string; note?: ReactNode; empty: string; children: ReactNode;
+}) {
+  return (
+    <section aria-label={label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
+      <header className="mb-0.5 flex items-baseline gap-2">
+        <span aria-hidden className={`size-2 shrink-0 self-center rounded-full ${dot}`} />
+        <h2 className="text-base font-bold text-foreground">{label}</h2>
+        <span className="text-xs font-semibold text-muted">{count}</span>
+      </header>
+      <p className="mb-2 text-xs text-muted">{rule}</p>
+      {children ?? <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-muted">{empty}</p>}
+      {note ? <p className="mt-2 rounded-lg bg-workspace-surface-raised px-3 py-2 text-xs text-muted">{note}</p> : null}
+    </section>
+  );
+}
+
+export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBoardData }) {
+  const [data, setData] = useState(initialData);
+  const [nowMs, setNowMs] = useState(() => Date.parse(initialData.generatedAt));
+  const [connection, setConnection] = useState<"live" | "retrying">("live");
+  const [refreshing, setRefreshing] = useState(false);
+  const [allOffHours, setAllOffHours] = useState(false);
+  const [allGaps, setAllGaps] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const response = await fetch("/api/market-equities", { cache: "no-store" });
+      if (!response.ok) throw new Error(String(response.status));
+      const next = (await response.json()) as MarketEquityBoardData;
+      setData(next);
+      setNowMs(Date.parse(next.generatedAt));
+      setConnection("live");
+    } catch {
+      setConnection("retrying");
+    }
+  }, []);
+
+  useEffect(() => {
+    let lastLoad = Date.now();
+    let pending = 0;
+    const throttled = () => {
+      if (pending) return;
+      const wait = Math.max(0, lastLoad + REFRESH_MIN_GAP_MS - Date.now());
+      pending = window.setTimeout(() => { pending = 0; lastLoad = Date.now(); void load(); }, wait);
+    };
+    const poll = window.setInterval(throttled, 60_000);
+    const clock = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    const stream = new EventSource("/api/market-alerts/stream?updates=revision");
+    stream.addEventListener("market-alerts-snapshot", throttled);
+    return () => { window.clearInterval(poll); window.clearInterval(clock); window.clearTimeout(pending); stream.close(); };
+  }, [load]);
+
+  const refreshNow = async () => {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  };
+
+  const { market } = data;
+  const open = market.phase === "open";
+  const workers = [data.health.volatilityWs, data.health.volatilityRest];
+  const online = workers.filter(worker => getMarketAlertWorkerView(worker, nowMs).online).length;
+  const sinceClose = nowMs - market.lastClosed.close, closedSpan = market.next.open - market.lastClosed.close;
+  const progress = open && market.session
+    ? (nowMs - market.session.open) / (market.session.close - market.session.open) : sinceClose / closedSpan;
+  const R = EQUITY_RULES, B = EQUITY_BACKTEST;
+  const offHours = (
+    <Section label="休市异动" dot="bg-warning" count={`${data.offHours.length} 个 · 按幅度排序`}
+      rule={`币安美股合约在美股休市时也在交易。这里列出相对上一个收盘价涨跌 ${R.offHoursMovePct}% 以上的标的，财报和新闻常在这时先反映出来。`}
+      empty="休市以来没有涨跌超过 3% 的标的"
+      note={<>回测（{B.period}）：休市时段跌 ≥5% 的个股，当天交易时段平均再跌 <b className="text-foreground">{-B.offHours.downSessionPct}%</b>，次日再跌 <b className="text-foreground">{-B.offHours.downNextPct}%</b>；涨 ≥5% 的当天平均 +{B.offHours.upSessionPct}%，次日平均回落 <b className="text-foreground">{-B.offHours.upNextPct}%</b>。休市时每小时成交额只有交易时段的约 1/4，休市成交额低于 100 万美元时价格可能失真。</>}>
+      {data.offHours.length ? <>
+        <ul>{(allOffHours ? data.offHours : data.offHours.slice(0, OFF_HOURS_LIMIT)).map(row => <OffHoursRow key={row.symbol} row={row} />)}</ul>
+        <MoreButton total={data.offHours.length} limit={OFF_HOURS_LIMIT} open={allOffHours} onToggle={() => setAllOffHours(value => !value)} />
+      </> : null}
+    </Section>
+  );
+  const gaps = (
+    <Section label={open ? "今日开盘跳空" : "上一交易日开盘跳空"} dot="bg-info"
+      count={`${open ? "实时" : market.lastClosed.key.slice(5)} · ${data.gaps.length} 个`}
+      rule={`开盘后 30 分钟价格相对前一收盘 ±${R.gapPct}% 以上${open ? "；开盘 30 分钟内先用实时价相对昨收" : ""}。`}
+      empty={open ? "今天没有跳空超过 4% 的标的" : "上一交易日没有跳空超过 4% 的标的"}
+      note={<>回测：大幅高开（≥8%）当天倾向延续（平均 +{B.gap.upRestPct}%），次日倾向回落；大幅低开当天小反弹，<b className="text-foreground">次日平均再跌 {-B.gap.downNextPct}%</b>。</>}>
+      {data.gaps.length ? <>
+        <GapList rows={allGaps ? data.gaps : data.gaps.slice(0, GAP_LIMIT)} live={open} />
+        <MoreButton total={data.gaps.length} limit={GAP_LIMIT} open={allGaps} onToggle={() => setAllGaps(value => !value)} />
+      </> : null}
+    </Section>
+  );
+
+  return (
+    <div className="grid min-w-0 gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
+          <span className={`inline-block size-2 rounded-full ${connection === "live" && online === workers.length ? "bg-success" : "bg-warning"}`} />
+          <span>行情 {online}/{workers.length} 在线</span>
+          <span>· 报价 {data.quoteAt ? <time data-quote-time dateTime={new Date(data.quoteAt).toISOString()} className="font-mono tabular-nums">{secondFormatter.format(data.quoteAt)}</time> : "—"}</span>
+          <span>· 交易日数据 {data.computedAt ? `${timeFormatter.format(Date.parse(data.computedAt))} 更新，每小时重算` : "尚未计算，等待下一个整点"}</span>
+          {connection === "retrying" ? <span className="text-warning">· 连接重试中</span> : null}
+        </p>
+        <button type="button" onClick={refreshNow} disabled={refreshing} aria-label="刷新行情"
+          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-workspace-surface px-3 py-1.5 text-xs font-semibold text-foreground hover:border-accent disabled:opacity-60">
+          <RefreshCw aria-hidden className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "刷新中" : "刷新"}
+        </button>
+      </div>
+
+      <div role="status" aria-label="美股时段" className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-workspace-surface px-4 py-2.5 text-sm">
+        <b className={open ? "text-success" : "text-warning"}>{PHASE_LABEL[market.phase]}</b>
+        <span className="text-xs text-muted">{open && market.session ? `今日 ${market.session.key.slice(5)} 开盘（北京时间 ${timeFormatter.format(market.session.open)}）`
+          : `上一交易日 ${market.lastClosed.key.slice(5)} 收盘（北京时间 ${timeFormatter.format(market.lastClosed.close)}）`}</span>
+        <span aria-hidden className="relative h-1.5 min-w-32 flex-1 rounded-full bg-workspace-surface-raised">
+          <span className={`absolute inset-y-0 left-0 rounded-full ${open ? "bg-success" : "bg-warning"}`} style={{ width: `${Math.max(3, Math.min(100, 100 * progress)).toFixed(0)}%` }} />
+        </span>
+        <span>{open && market.session ? <>距收盘 <b>{duration(market.session.close - nowMs)}</b></>
+          : <>距开盘 <b>{duration(market.next.open - nowMs)}</b> <small className="text-xs text-muted">（北京时间 {timeFormatter.format(market.next.open)}）</small></>}</span>
+      </div>
+
+      <KpiStrip label="美股异动概览">
+        <KpiTile label={open ? "今日跳空" : "休市异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一收盘 ±${R.offHoursMovePct}% 以上`} />
+        <KpiTile label={open ? "休市异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "盘中不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
+        <KpiTile label="大涨后破位" value={data.breakdowns.length} valueClassName="text-danger" hint={`涨 ≥${R.pumpPct}% 后回撤 ≥${R.breakdownPct}% 破位`} />
+        <KpiTile label="强势榜" value={data.strong.length} hint={`5 个交易日 ≥+${R.strongGainPct}%，仅观察`} />
+        <KpiTile label="破位 · 回测胜率" value={`${B.breakdown.winRatePct}%`} hint={`盈亏比 ${B.breakdown.profitFactor} · 回撤≥${R.strongBreakdownPct}% 为 ${B.breakdown.strongProfitFactor}`} />
+      </KpiStrip>
+
+      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+        <div className="grid min-w-0 gap-4">{open ? gaps : offHours}</div>
+        <div className="grid min-w-0 gap-4">
+          <Section label="大涨后破位" dot="bg-danger" count={`${data.breakdowns.length} 个 · ${R.breakdownShowSessions} 个交易日内触发`}
+            rule={`${R.pumpSessions} 个交易日涨 ≥${R.pumpPct}%，收盘距高点回撤 ≥${R.breakdownPct}% 并跌破前 3 日收盘。触发时回撤 ≥${R.strongBreakdownPct}% 标「强」。`}
+            empty="当前没有大涨后破位的标的"
+            note={<>回测：{B.breakdown.winRatePct}% 继续下跌，平均 <b className="text-foreground">+{B.breakdown.meanPct}%</b>（做空方向，盈亏比 {B.breakdown.profitFactor}）；回撤 ≥{R.strongBreakdownPct}% 的盈亏比 <b className="text-foreground">{B.breakdown.strongProfitFactor}</b>。样本 {B.breakdown.trades} 笔，仅 8 个月数据。</>}>
+            {data.breakdowns.length ? <ul className="grid gap-3">{data.breakdowns.map(row => <BreakdownCard key={row.symbol} row={row} />)}</ul> : null}
+          </Section>
+          {open ? null : gaps}
+          <Section label="强势榜" dot="bg-accent" count={`${data.strong.length} 个 · 只作观察`}
+            rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
+            note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
+            {data.strong.length ? <StrongList rows={data.strong} /> : null}
+          </Section>
+          <section aria-label="实时异动流" className="min-w-0">
+            <details className="group rounded-xl bg-workspace-surface p-4">
+              <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
+                <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
+                <span className="text-xs text-muted">24h {data.flow.total} 波 · 原始 {data.flow.alerts} 条预警</span>
+              </summary>
+              <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌预警，同一波升级合并为一条；杠杆 ETF 的预警算到对应正股上。</p>
+              {data.flow.waves.length ? <ol className="mt-1 divide-y divide-line">{data.flow.waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
+                : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
+            </details>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

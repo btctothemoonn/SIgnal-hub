@@ -1,5 +1,6 @@
 import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketClient } from "./market-alerts-binance.ts";
 import { isStableOrFiatBase } from "./market-alerts-core.ts";
+import { EQUITY_RULES, buildEquitySnapshot } from "./market-equities.ts";
 import { RUNNER_RULES, buildRunnerSnapshot, quarterTriggers, type RunnerEvent } from "./market-runners.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 import type { EnvLike } from "./important-push-types.ts";
@@ -37,6 +38,9 @@ const RUNNER_EXCLUDED = new Set(["PAXGUSDT", "XAUTUSDT"]);
 // A 15-minute bar is read one minute after it closes; checks stop if the hourly snapshot is over 2h old.
 const QUARTER_SETTLE_MS = 60_000;
 const QUARTER_STALE_MS = 2 * HOUR_MS;
+// US equities: about five weeks of 1h bars once per symbol, then the latest 26; kept for 90 days.
+const EQUITY_BACKFILL_HOURS = 900;
+const EQUITY_RETENTION_MS = 90 * 24 * HOUR_MS;
 // Keep the official classification current for newly listed contracts.
 const SYMBOL_CLASS_REFRESH_MS = 15 * 60_000;
 
@@ -52,6 +56,7 @@ export type MarketSignalsCycleResult = {
   positioning: { hourMs: number; symbols: number; volatile: number } | null;
   runners: { hourMs: number; universe: number; coins: number } | null;
   runnerChecks: { boundaryMs: number; symbols: number; events: number } | null;
+  equities: { hourMs: number; symbols: number; breakdowns: number; strong: number } | null;
   errors: string[];
 };
 
@@ -330,6 +335,42 @@ async function runQuarterChecks(input: {
   result.runnerChecks = { boundaryMs: boundary, symbols, events: added };
 }
 
+// US stock and ETF perpetuals: store each closed 1h bar and rebuild the equities board once per hour.
+// A symbol with no recent history (new listing or a gap over a day) gets about five weeks once.
+async function runEquities(input: { signals: MarketSignalsStore; client: BinanceMarketClient; nowMs: number; result: MarketSignalsCycleResult }) {
+  const { signals, client, nowMs, result } = input;
+  if (!client.getKlinesSince) return;
+  const hourMs = Math.floor((nowMs - POSITIONING_SETTLE_MS) / HOUR_MS) * HOUR_MS - HOUR_MS;
+  if ((signals.readEquitySnapshot()?.hourMs ?? -Infinity) >= hourMs) return;
+  const symbols = signals.readBoardSymbols("equities");
+  let stored = 0;
+  for (const symbol of symbols) {
+    try {
+      const latest = signals.latestEquityBar(symbol);
+      const bars = latest === null || latest < hourMs - 24 * HOUR_MS ? EQUITY_BACKFILL_HOURS : 26;
+      const rows = await client.getKlinesSince(symbol, "1h", hourMs - (bars - 1) * HOUR_MS, bars);
+      const closed = rows.flatMap(row => {
+        const hour = exchangeNumber(row[0]), close = exchangeNumber(row[4]), quoteVolume = exchangeNumber(row[7]);
+        return hour !== null && close !== null && close > 0 && quoteVolume !== null && hour <= hourMs ? [{ symbol, hourMs: hour, close, quoteVolume }] : [];
+      });
+      if (!closed.length) continue;
+      signals.upsertEquityBars(closed);
+      stored += 1;
+    } catch (error) {
+      result.errors.push(`equity ${symbol}: ${safeError(error)}`);
+    }
+  }
+  const built = buildEquitySnapshot(signals.readEquitySeries(nowMs - EQUITY_RULES.historyMs - 2 * 24 * HOUR_MS, new Set(symbols)), nowMs);
+  // The snapshot records the hour it was built for, so a symbol missing that bar cannot cause a retry loop.
+  signals.writeEquitySnapshot(built ? { ...built, hourMs } : { hourMs, computedAt: new Date(nowMs).toISOString(), lastSession: null, symbols: [] });
+  signals.pruneEquityBars(nowMs - EQUITY_RETENTION_MS);
+  result.equities = {
+    hourMs, symbols: stored,
+    breakdowns: built?.symbols.filter(s => s.breakdown).length ?? 0,
+    strong: built?.symbols.filter(s => s.strong).length ?? 0,
+  };
+}
+
 export async function runMarketSignalsCycle(input: {
   env?: EnvLike;
   nowMs?: number;
@@ -347,7 +388,7 @@ export async function runMarketSignalsCycle(input: {
   const result: MarketSignalsCycleResult = {
     outcomes: 0,
     alertOutcomes: { seeded: 0, updated: 0, symbols: 0 },
-    positioning: null, runners: null, runnerChecks: null, errors: [],
+    positioning: null, runners: null, runnerChecks: null, equities: null, errors: [],
   };
   try {
     try {
@@ -378,6 +419,11 @@ export async function runMarketSignalsCycle(input: {
       await runQuarterChecks({ signals, client, nowMs, result, coinSymbols });
     } catch (error) {
       result.errors.push(`runner checks: ${safeError(error)}`);
+    }
+    try {
+      await runEquities({ signals, client, nowMs, result });
+    } catch (error) {
+      result.errors.push(`equities: ${safeError(error)}`);
     }
     signals.markCycle({ nowMs, error: result.errors.length ? result.errors.slice(0, 3).join("; ") : null });
     return result;

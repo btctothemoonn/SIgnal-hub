@@ -7,22 +7,21 @@ assert.match(read("./equities/page.tsx"), /MarketFocusPage market="equities"/);
 const source = read("../../components/market-focus-page.tsx");
 
 assert.match(source, /activeNav="alerts"/);
-assert.match(source, /MarketSignalsBoard/);
-assert.match(source, /getMarketSignalsBoardData/);
 assert.match(source, /重点观察/);
 assert.match(source, /getBoardWorkerHealth/);
 assert.match(source, /观察市场/);
+assert.doesNotMatch(source, /MarketSignalsBoard|getMarketSignalsBoardData/, "the minute-alert card board is retired");
 
-const board = readFileSync(new URL("../../components/market-signals-board.tsx", import.meta.url), "utf8");
-assert.match(board, /\/api\/market-signals/);
-assert.doesNotMatch(board, /\/alerts\/legacy|全部异动|完整记录入口/);
-assert.match(board, /强暴涨/);
-assert.match(board, /\/api\/market-signals\?market=equities/, "the minute-alert board now serves US equities only");
-assert.doesNotMatch(board, /lifecycle|启动候选|大涨后转弱|突发异动/);
-assert.match(board, /market-alert-watchlist/, "keeps the existing watchlist storage key");
-assert.doesNotMatch(board, /仅美股|含美股商品/);
+// US equities: the session board (off-hours moves, gaps, breakdowns, strong names, minute flow).
+assert.match(source, /MarketEquityBoard/);
+assert.match(source, /getMarketEquityBoardData/);
+const equities = read("../../components/market-equity-board.tsx");
+assert.match(equities, /\/api\/market-equities/);
+for (const label of ["休市异动", "开盘跳空", "大涨后破位", "强势榜", "实时异动流", "距开盘", "刷新行情"]) assert.match(equities, new RegExp(label));
+assert.match(equities, /EQUITY_BACKTEST/, "shows the replay results next to the live lists");
+assert.match(read("../api/market-equities/route.ts"), /getMarketEquityBoardData/);
 
-// Crypto shows the run lifecycle board; equities keep the minute-alert board above.
+// Crypto shows the run lifecycle board.
 assert.match(source, /MarketRunnerBoard/);
 assert.match(source, /getMarketRunnerBoardData/);
 const runners = readFileSync(new URL("../../components/market-runner-board.tsx", import.meta.url), "utf8");

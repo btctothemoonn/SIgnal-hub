@@ -1,6 +1,7 @@
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { join } from "node:path";
 import { openMarketAlertsStore } from "../src/lib/market-alerts-store";
+import { usMarketState } from "../src/lib/us-market-calendar";
 import { marketSignalsDbPath, openMarketSignalsStore } from "../src/lib/market-signals";
 import type { NewsFeed, NewsMarket, TradeStatus } from "../src/lib/news-terminal-types";
 
@@ -154,7 +155,7 @@ test("news mobile fits viewport and opens and closes the trading detail sheet", 
   await expect(page.getByRole("button", { name: feed.items[0].title, exact: true })).toBeVisible();
 });
 
-test("a sharp crypto crash and a separate equity board open the chosen Binance market on mobile", async ({ page }, testInfo) => {
+test("a sharp crypto crash and a separate equity board open the chosen Binance market on mobile", async ({ page }) => {
   const runtimeDir = process.env.SIGNAL_E2E_RUNTIME_DIR!;
   const market = openMarketAlertsStore(join(runtimeDir, "market.sqlite"));
   const signals = openMarketSignalsStore(marketSignalsDbPath({ SIGNAL_HUB_RUNTIME_DIR: runtimeDir }));
@@ -173,6 +174,13 @@ test("a sharp crypto crash and a separate equity board open the chosen Binance m
       symbol: "AAOIUSDT", at: minute - (minuteCount - i) * 60_000,
       open: 43, high: 44, low: 42, close: 43.5, quoteVolume: 50_000, observeVolume: false,
     })), observed);
+    // AAOI last closed at 40 and trades at 43.5: +8.75% off-hours, or today's gap while in session.
+    const lastClosed = usMarketState(observed).lastClosed;
+    signals.writeEquitySnapshot({ hourMs: observed, computedAt: new Date(observed).toISOString(), lastSession: lastClosed.key, symbols: [{
+      symbol: "AAOIUSDT", lastSession: lastClosed.key, lastClose: 40, prevClose: 37, open30: 41, liveOpen30: null,
+      sessionVolume: 5_000_000, offVolume: 3_000_000, spark: [36, 37, 38, 37, 40],
+    }] });
+    market.upsertMarketTickers([{ symbol: "AAOIUSDT", price: 43.5, pct24h: 8, quoteVolume: 5_000_000, updatedAt: new Date(observed).toISOString() }]);
     for (const symbol of ["DOGEUSDT", "AAOIUSDT", "XAUUSDT"]) {
       market.insertMarketAlertEvent({
         id: "deep-link-" + symbol, symbol, type: "volatility", side: "SHORT", level: 2,
@@ -203,68 +211,15 @@ test("a sharp crypto crash and a separate equity board open the chosen Binance m
   await page.goto("/alerts");
   await page.getByRole("link", { name: "美股与 ETF", exact: true }).click();
   await expect(page).toHaveURL(/\/alerts\/equities$/);
-  const rates = page.getByRole("region", { name: "信号胜率", exact: true });
-  await expect(rates.getByRole("rowheader")).toHaveCount(3);
-  await expect(rates.getByRole("rowheader", { name: /强暴涨.*看涨/ })).toBeVisible();
-  await expect(rates.getByRole("rowheader", { name: /强暴跌.*看跌/ })).toBeVisible();
-  await expect(rates.getByRole("rowheader", { name: /A趋势.*1 次/ })).toBeVisible();
-  const equities = page.getByRole("region", { name: "强暴跌", exact: true });
-  await expect(equities.locator("#coin-AAOIUSDT")).toBeVisible();
-  const equityCard = equities.locator("#coin-AAOIUSDT");
-  const details = equityCard.locator("button[aria-expanded]");
-  const timeline = equityCard.getByRole("list", { name: "AAOI 触发时间线" });
-  const chart = equityCard.getByRole("img", { name: /AAOIUSDT.*K 线/ });
-  const priceAxis = equityCard.locator("[data-price-axis]");
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
-    await page.setViewportSize(viewport);
-    await expect(details).toHaveAttribute("aria-expanded", "false");
-    await expect(equityCard.getByRole("link", { name: "查看 AAOI 实时行情" })).toBeVisible();
-    await expect(equityCard.getByRole("link", { name: "打开币安 AAOI 合约页" })).toHaveAttribute("href", "https://www.binance.com/en/futures/AAOIUSDT");
-    await expect(equityCard).toContainText("暴跌");
-    await expect(equityCard.getByText(/43\.5/).first()).toBeVisible();
-    await expect(chart).toBeVisible();
-    await expect(timeline).toBeHidden();
-    await expect(equityCard.getByText("24h 合约成交额", { exact: true })).toBeHidden();
-    const compactHeight = await equityCard.evaluate(el => el.getBoundingClientRect().height);
-    const compactChartHeight = viewport.width < 640 ? 192 : 224;
-    expect(compactHeight - compactChartHeight).toBeLessThanOrEqual(140);
-    await expect(chart).toHaveAccessibleName(/4h/);
-    await expect(priceAxis).toBeVisible();
-    const labels = await priceAxis.locator("[data-price-tick]").allTextContents();
-    expect(new Set(labels).size).toBeGreaterThanOrEqual(2);
-    const plot = (await chart.boundingBox())!;
-    expect((await priceAxis.boundingBox())!.x).toBeGreaterThanOrEqual(plot.x + plot.width - 1);
-    await expect(chart).toHaveAccessibleName(/5m/);
-    expect(await chart.evaluate(el => el.getBoundingClientRect().height)).toBe(compactChartHeight);
-    expect(await equityCard.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
-    testInfo.annotations.push({ type: "compact-card-height", description: `AAOI ${viewport.width}px · ${compactHeight}px` });
-    await details.click();
-    await expect(details).toHaveAttribute("aria-expanded", "true");
-    await expect(timeline).toBeVisible();
-    await expect(equityCard.getByText("24h 合约成交额", { exact: true })).toBeVisible();
-    await expect(priceAxis).toBeVisible();
-    expect(await priceAxis.locator("[data-price-tick]").count()).toBeGreaterThanOrEqual(2);
-    expect(await chart.evaluate(el => el.getBoundingClientRect().height)).toBe(viewport.width < 640 ? 288 : 320);
-    await details.click();
-    await expect(timeline).toBeHidden();
-    await expect(details).toHaveAttribute("aria-expanded", "false");
-    expect(await equityCard.evaluate(el => el.getBoundingClientRect().height)).toBe(compactHeight);
-  }
-  await expect(page.locator("#coin-DOGEUSDT, #coin-XAUUSDT")).toHaveCount(0);
-  await expect(page.getByText("FDV", { exact: false })).toHaveCount(0);
-  const equitySearch = page.getByRole("searchbox", { name: "搜索股票代码" });
-  await equitySearch.fill("doge");
-  await expect(page.getByText("当前市场没有匹配的标的")).toBeVisible();
-  await equitySearch.fill("nvda");
-  await expect(page.getByRole("region", { name: "其他匹配标的" }).getByRole("link", { name: "查看 NVDA 实时行情" })).toHaveAttribute("href", "/news?symbol=NVDAUSDT");
-  await equitySearch.fill("aaoi/usdt");
-  await expect(equities.locator("#coin-AAOIUSDT")).toBeVisible();
   await expect(page.getByRole("link", { name: "美股与 ETF" })).toHaveAttribute("aria-current", "page");
-  const equityApi = await (await page.request.get("/api/market-signals?market=equities")).json();
-  expect(equityApi.market).toBe("equities");
-  expect(equityApi.searchSymbols).toEqual(["AAOIUSDT", "NVDAUSDT"]);
-  expect((await page.request.get("/api/market-signals?market=unknown")).status()).toBe(400);
-  await equities.getByRole("link", { name: "查看 AAOI 实时行情" }).click();
+  // The equities board leads with off-hours moves while the US market is closed and with today's gaps in session.
+  const phase = usMarketState(Date.now()).phase;
+  const lead = page.getByRole("region", { name: phase === "open" ? "今日开盘跳空" : "休市异动", exact: true });
+  const aaoi = lead.getByRole("link", { name: "查看 AAOI 实时行情" });
+  await expect(aaoi).toHaveAttribute("href", "/news?symbol=AAOIUSDT");
+  await expect(page.locator("#equity-DOGEUSDT, #equity-XAUUSDT")).toHaveCount(0);
+  expect((await page.request.get("/api/market-signals?market=equities")).status()).toBe(404);
+  await aaoi.click();
   await expect(page.getByRole("textbox", { name: "行情币种" })).toHaveValue("AAOI");
   await expect(page.getByRole("combobox", { name: "交易账户" })).toHaveValue("binance");
   expect(orders).toHaveLength(0);

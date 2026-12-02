@@ -372,6 +372,44 @@ store.close();
   signals.close();
 }
 
+// US equities: one 1h read per symbol per hour, about five weeks once for a symbol without history.
+{
+  const signals = openMarketSignalsStore(":memory:");
+  const now = Date.UTC(2026, 11, 2, 6, 10);
+  signals.replaceSymbolClasses([
+    { symbol: "NVDAUSDT", underlyingType: "EQUITY", activeUsdtPerpetual: true },
+    { symbol: "BTCUSDT", underlyingType: "COIN", activeUsdtPerpetual: true },
+  ], now);
+  const requested = [];
+  const client = {
+    async getKlinesSince(symbol, interval, start, limit) {
+      if (interval !== "1h") return [];
+      requested.push([symbol, limit]);
+      return Array.from({ length: limit }, (_, i) => {
+        const t = start + i * H;
+        return [t, "100", "101", "99", String(100 + (t / H) % 7), "1", t + H - 1, "500000"];
+      });
+    },
+    async getHourlyOpenInterest() { return []; }, async getPremiumIndex() { return []; }, async getTickers24h() { return []; },
+  };
+  const alerts = { listAlertEvents: () => [] };
+  const first = await runMarketSignalsCycle({ env: {}, nowMs: now, alerts, signals, client });
+  const hour = Date.UTC(2026, 11, 2, 5);
+  assert.deepEqual(requested, [["NVDAUSDT", 900]]);
+  assert.deepEqual(first.equities, { hourMs: hour, symbols: 1, breakdowns: 0, strong: 0 });
+  const snapshot = signals.readEquitySnapshot();
+  assert.equal(snapshot.hourMs, hour);
+  assert.equal(snapshot.lastSession, "2026-12-01");
+  assert.deepEqual(snapshot.symbols.map(s => s.symbol), ["NVDAUSDT"]);
+  assert.equal(signals.latestEquityBar("NVDAUSDT"), hour);
+  requested.length = 0;
+  assert.equal((await runMarketSignalsCycle({ env: {}, nowMs: now + 5 * 60_000, alerts, signals, client })).equities, null);
+  assert.deepEqual(requested, []);
+  await runMarketSignalsCycle({ env: {}, nowMs: now + H, alerts, signals, client });
+  assert.deepEqual(requested, [["NVDAUSDT", 26]]);
+  signals.close();
+}
+
 // A stale hourly snapshot stops the 15-minute checks instead of acting on old levels.
 {
   const signals = openMarketSignalsStore(":memory:");
