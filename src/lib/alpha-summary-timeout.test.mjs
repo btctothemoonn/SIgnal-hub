@@ -420,12 +420,16 @@ test("existing quota fallback still succeeds within the shared budget", async (t
   assert.equal(requests[1].payload.max_tokens, 16_384);
 });
 
-test("HTTP 503 does not add a JSON retry or provider fallback", async (t) => {
-  let requests = 0;
-  t.mock.method(globalThis, "fetch", async () => {
-    requests += 1;
+test("HTTP 503 gets one same-provider retry but no JSON retry or provider fallback", async (t) => {
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    urls.push(String(url));
     return Response.json({ error: { message: "AI summary HTTP 503" } }, { status: 503 });
   });
-  await assert.rejects(requestAiSummary({ prompt: "test", env: fallbackEnv }), /HTTP 503/);
-  assert.equal(requests, 1);
+  await assert.rejects(
+    requestAiSummary({ prompt: "test", env: { ...fallbackEnv, AI_SUMMARY_TRANSIENT_RETRY_DELAY_MS: "0" } }),
+    /HTTP 503/,
+  );
+  assert.equal(urls.length, 2);
+  assert.equal(urls[1], urls[0], "the retry stays on the same provider");
 });

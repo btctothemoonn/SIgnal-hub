@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   getAvailableAiProviders,
   aiChatResponseError,
+  isQuotaExhaustedError,
   runWithAiProviderFallback,
   type AiProviderConfig,
 } from "./ai-provider-fallback.ts";
@@ -638,6 +639,22 @@ export function isStockSummaryRelevantItem(item: AlphaSummarySourceItem) {
 function positiveInt(raw: string | undefined, fallback: number) {
   const parsed = Number(raw?.trim());
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function nonNegativeInt(raw: string | undefined, fallback: number) {
+  const parsed = Number(raw?.trim());
+  return raw?.trim() && Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 5_000;
+// Skip the retry when too little of the generation deadline is left for a full answer.
+const MIN_TRANSIENT_RETRY_WINDOW_MS = 30_000;
+
+// A 5xx is the provider's own hiccup (e.g. OpenAI "The server had an error while
+// processing your request"), so the same request is worth one more try. Quota
+// errors stay with provider fallback.
+function isTransientSummaryHttpError(status: number, error: Error) {
+  return status >= 500 && status <= 599 && !isQuotaExhaustedError(error);
 }
 
 function getAlphaSummaryTimeZone(env: EnvLike = process.env) {
@@ -1491,6 +1508,10 @@ export async function requestAiSummary({
   // JSON repair and provider fallback share one deadline for this generation.
   const timeoutMs = positiveInt(env.AI_SUMMARY_TIMEOUT_MS, DEFAULT_AI_SUMMARY_TIMEOUT_MS);
   const deadlineAt = Date.now() + timeoutMs;
+  const transientRetryDelayMs = nonNegativeInt(
+    env.AI_SUMMARY_TRANSIENT_RETRY_DELAY_MS,
+    DEFAULT_TRANSIENT_RETRY_DELAY_MS,
+  );
   const timeoutError = (provider: AiProviderConfig) => {
     const error = new Error(`AI 总结生成超时（模型：${provider.model}，本次生成等待上限 ${timeoutMs / 1000} 秒）。模型服务未及时返回完整结果，请稍后重试。`);
     error.name = "TimeoutError";
@@ -1508,6 +1529,7 @@ export async function requestAiSummary({
         { role: "system", content: "You produce concise Chinese market intelligence summaries from supplied messages only. Return valid JSON only." },
         { role: "user", content: prompt },
       ];
+      let transientRetryUsed = false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) throw timeoutError(provider);
@@ -1549,7 +1571,20 @@ export async function requestAiSummary({
         throw error;
       }
       const providerError = aiChatResponseError(payload, response.status, "AI summary");
-      if (providerError) throw providerError;
+      if (providerError) {
+        // One same-provider retry per generation; it does not use up the JSON-repair attempt.
+        if (
+          !transientRetryUsed &&
+          isTransientSummaryHttpError(response.status, providerError) &&
+          deadlineAt - Date.now() > transientRetryDelayMs + MIN_TRANSIENT_RETRY_WINDOW_MS
+        ) {
+          transientRetryUsed = true;
+          await new Promise((resolve) => setTimeout(resolve, transientRetryDelayMs));
+          attempt -= 1;
+          continue;
+        }
+        throw providerError;
+      }
 
       const choices = Array.isArray(payload.choices) ? payload.choices : [];
       const first = choices[0] as Record<string, unknown> | undefined;
