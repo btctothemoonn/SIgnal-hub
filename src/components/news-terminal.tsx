@@ -8,9 +8,11 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Check,
+  ChevronDown,
   ChevronLeft,
   Circle,
   Copy,
+  CornerDownLeft,
   ExternalLink,
   Filter,
   LoaderCircle,
@@ -766,6 +768,20 @@ export function NewsTerminal({
   const currentPrice = matchingMarket?.price;
   const sinceNewsPct = computeSinceNewsPct(selected, matchingMarket);
   const volumeSpike = computeVolumeSpike(matchingMarket?.candles);
+  const symbolDraftPending = symbolDraft.trim().toUpperCase() !== symbol;
+  const fundingRate = matchingMarket?.fundingRate ?? null;
+  // Same ±0.03% bar the 异动 runner board uses to flag funding.
+  const fundingExtreme = fundingRate != null && Math.abs(fundingRate) >= 0.0003;
+  const fundingText =
+    fundingRate != null ? `${(fundingRate * 100).toFixed(4)}%` : "--";
+  const fundingTitle =
+    fundingRate == null
+      ? undefined
+      : fundingRate < 0
+        ? "负费率：空头向多头付费"
+        : fundingRate > 0
+          ? "正费率：多头向空头付费"
+          : undefined;
   const updateDraft = (next: OrderDraft) => {
     setDraft(next);
     savePrefs({
@@ -1339,56 +1355,63 @@ export function NewsTerminal({
             <div className={styles.chartCard}>
             <div className={styles.marketHeading}>
               <form
+                className={styles.symbolSearch}
                 onSubmit={(event) => {
                   event.preventDefault();
                   const next = symbolDraft.trim().toUpperCase();
-                  if (NEWS_SYMBOL_INPUT.test(next)) selectSymbol(next);
+                  if (!NEWS_SYMBOL_INPUT.test(next)) return;
+                  selectSymbol(next);
+                  event.currentTarget.querySelector("input")?.blur();
                 }}
               >
+                <Search size={14} aria-hidden="true" />
                 <input
                   aria-label="行情币种"
                   value={symbolDraft}
                   maxLength={25}
+                  spellCheck={false}
+                  autoComplete="off"
                   onChange={(event) => setSymbolDraft(event.target.value)}
                 />
                 <button
-                  className={styles.iconButton}
                   type="submit"
-                  title="切换币种"
+                  title="切换币种（回车）"
                   aria-label="切换币种"
+                  data-pending={symbolDraftPending || undefined}
                 >
-                  <Search size={13} />
+                  <CornerDownLeft size={12} />
                 </button>
               </form>
-              <select
-                aria-label="交易账户"
-                value={venue}
-                onChange={(event) => {
-                  const next = event.target.value as TradeVenue;
-                  setVenue(next);
-                  setConfirmation(null);
-                  savePrefs({ venue: next });
-                }}
-              >
-                <option value="binance">币安 · USDT</option>
-                <option value="hyperliquid">Hyperliquid · USDC</option>
-              </select>
-            </div>
-            <div className={styles.marketStats}>
-              <span>
-                流通市值 <b>{formatNewsMoney(matchingMarket?.marketCap)}</b>
-              </span>
-              <span>
-                FDV <b>{formatNewsMoney(matchingMarket?.fdv)}</b>
-              </span>
-              <span>
-                资金费率{" "}
-                <b>
-                  {matchingMarket?.fundingRate != null
-                    ? `${(matchingMarket.fundingRate * 100).toFixed(4)}%`
-                    : "--"}
-                </b>
-              </span>
+              <div className={styles.marketStats}>
+                <span>
+                  流通市值 <b>{formatNewsMoney(matchingMarket?.marketCap)}</b>
+                </span>
+                <span>
+                  FDV <b>{formatNewsMoney(matchingMarket?.fdv)}</b>
+                </span>
+                <span
+                  className={fundingExtreme ? styles.fundingExtreme : undefined}
+                  title={fundingTitle}
+                >
+                  资金费率 <b>{fundingText}</b>
+                </span>
+              </div>
+              <label className={styles.venueSelect}>
+                <select
+                  aria-label="交易账户"
+                  value={venue}
+                  onChange={(event) => {
+                    const next = event.target.value as TradeVenue;
+                    setVenue(next);
+                    setConfirmation(null);
+                    savePrefs({ venue: next });
+                  }}
+                >
+                  <option value="binance">币安 · USDT</option>
+                  <option value="hyperliquid">Hyperliquid · USDC</option>
+                </select>
+                <ChevronDown size={13} aria-hidden="true" />
+              </label>
             </div>
             <div className={styles.chartToolbar}>
               <div role="group" aria-label="K线周期">

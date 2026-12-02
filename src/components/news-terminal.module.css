@@ -491,6 +491,7 @@
   font-weight: 700;
 }
 .chartCard {
+  container-type: inline-size;
   border-radius: 18px;
   border: 1px solid var(--news-border);
   background: var(--workspace-surface);
@@ -498,31 +499,104 @@
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 .marketHeading {
-  min-height: 42px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "search stats venue";
+  align-items: center;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--news-border);
+}
+.symbolSearch {
+  grid-area: search;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px 0;
+  gap: 7px;
+  height: 34px;
+  padding: 0 4px 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--news-border);
+  background: var(--workspace-surface-raised);
+  color: var(--muted);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
 }
-.marketHeading form {
-  display: flex;
-  align-items: center;
-  min-width: 0;
+.symbolSearch:hover {
+  border-color: color-mix(in srgb, var(--foreground) 14%, transparent);
 }
-.marketHeading input {
-  width: 94px;
+.symbolSearch:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.symbolSearch > svg {
+  flex: none;
+}
+.symbolSearch input {
+  width: 7.5ch;
   min-width: 0;
   background: transparent;
   color: var(--foreground);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 700;
-  outline: none;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
 }
-.marketHeading select {
-  font-size: 10px;
-  max-width: 155px;
+.symbolSearch input:focus-visible {
+  outline: none;
+}
+.symbolSearch button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  color: var(--muted);
+  opacity: 0.5;
+  transition:
+    opacity 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+.symbolSearch button:hover {
+  opacity: 1;
+  color: var(--foreground);
+  background: var(--workspace-surface);
+}
+.symbolSearch button[data-pending] {
+  opacity: 1;
+  color: var(--accent-contrast);
+  background: var(--accent);
+}
+.venueSelect {
+  grid-area: venue;
+  justify-self: end;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.venueSelect select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 34px;
+  max-width: 180px;
+  padding: 0 30px 0 14px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+.venueSelect select:hover {
+  border-color: color-mix(in srgb, var(--foreground) 14%, transparent);
+}
+.venueSelect > svg {
+  position: absolute;
+  right: 11px;
+  color: var(--muted);
+  pointer-events: none;
 }
 .priceHeading {
   display: flex;
@@ -551,18 +625,49 @@
   overflow-wrap: anywhere;
 }
 .marketStats {
+  grid-area: stats;
   display: flex;
-  gap: 8px 16px;
-  padding: 0 12px 10px;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   color: var(--muted);
-  font-size: 10px;
-  border-bottom: 1px solid var(--news-border);
+  font-size: 11px;
+}
+.marketStats > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--workspace-surface-raised);
+  white-space: nowrap;
 }
 .marketStats b {
   color: var(--foreground);
   font-family: var(--app-font-mono);
-  font-weight: 400;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.marketStats > .fundingExtreme {
+  background: var(--warning-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 30%, transparent);
+}
+.marketStats > .fundingExtreme b {
+  color: var(--warning);
+}
+@container (max-width: 640px) {
+  .marketHeading {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "search venue"
+      "stats stats";
+  }
+  .symbolSearch input {
+    flex: 1;
+  }
 }
 .chartToolbar {
   display: flex;
