@@ -89,6 +89,13 @@ try {
     assert.equal(five[1].at, start + step);
     assert.equal(chart.getCardFiveMinuteCandles([symbol], now + 6 * 60 * minute)[symbol], undefined);
     assert.deepEqual(chart.getCardCandles([symbol], now)[symbol].at(-1).close, 343);
+    // Minute closes after a given time, keyed by close time, for the run board's live zone.
+    const closes = chart.getCardMinuteCloses([symbol, "NONEUSDT"], end - 2 * minute, now);
+    assert.deepEqual(closes, { [symbol]: [
+      { at: end - minute, close: 339 }, { at: end, close: 340 }, { at: end + minute, close: 341 },
+      { at: end + 2 * minute, close: 342 }, { at: end + 3 * minute, close: 343 },
+    ] });
+    assert.deepEqual(chart.getCardMinuteCloses([], end, now), {});
   } finally { chart.close(); }
 }
 

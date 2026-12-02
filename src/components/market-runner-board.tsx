@@ -16,6 +16,8 @@ const REFRESH_MIN_GAP_MS = 15_000;
 // The lifecycle is recomputed a few minutes after each hour; flag it once two hours pass without one.
 const RUNNERS_STALE_MS = 2 * HOUR_MS;
 const RUN_CARD_LIMIT = 4;
+// The live zone shows at most three hours after the last hourly close.
+const LIVE_ZONE_MAX_MS = 3 * HOUR_MS;
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
 const secondFormatter = new Intl.DateTimeFormat("zh-CN", {
@@ -70,35 +72,45 @@ function SymbolLink({ symbol, className = "" }: { symbol: string; className?: st
   );
 }
 
-type Mark = { at: number; label: string; className: string; below?: boolean };
+type Mark = { at: number; label: string; className: string; below?: boolean; price?: number };
 
-function RunnerSpark({ coin, marks, line, live, className }: {
-  coin: RunnerCoin; marks: Mark[]; line?: number; live?: { price: number; at: number }; className: string;
+type MinuteClose = { at: number; close: number };
+
+function RunnerSpark({ coin, marks, line, live, minutes = [], className }: {
+  coin: RunnerCoin; marks: Mark[]; line?: number; live?: { price: number; at: number }; minutes?: MinuteClose[]; className: string;
 }) {
   const W = 480, H = 100, PAD = 10;
   const values = coin.spark;
   if (values.length < 2) return null;
-  // The hourly closes end at the last full hour; the live quote extends the line to now (at most two hours on).
-  const tail = live && Number.isFinite(live.price) && live.price > 0 && live.at > coin.asOfMs
-    ? { price: live.price, offset: Math.min(2, (live.at - coin.asOfMs) / HOUR_MS) } : null;
-  const span = values.length - 1 + (tail ? Math.max(tail.offset, 0.25) : 0);
-  const lo = Math.min(...values, line ?? Infinity, tail?.price ?? Infinity), hi = Math.max(...values, tail?.price ?? -Infinity);
-  const x = (i: number) => PAD + (W - 2 * PAD) * i / span;
-  const y = (v: number) => PAD + (H - 2 * PAD) * (1 - (v - lo) / (hi - lo || 1));
-  const path = values.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("");
-  const index = (at: number) => Math.round((at - coin.sparkStartMs) / HOUR_MS);
   const last = values.length - 1;
-  const tailX = tail ? x(last + Math.max(tail.offset, 0.25)) : 0;
+  // After the last hourly close, the line continues through each closed minute to the live quote.
+  // That stretch gets its own zone on the right so minutes stay readable next to ten days of hours.
+  const recent: MinuteClose[] = minutes.filter(point => point.at > coin.asOfMs && point.at <= coin.asOfMs + LIVE_ZONE_MAX_MS);
+  if (live && Number.isFinite(live.price) && live.price > 0 && live.at > (recent.at(-1)?.at ?? coin.asOfMs) &&
+      live.at <= coin.asOfMs + LIVE_ZONE_MAX_MS) recent.push({ at: live.at, close: live.price });
+  const zoneW = recent.length ? (W - 2 * PAD) * 0.16 : 0;
+  const zoneMs = Math.max(HOUR_MS, (recent.at(-1)?.at ?? coin.asOfMs) - coin.asOfMs);
+  const lo = Math.min(...values, line ?? Infinity, ...recent.map(point => point.close));
+  const hi = Math.max(...values, ...recent.map(point => point.close));
+  const x = (i: number) => PAD + (W - 2 * PAD - zoneW) * i / last;
+  const xAt = (at: number) => x(last) + zoneW * Math.min(1, (at - coin.asOfMs) / zoneMs);
+  const y = (v: number) => PAD + (H - 2 * PAD) * (1 - (v - lo) / (hi - lo || 1));
+  const points = [...values.map((v, i) => [x(i), y(v)]), ...recent.map(point => [xAt(point.at), y(point.close)])];
+  const path = points.map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(1)},${py.toFixed(1)}`).join("");
+  const endX = points.at(-1)![0];
+  const index = (at: number) => Math.round((at - coin.sparkStartMs) / HOUR_MS);
+  const now = recent.at(-1);
   return (
     <svg viewBox={`0 0 ${W} ${H}`} role="img"
-      aria-label={`${base(coin.symbol)} 近 ${Math.round(values.length / 24)} 天小时收盘价${tail ? `，现价 ${price(tail.price)}` : ""}`}
+      aria-label={`${base(coin.symbol)} 近 ${Math.round(values.length / 24)} 天小时收盘价${now ? `，现价 ${price(now.close)}` : ""}`}
       className={`my-1 block h-auto w-full ${className}`}>
-      <path d={`${path}L${x(last)},${H}L${x(0)},${H}Z`} fill="currentColor" opacity={0.08} />
+      <path d={`${path}L${endX.toFixed(1)},${H}L${x(0)},${H}Z`} fill="currentColor" opacity={0.08} />
       <path d={path} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" />
-      {tail ? <g data-live-price>
-        <line x1={x(last)} y1={y(values[last])} x2={tailX} y2={y(tail.price)} stroke="currentColor" strokeWidth={1.8} strokeDasharray="3 3" />
-        <circle cx={tailX} cy={y(tail.price)} r={4.5} fill="currentColor" stroke="var(--workspace-surface)" strokeWidth={1.5}>
-          <title>{`现价 ${price(tail.price)}`}</title>
+      {now ? <g data-live-price>
+        <line x1={x(last)} x2={x(last)} y1={4} y2={H} stroke="currentColor" strokeWidth={1} opacity={0.25} />
+        <text x={x(last) + 4} y={H - 4} fill="currentColor" fontSize={11} fontWeight={700} opacity={0.7}>实时</text>
+        <circle cx={endX} cy={y(now.close)} r={4.5} fill="currentColor" stroke="var(--workspace-surface)" strokeWidth={1.5}>
+          <title>{`现价 ${price(now.close)}`}</title>
         </circle>
       </g> : null}
       {line != null ? <g className="text-warning">
@@ -106,12 +118,15 @@ function RunnerSpark({ coin, marks, line, live, className }: {
         <text x={W - 4} y={Math.min(H - 2, y(line) + 15)} textAnchor="end" fill="currentColor" fontSize={13} fontWeight={700}>离场线</text>
       </g> : null}
       {marks.map(mark => {
+        // A mark after the last hourly close (a 15-minute exit) sits in the live zone at its trigger price.
         const i = index(mark.at);
-        if (i < 0 || i >= values.length) return null;
-        const cy = y(values[i]);
+        const inLive = mark.at > coin.asOfMs && mark.price != null && zoneW > 0;
+        if (!inLive && (i < 0 || i >= values.length)) return null;
+        const cx = inLive ? xAt(mark.at) : x(i);
+        const cy = y(inLive ? mark.price! : values[i]);
         return <g key={mark.label} className={mark.className}>
-          <circle cx={x(i)} cy={cy} r={4} fill="currentColor" />
-          <text x={Math.min(W - 18, Math.max(18, x(i)))} y={mark.below ? Math.min(H - 2, cy + 18) : Math.max(13, cy - 8)}
+          <circle cx={cx} cy={cy} r={4} fill="currentColor" />
+          <text x={Math.min(W - 18, Math.max(18, cx))} y={mark.below ? Math.min(H - 2, cy + 18) : Math.max(13, cy - 8)}
             textAnchor="middle" fill="currentColor" fontSize={13} fontWeight={700}>{mark.label}</text>
         </g>;
       })}
@@ -155,7 +170,7 @@ function CardHeader({ coin, ticker, pill, pillClass }: { coin: RunnerCoin; ticke
   );
 }
 
-function RunCard({ coin, ticker }: { coin: RunnerRunning; ticker?: Ticker }) {
+function RunCard({ coin, ticker, minutes }: { coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[] }) {
   const live = ticker?.price ?? coin.price;
   const day = Math.max(1, Math.ceil((coin.asOfMs - coin.baseAt) / (24 * HOUR_MS)));
   const drawdown = 100 * (1 - live / Math.max(coin.peak, live));
@@ -173,7 +188,7 @@ function RunCard({ coin, ticker }: { coin: RunnerRunning; ticker?: Ticker }) {
         {" · "}最高 <b className="text-foreground">{pct(coin.peakGainPct, 0)}</b>
         {" · "}距高点 <b className={drawdown >= 10 ? "text-warning" : "text-foreground"}>-{drawdown.toFixed(1)}%</b>
       </p>
-      <RunnerSpark coin={coin} line={coin.trail} className="text-accent" live={liveQuote(ticker)} marks={[
+      <RunnerSpark coin={coin} line={coin.trail} className="text-accent" live={liveQuote(ticker)} minutes={minutes} marks={[
         { at: coin.baseAt, label: "起涨", className: "text-info", below: true },
         { at: coin.peakAt, label: "高点", className: "text-accent" },
       ]} />
@@ -192,7 +207,7 @@ function RunCard({ coin, ticker }: { coin: RunnerRunning; ticker?: Ticker }) {
   );
 }
 
-function ExitCard({ coin, ticker }: { coin: RunnerExit; ticker?: Ticker }) {
+function ExitCard({ coin, ticker, minutes }: { coin: RunnerExit; ticker?: Ticker; minutes?: MinuteClose[] }) {
   const live = ticker?.price ?? coin.price;
   const since = 100 * (live / coin.triggerPrice - 1);
   return (
@@ -202,9 +217,9 @@ function ExitCard({ coin, ticker }: { coin: RunnerExit; ticker?: Ticker }) {
         前期 <b className="text-success">{pct(coin.pumpPct, 0)}</b> <span className="font-mono text-[11px]">{price(coin.base)} → {price(coin.peak)}</span>
         {" · "}已从高点回撤 <b className="text-danger">-{(100 * (1 - live / coin.peak)).toFixed(1)}%</b>
       </p>
-      <RunnerSpark coin={coin} className="text-danger" live={liveQuote(ticker)} marks={[
+      <RunnerSpark coin={coin} className="text-danger" live={liveQuote(ticker)} minutes={minutes} marks={[
         { at: coin.peakAt, label: "高点", className: "text-accent" },
-        { at: coin.triggeredAt, label: "破位", className: "text-danger", below: true },
+        { at: coin.triggeredAt, label: "破位", className: "text-danger", below: true, price: coin.triggerPrice },
       ]} />
       <p className="flex flex-wrap justify-between gap-x-3 gap-y-1 rounded-lg bg-workspace-surface-raised px-2.5 py-1.5 text-xs text-muted">
         <span>触发 <b className="text-foreground">{dateTimeFormatter.format(coin.triggeredAt)}</b> 跌破 12h 低点 @ <b className="font-mono text-foreground">{price(coin.triggerPrice)}</b></span>
@@ -358,14 +373,14 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
             {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
           </button> : null}
           note={<>回测中此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}：多数小亏，靠少数翻倍单盈利。离场线是纪律，不是预测。</>}>
-          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} />)}
+          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} />)}
         </Column>
         <div className="grid min-w-0 gap-4">
           <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
             rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
             empty="当前没有大涨后破位的币"
             note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向）。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的只有 {B.exitMedium.winRatePct}%，仅作提醒。</>}>
-            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} />)}
+            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} />)}
           </Column>
           <section aria-label="启动观察" className="min-w-0 rounded-xl bg-workspace-surface p-4">
             <header className="mb-1 flex items-baseline justify-between gap-2">

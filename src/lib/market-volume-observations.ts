@@ -129,6 +129,20 @@ export function createVolumeObservationStore(db: DatabaseSync, transaction: <T>(
     return result;
   }
 
+  const minuteCloses = db.prepare(`
+    SELECT symbol, at, close FROM market_card_minutes
+    WHERE symbol IN (SELECT value FROM json_each(?)) AND at >= ? AND at <= ? ORDER BY symbol, at
+  `);
+  /** Closes of the minutes that closed in (fromMs, nowMs], keyed by symbol; `at` is the minute's close time. */
+  function getCardMinuteCloses(symbols: string[], fromMs: number, nowMs: number): Record<string, { at: number; close: number }[]> {
+    const result: Record<string, { at: number; close: number }[]> = {};
+    if (!symbols.length) return result;
+    for (const row of minuteCloses.all(JSON.stringify(symbols), fromMs, nowMs - MINUTE)) {
+      (result[String(row.symbol)] ??= []).push({ at: Number(row.at) + MINUTE, close: Number(row.close) });
+    }
+    return result;
+  }
+
   const latestMinute = db.prepare(`
     SELECT b.symbol, b.at, b.close FROM json_each(?) w JOIN market_card_minutes b ON b.symbol=w.value AND b.at=(
       SELECT at FROM market_card_minutes WHERE symbol=w.value AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 1
@@ -147,6 +161,6 @@ export function createVolumeObservationStore(db: DatabaseSync, transaction: <T>(
     });
   }
 
-  return { recordCardMinutes, recordCardFiveMinuteKlines, getCardCandles, getCardFiveMinuteCandles,
+  return { recordCardMinutes, recordCardFiveMinuteKlines, getCardCandles, getCardFiveMinuteCandles, getCardMinuteCloses,
     getLatestCardMinutes, recordLiquidationCoverage, prune };
 }

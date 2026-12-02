@@ -12,6 +12,7 @@ import {
   summarizeSignals,
 } from "./market-signals.ts";
 import { runMarketSignalsCycle } from "./market-signals-worker.ts";
+import { readRunnerBoardSymbols } from "./market-signals.ts";
 
 const M15 = 15 * 60_000;
 const H = 60 * 60_000;
@@ -338,6 +339,25 @@ store.close();
   assert.deepEqual(nextHour.runners, { hourMs: last + H, universe: 1, coins: 1 });
   assert.equal(signals.readRunnerSnapshot().coins[0].startedAt, last + 2 * H, "back near the high, a new run starts after the break");
   signals.close();
+}
+
+// Other workers read the board's symbols read-only; a missing database is simply empty.
+{
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "runner-symbols-"));
+  try {
+    const env = { MARKET_SIGNALS_DB: join(dir, "signals.sqlite") };
+    assert.deepEqual(readRunnerBoardSymbols(env), []);
+    const signals = openMarketSignalsStore(env.MARKET_SIGNALS_DB);
+    signals.writeRunnerSnapshot({ hourMs: T, computedAt: new Date(T).toISOString(), universe: 2, checks: [],
+      coins: [{ symbol: "AUSDT", stage: "running" }, { symbol: "BUSDT", stage: "exit" }] });
+    signals.close();
+    assert.deepEqual(readRunnerBoardSymbols(env), ["AUSDT", "BUSDT"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // A stale hourly snapshot stops the 15-minute checks instead of acting on old levels.

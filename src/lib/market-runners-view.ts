@@ -5,6 +5,7 @@ import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts
 
 const DAY_MS = 24 * 60 * 60_000;
 const FLOW_LIMIT = 40;
+const MINUTE_CHART_MS = 3 * 60 * 60_000;
 
 // The crypto board: the hourly run lifecycle plus the last day's minute alerts folded into waves.
 export function getMarketRunnerBoardData(nowMs = Date.now()) {
@@ -27,9 +28,14 @@ export function getMarketRunnerBoardData(nowMs = Date.now()) {
     const age = nowMs - Date.parse(ticker.updatedAt);
     return shown.has(ticker.symbol) && age >= 0 && age <= MARKET_TICKER_FRESH_MS;
   });
+  // Minute closes after each chart's last hourly close, so the card line reaches the present.
+  const charted = coins.filter(coin => coin.stage !== "watch");
+  const minutesFrom = Math.min(...charted.map(coin => coin.asOfMs), nowMs);
+  const minutes = store.getCardMinuteCloses(charted.map(coin => coin.symbol), Math.max(minutesFrom, nowMs - MINUTE_CHART_MS), nowMs);
   return {
     generatedAt: now,
     runners: snapshot ? { ...snapshot, coins } : null,
+    minutes,
     flow: { total: waves.length, alerts: events.filter(event => boardSymbols.has(event.symbol)).length, waves: waves.slice(0, FLOW_LIMIT) },
     tickers,
     health,

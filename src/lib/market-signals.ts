@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
@@ -647,6 +647,22 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
 }
 
 export type MarketSignalsStore = ReturnType<typeof openMarketSignalsStore>;
+
+/** Symbols on the run board, read-only for other workers. A read failure only drops the extra chart streams. */
+export function readRunnerBoardSymbols(env: EnvLike = process.env): string[] {
+  const path = marketSignalsDbPath(env);
+  if (path === ":memory:" || !existsSync(path)) return [];
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    const row = db.prepare("SELECT coins_json FROM market_runner_snapshot WHERE id=1").get() as Row | undefined;
+    return parseJson<{ symbol?: unknown }[]>(row?.coins_json, []).map(coin => String(coin.symbol ?? "")).filter(Boolean);
+  } catch {
+    return [];
+  } finally {
+    db?.close();
+  }
+}
 
 export type MarketSignalsSnapshot = {
   generatedAt: string;

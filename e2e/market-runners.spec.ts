@@ -16,7 +16,8 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   page.on("pageerror", error => errors.push(error.message));
   try {
     const now = Date.now();
-    const last = Math.floor(now / H) * H - H;
+    // The last hourly close is an hour old, so the live zone has an hour of minutes to draw.
+    const last = Math.floor(now / H) * H - 2 * H;
     const coins = {
       RUNNERUSDT: [...flat(200), ...ramp(48, 1, 2), ...flat(10, 1.95)],
       // Pumped +200% and broke down on the latest hour.
@@ -33,7 +34,13 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     }
     signals.markPositioning(last, now);
     signals.writeRunnerSnapshot(buildRunnerSnapshot(signals.readPositioningSeries(last - 30 * 24 * H, new Set(Object.keys(coins))), now)!);
-    // The live price is under RUNNER's 1.5 trail, before the hourly close confirms it.
+    // Since that close RUNNER slid from 1.95 to 1.6 minute by minute, and the live price is under the 1.5 trail.
+    const minuteStart = last + H;
+    const minuteCount = Math.floor((now - minuteStart) / 60_000) - 1;
+    store.recordCardMinutes(Array.from({ length: minuteCount }, (_, i) => {
+      const close = 1.95 - 0.35 * (i + 1) / minuteCount;
+      return { symbol: "RUNNERUSDT", at: minuteStart + i * 60_000, open: close, high: close, low: close, close, quoteVolume: 1, observeVolume: false };
+    }), now);
     store.upsertMarketTickers([{ symbol: "RUNNERUSDT", price: 1.45, pct24h: -20, quoteVolume: 8e7, updatedAt: new Date(now).toISOString() }]);
     const alert = (id: string, symbol: string, side: "LONG" | "SHORT", level: number, minutesAgo: number) => store.insertMarketAlertEvent({
       id, symbol, type: "volatility", side, level, stage: side === "LONG" ? "暴涨预警" : "暴跌预警", trigger: "A趋势·实时", source: "ws",

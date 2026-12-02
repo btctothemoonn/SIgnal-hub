@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { readHoldingMonitoredSymbols } from "./holding-monitor-store.ts";
+import { readRunnerBoardSymbols } from "./market-signals.ts";
 import { getMarketAlertsConfig } from "./market-alerts-config.ts";
 import type { MarketAlertsConfig } from "./market-alerts-config.ts";
 import {
@@ -1493,10 +1494,13 @@ export async function startVolatilityWebSocketWorker(input: {
     const subscribedSymbols = new Set(subscribedMarkets.map((m) => m.symbol));
     const nowMs = Date.now();
     const since = nowMs - 24 * 60 * 60_000;
+    // Minute charts for the run board's coins come first, then for recently alerted symbols.
+    const runnerSymbols = new Set(input.once ? [] : readRunnerBoardSymbols());
     const cardSymbols = input.once ? new Set<string>()
-      : new Set(store.getRecentlyTriggeredSymbols(new Date(since).toISOString()));
+      : new Set([...runnerSymbols, ...store.getRecentlyTriggeredSymbols(new Date(since).toISOString())]);
     const spareStreams = Math.max(0, 1024 - subscribedMarkets.length * 3 - 1);
     const chartOnlyMarkets = allMarkets.filter((m) => cardSymbols.has(m.symbol) && !subscribedSymbols.has(m.symbol))
+      .sort((a, b) => Number(runnerSymbols.has(b.symbol)) - Number(runnerSymbols.has(a.symbol)))
       .slice(0, Math.min(32, spareStreams));
     const minuteMarkets = [...subscribedMarkets, ...chartOnlyMarkets];
     const volumeEligibility = new Map(minuteMarkets.map((m) => [
