@@ -1,8 +1,20 @@
-type StreamRegistry = { closers: Set<() => void>; listening: boolean };
+type StreamRegistry = { closers: Set<() => void>; listening: boolean; shuttingDown?: boolean };
 const globalRegistry = globalThis as typeof globalThis & { signalHubStreams?: StreamRegistry };
 const registry = globalRegistry.signalHubStreams ??= { closers: new Set(), listening: false };
 
+// Once the server is stopping, browsers reconnect through Caddy's kept-alive
+// upstream connections. Streams opened then end right away instead of pinning
+// the old process open.
+export function isSnapshotEventStreamShutdown() {
+  return registry.shuttingDown === true;
+}
+
 export function registerSnapshotEventStream(close: () => void) {
+  if (registry.shuttingDown) {
+    // Let the caller finish wiring the stream before it is closed.
+    queueMicrotask(close);
+    return () => {};
+  }
   registry.closers.add(close);
   return () => { registry.closers.delete(close); };
 }
@@ -11,10 +23,15 @@ export function closeSnapshotEventStreams() {
   for (const close of registry.closers) close();
 }
 
+function shutdownSnapshotEventStreams() {
+  registry.shuttingDown = true;
+  closeSnapshotEventStreams();
+}
+
 if (!registry.listening) {
   registry.listening = true;
-  process.on("SIGTERM", closeSnapshotEventStreams);
-  process.on("SIGINT", closeSnapshotEventStreams);
+  process.on("SIGTERM", shutdownSnapshotEventStreams);
+  process.on("SIGINT", shutdownSnapshotEventStreams);
 }
 
 export function createSnapshotEventStream({
@@ -63,6 +80,7 @@ export function createSnapshotEventStream({
           controller.error(error);
         }
       };
+      if (registry.shuttingDown) { close(); return; }
       registry.closers.add(close);
       signal?.addEventListener("abort", close, { once: true });
       if (signal?.aborted) { close(); return; }
