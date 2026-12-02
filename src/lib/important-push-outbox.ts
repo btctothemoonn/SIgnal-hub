@@ -2,7 +2,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { marketPushParticipantKey, transitionPushEpisode } from "./important-push-policy.ts";
 import type { MarketPushObservation, PushEpisodeState, PushEvent, SequencedPushEvent } from "./important-push-types.ts";
 
-export function createImportantPushOutbox(db: DatabaseSync) {
+import { createTriggerRecorder } from "./market-trigger-snapshots.ts";
+
+export function createImportantPushOutbox(db: DatabaseSync, recordTrigger?: ReturnType<typeof createTriggerRecorder>) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS important_push_outbox (
       sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, event_json TEXT NOT NULL
@@ -49,6 +51,7 @@ export function createImportantPushOutbox(db: DatabaseSync) {
     return row ? JSON.parse(String(row.state_json)) as PushEpisodeState : null;
   }
   function applyMarketObservations(observations: MarketPushObservation[], nowMs: number, options: { suppressEvents?: boolean } = {}): PushEvent[] {
+    recordTrigger ??= createTriggerRecorder(db);
     db.exec("SAVEPOINT important_push_scan;");
     try {
       const groups = new Map<string, MarketPushObservation[]>();
@@ -78,7 +81,12 @@ export function createImportantPushOutbox(db: DatabaseSync) {
             ON CONFLICT(episode_id) DO UPDATE SET state_json=excluded.state_json`).run(transition.state.episodeId, stateJson);
         }
         if (transition.event && !options.suppressEvents) {
-          appendEvent(transition.event); events.push(transition.event);
+          const event = transition.event;
+          appendEvent(event);
+          recordTrigger(event.id, event.stage, symbol, event.ruleVersion, event.occurredAt, {
+            direction, episodeId: event.episodeId, evidence: event.evidence, observations: group,
+          });
+          events.push(event);
         }
       }
       db.exec("RELEASE important_push_scan;");

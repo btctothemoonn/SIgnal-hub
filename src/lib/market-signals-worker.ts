@@ -267,7 +267,8 @@ async function runPositioning(input: {
       if (signals.recordSignal({
         id: `${kind}:${symbol}:${signalAt}`,
         kind, symbol, signalAt, refPrice: state.close, detail, outcome: null, pushed: false,
-      }, nowMs, null)) volatile += 1;
+      }, nowMs, null, { funding: state.funding, oi24hPct: state.oi24hPct, px4hPct: state.px4hPct,
+        px24hPct: state.px24hPct, fundingMax: rules.volatileFundingMax, oiMin: rules.volatileOi24hMinPct })) volatile += 1;
     } catch (error) {
       result.errors.push(`positioning ${symbol}: ${safeError(error)}`);
     }
@@ -326,7 +327,7 @@ async function runQuarterChecks(input: {
       result.errors.push(`runner 15m ${check.symbol}: ${safeError(error)}`);
     }
   }
-  const added = found.length ? signals.insertRunnerEvents(found) : 0;
+  const added = found.length ? signals.insertRunnerEvents(found, new Map(checks.map(check => [check.symbol, check]))) : 0;
   if (added && snapshot) {
     const next = classifyRunners(signals, snapshot.hourMs, nowMs, coinSymbols);
     if (next && next.hourMs === snapshot.hourMs) signals.writeRunnerSnapshot(next);

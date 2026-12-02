@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getRuntimeDataPath } from './runtime-storage.ts';
+import { initializeTriggerReceipts } from './market-trigger-snapshots.ts';
 import { decodePushKey, validatePushSubscription, type ValidatedPushSubscription } from './web-push-config.ts';
 import type { MarketPushStage, PushEvent, SequencedPushEvent } from './important-push-types.ts';
 
@@ -28,6 +29,7 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
     CREATE TABLE IF NOT EXISTS push_control_budget(key TEXT PRIMARY KEY,window_start INTEGER NOT NULL,count INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS push_worker_health(id INTEGER PRIMARY KEY CHECK(id=1),health_json TEXT NOT NULL);`);
   function transaction<T>(fn: () => T): T { db.exec('BEGIN IMMEDIATE'); try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } }
+  initializeTriggerReceipts(db);
   function readDevice(id: string) { return db.prepare('SELECT * FROM push_devices WHERE device_id=?').get(id) as DeviceRow | undefined; }
   function proof(id: string, key: string) {
     const row = readDevice(id); if (!row || typeof key !== 'string') return null;
@@ -47,6 +49,8 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
     return transaction(() => {
       if (!leaseActive(input)) return false;
       db.prepare('UPDATE push_deliveries SET state=?,error_code=?,next_attempt_at=COALESCE(?,next_attempt_at),lease_owner=NULL,lease_until=NULL WHERE id=?').run(state, errorCode, nextAttemptAt ?? null, input.deliveryId);
+      if (state === 'sent') db.prepare(`INSERT OR IGNORE INTO market_trigger_receipts(event_id,accepted_ms)
+        SELECT event_id,? FROM push_deliveries WHERE id=? AND kind IN ('market','signals')`).run(input.nowMs, input.deliveryId);
       return true;
     });
   }

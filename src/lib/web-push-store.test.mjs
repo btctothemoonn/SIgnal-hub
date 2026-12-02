@@ -38,6 +38,14 @@ try {
   store.revokeDevice(first.deviceId, first.deviceKey, nowMs + 7000);
   assert.equal(store.getDeviceStatus(second.deviceId, second.deviceKey).enabled, true);
   for (const job of claimed.filter(x => x.deviceId === first.deviceId)) assert.equal(store.finishDelivery({ ...job, nowMs: nowMs + 7001 }), false);
+  const job = claimed.find(x => x.deviceId === second.deviceId);
+  assert.ok(job);
+  assert.ok(store.finishDelivery({ ...job, nowMs: nowMs + 7002 }));
+  const receipts = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.deepEqual(receipts.prepare('SELECT event_id,accepted_ms FROM market_trigger_receipts').all().map(r => ({ ...r })),
+      [{ event_id: job.event.id, accepted_ms: nowMs + 7002 }]);
+  } finally { receipts.close(); }
   const restarted = store.enrollDevice({ ...firstInput, baseline: { ...baseline, sources: { market: 10, news: 0 } }, nowMs: nowMs + 8000 });
   assert.equal(restarted.epoch, 3);
   assert.equal(store.invalidateSubscription({ deviceId: first.deviceId, epoch: 1, nowMs: nowMs + 9000 }), false);

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
+import { createTriggerRecorder } from "./market-trigger-snapshots.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
@@ -349,7 +350,8 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
   const db = new DatabaseSync(path);
   // busy_timeout must be set first: several processes open this file at startup and the WAL switch needs a lock.
   db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL;");
-  const outbox = createImportantPushOutbox(db);
+  const recordTrigger = createTriggerRecorder(db);
+  const outbox = createImportantPushOutbox(db, recordTrigger);
   const alertOutcomes = createAlertOutcomeRepo(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS market_signals (
@@ -480,12 +482,14 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       return Number.isFinite(ms) ? ms : null;
     },
     // Records the signal and, when requested, its push event in one transaction. Returns false on duplicates.
-    recordSignal(signal: MarketSignal, nowMs: number, pushEvent?: PushEvent | null) {
+    recordSignal(signal: MarketSignal, nowMs: number, pushEvent?: PushEvent | null, triggerInputs?: object) {
       return transaction(() => {
         const result = db.prepare(`INSERT OR IGNORE INTO market_signals
           (id,kind,symbol,signal_at,ref_price,detail_json,outcome_json,pushed,created_at) VALUES (?,?,?,?,?,?,NULL,?,?)`)
           .run(signal.id, signal.kind, signal.symbol, signal.signalAt, signal.refPrice, JSON.stringify(signal.detail), pushEvent ? 1 : 0, new Date(nowMs).toISOString());
         if (Number(result.changes) === 0) return false;
+        recordTrigger(pushEvent?.id ?? signal.id, signal.kind, signal.symbol, MARKET_SIGNAL_RULE_VERSION, signal.signalAt,
+          { signalId: signal.id, refPrice: signal.refPrice, detail: signal.detail, triggerInputs, queuedForPush: Boolean(pushEvent) });
         if (pushEvent) outbox.appendEvent(pushEvent);
         return true;
       });
@@ -573,11 +577,16 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
         .map(row => parseJson<RunnerEvent | null>((row as Row).event_json, null)).filter((event): event is RunnerEvent => event !== null);
     },
     /** Records new 15-minute confirmations; returns how many were not already stored. */
-    insertRunnerEvents(events: readonly RunnerEvent[]) {
+    insertRunnerEvents(events: readonly RunnerEvent[], checks?: ReadonlyMap<string, RunnerCheck>) {
       return transaction(() => {
         const stmt = db.prepare("INSERT OR IGNORE INTO market_runner_events(symbol,kind,at,event_json) VALUES (?,?,?,?)");
         let added = 0;
-        for (const event of events) added += Number(stmt.run(event.symbol, event.kind, event.at, JSON.stringify(event)).changes);
+        for (const event of events) {
+          if (!stmt.run(event.symbol, event.kind, event.at, JSON.stringify(event)).changes) continue;
+          added++;
+          recordTrigger(`runner:${event.kind}:${event.symbol}:${event.at}`, `runner_${event.kind}`, event.symbol,
+            "runner-quarter-v1", new Date(event.at).toISOString(), { ...event, check: checks?.get(event.symbol) });
+        }
         return added;
       });
     },

@@ -88,6 +88,7 @@ const derived = deriveOpportunityMetrics({
   observedAt: new Date(nowMs).toISOString(),
 });
 assert.equal(Math.round(derived.pct15m ?? 0), 6);
+assert.equal(derived.referencePrice, Number(futures5m().at(-1)[4]));
 assert.equal(Math.round(derived.pct1h ?? 0), 14);
 assert.equal(Math.round(derived.pct1m ?? 0), 2);
 assert.equal(derived.breakout20, true);

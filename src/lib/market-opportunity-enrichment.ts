@@ -207,6 +207,7 @@ export function deriveOpportunityMetrics(input: {
   return {
     enrichmentVersion: 2,
     symbol: input.seed.symbol,
+    referencePrice: Number.isFinite(latestPrice) && latestPrice > 0 ? latestPrice : null,
     observedAt: input.observedAt,
     stale: input.stale ?? false,
     pushEvidence: input.pushEvidence,

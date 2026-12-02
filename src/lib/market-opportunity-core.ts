@@ -22,6 +22,7 @@ export type MarketOpportunityAction =
   | "禁止追单";
 
 export type MarketOpportunityMetrics = {
+  referencePrice?: number | null;
   enrichmentVersion?: 2;
   symbol: string;
   observedAt: string;

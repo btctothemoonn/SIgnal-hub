@@ -734,6 +734,8 @@ function createMarketAlertChartQueue(input: {
 }
 
 async function persistVolatilitySignal(input: {
+  metrics: ReturnType<typeof buildVolatilityInputFromKlines>;
+  fetchedAt: string;
   signal: VolatilitySignal;
   market: SelectedMarket;
   store: Store;
@@ -781,6 +783,7 @@ async function persistVolatilitySignal(input: {
       changePct: input.signal.changePct,
       volumeRatio: input.signal.volumeRatio,
       score: null,
+      triggerInputs: { ...input.metrics, rules: input.rules, fetchedAt: input.fetchedAt },
       metrics: {
         strengthPct: input.signal.strengthPct,
         pct24h: input.market.pct24h,
@@ -942,6 +945,7 @@ export async function runVolatilityRestScan(input: {
           client.getKlines(market.symbol, "5m", CARD_CANDLE_COUNT + 1),
           client.getKlines(market.symbol, "1m", 40),
         ]);
+        const fetchedAt = new Date().toISOString();
         store.recordCardFiveMinuteKlines(market.symbol, fiveMinuteKlines, nowMs);
         const equityBoardOnly = !included.has(market.symbol);
         if (equityBoardOnly) {
@@ -970,6 +974,7 @@ export async function runVolatilityRestScan(input: {
         }
         if (!signal) return false;
         return persistVolatilitySignal({
+          metrics, fetchedAt,
           signal,
           market,
           store,
@@ -1304,6 +1309,7 @@ export async function runSqueezeScan(input: {
           changePct: item.metrics.priceChange15m,
           volumeRatio: item.metrics.volRatio,
           score: item.result.score,
+          triggerInputs: { fetchedAt, minOiNotional: config.minOiNotional, breakout20: item.metrics.breakout20 },
           metrics: {
             funding: item.metrics.funding,
             basis: item.metrics.basis,
@@ -1737,6 +1743,7 @@ export async function startVolatilityWebSocketWorker(input: {
             const taskKey = `${signal.side}:${symbol}`;
             if (!pendingAlerts.has(taskKey)) {
               const task = persistVolatilitySignal({
+                metrics, fetchedAt: new Date(nowMs).toISOString(),
                 signal,
                 market: item.market,
                 store,

@@ -27,6 +27,7 @@ import { focusAlertTrigger, specialAlertCategory, type FocusAlertCandidate } fro
 import { createVolumeObservationStore } from "./market-volume-observations.ts";
 import { createMarketBriefStore } from "./market-alert-brief-store.ts";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
+import { createTriggerRecorder, initializeTriggerReceipts } from "./market-trigger-snapshots.ts";
 import { initializeAlertsRetention, pruneAlertsRetention } from "./market-alerts-retention.ts";
 import type { MarketPushObservation } from "./important-push-types.ts";
 
@@ -47,6 +48,7 @@ export type MarketAlertEventInput = {
   volumeRatio: number | null;
   score: number | null;
   metrics: Record<string, unknown>;
+  triggerInputs?: Record<string, unknown>;
   reasons: string[];
   occurredAt: string;
   createdAt?: string;
@@ -262,7 +264,9 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   const briefStore = createMarketBriefStore(db);
   initializeAlertsRetention(db);
   const { prune: pruneVolumeObservations, ...volumeObservations } = createVolumeObservationStore(db, transaction);
-  const pushOutbox = createImportantPushOutbox(db);
+  const recordTrigger = createTriggerRecorder(db);
+  initializeTriggerReceipts(db);
+  const pushOutbox = createImportantPushOutbox(db, recordTrigger);
   db.exec(`
     CREATE TABLE IF NOT EXISTS market_volatility_state (
       key TEXT PRIMARY KEY,
@@ -1027,27 +1031,19 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     const createdAt = input.createdAt ?? nowIso();
     const id = input.id ??
       `${input.type}:${input.side ?? "NA"}:${input.symbol}:${Date.parse(input.occurredAt)}:${randomUUID()}`;
-    run(
-      eventInsert,
-      id,
-      input.type,
-      input.symbol,
-      input.side,
-      input.level,
-      input.stage,
-      input.trigger,
-      input.source,
-      input.price,
-      input.changePct,
-      input.volumeRatio,
-      input.score,
-      JSON.stringify(input.metrics),
-      JSON.stringify(input.reasons),
-      input.deliveryStatus ?? "site",
-      input.telegramMessageId ?? null,
-      input.occurredAt,
-      createdAt,
-    );
+    transaction(() => {
+      const result = run(eventInsert, id, input.type, input.symbol, input.side, input.level, input.stage,
+        input.trigger, input.source, input.price, input.changePct, input.volumeRatio, input.score,
+        JSON.stringify(input.metrics), JSON.stringify(input.reasons), input.deliveryStatus ?? "site",
+        input.telegramMessageId ?? null, input.occurredAt, createdAt);
+      if (result.changes) {
+        recordTrigger(id, input.type, input.symbol, `market-${input.type}-v1`, input.occurredAt, {
+          side: input.side, level: input.level, stage: input.stage, trigger: input.trigger, source: input.source,
+          price: input.price, changePct: input.changePct, volumeRatio: input.volumeRatio, score: input.score,
+          metrics: input.metrics, reasons: input.reasons, triggerInputs: input.triggerInputs,
+        });
+      }
+    });
     const row = db.prepare("SELECT * FROM market_alert_events WHERE id=?").get(id) as DbRow;
     return rowToEvent(row);
   }
@@ -1057,6 +1053,12 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     status: "site" | "sent" | "failed" | "uncertain",
     telegramMessageId: number | null = null,
   ) {
+    if (status === "sent") return transaction(() => {
+      const result = run(eventDeliveryUpdate, status, telegramMessageId, id);
+      if (result.changes) db.prepare(`INSERT OR IGNORE INTO market_trigger_receipts(event_id,accepted_ms)
+        SELECT event_id,? FROM market_trigger_snapshots WHERE event_id=?`).run(Date.now(), id);
+      return Number(result.changes) > 0;
+    });
     const result = run(eventDeliveryUpdate, status, telegramMessageId, id);
     return Number(result.changes) > 0;
   }
