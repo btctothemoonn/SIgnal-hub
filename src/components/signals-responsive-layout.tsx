@@ -10,6 +10,7 @@ import {
 import { AlphaSummaryCard } from "@/components/alpha-summary-card";
 import { StocksHynixPremiumCurve } from "@/components/stocks-hynix-premium-curve";
 import { UnifiedNewsPanel } from "@/components/unified-news-panel";
+import { SIGNAL_FEED_REVEAL_EVENT } from "@/lib/signal-feed-locate";
 import type { TwitterDashboardSnapshot } from "@/lib/6551-twitter";
 import {
   reduceSignalMobilePanelScroll,
@@ -140,6 +141,19 @@ export function SignalsResponsiveLayout({
       behavior: "smooth",
     });
   }, []);
+
+  // A summary author link located its post in the feed: on phones, swipe to
+  // the feed panel and let the feed scroll to the post instead of restoring
+  // the old feed position.
+  useEffect(() => {
+    if (isDesktop !== false) return;
+    const revealFeed = () => {
+      mobileReturnScrollYRef.current = null;
+      showMobilePanel("feed");
+    };
+    window.addEventListener(SIGNAL_FEED_REVEAL_EVENT, revealFeed);
+    return () => window.removeEventListener(SIGNAL_FEED_REVEAL_EVENT, revealFeed);
+  }, [isDesktop, showMobilePanel]);
 
   const handleMobileTabKeyDown = useCallback(
     (event: KeyboardEvent<HTMLButtonElement>, panel: SignalMobilePanel) => {

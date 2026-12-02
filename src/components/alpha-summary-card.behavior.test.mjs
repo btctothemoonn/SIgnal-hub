@@ -22,6 +22,12 @@ function moduleUrl(path, extra = "") {
       const target = join(dirname(path), specifier + (specifier.endsWith(".tsx") ? "" : ".tsx"));
       if (existsSync(target)) return `from "${moduleUrl(target)}"`;
     }
+    if (specifier.startsWith("@/")) {
+      const base = join(directory, "..", specifier.slice(2));
+      for (const extension of [".ts", ".tsx"]) {
+        if (existsSync(base + extension)) return `from "${moduleUrl(base + extension)}"`;
+      }
+    }
     return `from "${pathToFileURL(require.resolve(specifier)).href}"`;
   });
   return `data:text/javascript;base64,${Buffer.from(output).toString("base64")}`;
@@ -283,5 +289,69 @@ test("Signal optional header success time also includes the date and uses the su
     if (renderer) await act(async () => { renderer.unmount(); });
     globalThis.window = priorWindow;
     globalThis.fetch = priorFetch;
+  }
+});
+
+test("opinion authors with bound sources link to the original post; others stay plain text", () => {
+  const value = snapshot();
+  value.summary.stocks[0].opinions[0] = {
+    author: "@alice",
+    view: "看好算力需求。",
+    sources: [
+      { id: "x:1001", link: "https://x.com/alice/status/1001" },
+      { id: "x:1002", link: "https://x.com/alice/status/1002" },
+    ],
+  };
+  const html = markup(value);
+  const link = html.match(/<a[^>]*data-summary-opinion-source[^>]*>@alice<\/a>/)?.[0];
+  assert.ok(link, "an author with sources should be a link");
+  assert.match(link, /href="https:\/\/x\.com\/alice\/status\/1001"/);
+  assert.match(link, /target="_blank"/);
+  assert.match(link, /rel="noopener noreferrer"/);
+  assert.match(link, /title="定位到 2 条原帖"/);
+  assert.doesNotMatch(html, /<a[^>]*>@bob<\/a>/, "an author without sources stays plain text");
+  assert.match(html, /@bob[\s\S]*估值仍需观察/);
+});
+
+test("clicking an author asks the feed to locate the posts and only opens the link when the feed cannot", () => {
+  const priorWindow = globalThis.window;
+  const events = new EventTarget();
+  globalThis.window = events;
+  const value = snapshot();
+  value.summary.stocks[0].opinions[0] = {
+    author: "@alice",
+    view: "看好算力需求。",
+    sources: [{ id: "x:1001", link: "https://x.com/alice/status/1001" }, { id: "x:1002", link: "https://x.com/alice/status/1002" }],
+  };
+  let renderer;
+  try {
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(AlphaSummaryScopeResult, { audience: "signals", compact: true, scope: "12h", snapshot: value, manualMessage: null }));
+    });
+    const [anchor] = renderer.root.findAll((node) => node.type === "a" && node.props["data-summary-opinion-source"]);
+    const click = (overrides = {}) => {
+      let prevented = false;
+      anchor.props.onClick({ button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, preventDefault() { prevented = true; }, ...overrides });
+      return prevented;
+    };
+
+    assert.equal(click(), false, "no feed on the page: the browser opens the original post");
+
+    const requests = [];
+    const locate = (event) => {
+      requests.push([...event.detail.ids]);
+      if (event.detail.ids.includes("x:1002")) event.detail.handled = true;
+    };
+    events.addEventListener("signal-hub:feed-locate", locate);
+    assert.equal(click(), true, "the feed holds a post: stay on the page and scroll to it");
+    assert.deepEqual(requests.at(-1), ["x:1001", "x:1002"]);
+
+    const before = requests.length;
+    assert.equal(click({ metaKey: true }), false, "modified clicks keep the browser's new-tab behaviour");
+    assert.equal(requests.length, before, "modified clicks do not move the feed");
+    events.removeEventListener("signal-hub:feed-locate", locate);
+  } finally {
+    renderer?.unmount();
+    globalThis.window = priorWindow;
   }
 });

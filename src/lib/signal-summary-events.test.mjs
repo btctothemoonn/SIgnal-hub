@@ -259,7 +259,7 @@ test("prompt requests categorized target opinions alongside internal events with
   for (const category of ["stocks", "crypto"]) {
     assert.ok(Array.isArray(shape[category]), `${category} must group target opinions`);
     assert.equal(typeof shape[category][0].target, "string");
-    assert.deepEqual(Object.keys(shape[category][0].opinions[0]).sort(), ["author", "view"]);
+    assert.deepEqual(Object.keys(shape[category][0].opinions[0]).sort(), ["author", "sourceIds", "view"]);
   }
   for (const field of ["authors", "consensus", "risks", "watchlist"]) assert.equal(field in shape, false);
   assert.deepEqual(Object.keys(shape.events[0]).sort(), [

@@ -35,6 +35,8 @@ import {
   bindSignalSummaryEvidence,
   buildSignalSummaryPrompt,
   parseSignalSummaryEvents,
+  parseSummaryOriginalLink,
+  parseSummarySourceId,
   type SignalSummaryEvent,
 } from "./signal-summary-events.ts";
 import {
@@ -94,9 +96,22 @@ export type AlphaSummaryContent = {
   eventHistory?: SignalSummaryEvent[];
 };
 
+export type AlphaSummaryOpinionSource = {
+  id: string;
+  link: string;
+};
+
+export type AlphaSummaryOpinion = {
+  author: string;
+  view: string;
+  // Raw ids from the model; replaced by `sources` once bound to the supplied messages.
+  sourceIds?: string[];
+  sources?: AlphaSummaryOpinionSource[];
+};
+
 export type AlphaSummaryTarget = {
   target: string;
-  opinions: { author: string; view: string }[];
+  opinions: AlphaSummaryOpinion[];
 };
 
 export type AlphaSummaryCoverage = {
@@ -135,7 +150,9 @@ const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_AI_SUMMARY_TIMEOUT_MS = 240_000;
 const DEFAULT_REFRESH_INTERVAL_MS = 140 * 60 * 1000;
 const AI_SUMMARY_INPUT_BUDGET_VERSION = 4;
-const SIGNAL_SUMMARY_CONTENT_VERSION = 2;
+// 3: opinions carry the original messages they came from (author links).
+const SIGNAL_SUMMARY_CONTENT_VERSION = 3;
+const MAX_OPINION_SOURCES = 4;
 const DEFAULT_REFRESH_INTERVALS_MS: Record<AlphaSummaryScope, number> = {
   "12h": DEFAULT_REFRESH_INTERVAL_MS,
   today: DEFAULT_REFRESH_INTERVAL_MS,
@@ -269,10 +286,10 @@ function normalizeAlphaSummaryRecord(
     return null;
   }
   return {
-    headline: stringValue(parsed.headline).slice(0, 600),
+    headline: stripLeakedSummarySourceIds(stringValue(parsed.headline)).slice(0, 600),
     ...(hasTargetGroups ? {
-      stocks: parseAlphaSummaryTargets(parsed.stocks),
-      crypto: parseAlphaSummaryTargets(parsed.crypto),
+      stocks: parseAlphaSummaryTargets(parsed.stocks, cached),
+      crypto: parseAlphaSummaryTargets(parsed.crypto, cached),
     } : {}),
     authors: parseAlphaSummaryAuthors(parsed.authors),
     consensus: parseStringArray(parsed.consensus),
@@ -289,7 +306,57 @@ function hasAlphaSummaryTargetGroups(value: AlphaSummaryContent | Record<string,
   return Boolean(value && Array.isArray(value.stocks) && Array.isArray(value.crypto));
 }
 
-function parseAlphaSummaryTargets(value: unknown): AlphaSummaryTarget[] {
+const SUMMARY_SOURCE_ID_PATTERN = String.raw`(?:telegram:-?\d+:\d+|x:\d{6,})`;
+// Models sometimes paste message ids into the prose ("原消息：telegram:1:2。");
+// links now carry them, so drop them from the visible text.
+const LEAKED_SUMMARY_SOURCE_IDS = new RegExp(
+  String.raw`\s*(?:(?:原消息|原文|来源|消息)\s*(?:id|ID)?\s*[：:]\s*)?${SUMMARY_SOURCE_ID_PATTERN}(?:\s*[、,，;；]\s*${SUMMARY_SOURCE_ID_PATTERN})*\s*[。.]?`,
+  "g",
+);
+
+export function stripLeakedSummarySourceIds(text: string) {
+  return text
+    .replace(LEAKED_SUMMARY_SOURCE_IDS, "")
+    .replace(/[（(]\s*[）)]/g, "")
+    .trim();
+}
+
+function parseOpinionSourceIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set<string>();
+  for (const entry of value) {
+    const id = parseSummarySourceId(entry);
+    if (id) ids.add(id);
+    if (ids.size >= MAX_OPINION_SOURCES * 2) break;
+  }
+  return [...ids];
+}
+
+function parseCachedOpinionSources(value: unknown): AlphaSummaryOpinionSource[] {
+  if (!Array.isArray(value)) return [];
+  const sources: AlphaSummaryOpinionSource[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const id = parseSummarySourceId(record.id);
+    const link = parseSummaryOriginalLink(record.link);
+    if (id && link && !sources.some((source) => source.id === id)) sources.push({ id, link });
+    if (sources.length >= MAX_OPINION_SOURCES) break;
+  }
+  return sources;
+}
+
+function mergeUnique<T>(left: readonly T[] | undefined, right: readonly T[], key: (value: T) => string) {
+  const merged = [...left ?? []];
+  for (const value of right) {
+    if (!merged.some((entry) => key(entry) === key(value))) merged.push(value);
+  }
+  return merged;
+}
+
+// Fresh model output may only name source ids; links are bound server-side from
+// the supplied messages. Cached summaries keep the links bound at generation.
+function parseAlphaSummaryTargets(value: unknown, cached = false): AlphaSummaryTarget[] {
   if (!Array.isArray(value)) return [];
   const targets = new Map<string, AlphaSummaryTarget>();
   for (const item of value) {
@@ -300,16 +367,63 @@ function parseAlphaSummaryTargets(value: unknown): AlphaSummaryTarget[] {
     for (const opinion of item.opinions) {
       if (!opinion || typeof opinion !== "object" || Array.isArray(opinion)) continue;
       const author = stringValue(opinion.author).trim().slice(0, 120);
-      const view = stringValue(opinion.view).trim().slice(0, 600);
+      const view = stripLeakedSummarySourceIds(stringValue(opinion.view)).slice(0, 600);
       if (!author || !view) continue;
+      const sourceIds = cached ? [] : parseOpinionSourceIds(opinion.sourceIds);
+      const sources = cached ? parseCachedOpinionSources(opinion.sources) : [];
       // Display names are not unique account identities. Only remove exact copies.
-      if (!group.opinions.some((entry) => entry.author === author && entry.view === view)) {
-        group.opinions.push({ author, view });
+      const existing = group.opinions.find((entry) => entry.author === author && entry.view === view);
+      if (existing) {
+        if (sourceIds.length) existing.sourceIds = mergeUnique(existing.sourceIds, sourceIds, (id) => id);
+        if (sources.length) {
+          existing.sources = mergeUnique(existing.sources, sources, (source) => source.id)
+            .slice(0, MAX_OPINION_SOURCES);
+        }
+        continue;
       }
+      group.opinions.push({
+        author,
+        view,
+        ...(sourceIds.length ? { sourceIds } : {}),
+        ...(sources.length ? { sources } : {}),
+      });
     }
     if (group.opinions.length) targets.set(target, group);
   }
   return [...targets.values()];
+}
+
+// Keeps only ids that name a supplied message with an original link, so a
+// model cannot invent a link or point at a message outside this window.
+export function bindAlphaSummaryOpinionSources(
+  summary: AlphaSummaryContent,
+  items: readonly Pick<AlphaSummarySourceItem, "id" | "link">[],
+): AlphaSummaryContent {
+  const links = new Map<string, string>();
+  for (const item of items) {
+    const id = parseSummarySourceId(item.id);
+    const link = parseSummaryOriginalLink(item.link);
+    if (id && link && !links.has(id)) links.set(id, link);
+  }
+  const bind = (targets: AlphaSummaryTarget[]) =>
+    targets.map((group) => ({
+      ...group,
+      opinions: group.opinions.map(({ sourceIds, sources: _modelSources, ...opinion }) => {
+        void _modelSources;
+        const sources = (sourceIds ?? [])
+          .flatMap((id) => {
+            const link = links.get(id);
+            return link ? [{ id, link }] : [];
+          })
+          .slice(0, MAX_OPINION_SOURCES);
+        return sources.length ? { ...opinion, sources } : opinion;
+      }),
+    }));
+  return {
+    ...summary,
+    ...(summary.stocks ? { stocks: bind(summary.stocks) } : {}),
+    ...(summary.crypto ? { crypto: bind(summary.crypto) } : {}),
+  };
 }
 
 function clampText(text: string, maxChars = MAX_TEXT_CHARS) {
@@ -1256,6 +1370,7 @@ export function buildAlphaSummaryPrompt({
       const translation = item.translation ? `\n中文翻译: ${item.translation}` : "";
       return [
         `[${index + 1}] ${item.source} ${item.author} ${item.createdAt}`,
+        `id: ${item.id}`,
         ...(item.authorUsername ? [`来源账号（仅用于区分同名博主）: ${item.authorUsername}`] : []),
         `链接: ${item.link || "n/a"}`,
         `内容: ${item.text}${translation}`,
@@ -1279,7 +1394,8 @@ ${stockResearchUniverseText()}
 - 只返回 JSON，不要 Markdown。
 - headline: 用一段简短中文概括本周期最核心的美股投研观点。
 - stocks: 按股票名称或代码分组，同一标的只出现一次；每个标的只有 target 和 opinions。
-- opinions: 每条只包含 author 和 view。author 是实际发表该看法的博主或来源，view 只写与该标的相关的看法；X 使用消息 author 提供的推特显示名称，不使用账号 ID 或链接中的 @username，Telegram 使用频道名。
+- opinions: 每条只包含 author、view 和 sourceIds。author 是实际发表该看法的博主或来源，view 只写与该标的相关的看法；X 使用消息 author 提供的推特显示名称，不使用账号 ID 或链接中的 @username，Telegram 使用频道名。
+- sourceIds: 逐字填写支持这条看法的消息 id（上方每条消息的 id 行），最新的放最前，1–4 条；不要创造 id，也不要把 id 写进 view。
 - 同一博主对同一标的的多条消息合并；一个博主涉及多个标的时分别归类，保留不同博主的分歧。
 - 依据来源账号或链接判断是否同一博主；显示名称相同的不同账号分别保留观点。
 - 外部行情、财报和新闻只归属于其实际来源，不要假称为博主观点；保留引用对象和语境，不把转发或引用自动当成作者认可。
@@ -1289,7 +1405,7 @@ ${stockResearchUniverseText()}
 JSON 结构:
 {
   "headline": "一段总结",
-  "stocks": [{ "target": "股票名称或代码", "opinions": [{ "author": "推特显示名称或频道名", "view": "看法" }] }],
+  "stocks": [{ "target": "股票名称或代码", "opinions": [{ "author": "推特显示名称或频道名", "view": "看法", "sourceIds": ["消息 id"] }] }],
   "crypto": []
 }
 
@@ -1448,8 +1564,8 @@ export async function requestAiSummary({
         messages.push(
           { role: "assistant", content: content.slice(0, 32_000) },
           { role: "user", content: validateSummary
-            ? "The response did not satisfy the requested schema or source validation. Return the complete corrected JSON object including headline, stocks and crypto with target and opinions (author, view), and internal events with exact sourceIds from the supplied messages. Escape quotes inside strings, include required commas, and omit reasoning and Markdown. Do not add new facts or sources."
-            : "The response could not be parsed. Return the complete corrected JSON object using the requested schema, including headline, stocks and crypto with target and opinions (author, view). Escape quotes inside strings, include required commas, and omit reasoning and Markdown. Do not add new facts." },
+            ? "The response did not satisfy the requested schema or source validation. Return the complete corrected JSON object including headline, stocks and crypto with target and opinions (author, view, sourceIds), and internal events with exact sourceIds from the supplied messages. Escape quotes inside strings, include required commas, and omit reasoning and Markdown. Do not add new facts or sources."
+            : "The response could not be parsed. Return the complete corrected JSON object using the requested schema, including headline, stocks and crypto with target and opinions (author, view, sourceIds). Escape quotes inside strings, include required commas, and omit reasoning and Markdown. Do not add new facts." },
         );
       }
       }
@@ -1604,10 +1720,11 @@ async function getOrCreateAlphaSummaryInternal({
         } } : {}),
       });
       const completedAt = new Date().toISOString();
+      const linkedSummary = bindAlphaSummaryOpinionSources(summary, items);
       const completedSummary = isSignals ? {
-        ...summary,
-        ...reconcileSignalSummaryContinuity({ events: summary.events ?? [], items, period, previous: cached, generatedAt: completedAt }),
-      } : summary;
+        ...linkedSummary,
+        ...reconcileSignalSummaryContinuity({ events: linkedSummary.events ?? [], items, period, previous: cached, generatedAt: completedAt }),
+      } : linkedSummary;
       const snapshot: AlphaSummarySnapshot = {
         success: true,
         status: "generated",

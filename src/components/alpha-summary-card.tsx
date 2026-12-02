@@ -4,9 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { formatSignalSummaryTime, SignalSummaryFreshness } from "./signal-summary-events";
 import type {
   AlphaSummaryAudience,
+  AlphaSummaryOpinion,
   AlphaSummaryScope,
   AlphaSummarySnapshot,
 } from "@/lib/alpha-summary";
+import { requestSignalFeedLocate } from "@/lib/signal-feed-locate";
 
 const POLL_INTERVAL_MS = 10 * 60 * 1000;
 const MIN_MANUAL_BUSY_MS = 700;
@@ -124,6 +126,40 @@ function manualResultMessage(snapshot: AlphaSummarySnapshot, label: string) {
   return `已刷新：${formatTime(snapshot.generatedAt)}`;
 }
 
+// The author links to the original post. A plain click first asks the signal
+// feed on this page to scroll to it; when the feed does not hold the post (other
+// filters, older than the loaded feed, or the STOCKS page) the link opens the
+// original in a new tab.
+function OpinionAuthor({ opinion }: { opinion: AlphaSummaryOpinion }) {
+  const sources = opinion.sources ?? [];
+  const first = sources[0];
+  if (!first) return <span className="font-medium">{opinion.author}</span>;
+  return (
+    <a
+      href={first.link}
+      target="_blank"
+      rel="noopener noreferrer"
+      data-summary-opinion-source
+      title={sources.length > 1 ? `定位到 ${sources.length} 条原帖` : "定位到原帖"}
+      onClick={(event) => {
+        if (
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) return;
+        if (requestSignalFeedLocate(sources.map((source) => source.id))) {
+          event.preventDefault();
+        }
+      }}
+      className="font-medium text-foreground underline decoration-accent/60 decoration-dotted underline-offset-4 transition-colors hover:text-accent hover:decoration-solid"
+    >
+      {opinion.author}
+    </a>
+  );
+}
+
 function AlphaSummaryScopeResult({
   audience,
   compact,
@@ -186,7 +222,7 @@ function AlphaSummaryScopeResult({
                             <ul className="mt-2 space-y-2">
                               {target.opinions.map((opinion) => (
                                 <li key={`${opinion.author}-${opinion.view}`} className="break-words text-sm leading-6 text-foreground [overflow-wrap:anywhere]">
-                                  <span className="font-medium">{opinion.author}：</span>{opinion.view}
+                                  <OpinionAuthor opinion={opinion} />：{opinion.view}
                                 </li>
                               ))}
                             </ul>

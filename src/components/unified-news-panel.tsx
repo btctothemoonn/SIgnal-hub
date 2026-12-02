@@ -57,6 +57,12 @@ import {
 } from "@/lib/signal-feed-render-window";
 import { classifyXFeedSource } from "@/lib/x-feed-source";
 import {
+  readSignalFeedLocateRequest,
+  signalFeedRowsForSources,
+  SIGNAL_FEED_LOCATE_EVENT,
+  SIGNAL_FEED_REVEAL_EVENT,
+} from "@/lib/signal-feed-locate";
+import {
   aggregateSignalFeed,
   compareSignalFeedTime,
   resolveSignalFeedRowId,
@@ -645,7 +651,10 @@ type FeedTab = SignalFeedTab;
 
 type PendingFeedNavigation =
   | { type: "oldest" }
-  | { type: "saved"; anchor: SignalFeedReadingAnchor };
+  | { type: "saved"; anchor: SignalFeedReadingAnchor }
+  | { type: "locate"; itemId: string };
+
+const LOCATED_HIGHLIGHT_MS = 2600;
 
 const SOURCE_ICON: Record<string, { letter: string; tone: string }> = {
   telegram: { letter: "T", tone: "bg-info text-background" },
@@ -734,6 +743,10 @@ export function UnifiedNewsPanel({
   const [stagedRenderTargetId, setStagedRenderTargetId] = useState<
     string | null
   >(null);
+  const [locatedRowIds, setLocatedRowIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const locatedHighlightTimerRef = useRef<number | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<TelegramMediaPreview | null>(null);
   const portalRoot = useSyncExternalStore(
     subscribeDocumentBody,
@@ -1380,7 +1393,9 @@ export function UnifiedNewsPanel({
         ? timelineRef.current
             ?.querySelectorAll<HTMLElement>("[data-signal-feed-item-id]")
             .item(deferredFeed.length - 1)
-        : findTimelineItem(pending.anchor.itemId);
+        : findTimelineItem(
+            pending.type === "locate" ? pending.itemId : pending.anchor.itemId,
+          );
     if (!target) return;
     pendingFeedNavigationRef.current = null;
     const navigationEpoch = feedNavigationEpochRef.current;
@@ -1395,6 +1410,62 @@ export function UnifiedNewsPanel({
       }
     });
   }, [deferredFeed, findTimelineItem]);
+
+  // The AI summary asks for the original messages behind an opinion. Only
+  // answer when this feed (with its current filters) holds one of them, so the
+  // summary can fall back to the original post link otherwise.
+  useEffect(() => {
+    const handleLocate = (event: Event) => {
+      const request = readSignalFeedLocateRequest(event);
+      if (!request || request.handled) return;
+      const rows = filteredFeedRef.current;
+      const rowIds = signalFeedRowsForSources(rows, request.ids);
+      const firstRowId = rowIds[0];
+      if (!firstRowId) return;
+      request.handled = true;
+
+      persistVisibleReadingAnchor();
+      feedNavigationEpochRef.current += 1;
+      const navigationEpoch = feedNavigationEpochRef.current;
+      setLocatedRowIds(new Set(rowIds));
+      if (locatedHighlightTimerRef.current !== null) {
+        window.clearTimeout(locatedHighlightTimerRef.current);
+      }
+      locatedHighlightTimerRef.current = window.setTimeout(() => {
+        locatedHighlightTimerRef.current = null;
+        setLocatedRowIds(new Set());
+      }, LOCATED_HIGHLIGHT_MS);
+      window.dispatchEvent(new CustomEvent(SIGNAL_FEED_REVEAL_EVENT));
+
+      const rendered = findTimelineItem(firstRowId);
+      if (rendered) {
+        pendingFeedNavigationRef.current = null;
+        window.requestAnimationFrame(() => {
+          if (feedNavigationEpochRef.current !== navigationEpoch) return;
+          rendered.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+        return;
+      }
+      pendingFeedNavigationRef.current = { type: "locate", itemId: firstRowId };
+      setFeedRenderWindow({
+        key: feedRenderWindowKeyRef.current,
+        count: signalFeedRenderCountForTarget(
+          rows,
+          firstRowId,
+          timelineRef.current?.querySelectorAll("[data-signal-feed-item-id]")
+            .length ?? 0,
+        ),
+      });
+    };
+    window.addEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
+    return () => window.removeEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
+  }, [findTimelineItem, persistVisibleReadingAnchor]);
+
+  useEffect(() => () => {
+    if (locatedHighlightTimerRef.current !== null) {
+      window.clearTimeout(locatedHighlightTimerRef.current);
+    }
+  }, []);
 
   useEffect(() => {
     const timeline = timelineRef.current;
@@ -2201,6 +2272,7 @@ export function UnifiedNewsPanel({
                 key={item.id}
                 data-signal-feed-item-id={item.id}
                 data-signal-feed-member-ids={JSON.stringify(item.aliases)}
+                data-signal-feed-located={locatedRowIds.has(item.id) || undefined}
                 data-signal-feed-unread-count={unreadMemberCount}
                 style={{
                   contentVisibility: "auto",
@@ -2229,7 +2301,11 @@ export function UnifiedNewsPanel({
                     });
                   }
                 }}
-                className="group relative grid cursor-pointer grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-md border border-workspace-line-strong border-l-2 border-l-accent/50 bg-workspace-surface-raised px-2.5 py-2.5 transition-all duration-75 active:scale-[0.995] hover:border-accent/45 hover:bg-workspace-surface focus:outline-none focus:ring-2 focus:ring-accent"
+                className={`group relative grid scroll-mt-24 cursor-pointer grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-md border border-workspace-line-strong border-l-2 border-l-accent/50 bg-workspace-surface-raised px-2.5 py-2.5 transition-all duration-75 active:scale-[0.995] hover:border-accent/45 hover:bg-workspace-surface focus:outline-none focus:ring-2 focus:ring-accent ${
+                  locatedRowIds.has(item.id)
+                    ? "border-accent/70 bg-accent-soft ring-2 ring-accent/70 duration-300"
+                    : ""
+                }`}
               >
                 {/* Avatar */}
                 <div className="relative shrink-0 pt-0.5">
