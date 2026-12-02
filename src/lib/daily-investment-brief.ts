@@ -15,7 +15,7 @@ import {
 import { getDailyBriefGroup } from "./daily-brief-display.ts";
 import { collectIndependentDailyBriefCandidates } from "./daily-brief-independent-sources.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
-import { createImportantNewsPushStore, canonicalNewsPushUrl, isDailyBriefNewsPushEnabled, isTrustedNewsPushUrl, normalizePushAssessment, normalizedNewsPushTitle } from "./important-news-push.ts";
+import { blockbusterNewsRules, createImportantNewsPushStore, canonicalNewsPushUrl, isDailyBriefNewsPushEnabled, isTrustedNewsPushUrl, normalizePushAssessment, normalizedNewsPushTitle } from "./important-news-push.ts";
 import type { SourceTimeBasis, PushAssessment, ValidatedNewsSource } from "./important-news-push.ts";
 
 type EnvLike = Record<string, string | undefined>;
@@ -614,12 +614,15 @@ export function buildDailyBriefPrompt({
   existingBrief = null,
   maxItems,
   maxItemsPerGroup,
+  pushedTitles: recentPushedTitles,
 }: {
   period: DailyBriefPeriod;
   candidates: DailyBriefCandidate[];
   maxItems?: number;
   existingBrief?: DailyBriefContent | null;
   maxItemsPerGroup?: number;
+  /** 重磅 titles pushed in the last 24h (brief and intraday); defaults to today's brief. */
+  pushedTitles?: string[];
 }) {
   const groupLimit = Math.min(
     DEFAULT_MAX_ITEMS_PER_GROUP,
@@ -628,6 +631,7 @@ export function buildDailyBriefPrompt({
       Math.round(maxItemsPerGroup ?? maxItems ?? DEFAULT_MAX_ITEMS_PER_GROUP),
     ),
   );
+  const pushedTitles = recentPushedTitles ?? (existingBrief?.items ?? []).filter(item => item.pushEventId).map(item => item.title);
   const existingBriefSection = existingBrief
     ? `当天现有简报（请与本轮新信息综合，保留仍重要且未重复的内容）:\n${JSON.stringify(dailyBriefForPrompt(existingBrief))}`
     : "当天现有简报: 暂无，这是当天第一版。";
@@ -644,7 +648,8 @@ export function buildDailyBriefPrompt({
 - 每条都要有: 标题、配图、发生了什么、投资影响、后续关注什么。
 - 每条必须用 candidateIndexes 引用候选新闻前的编号；不要改写编号，不要编造链接。系统会按编号回填真实来源。
 - 当天现有简报没有本轮 candidateIndexes；不要为旧条目猜编号，只能给本轮候选新闻填写本轮编号。
-- 对非常重要的新事实填写 pushAssessment：只有“已公布的重大政策决定”“系统性市场或基础设施风险”“已证实的重大安全事故”“关键公司的重大正式公告”可 exceptional=true，且 importance 必须 high。普通评论、预测、例行更新和证据不足均为 false。
+- 每条都填写 pushAssessment.severity（1-5 整数）。exceptional=true 只给 severity=5 的重磅事件，category 仅限“已公布的重大政策决定”“系统性市场或基础设施风险”“已证实的重大安全事故”“关键公司的重大正式公告”，且 importance 必须 high。
+${blockbusterNewsRules(pushedTitles)}
 - pushAssessment.fact 和 impact 必须来自实际候选素材，给出简短已证实事实、重大影响及本轮 candidateIndexes；不得填写来源时间、validatedSources 或为旧条目重新猜引用。
 - 输出中文，直接返回 JSON，不要 Markdown。
 
@@ -659,7 +664,7 @@ JSON 结构:
       "title": "string",
       "topic": "${DAILY_BRIEF_TOPICS[0]}",
       "candidateIndexes": [1],
-      "pushAssessment": {"exceptional": false, "category": null, "fact": "已证实的新事实", "impact": "重大影响", "candidateIndexes": [1]},
+      "pushAssessment": {"exceptional": false, "category": null, "severity": 3, "fact": "已证实的新事实", "impact": "重大影响", "candidateIndexes": [1]},
       "sourceNames": ["Reuters"],
       "sourceUrls": [],
       "imageUrl": "https://... or null",
@@ -1771,6 +1776,7 @@ async function runGetOrCreateDailyInvestmentBrief({
           candidates,
           existingBrief: cachedSameDayBrief,
           maxItemsPerGroup,
+          pushedTitles: createImportantNewsPushStore(db).recentPushedTitles(now.getTime()),
         }),
         period,
         candidates,

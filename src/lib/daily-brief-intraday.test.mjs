@@ -37,7 +37,7 @@ try {
   const assess = async (batch) => {
     calls++;
     assert.deepEqual(batch.map(x => x.id), ["rss1"]);
-    return [{ candidateIndexes: [1], exceptional: true, category: IMPORTANT_NEWS_CATEGORIES[0], fact: "已公布", impact: "影响结算" }];
+    return [{ candidateIndexes: [1], exceptional: true, severity: 5, category: IMPORTANT_NEWS_CATEGORIES[0], fact: "已公布", impact: "影响结算" }];
   };
   const unexpected = () => assert.fail("should not collect or assess");
   await runDailyBriefIntraday({ env, now: at(0), collect: unexpected, assess: unexpected });

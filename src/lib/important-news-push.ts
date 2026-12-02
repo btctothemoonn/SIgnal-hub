@@ -8,7 +8,30 @@ import type { EnvLike, PushEvent } from "./important-push-types.ts";
 export type SourceTimeBasis = "publication" | "discovery" | "fallback";
 export type ValidatedNewsSource = { sourceId: string; canonicalUrl: string; source: string; publishedAt: string | null; timeBasis: SourceTimeBasis };
 export const IMPORTANT_NEWS_CATEGORIES = ["已公布的重大政策决定", "系统性市场或基础设施风险", "已证实的重大安全事故", "关键公司的重大正式公告"] as const;
-export type PushAssessment = { exceptional: boolean; category: (typeof IMPORTANT_NEWS_CATEGORIES)[number] | null; fact: string; impact: string; candidateIndexes: number[] };
+export type PushAssessment = { exceptional: boolean; category: (typeof IMPORTANT_NEWS_CATEGORIES)[number] | null; severity: number; fact: string; impact: string; candidateIndexes: number[] };
+// Only 重磅 news pushes: severity 5 on the scale below, at most one per edition and three per 24h.
+export const NEWS_PUSH_BLOCKBUSTER_SEVERITY = 5;
+export const NEWS_PUSH_MAX_PER_EDITION = 1;
+export const NEWS_PUSH_MAX_PER_DAY = 3;
+const DAY_MS = 86_400_000;
+// Not-yet-happened or unconfirmed wording never qualifies, whatever the model says.
+const SPECULATIVE_NEWS = /即将|预计|有望|或将|可能会|传闻|据悉|知情人士|酝酿|考虑/;
+export function isSpeculativeNews(text: string) { return SPECULATIVE_NEWS.test(text); }
+export function blockbusterNewsRules(pushedTitles: string[]) {
+  const pushed = pushedTitles.length ? pushedTitles.map(title => `  - ${title}`).join("\n") : "  （暂无）";
+  return `重磅判定（severity 1-5，只有 5 才 exceptional=true 并推送，宁缺毋滥，大多数时候应为空）：
+- 5 = 重磅：当天会改变全球资产定价或整个加密市场的已发生事实，限以下几类：
+  · 美联储、欧央行、日本央行、中国人民银行的利率决议（尤其超预期）或紧急政策；美国政府正式落地的大规模关税、制裁、出口管制
+  · 主要大国之间爆发战争或军事冲突重大升级；影响全球能源或航运的封锁
+  · 系统性金融风险：大型银行、券商或头部交易所倒闭或暂停提现，主流稳定币脱锚，单次 1 亿美元以上的加密资产被盗
+  · 加密行业里程碑：美国监管或立法对 BTC、ETH、稳定币的重大正式决定；主要经济体宣布加密储备或禁令
+  · 全球市值前十公司的重大超预期财报、500 亿美元以上并购、CEO 突发更替
+- 4 = 重要但影响局限于单一国家、行业或公司，例如非七国集团国家的选举、区域性并购、单个工厂投资。
+- 3 及以下 = 普通新闻。
+- 一律不是 5：自然灾害和事故（除非直接冲击全球市场基础设施）；非七国集团国家的选举和政局；“即将、预计、可能”等尚未发生的事项；评论、预测、传言；与下列已推送事件属于同一事件或其后续报道。
+- 已推送的重磅事件：
+${pushed}`;
+}
 export const NEWS_PUSH_FRESH_MS = 12 * 60 * 60_000;
 export const NEWS_PUSH_QUEUE_MS = 60 * 60_000;
 
@@ -25,7 +48,9 @@ export function normalizePushAssessment(value: unknown): PushAssessment | undefi
     input.candidateIndexes.every(index => typeof index === "number" && Number.isInteger(index) && index > 0)
     ? [...new Set(input.candidateIndexes as number[])] : [];
   const fact = text(input.fact), impact = text(input.impact);
-  return { exceptional: input.exceptional === true && Boolean(category && fact && impact && indexes.length), category, fact, impact, candidateIndexes: indexes };
+  const severity = typeof input.severity === "number" && Number.isInteger(input.severity) && input.severity >= 1 && input.severity <= 5 ? input.severity : 0;
+  return { exceptional: input.exceptional === true && severity >= NEWS_PUSH_BLOCKBUSTER_SEVERITY && !isSpeculativeNews(fact) &&
+    Boolean(category && fact && impact && indexes.length), category, severity, fact, impact, candidateIndexes: indexes };
 }
 export function newsPublicationTimeBasis(value: unknown): SourceTimeBasis {
   if (typeof value === "number") {
@@ -60,7 +85,7 @@ export function isTrustedNewsPushUrl(value: string, domains: string[]): boolean 
 export function qualifyImportantNews(input: { item: DailyBriefItem; generatedAt: string }, nowMs: number): PushEvent | null {
   const { item, generatedAt } = input;
   const assessment = normalizePushAssessment(item.pushAssessment);
-  if (item.importance !== "high" || !assessment?.exceptional || !item.pushAssessedAt ||
+  if (item.importance !== "high" || !assessment?.exceptional || isSpeculativeNews(item.title) || !item.pushAssessedAt ||
       !isFreshPushTime(generatedAt, nowMs, NEWS_PUSH_FRESH_MS) ||
       !isFreshPushTime(item.pushAssessedAt, nowMs, NEWS_PUSH_FRESH_MS)) return null;
   const sources = item.validatedSources ?? [];
@@ -100,19 +125,25 @@ export function createImportantNewsPushStore(db: DatabaseSync) {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_brief_cache'").get()) {
         db.prepare("DELETE FROM daily_brief_cache WHERE date_key < ?").run(cutoff.slice(0, 10));
       }
-      for (const item of pushEnabled ? result.brief!.items : []) {
-        // Retained earlier editions carry their own assessment timestamp and cannot become new events.
-        if (item.pushAssessedAt !== snapshot.generatedAt) continue;
-        const event = qualifyImportantNews({ item, generatedAt: snapshot.generatedAt }, nowMs);
-        if (!event) continue;
+      let dayCount = recentIdentities(nowMs).length;
+      // Retained earlier editions carry their own assessment timestamp and cannot become new events.
+      const qualified = (pushEnabled ? result.brief!.items : [])
+        .filter(item => item.pushAssessedAt === snapshot.generatedAt)
+        .map(item => ({ item, event: qualifyImportantNews({ item, generatedAt: snapshot.generatedAt! }, nowMs) }))
+        .filter((entry): entry is { item: DailyBriefItem; event: PushEvent } => entry.event !== null)
+        .sort((a, b) => a.item.rank - b.item.rank);
+      for (const { item, event } of qualified) {
         const aliases = [...event.evidence.map(url => `url:${url}`), `title:${normalizedNewsPushTitle(item.title)}`];
         let existingId: string | null = null;
         for (const alias of aliases) {
           const match = db.prepare("SELECT event_id FROM important_news_push_alias WHERE alias=?").get(alias);
           if (match) { existingId = String(match.event_id); break; }
         }
+        // Over the caps: leave the item unpushed and unaliased, so a later edition may still pick it up.
+        if (!existingId && (events.length >= NEWS_PUSH_MAX_PER_EDITION || dayCount >= NEWS_PUSH_MAX_PER_DAY)) continue;
         item.pushEventId = existingId ?? event.id;
         if (!existingId) {
+          dayCount++;
           db.prepare("INSERT INTO important_news_push_identity(event_id,evidence_json) VALUES (?,?)").run(event.id, JSON.stringify({ item, generatedAt: snapshot.generatedAt }));
           outbox.appendEvent(event); events.push(event);
         }
@@ -127,6 +158,12 @@ export function createImportantNewsPushStore(db: DatabaseSync) {
       throw error;
     }
   }
+  function recentIdentities(nowMs: number) {
+    return db.prepare("SELECT evidence_json FROM important_news_push_identity WHERE json_extract(evidence_json, '$.generatedAt') >= ? ORDER BY json_extract(evidence_json, '$.generatedAt')")
+      .all(new Date(nowMs - DAY_MS).toISOString()).map(row => JSON.parse(String(row.evidence_json)) as { item: DailyBriefItem; generatedAt: string });
+  }
+  /** Titles pushed in the last 24h, so the classifier can drop follow-ups of the same event. */
+  function recentPushedTitles(nowMs: number) { return recentIdentities(nowMs).map(entry => entry.item.title); }
   function readEvidence(eventId: string): { item: DailyBriefItem; generatedAt: string } | null {
     const row = db.prepare("SELECT evidence_json FROM important_news_push_identity WHERE event_id=?").get(eventId);
     return row ? JSON.parse(String(row.evidence_json)) as { item: DailyBriefItem; generatedAt: string } : null;
@@ -137,5 +174,5 @@ export function createImportantNewsPushStore(db: DatabaseSync) {
     const row = db.prepare('SELECT snapshot_json FROM important_news_push_edition WHERE generated_at=?').get(evidence.generatedAt);
     return row ? JSON.parse(String(row.snapshot_json)) as DailyBriefSnapshot : null;
   }
-  return { appendGeneratedBrief, readAfter: outbox.readAfter, readEvidence, readSnapshot, getBaseline: () => ({ lastSequence: outbox.getBaseline().lastSequence }) };
+  return { appendGeneratedBrief, recentPushedTitles, readAfter: outbox.readAfter, readEvidence, readSnapshot, getBaseline: () => ({ lastSequence: outbox.getBaseline().lastSequence }) };
 }

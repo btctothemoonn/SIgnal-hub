@@ -11,7 +11,7 @@ try {
   const news = createImportantNewsPushStore(db);
   const item = { rank: 1, importance: 'high', title: '已正式公布的重要政策', topic: '宏观 / 地缘政治 / 原油', sourceNames: ['Reuters'], sourceUrls: ['https://www.reuters.com/world/policy'], imageUrl: null,
     whatHappened: '正式政策', investmentImpact: '市场影响', watchNext: '执行',
-    pushAssessment: { exceptional: true, category: '已公布的重大政策决定', fact: '事实', impact: '影响', candidateIndexes: [1] }, pushAssessedAt: pushNow,
+    pushAssessment: { exceptional: true, category: '已公布的重大政策决定', severity: 5, fact: '事实', impact: '影响', candidateIndexes: [1] }, pushAssessedAt: pushNow,
     validatedSources: [{ sourceId: 'policy', canonicalUrl: 'https://www.reuters.com/world/policy', source: 'Reuters', publishedAt: pushNow, timeBasis: 'publication' }] };
   const snapshot = { success: true, status: 'generated', configured: true, generatedAt: pushNow, error: null, period: { dateKey: '2026-10-02', key: '2026-10-02', label: '10月2日' }, sourceCounts: {}, brief: { title: '原始简报', items: [item], marketPulse: '', priorityLine: '', watchVariables: [] } };
   const result = news.appendGeneratedBrief(snapshot, pushNowMs), event = result.events[0];

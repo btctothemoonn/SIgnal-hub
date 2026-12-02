@@ -7,7 +7,7 @@ import { pushNow, pushNowMs } from "./important-push-test-fixtures.mjs";
 import { createNewsPushSource } from "./web-push-worker.ts";
 import { getOrCreateDailyInvestmentBrief, readDailyBriefPushOutboxAfter } from "./daily-investment-brief.ts";
 const { qualifyImportantNews, createImportantNewsPushStore, normalizePushAssessment, newsPublicationTimeBasis } = await import("./important-news-push.ts");
-const assessment = { exceptional: true, category: "已公布的重大政策决定", fact: "正式公布了重大政策决定。", impact: "显著改变市场资金成本。", candidateIndexes: [1] };
+const assessment = { exceptional: true, category: "已公布的重大政策决定", severity: 5, fact: "正式公布了重大政策决定。", impact: "显著改变市场资金成本。", candidateIndexes: [1] };
 const item = { rank: 1, importance: "high", title: "重大政策正式公布", topic: "宏观 / 地缘政治 / 原油", candidateIndexes: [1], sourceNames: ["Reuters"], sourceUrls: ["https://www.reuters.com/world/policy"], imageUrl: null, whatHappened: assessment.fact, investmentImpact: assessment.impact, watchNext: "后续实施", pushAssessment: assessment, pushAssessedAt: pushNow, validatedSources: [{ sourceId: "policy-1", canonicalUrl: "https://www.reuters.com/world/policy", source: "Reuters", publishedAt: pushNow, timeBasis: "publication" }] };
 const qualify = (overrides = {}, generatedAt = pushNow) => qualifyImportantNews({ item: { ...item, ...overrides }, generatedAt }, pushNowMs);
 assert.equal(qualify().priority, 1);
@@ -22,6 +22,38 @@ assert.equal(normalizePushAssessment({ ...assessment, candidateIndexes: [1.5] })
 assert.equal(newsPublicationTimeBasis("invalid"), "fallback");
 assert.equal(newsPublicationTimeBasis("2026-10-02"), "discovery", "date-only search metadata is not a publication instant");
 assert.equal(newsPublicationTimeBasis("2026-10-02 10:00:00"), "discovery", "unspecified timezone cannot prove a publication instant");
+// 重磅 only: severity 5 and no speculative wording.
+assert.equal(normalizePushAssessment({ ...assessment, severity: 4 }).exceptional, false, "severity 4 is important, not 重磅");
+assert.equal(normalizePushAssessment({ ...assessment, severity: undefined }).exceptional, false, "missing severity never pushes");
+assert.equal(normalizePushAssessment({ ...assessment, severity: 5.5 }).exceptional, false);
+assert.equal(normalizePushAssessment({ ...assessment, fact: "印度储备银行即将决定利率。" }).exceptional, false, "not yet happened");
+assert.equal(qualify({ title: "美联储预计下周降息" }), null, "speculative title");
+{
+  const capDb = new DatabaseSync(":memory:");
+  try {
+    const store = createImportantNewsPushStore(capDb);
+    const story = (n, rank = n) => ({ ...item, rank, title: `重磅事件${n}`, sourceUrls: [`https://www.reuters.com/s${n}`],
+      validatedSources: [{ ...item.validatedSources[0], sourceId: `s${n}`, canonicalUrl: `https://www.reuters.com/s${n}` }] });
+    const edition = (items, at = pushNowMs) => store.appendGeneratedBrief({ success: true, status: "generated", generatedAt: new Date(at).toISOString(), error: null,
+      brief: { title: "简报", marketPulse: "", items: items.map(entry => ({ ...entry, pushAssessedAt: new Date(at).toISOString(), validatedSources: entry.validatedSources.map(source => ({ ...source, publishedAt: new Date(at).toISOString() })) })), watchVariables: [], priorityLine: "" } }, at);
+    const first = edition([story(2, 2), story(1, 1), story(3, 3)]);
+    assert.deepEqual(first.events.map(event => event.title), ["重磅事件1"], "one push per edition, the top-ranked one");
+    assert.equal(first.snapshot.brief.items.find(entry => entry.title === "重磅事件2").pushEventId, undefined);
+    assert.equal(edition([story(2)], pushNowMs + 60_000).events.length, 1, "a capped item can still push in a later edition");
+    assert.equal(edition([story(4)], pushNowMs + 120_000).events.length, 1);
+    assert.equal(edition([story(5)], pushNowMs + 180_000).events.length, 0, "at most three per 24h");
+    assert.deepEqual(store.recentPushedTitles(pushNowMs + 180_000), ["重磅事件1", "重磅事件2", "重磅事件4"]);
+    const nextDay = pushNowMs + 86_400_000 + 1;
+    assert.equal(edition([story(5)], nextDay).events.length, 1, "the window rolls");
+  } finally { capDb.close(); }
+}
+{
+  const { buildDailyBriefPrompt, getDailyBriefPeriod } = await import("./daily-investment-brief.ts");
+  const prompt = buildDailyBriefPrompt({ period: getDailyBriefPeriod({ now: new Date(pushNowMs), env: {} }), candidates: [], pushedTitles: ["西班牙大选结果出炉"] });
+  assert.match(prompt, /只有 5 才 exceptional=true/);
+  assert.match(prompt, /- 西班牙大选结果出炉/, "already-pushed events are listed so follow-ups are dropped");
+  assert.match(prompt, /"severity": 3/);
+}
 const db = new DatabaseSync(":memory:");
 try {
   const news = createImportantNewsPushStore(db);

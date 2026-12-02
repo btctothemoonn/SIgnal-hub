@@ -29,7 +29,7 @@ try {
  const ordinary = qualifyOpportunity({ decision: opportunityDecision({ symbol: 'ORDINARYUSDT' }, { confidence: 79 }), enrichment: { fetchedAt: pushNow, stale: false, error: null }, scanId: 'ordinary' }, pushNowMs);
  market.commitOpportunityScan({ states: [], pushObservations: [...observations, ordinary], scannedAt: pushNow });
  market.commitOpportunityScan({ states: [], pushObservations: observations, scannedAt: pushNow });
- const assessment = { exceptional: true, category: '已公布的重大政策决定', fact: '正式公布重大政策决定', impact: '显著改变市场资金成本', candidateIndexes: [1] };
+ const assessment = { exceptional: true, category: '已公布的重大政策决定', severity: 5, fact: '正式公布重大政策决定', impact: '显著改变市场资金成本', candidateIndexes: [1] };
  const candidate = { id: 'https://www.reuters.com/world/integration', source: 'Reuters', title: '重大正式政策', summary: assessment.fact, url: 'https://www.reuters.com/world/integration', publishedAt: pushNow, publicationTimeBasis: 'publication', imageUrl: null, language: 'English', country: 'US' };
  const item = { rank: 1, importance: 'high', title: candidate.title, topic: '宏观 / 地缘政治 / 原油', candidateIndexes: [1], sourceNames: ['Reuters'], sourceUrls: [candidate.url], imageUrl: null, whatHappened: assessment.fact, investmentImpact: assessment.impact, watchNext: '实施', pushAssessment: assessment };
  const generate = async request => ({ brief: { title: '简报', marketPulse: '', items: [item, { ...item, title: '普通新闻', importance: 'medium', pushAssessment: { ...assessment, exceptional: false } }], watchVariables: [], priorityLine: '' }, provider: request.provider });

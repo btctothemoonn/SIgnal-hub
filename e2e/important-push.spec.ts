@@ -188,7 +188,7 @@ test('news links open their preserved edition and select crypto or markets', asy
       items: ['BTC / 加密货币', '宏观 / 地缘政治 / 原油'].map((topic, index) => ({
         rank: index + 1, importance: 'high', title: `本地重要新闻定位 ${index}`, topic,
         sourceNames: ['Reuters'], sourceUrls: [], imageUrl: null, whatHappened: '本地事实', investmentImpact: '本地影响', watchNext: '实施',
-        pushAssessedAt: at, pushAssessment: { exceptional: true, category: '已公布的重大政策决定', fact: '正式政策', impact: '重要影响', candidateIndexes: [index + 1] },
+        pushAssessedAt: at, pushAssessment: { exceptional: true, category: '已公布的重大政策决定', severity: 5, fact: '正式政策', impact: '重要影响', candidateIndexes: [index + 1] },
         validatedSources: [{ sourceId: `browser-${index}`, canonicalUrl: `https://www.reuters.com/world/browser-${index}`, source: 'Reuters', publishedAt: at, timeBasis: 'publication' }],
       })) } };
   const db = new DatabaseSync(process.env.DAILY_BRIEF_DB!);
