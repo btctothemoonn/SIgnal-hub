@@ -3,6 +3,7 @@ import { MARKET_TICKER_FRESH_MS } from "./market-alerts-core.ts";
 import { getMarketAlertsStore } from "./market-alerts-store.ts";
 import { LEVERAGED, equityBoardLists } from "./market-equities.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
+import { boardScorecard } from "./signal-ledger.ts";
 
 const DAY_MS = 24 * 60 * 60_000;
 const FLOW_LIMIT = 40;
@@ -10,10 +11,11 @@ const FLOW_LIMIT = 40;
 // The US equities board: the hourly session snapshot with live quotes, plus minute alerts folded into waves.
 export function getMarketEquityBoardData(nowMs = Date.now()) {
   const signals = openMarketSignalsStore(marketSignalsDbPath());
-  let snapshot, boardSymbols;
+  let snapshot, boardSymbols, scorecard;
   try {
     snapshot = signals.readEquitySnapshot();
     boardSymbols = new Set(signals.readBoardSymbols("equities"));
+    scorecard = boardScorecard(signals.ledger.readScorecard(), ["breakdown"]);
   } finally {
     signals.close();
   }
@@ -43,6 +45,8 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
     flow: { total: waves.length, alerts: events.filter(event => boardSymbols.has(event.symbol) && event.type === "volatility").length, waves: waves.slice(0, FLOW_LIMIT) },
     health,
     latestUpdatedAt,
+    // Live results of the breakdown signal since the scorecard started, next to its backtest.
+    scorecard,
   };
 }
 

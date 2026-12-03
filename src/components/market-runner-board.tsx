@@ -8,6 +8,7 @@ import type { AlertWave } from "@/lib/market-alert-flow";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import { RUNNER_BACKTEST, RUNNER_RULES, type RunnerCoin, type RunnerExit, type RunnerRunning, type RunnerWatch } from "@/lib/market-runners";
 import type { MarketRunnerBoardData } from "@/lib/market-runners-view";
+import { liveHint, liveWinRate } from "@/lib/scorecard-format";
 
 type Ticker = MarketRunnerBoardData["tickers"][number];
 
@@ -363,8 +364,10 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
         <KpiTile label="主升中" value={running.length} valueClassName="text-success" hint={`7 天 ≥+${R.runGainPct}% 且贴近高点`} />
         <KpiTile label="庄撤退" value={exits.length} valueClassName="text-danger" hint={`涨 ≥${R.exitPumpPct}% 后回撤 ≥${R.exitDrawdownPct}% 破位`} />
         <KpiTile label="启动观察" value={watch.length} hint={`连续 3 天收高 · 3 天 ≥+${R.watchGainPct}%`} />
-        <KpiTile label="主升 · 回测胜率" value={`${B.run.winRatePct}%`} hint={`盈亏比 ${B.run.profitFactor} · ${B.period}`} />
-        <KpiTile label="强撤退 · 回测胜率" value={`${B.exitStrong.winRatePct}%`} hint={`盈亏比 ${B.exitStrong.profitFactor} · 前期 ≥${R.exitStrongPumpPct}%`} />
+        <KpiTile label="主升 · 胜率 回测/实盘" href="/review" value={<>{B.run.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.run)}</>}
+          hint={liveHint(data.scorecard?.run, B.run.profitFactor)} />
+        <KpiTile label="强撤退 · 胜率 回测/实盘" href="/review" value={<>{B.exitStrong.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.exitStrong)}</>}
+          hint={liveHint(data.scorecard?.exitStrong, B.exitStrong.profitFactor)} />
       </KpiStrip>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">

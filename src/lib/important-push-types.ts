@@ -8,7 +8,7 @@ export type PushEvent = {
   id: string;
   source: "market" | "news" | "hynix" | "signals" | "holding" | "test";
   episodeId: string;
-  stage: MarketPushStage | "exceptional_news" | "eqn_news" | "hynix_premium" | "pullback_entry" | "holding_alert" | "holding_health" | "test";
+  stage: MarketPushStage | "exceptional_news" | "eqn_news" | "hynix_premium" | "pullback_entry" | "scorecard_status" | "holding_alert" | "holding_health" | "test";
   priority: 0 | 1;
   title: string;
   body: string;

@@ -1,0 +1,42 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { liveHint, liveWinRate } from "../../lib/scorecard-format.ts";
+
+const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+
+// The 复盘 page reads the precomputed snapshot; it never scans the ledger per request.
+const page = read("./page.tsx");
+assert.match(page, /activeNav="review"/);
+assert.match(page, /getScorecardData/);
+assert.match(page, /SignalScorecard/);
+const view = read("../../lib/signal-scorecard-view.ts");
+assert.match(view, /readScorecard\(\)/);
+assert.doesNotMatch(view, /ledger\.list\(/, "the web process only reads the hourly snapshot");
+const route = read("../api/scorecard/route.ts");
+assert.match(route, /getScorecardData/);
+assert.match(route, /no-store/);
+
+const shell = read("../../components/app-shell.tsx");
+assert.match(shell, /key: "review", label: "复盘", href: "\/review"/);
+
+const card = read("../../components/signal-scorecard.tsx");
+for (const label of ["交易信号", "观察信号", "最近信号", "上线以来", "近 30 天", "妖币雷达", "美股", "样本不足", "回测"]) {
+  assert.match(card, new RegExp(label));
+}
+assert.match(card, /\/api\/scorecard/);
+
+// Board KPI tiles show the backtest next to the live record and link here.
+for (const board of ["market-runner-board.tsx", "market-equity-board.tsx"]) {
+  const source = read(`../../components/${board}`);
+  assert.match(source, /回测\/实盘/);
+  assert.match(source, /href="\/review"/);
+}
+
+assert.equal(liveWinRate(undefined), "—");
+assert.equal(liveWinRate({ n: 0, winRatePct: null, profitFactor: null, status: "insufficient" }), "—");
+assert.equal(liveWinRate({ n: 12, winRatePct: 41.67, profitFactor: 1.3, status: "insufficient" }), "42%");
+assert.equal(liveHint(undefined, 1.5), "回测盈亏比 1.5 · 实盘尚无结算");
+assert.equal(liveHint({ n: 12, winRatePct: 41.67, profitFactor: 1.3, status: "insufficient" }, 1.5), "实盘 12 笔 · 盈亏比 1.3 · 样本不足");
+assert.equal(liveHint({ n: 25, winRatePct: 40, profitFactor: null, status: "ok" }, 1.5), "实盘 25 笔");
+
+console.log("ok - review page renders the signal scorecard");

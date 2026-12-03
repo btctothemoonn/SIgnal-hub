@@ -8,6 +8,7 @@ import type { AlertWave } from "@/lib/market-alert-flow";
 import { getMarketAlertWorkerView } from "@/lib/market-alerts-health";
 import { EQUITY_BACKTEST, EQUITY_RULES } from "@/lib/market-equities";
 import type { MarketEquityBoardData } from "@/lib/market-equities-view";
+import { liveHint, liveWinRate } from "@/lib/scorecard-format";
 
 type Leveraged = { symbol: string; multiple: number }[];
 type Row = MarketEquityBoardData["offHours"][number];
@@ -316,7 +317,8 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         <KpiTile label={open ? "休市异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "盘中不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
         <KpiTile label="大涨后破位" value={data.breakdowns.length} valueClassName="text-danger" hint={`涨 ≥${R.pumpPct}% 后回撤 ≥${R.breakdownPct}% 破位`} />
         <KpiTile label="强势榜" value={data.strong.length} hint={`5 个交易日 ≥+${R.strongGainPct}%，仅观察`} />
-        <KpiTile label="破位 · 回测胜率" value={`${B.breakdown.winRatePct}%`} hint={`盈亏比 ${B.breakdown.profitFactor} · 回撤≥${R.strongBreakdownPct}% 为 ${B.breakdown.strongProfitFactor}`} />
+        <KpiTile label="破位 · 胜率 回测/实盘" href="/review" value={<>{B.breakdown.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.breakdown)}</>}
+          hint={liveHint(data.scorecard?.breakdown, B.breakdown.profitFactor)} />
       </KpiStrip>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">

@@ -8,6 +8,7 @@
 | `market-alerts/signals.sqlite` | 已落库的信号（含站内观察），以及 15 分钟跟踪线跌破和退出确认 | 有 Web Push 时用推送事件 ID 作样本主键 |
 | `web-push.sqlite` | 不复制行情样本 | 市场及信号 Web Push 首次成功回执，只记事件 ID 和时间，不记设备、订阅地址或密钥 |
 
+- 信号记分卡（`docs/signal-scorecard.md`）在 `signals.sqlite` 记录每条新信号时，同一事务写一条样本：`event_id` 为 `ledger:<账本 ID>`，`kind` 为 `ledger_runner_run`、`ledger_runner_watch`、`ledger_runner_exit`、`ledger_equity_breakdown`、`ledger_equity_gap`、`ledger_equity_offhours`、`ledger_equity_strong`，`rule_version` 为 `ledger-v1`。载荷是入场时的依据和价格，事后结算结果只存在账本表 `signal_ledger`，不回写样本。
 - `market_trigger_snapshots` 每个事件 ID 只写一次，同业务事件一起提交，不随 90 天线上看板清理。相同币种可能分别触发站内事件和推送，按策略分组分析，不能把两个事件当成两次成交。
 - `occurred_at` 是来源定义的时间：涨跌事件可能是 5 分钟 K 线开盘，轧空扫描可能是扫描开始，信号也可能是 K 线收盘。**不要拿它当用户可以行动的时间**。
 - `recorded_at` 是样本首次写入时的 UTC 毫秒时间（ISO 8601），比一轮扫描开始时间更接近站内信号实际可用时刻。载荷保留触发依据、已知指标和来源提供的时间，不含事后收益或 AI 补充说明。价格为当时的参考价，不是可保证成交的价格。

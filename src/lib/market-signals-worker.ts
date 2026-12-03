@@ -1,7 +1,21 @@
 import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketClient } from "./market-alerts-binance.ts";
 import { isStableOrFiatBase } from "./market-alerts-core.ts";
 import { EQUITY_RULES, buildEquitySnapshot } from "./market-equities.ts";
-import { RUNNER_RULES, buildRunnerSnapshot, quarterTriggers, type RunnerEvent } from "./market-runners.ts";
+import { RUNNER_RULES, buildRunnerSnapshot, quarterTriggers, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
+import {
+  LEDGER_RULES,
+  equityLedgerCandidates,
+  fundingCostPct,
+  needsFunding,
+  buildScorecardSnapshot,
+  scorecardStatusPushes,
+  runnerLedgerCandidates,
+  settleCryptoEntry,
+  settleEquityEntry,
+  withFunding,
+  type LedgerEntry,
+  type LedgerHourBar,
+} from "./signal-ledger.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { ALERT_OUTCOME_BAR_MS, fillAlertOutcome, seedFromEvent, type AlertOutcomeRow } from "./market-alert-outcomes.ts";
@@ -43,6 +57,10 @@ const EQUITY_BACKFILL_HOURS = 900;
 const EQUITY_RETENTION_MS = 90 * 24 * HOUR_MS;
 // Keep the official classification current for newly listed contracts.
 const SYMBOL_CLASS_REFRESH_MS = 15 * 60_000;
+// Scorecard settlement reads stored hourly bars; a coin that left the stored universe gets its 1h klines
+// fetched directly, at most this many per cycle. Funding history is read once per closed trade.
+const LEDGER_FETCH_SYMBOLS_PER_CYCLE = 20;
+const LEDGER_FUNDING_PER_CYCLE = 20;
 
 type AlertsStore = ReturnType<typeof openMarketAlertsStore>;
 
@@ -57,6 +75,7 @@ export type MarketSignalsCycleResult = {
   runners: { hourMs: number; universe: number; coins: number } | null;
   runnerChecks: { boundaryMs: number; symbols: number; events: number } | null;
   equities: { hourMs: number; symbols: number; breakdowns: number; strong: number } | null;
+  ledger: { recorded: number; settled: number; open: number; funding: number; pushed: number };
   errors: string[];
 };
 
@@ -190,11 +209,12 @@ async function runPositioning(input: {
   coinSymbols: Set<string>;
 }) {
   const { signals, client, nowMs, rules, result, coinSymbols } = input;
-  if (!client.getKlinesSince || !client.getHourlyOpenInterest || !client.getPremiumIndex || !coinSymbols.size) return;
+  const marks = new Map<string, number>();
+  if (!client.getKlinesSince || !client.getHourlyOpenInterest || !client.getPremiumIndex || !coinSymbols.size) return marks;
   // The last fully closed hourly bar opened one hour before the current hour.
   const hourMs = Math.floor((nowMs - POSITIONING_SETTLE_MS) / HOUR_MS) * HOUR_MS - HOUR_MS;
   const meta = signals.readMeta();
-  if (meta.lastPositioningHourMs !== null && meta.lastPositioningHourMs >= hourMs) return;
+  if (meta.lastPositioningHourMs !== null && meta.lastPositioningHourMs >= hourMs) return marks;
 
   const [tickers, premium] = await Promise.all([client.getTickers24h(), client.getPremiumIndex()]);
   const receivedAtMs = nowMs + Math.max(0, Date.now() - input.cycleStartedAt);
@@ -203,6 +223,8 @@ async function runPositioning(input: {
   for (const row of premium) {
     const rate = exchangeNumber(row.lastFundingRate);
     const symbol = String(row.symbol ?? "");
+    const mark = exchangeNumber(row.markPrice);
+    if (symbol && mark !== null && mark > 0) marks.set(symbol, mark);
     if (rate === null || !symbol) continue;
     funding.set(symbol, rate);
     const observedAtMs = exchangeNumber(row.time);
@@ -242,7 +264,7 @@ async function runPositioning(input: {
       }
       const points: PositioningPoint[] = normalizeKlines(klineRows)
         .filter((bar) => bar.t <= hourMs)
-        .map((bar) => ({ hourMs: bar.t, close: bar.c, oiValue: oiByHour.get(bar.t) ?? null }));
+        .map((bar) => ({ hourMs: bar.t, close: bar.c, high: bar.h, low: bar.l, oiValue: oiByHour.get(bar.t) ?? null }));
       if (!points.length || points.at(-1)!.hourMs !== hourMs) continue;
       const rate = funding.get(symbol) ?? null;
       signals.upsertPositioning(points.map((point) => ({
@@ -276,6 +298,31 @@ async function runPositioning(input: {
   signals.prunePositioning(nowMs - rules.positioningRetentionMs);
   signals.markPositioning(hourMs, nowMs);
   result.positioning = { hourMs, symbols: stored, volatile };
+  return marks;
+}
+
+// Watches and strong names repeat for days; record a coin again only after the repeat window.
+function recordLedger(signals: MarketSignalsStore, entries: LedgerEntry[], nowMs: number, result: MarketSignalsCycleResult) {
+  const fresh = entries.filter(entry => {
+    const repeatMs = entry.kind === "runner_watch" ? LEDGER_RULES.watchRepeatMs : entry.kind === "equity_strong" ? LEDGER_RULES.strongRepeatMs : 0;
+    if (!repeatMs) return true;
+    const last = signals.ledger.latestSignalAt(entry.kind, entry.symbol);
+    return last === null || last === entry.signalAt || entry.signalAt - last >= repeatMs;
+  });
+  result.ledger.recorded += signals.ledger.record(fresh, nowMs);
+}
+
+function recordRunnerLedger(input: {
+  signals: MarketSignalsStore; snapshot: RunnerSnapshot; previous: RunnerSnapshot | null; nowMs: number;
+  result: MarketSignalsCycleResult; marks?: ReadonlyMap<string, number>;
+}) {
+  const { signals, snapshot, previous, nowMs, result, marks } = input;
+  try {
+    const entries = runnerLedgerCandidates(snapshot, { seenAt: nowMs, startedAt: signals.ledger.startedAt(), previous, marks });
+    recordLedger(signals, entries, nowMs, result);
+  } catch (error) {
+    result.errors.push(`ledger runners: ${safeError(error)}`);
+  }
 }
 
 function classifyRunners(signals: MarketSignalsStore, latest: number, nowMs: number, coinSymbols: Set<string>) {
@@ -285,13 +332,17 @@ function classifyRunners(signals: MarketSignalsStore, latest: number, nowMs: num
 }
 
 // Classify the multi-day run lifecycle once per new positioning hour. It reads stored closes only.
-function runRunners(input: { signals: MarketSignalsStore; nowMs: number; result: MarketSignalsCycleResult; coinSymbols: Set<string> }) {
-  const { signals, nowMs, result, coinSymbols } = input;
+function runRunners(input: {
+  signals: MarketSignalsStore; nowMs: number; result: MarketSignalsCycleResult; coinSymbols: Set<string>; marks?: ReadonlyMap<string, number>;
+}) {
+  const { signals, nowMs, result, coinSymbols, marks } = input;
   const latest = signals.readMeta().lastPositioningHourMs;
-  if (latest === null || (signals.readRunnerSnapshot()?.hourMs ?? -Infinity) >= latest) return;
+  const previous = signals.readRunnerSnapshot();
+  if (latest === null || (previous?.hourMs ?? -Infinity) >= latest) return;
   const snapshot = classifyRunners(signals, latest, nowMs, coinSymbols);
   if (!snapshot || snapshot.hourMs < latest) return;
   signals.writeRunnerSnapshot(snapshot);
+  recordRunnerLedger({ signals, snapshot, previous, nowMs, result, marks });
   signals.pruneRunnerEvents(latest - RUNNER_HISTORY_MS);
   result.runners = { hourMs: snapshot.hourMs, universe: snapshot.universe, coins: snapshot.coins.length };
 }
@@ -330,7 +381,10 @@ async function runQuarterChecks(input: {
   const added = found.length ? signals.insertRunnerEvents(found, new Map(checks.map(check => [check.symbol, check]))) : 0;
   if (added && snapshot) {
     const next = classifyRunners(signals, snapshot.hourMs, nowMs, coinSymbols);
-    if (next && next.hourMs === snapshot.hourMs) signals.writeRunnerSnapshot(next);
+    if (next && next.hourMs === snapshot.hourMs) {
+      signals.writeRunnerSnapshot(next);
+      recordRunnerLedger({ signals, snapshot: next, previous: snapshot, nowMs, result });
+    }
   }
   signals.markRunnerQuarterChecked(boundary);
   result.runnerChecks = { boundaryMs: boundary, symbols, events: added };
@@ -361,15 +415,90 @@ async function runEquities(input: { signals: MarketSignalsStore; client: Binance
       result.errors.push(`equity ${symbol}: ${safeError(error)}`);
     }
   }
-  const built = buildEquitySnapshot(signals.readEquitySeries(nowMs - EQUITY_RULES.historyMs - 2 * 24 * HOUR_MS, new Set(symbols)), nowMs);
+  const series = signals.readEquitySeries(nowMs - EQUITY_RULES.historyMs - 2 * 24 * HOUR_MS, new Set(symbols));
+  const built = buildEquitySnapshot(series, nowMs);
   // The snapshot records the hour it was built for, so a symbol missing that bar cannot cause a retry loop.
   signals.writeEquitySnapshot(built ? { ...built, hourMs } : { hourMs, computedAt: new Date(nowMs).toISOString(), lastSession: null, symbols: [] });
+  if (built) {
+    try {
+      recordLedger(signals, equityLedgerCandidates({ snapshot: built, series, hourMs, seenAt: nowMs, startedAt: signals.ledger.startedAt() }), nowMs, result);
+    } catch (error) {
+      result.errors.push(`ledger equities: ${safeError(error)}`);
+    }
+  }
   signals.pruneEquityBars(nowMs - EQUITY_RETENTION_MS);
   result.equities = {
     hourMs, symbols: stored,
     breakdowns: built?.symbols.filter(s => s.breakdown).length ?? 0,
     strong: built?.symbols.filter(s => s.strong).length ?? 0,
   };
+}
+
+function exchangeKlinesToLedgerBars(rows: unknown[], nowMs: number): LedgerHourBar[] {
+  return normalizeKlines(rows).filter(bar => bar.t + HOUR_MS <= nowMs).map(bar => ({ hourMs: bar.t, close: bar.c, high: bar.h, low: bar.l }));
+}
+
+async function fillFunding(row: LedgerEntry, client: BinanceMarketClient, result: MarketSignalsCycleResult): Promise<LedgerEntry> {
+  const trade = row.outcome?.trade;
+  if (!trade || !row.outcome || !client.getFundingRateHistory || !needsFunding(row)) return row;
+  const attempts = (row.outcome.fundingAttempts ?? 0) + 1;
+  try {
+    const rates = (await client.getFundingRateHistory(row.symbol, row.entryAt, trade.exitAt)).flatMap(item => {
+      const fundingTime = exchangeNumber(item.fundingTime), fundingRate = exchangeNumber(item.fundingRate);
+      return fundingTime !== null && fundingRate !== null ? [{ fundingTime, fundingRate }] : [];
+    });
+    result.ledger.funding += 1;
+    return { ...row, outcome: { ...row.outcome, trade: withFunding(trade, fundingCostPct(row.direction, rates, row.entryAt, trade.exitAt)), fundingAttempts: attempts } };
+  } catch (error) {
+    result.errors.push(`ledger funding ${row.symbol}: ${safeError(error)}`);
+    return { ...row, outcome: { ...row.outcome, fundingAttempts: attempts } };
+  }
+}
+
+// Settle open scorecard entries from stored hourly bars, then read funding for trades that closed.
+async function runLedger(input: { signals: MarketSignalsStore; client: BinanceMarketClient; nowMs: number; result: MarketSignalsCycleResult }) {
+  const { signals, client, nowMs, result } = input;
+  const ledger = signals.ledger;
+  let fetches = 0, funding = 0;
+  const finish = async (row: LedgerEntry, settled: { outcome: LedgerEntry["outcome"]; done: boolean }) => {
+    let next: LedgerEntry = { ...row, outcome: settled.outcome, status: settled.done ? "settled" : "open" };
+    if (needsFunding(next) && client.getFundingRateHistory && funding < LEDGER_FUNDING_PER_CYCLE) {
+      funding += 1;
+      next = await fillFunding(next, client, result);
+    }
+    // Hold a closed trade open until funding is known or the attempts run out, so net returns are complete.
+    if (next.status === "settled" && needsFunding(next) && nowMs - next.entryAt < LEDGER_RULES.giveUpMs) next = { ...next, status: "open" };
+    ledger.save(next, nowMs);
+    if (next.status === "settled") result.ledger.settled += 1;
+  };
+
+  for (const row of ledger.listOpen("crypto")) {
+    try {
+      let bars = signals.readLedgerBars(row.symbol, row.entryAt - HOUR_MS);
+      const lastClose = bars.length ? bars.at(-1)!.hourMs + HOUR_MS : row.entryAt;
+      // A coin below the stored universe's volume floor has no new rows: read its klines directly.
+      if (nowMs - lastClose > 2 * HOUR_MS && client.getKlinesSince && fetches < LEDGER_FETCH_SYMBOLS_PER_CYCLE) {
+        fetches += 1;
+        const limit = Math.min(500, Math.ceil((nowMs - lastClose) / HOUR_MS) + 2);
+        try {
+          bars = [...bars, ...exchangeKlinesToLedgerBars(await client.getKlinesSince(row.symbol, "1h", lastClose - HOUR_MS, limit), nowMs)];
+        } catch (error) {
+          result.errors.push(`ledger klines ${row.symbol}: ${safeError(error)}`);
+        }
+      }
+      await finish(row, settleCryptoEntry(row, bars, nowMs));
+    } catch (error) {
+      result.errors.push(`ledger ${row.id}: ${safeError(error)}`);
+    }
+  }
+  for (const row of ledger.listOpen("equities")) {
+    try {
+      await finish(row, settleEquityEntry(row, signals.readEquityBars(row.symbol, row.entryAt - 2 * 24 * HOUR_MS), nowMs));
+    } catch (error) {
+      result.errors.push(`ledger ${row.id}: ${safeError(error)}`);
+    }
+  }
+  result.ledger.open = ledger.listOpen("crypto").length + ledger.listOpen("equities").length;
 }
 
 export async function runMarketSignalsCycle(input: {
@@ -389,7 +518,8 @@ export async function runMarketSignalsCycle(input: {
   const result: MarketSignalsCycleResult = {
     outcomes: 0,
     alertOutcomes: { seeded: 0, updated: 0, symbols: 0 },
-    positioning: null, runners: null, runnerChecks: null, equities: null, errors: [],
+    positioning: null, runners: null, runnerChecks: null, equities: null,
+    ledger: { recorded: 0, settled: 0, open: 0, funding: 0, pushed: 0 }, errors: [],
   };
   try {
     try {
@@ -406,13 +536,14 @@ export async function runMarketSignalsCycle(input: {
     } catch (error) {
       result.errors.push(`alert outcomes: ${safeError(error)}`);
     }
+    let marks: Map<string, number> | undefined;
     try {
-      await runPositioning({ signals, client, nowMs, cycleStartedAt, rules, result, coinSymbols });
+      marks = await runPositioning({ signals, client, nowMs, cycleStartedAt, rules, result, coinSymbols });
     } catch (error) {
       result.errors.push(`positioning: ${safeError(error)}`);
     }
     try {
-      runRunners({ signals, nowMs, result, coinSymbols });
+      runRunners({ signals, nowMs, result, coinSymbols, marks });
     } catch (error) {
       result.errors.push(`runners: ${safeError(error)}`);
     }
@@ -425,6 +556,28 @@ export async function runMarketSignalsCycle(input: {
       await runEquities({ signals, client, nowMs, result });
     } catch (error) {
       result.errors.push(`equities: ${safeError(error)}`);
+    }
+    // Settle once per new hour of stored bars (crypto or equities), not on every five-minute cycle.
+    const settle = Boolean(result.positioning || result.equities);
+    if (settle) {
+      try {
+        await runLedger({ signals, client, nowMs, result });
+      } catch (error) {
+        result.errors.push(`ledger: ${safeError(error)}`);
+      }
+    }
+    if (settle || result.ledger.recorded > 0 || !signals.ledger.readScorecard()) {
+      try {
+        const previous = signals.ledger.readScorecard();
+        const next = buildScorecardSnapshot(signals.ledger.list(), nowMs, signals.ledger.startedAt());
+        signals.ledger.writeScorecard(next);
+        for (const { key, event } of scorecardStatusPushes(previous, next, nowMs, groupKey => signals.ledger.lastStatusPushAt(groupKey))) {
+          signals.queueScorecardPush(key, event, nowMs);
+          result.ledger.pushed += 1;
+        }
+      } catch (error) {
+        result.errors.push(`scorecard: ${safeError(error)}`);
+      }
     }
     signals.markCycle({ nowMs, error: result.errors.length ? result.errors.slice(0, 3).join("; ") : null });
     return result;

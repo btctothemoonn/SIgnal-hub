@@ -40,6 +40,8 @@ export const RUNNER_BACKTEST = {
   exitStrong: { trades: 104, winRatePct: 56, meanPct: 5.0, profitFactor: 1.71 },
   // The 100-200% bucket alone: 257 trades at >=100% minus the 104 strong ones.
   exitMedium: { trades: 153, winRatePct: 41 },
+  // Three rising daily closes (the 启动观察 conditions) traded with the same 25% trail; the live scorecard compares 启动观察 with it.
+  staircase: { trades: 877, winRatePct: 37, meanPct: 1.9, profitFactor: 1.2 },
 } as const;
 
 export type RunnerBar = { hourMs: number; close: number; oiValue: number | null; funding: number | null };

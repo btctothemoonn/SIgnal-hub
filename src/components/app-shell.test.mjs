@@ -39,7 +39,7 @@ assert.match(
   /item\.key === "intel"[\s\S]*event\.preventDefault\(\)[\s\S]*window\.location\.assign\(item\.href\)/,
 );
 assert.match(source, /grid-cols-5/);
-// Four primary destinations plus a 更多 sheet holding the rest (intel, stocks, settings).
+// Four primary destinations plus a 更多 sheet holding the rest (intel, stocks, review, settings).
 assert.match(source, /overflowMobileNavItems\(shellNavItems\)/);
 assert.match(source, /aria-label="更多"\s+aria-expanded=\{moreOpen\}\s+aria-controls="mobile-more-sheet"/);
 assert.match(source, /id="mobile-more-sheet"\s+aria-label="更多页面"/);

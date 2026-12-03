@@ -8,6 +8,7 @@ const items = [
   { key: "intel", label: "AI情报" },
   { key: "holding", label: "Holding" },
   { key: "stocks", label: "STOCKS" },
+  { key: "review", label: "复盘" },
   { key: "settings", label: "设置" },
 ];
 
@@ -17,7 +18,7 @@ assert.deepEqual(
 );
 assert.deepEqual(
   overflowMobileNavItems(items).map((item) => item.key),
-  ["intel", "stocks", "settings"],
+  ["intel", "stocks", "review", "settings"],
 );
 // Every destination stays reachable: bar + sheet cover the full shell list exactly once.
 assert.deepEqual(
@@ -25,7 +26,7 @@ assert.deepEqual(
   items.map((item) => item.key).sort(),
 );
 assert.deepEqual(items.map((item) => item.key), [
-  "signals", "alerts", "news", "intel", "holding", "stocks", "settings",
+  "signals", "alerts", "news", "intel", "holding", "stocks", "review", "settings",
 ]);
 
 console.log("ok - app shell mobile navigation splits primary bar and 更多 sheet");

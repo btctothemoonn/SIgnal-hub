@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import { createTriggerRecorder } from "./market-trigger-snapshots.ts";
+import { createSignalLedgerRepo, type LedgerHourBar } from "./signal-ledger.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
@@ -185,7 +186,7 @@ export function computeWatchOutcome(input: { refPrice: number; startMs: number; 
   };
 }
 
-export type PositioningPoint = { hourMs: number; close: number; oiValue: number | null };
+export type PositioningPoint = { hourMs: number; close: number; high?: number; low?: number; oiValue: number | null };
 
 export type PositioningState = {
   symbol: string;
@@ -379,6 +380,8 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       symbol TEXT NOT NULL,
       hour_ms INTEGER NOT NULL,
       close REAL NOT NULL,
+      high REAL,
+      low REAL,
       oi_value REAL,
       oi_quantity REAL,
       funding REAL,
@@ -451,6 +454,12 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
     // Another process opening the same database can complete the migration before we get the lock.
     if (!hasOiQuantity()) db.exec("ALTER TABLE market_positioning_hourly ADD COLUMN oi_quantity REAL");
   });
+  // Hourly high/low (2026-12-03) let the scorecard apply the backtest's hard stop on the bar low.
+  const hasHighLow = () => db.prepare("PRAGMA table_info(market_positioning_hourly)").all().some(row => row.name === "high");
+  if (!hasHighLow()) transaction(() => {
+    if (!hasHighLow()) db.exec("ALTER TABLE market_positioning_hourly ADD COLUMN high REAL; ALTER TABLE market_positioning_hourly ADD COLUMN low REAL;");
+  });
+  const ledger = createSignalLedgerRepo(db, recordTrigger);
   const hasRunnerChecks = () => db.prepare("PRAGMA table_info(market_runner_snapshot)").all().some(row => row.name === "checks_json");
   if (!hasRunnerChecks()) transaction(() => {
     if (!hasRunnerChecks()) db.exec("ALTER TABLE market_runner_snapshot ADD COLUMN checks_json TEXT");
@@ -462,6 +471,7 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
 
   return {
     alertOutcomes,
+    ledger,
     anchorStatuses(eventIds: string[]) {
       const out = new Map<string, string>();
       const stmt = db.prepare("SELECT status FROM market_signal_anchors WHERE event_id=?");
@@ -526,15 +536,33 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
         for (const row of rows) stmt.run(row.symbol, row.rate, row.observedAtMs);
       });
     },
-    upsertPositioning(rows: Array<{ symbol: string; hourMs: number; close: number; oiValue: number | null; oiQuantity?: number | null; funding: number | null }>) {
+    upsertPositioning(rows: Array<{
+      symbol: string; hourMs: number; close: number; high?: number | null; low?: number | null;
+      oiValue: number | null; oiQuantity?: number | null; funding: number | null;
+    }>) {
       transaction(() => {
-        const stmt = db.prepare(`INSERT INTO market_positioning_hourly(symbol,hour_ms,close,oi_value,oi_quantity,funding) VALUES (?,?,?,?,?,?)
+        const stmt = db.prepare(`INSERT INTO market_positioning_hourly(symbol,hour_ms,close,high,low,oi_value,oi_quantity,funding) VALUES (?,?,?,?,?,?,?,?)
           ON CONFLICT(symbol,hour_ms) DO UPDATE SET close=excluded.close,
+            high=COALESCE(excluded.high, market_positioning_hourly.high),
+            low=COALESCE(excluded.low, market_positioning_hourly.low),
             oi_value=COALESCE(excluded.oi_value, market_positioning_hourly.oi_value),
             oi_quantity=COALESCE(excluded.oi_quantity, market_positioning_hourly.oi_quantity),
             funding=COALESCE(excluded.funding, market_positioning_hourly.funding)`);
-        for (const row of rows) stmt.run(row.symbol, row.hourMs, row.close, row.oiValue, row.oiQuantity ?? null, row.funding);
+        for (const row of rows) stmt.run(row.symbol, row.hourMs, row.close, row.high ?? null, row.low ?? null, row.oiValue, row.oiQuantity ?? null, row.funding);
       });
+    },
+    /** Hourly close/high/low of one coin from `fromMs`, oldest first, for settling scorecard entries. */
+    readLedgerBars(symbol: string, fromMs: number): LedgerHourBar[] {
+      return (db.prepare("SELECT hour_ms, close, high, low FROM market_positioning_hourly WHERE symbol=? AND hour_ms>=? ORDER BY hour_ms").all(symbol, fromMs) as Row[])
+        .map(row => ({
+          hourMs: Number(row.hour_ms), close: Number(row.close),
+          high: row.high === null ? null : Number(row.high), low: row.low === null ? null : Number(row.low),
+        }));
+    },
+    /** Hourly closes of one equity perpetual from `fromMs`, oldest first. */
+    readEquityBars(symbol: string, fromMs: number): EquityBar[] {
+      return (db.prepare("SELECT hour_ms, close, quote_volume FROM market_equity_hourly WHERE symbol=? AND hour_ms>=? ORDER BY hour_ms").all(symbol, fromMs) as Row[])
+        .map(row => ({ hourMs: Number(row.hour_ms), close: Number(row.close), quoteVolume: Number(row.quote_volume) }));
     },
     // Hourly closes with OI and funding per symbol, oldest first, for the multi-day run lifecycle.
     readPositioningSeries(fromMs: number, symbols: ReadonlySet<string>) {
@@ -698,9 +726,21 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       }
       return out;
     },
+    /** Queues a scorecard status push and remembers when that signal last pushed, in one transaction. */
+    queueScorecardPush(key: string, event: PushEvent, nowMs: number) {
+      transaction(() => {
+        outbox.appendEvent(event);
+        ledger.markStatusPush(key, nowMs);
+      });
+    },
     readAfter: outbox.readAfter,
     getBaseline: () => ({ lastSequence: outbox.getBaseline().lastSequence }),
     revalidate(event: PushEvent, nowMs: number) {
+      // A scorecard push still goes out only while that signal's light is red.
+      if (event.source === "signals" && event.stage === "scorecard_status" && event.episodeId.startsWith("scorecard:")) {
+        const key = event.episodeId.split(":")[1];
+        return Date.parse(event.expiresAt) > nowMs && ledger.readScorecard()?.groups.all.find(group => group.key === key)?.status === "failing";
+      }
       if (event.source !== "signals" || event.stage !== "pullback_entry" || !event.episodeId.startsWith("signals:")) return false;
       return Date.parse(event.expiresAt) > nowMs && Boolean(db.prepare(`
         SELECT 1 FROM market_signals s JOIN market_symbol_class c ON c.symbol = s.symbol

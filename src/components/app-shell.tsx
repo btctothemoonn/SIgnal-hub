@@ -6,6 +6,7 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   ChartNoAxesCombined,
+  ClipboardCheck,
   Ellipsis,
   LogOut,
   Newspaper,
@@ -27,6 +28,7 @@ export type AppShellNavKey =
   | "intel"
   | "holding"
   | "stocks"
+  | "review"
   | "settings";
 
 export type AppShellStatusPill = {
@@ -57,6 +59,7 @@ const shellNavItems: readonly ShellNavItemConfig[] = [
   },
   { key: "holding", label: "Holding", href: "/holding", icon: WalletCards },
   { key: "stocks", label: "STOCKS", href: "/stocks", icon: ChartNoAxesCombined },
+  { key: "review", label: "复盘", href: "/review", icon: ClipboardCheck },
   { key: "settings", label: "设置", href: "/settings", icon: Settings },
 ] as const;
 

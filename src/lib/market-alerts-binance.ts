@@ -50,6 +50,8 @@ export interface BinanceMarketClient {
   getOpenInterestHistory?(symbol: string): Promise<JsonRecord[]>;
   getKlinesSince?(symbol: string, interval: "5m" | "15m" | "1h", startTime: number, limit: number): Promise<KlineRow[]>;
   getHourlyOpenInterest?(symbol: string, limit: number): Promise<JsonRecord[]>;
+  /** Settled funding rates of one contract in [startTime, endTime], oldest first (at most 1000 rows). */
+  getFundingRateHistory?(symbol: string, startTime: number, endTime: number): Promise<JsonRecord[]>;
   getGlobalLongShortRatio?(symbol: string): Promise<number | null>;
   getTopTraderPositionRatio?(symbol: string): Promise<number | null>;
   getTakerBuySellRatio?(symbol: string): Promise<number | null>;
@@ -332,6 +334,8 @@ export function createBinanceFuturesClient(
       requestJson("/fapi/v1/klines", { symbol, interval, startTime, limit }) as Promise<KlineRow[]>,
     getHourlyOpenInterest: (symbol, limit) =>
       requestJson("/futures/data/openInterestHist", { symbol, period: "1h", limit }) as Promise<JsonRecord[]>,
+    getFundingRateHistory: (symbol, startTime, endTime) =>
+      requestJson("/fapi/v1/fundingRate", { symbol, startTime, endTime, limit: 1000 }) as Promise<JsonRecord[]>,
     async getSqueezePositioning(symbol) {
       const read = async (path: string, field: string): Promise<TimedSqueezeRatio> => {
         const rows = await requestJson(path, { symbol, period: "5m", limit: 2 }) as JsonRecord[];
