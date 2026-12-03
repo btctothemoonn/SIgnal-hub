@@ -7,6 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
+| Codex | `codex/dec04-release-integration` | `.worktrees/codex-dec04-release-integration` | 集成 `69ac545` 验收记录与 `1acc5eb` 交易账户隔离，核对最新主干并整体验证 | `docs/COLLAB_STATUS.md`、交易状态接口及测试 | 已基于 `c0e2a26` 集成验证。351 个 Node 测试文件、49 项 Chrome 回归、类型检查及生产构建通过；真实 HTTP 验证小号未配置、在线与服务断开三种状态。待用户确认上线 | 2026-12-04 |
 | Codex | `codex/dec04-release-acceptance` | `.worktrees/codex-dec04-acceptance` | 验收 c0e2a26 和协作表未验收项 | 验收文档、隔离测试 | 本次验收完成，详见[验收记录](codex-acceptance-2026-12-04.md) | 2026-12-04 |
 | Codex | `codex/alert-trigger-snapshots` | `.worktrees/alert-trigger-snapshots` | 异动触发样本长期保留、按事件记录首个成功回执 | 异动/信号/重要推送 SQLite 写入、相关回归及 `docs/market-trigger-snapshots.md` | 已验收（72 条行情与来源一致；分组明细见验收记录）（Codex 12-04）。开发完成：338 个测试文件、类型检查及改动文件 ESLint 通过；仅功能分支，未合并、未部署 | 2026-12-03 |
 | Codex | `codex/holding-position-monitor` | `.worktrees/holding-position-monitor` | Holding 持仓后台监控与 Web Push；用户已授权由 Codex 合并上线 | `holding-monitor*`、Holding/API、Web Push、Binance 超时、部署服务清单；不改交易下单 | 已验收服务端（近 24h 9 个事件、18 条成功投递；手机实收待用户确认）（Codex 12-04）。实现与复核完成：328 个测试文件、生产构建、桌面/手机布局通过；准备合并发布 | 2026-11-30 |
