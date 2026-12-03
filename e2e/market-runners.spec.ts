@@ -93,7 +93,7 @@ test("the crypto board shows each coin once in its run stage, with merged minute
 
   // Refresh reads the board again at once instead of waiting for the next poll. The quote time is the
   // newest quote's own time, so a refresh without a new quote leaves it unchanged.
-  const quoteTime = page.locator("[data-quote-time]");
+  const quoteTime = page.locator("[data-quote-time] time");
   const before = await quoteTime.getAttribute("datetime");
   const refreshed = page.waitForResponse(response => response.url().endsWith("/api/market-runners") && response.ok());
   await page.getByRole("button", { name: "刷新行情" }).click();

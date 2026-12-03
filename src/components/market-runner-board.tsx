@@ -191,11 +191,18 @@ function CardHeader({ coin, ticker, pill, pillClass, tags }: { coin: RunnerCoin;
   );
 }
 
-function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS }: {
-  coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[];
+/** A stage length for the pill: hours under a day, else whole days. */
+function stageSpan(ms: number) {
+  return ms >= 24 * HOUR_MS ? `${Math.round(ms / (24 * HOUR_MS))} 天` : `${Math.max(1, Math.round(ms / HOUR_MS))} 小时`;
+}
+
+function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs }: {
+  coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[]; nowMs: number;
 }) {
   const live = ticker?.price ?? coin.price;
-  const day = Math.max(1, Math.ceil((coin.asOfMs - coin.baseAt) / (24 * HOUR_MS)));
+  // The rise runs from the start low to the peak; a topping card also counts the time since that peak.
+  const rise = stageSpan(coin.peakAt - coin.baseAt);
+  const sincePeak = stageSpan(Math.max(0, Math.max(nowMs, coin.asOfMs) - coin.peakAt));
   const drawdown = 100 * (1 - live / Math.max(coin.peak, live));
   // Topping is a display state: follow the live price so the pill agrees with the drawdown beside it.
   const topping = drawdown >= RUNNER_RULES.toppingDrawdownPct;
@@ -203,7 +210,7 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS }: {
   const position = Math.max(0, Math.min(100, 100 * (live - coin.trail) / (Math.max(coin.peak, live) - coin.trail || 1)));
   return (
     <li id={`coin-${coin.symbol}`} className="min-w-0 rounded-xl bg-workspace-surface p-4">
-      <CardHeader coin={coin} ticker={ticker} pill={`${topping ? "见顶迹象" : "主升中"} · 第 ${day} 天`}
+      <CardHeader coin={coin} ticker={ticker} pill={topping ? `见顶迹象 · 上升 ${rise} · 见顶 ${sincePeak}` : `主升中 · 上升 ${rise}`}
         pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}
         tags={<MacroEventTag events={events} atMs={coin.startedAt} />} />
       <p className="mt-1.5 text-[13px] text-muted">
@@ -414,15 +421,10 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
             {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
           </button> : null}
           note={<>{B.coins} 个合约的回测里，此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}：扣费后基本打平，新上线的币上为负。只作观察，不是买点；离场线是纪律，不是预测。</>}>
-          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
+          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} nowMs={nowMs} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
         </Column>
         <div className="grid min-w-0 gap-4">
-          <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
-            rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
-            empty="当前没有大涨后破位的币"
-            note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向），盈亏比 {B.exitStrong.profitFactor}。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
-            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
-          </Column>
+          {/* The watch list is a few rows: on top of the right column so it is seen without scrolling past the exits. */}
           <section aria-label="启动观察" className="min-w-0 rounded-xl bg-workspace-surface p-4">
             <header className="mb-1 flex items-baseline justify-between gap-2">
               <h2 className="text-sm font-bold text-foreground">启动观察</h2>
@@ -431,6 +433,12 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
             {watch.length ? <ul className="divide-y divide-line">{watch.map(coin => <WatchRow key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} />)}</ul>
               : <p className="py-6 text-center text-xs text-muted">当前没有连续 3 天收高且 3 天涨幅 ≥{R.watchGainPct}% 的币</p>}
           </section>
+          <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
+            rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
+            empty="当前没有大涨后破位的币"
+            note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向），盈亏比 {B.exitStrong.profitFactor}。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
+            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
+          </Column>
           <section aria-label="实时异动流" className="min-w-0">
             <details className="group rounded-xl bg-workspace-surface p-4">
               <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
