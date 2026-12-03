@@ -7,7 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Codex | `codex/dec04-release-integration` | `.worktrees/codex-dec04-release-integration` | 集成 `69ac545` 验收记录与 `1acc5eb` 交易账户隔离，核对最新主干并整体验证 | `docs/COLLAB_STATUS.md`、交易状态接口及测试 | 已基于 `c0e2a26` 集成验证。351 个 Node 测试文件、49 项 Chrome 回归、类型检查及生产构建通过；真实 HTTP 验证小号未配置、在线与服务断开三种状态。待用户确认上线 | 2026-12-04 |
+| Codex | `codex/dec04-release-integration` | `.worktrees/codex-dec04-release-integration` | 集成 `69ac545` 验收记录与 `1acc5eb` 交易账户隔离，核对最新主干并整体验证 | `docs/COLLAB_STATUS.md`、交易状态接口及测试 | 已授权上线并验收。GitHub main、VPS 发布标记及版本接口均为 `a3602a6`。VPS 351 个测试文件通过，16 个常驻服务从新目录运行。线上已登录交易状态接口返回 200，小号未连接时余额与权益为空、持仓与挂单为空。 | 2026-12-04 |
 | Codex | `codex/dec04-release-acceptance` | `.worktrees/codex-dec04-acceptance` | 验收 c0e2a26 和协作表未验收项 | 验收文档、隔离测试 | 本次验收完成，详见[验收记录](codex-acceptance-2026-12-04.md) | 2026-12-04 |
 | Codex | `codex/alert-trigger-snapshots` | `.worktrees/alert-trigger-snapshots` | 异动触发样本长期保留、按事件记录首个成功回执 | 异动/信号/重要推送 SQLite 写入、相关回归及 `docs/market-trigger-snapshots.md` | 已验收（72 条行情与来源一致；分组明细见验收记录）（Codex 12-04）。开发完成：338 个测试文件、类型检查及改动文件 ESLint 通过；仅功能分支，未合并、未部署 | 2026-12-03 |
 | Codex | `codex/holding-position-monitor` | `.worktrees/holding-position-monitor` | Holding 持仓后台监控与 Web Push；用户已授权由 Codex 合并上线 | `holding-monitor*`、Holding/API、Web Push、Binance 超时、部署服务清单；不改交易下单 | 已验收服务端（近 24h 9 个事件、18 条成功投递；手机实收待用户确认）（Codex 12-04）。实现与复核完成：328 个测试文件、生产构建、桌面/手机布局通过；准备合并发布 | 2026-11-30 |
@@ -49,7 +49,7 @@
 | Agent | 分支 | 改动摘要 | 验证状态 | 是否已合并 `main` & 部署 VPS |
 | --- | --- | --- | --- | --- |
 | Antigravity | `agy/ui-redesign-linear` → `main` (`d62c8aa`) | 全站 UI 重新设计（方案 2 · Linear Minimal + Bento 独立浮起卡片 + 顶部深邃靛紫炫光 + 全宽磨砂玻璃 KPI 卡条）：深炭黑微紫+极净冷白双主题、极细滚动条、极简侧边栏与磨砂顶栏、新闻交易 Bento 卡片工作台与 K 线薄荷绿/玫瑰红配色、异动/AI 情报圈圆角微光卡片、STOCKS 曲线同步配色 | 已验收历史发布；视觉方案已被之后的 UI 改版替代（Codex 12-04）。VPS 全量 318 个测试文件通过、ESLint 0 错误、TypeScript 检查与生产构建通过 | 是，已合入 `main` 并部署 VPS（`.release-commit` 为 `d62c8aa`） |
-| Codex | `codex/isolate-binance-trade-account` (`1acc5eb`) | 移除交易状态对 Holding 账户的回退；未连接不显示余额和持仓。项目配置和历史备份未核实到小号凭据 | 已验收功能分支（重跑 1acc5eb 隔离路由测试通过；c0e2a26 未包含该提交，线上仍有 Holding 回退）（Codex 12-04）。318 个测试文件、类型检查、生产构建、新闻页浏览器测试通过；未触发真实订单 | 否，仅推 feature 分支；线上独立 trader 未运行 |
+| Codex | `codex/isolate-binance-trade-account` (`1acc5eb`) | 交易状态只使用专用交易服务，未配置时显示未连接、空余额和空持仓。 | 真实 HTTP 核验未配置、模拟小号在线与服务断开；发布后线上已登录状态接口返回 200 且资产为空，匿名请求返回 401。 | 已经 `a3602a6` 合入 `main` 并部署 VPS，独立 trader 服务尚未安装 |
 | Codex | `codex/quiet-macro-news-push` → `main` (`48af4b8`) | 默认暂停独立简报新闻的通知并拦截队列；保留方程式新闻推送及全量简报 | 已验收现行分流规则（重要新闻与推送回归，历史拦截记录见原行）（Codex 12-04）。318 个 VPS 测试文件及生产构建通过；12 条历史通知通过拦截验证，线上活动版本的方程式推送测试通过 | 已合入并部署；2026-11-30 19:52 实际运行 `48af4b8`，相关服务正常 |
 | Antigravity | `agy/fix-deleted-thread-parent` (`fc06b2d`) | 修复 X 自回复线程中父帖已删/墓碑节点（`TimelineTombstone` / `TweetTombstone`）在 `VerticalConversation` 核实阶段误判 `unknown_conversation_module`；补充 `EquationNews` 到 Telegram 免翻译频道白名单 | 已验收（4 项墓碑正反例、EquationNews 翻译回归及历史发布核对）（Codex 12-04）。本机/Linux `x-owned-reader-bridge.test.py` 78/78 通过；VPS 全量 318 个测试文件、ESLint、类型检查、生产构建及 owned-reader readiness 通过 | 是，已快进合并 `main`（`fc06b2d`）并部署 VPS（线上已同步至包含 `fc06b2d` 的 `48af4b8`），并已在 VPS 切换 `BWEtradfi` → `EquationNews` |
 | Antigravity | `agy/news-intel-p0-p1` (`e38b451`) | AI 情报圈 4 项 P0 修复 + 前端筛选；新闻交易新币行情放行 + 二次确认修复 + K 线头部决策指标 + SSE/图表防重建 + 余额校验/草稿持久化 | 已验收（现行新闻交互真实 Chrome、情报合并/筛选回归；订单使用模拟服务）（Codex 12-04）。9 个单测套件全过，修改文件 `tsc --noEmit` 0 错误 | 是，`main` 和 VPS 均为 `259d127` |
