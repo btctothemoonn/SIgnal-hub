@@ -1,6 +1,7 @@
 import { buildAlertFlow } from "./market-alert-flow.ts";
 import { MARKET_TICKER_FRESH_MS } from "./market-alerts-core.ts";
 import { getMarketAlertsStore } from "./market-alerts-store.ts";
+import { readMarketContext } from "./market-context-view.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
 import { boardScorecard } from "./signal-ledger.ts";
 
@@ -11,12 +12,13 @@ const MINUTE_CHART_MS = 3 * 60 * 60_000;
 // The crypto board: the hourly run lifecycle plus the last day's minute alerts folded into waves.
 export function getMarketRunnerBoardData(nowMs = Date.now()) {
   const signals = openMarketSignalsStore(marketSignalsDbPath());
-  let snapshot, meta, boardSymbols, scorecard;
+  let snapshot, meta, boardSymbols, scorecard, context;
   try {
     snapshot = signals.readRunnerSnapshot();
     meta = signals.readMeta();
     boardSymbols = new Set(signals.readBoardSymbols("crypto"));
     scorecard = boardScorecard(signals.ledger.readScorecard(), ["run", "exitStrong"]);
+    context = readMarketContext(signals, "crypto", nowMs);
   } finally {
     signals.close();
   }
@@ -48,6 +50,8 @@ export function getMarketRunnerBoardData(nowMs = Date.now()) {
     positioningAt: meta.lastPositioningAt,
     // Live results since the scorecard started, next to their backtest.
     scorecard,
+    // Market temperature and the macro calendar (FOMC, CPI, payrolls).
+    context,
   };
 }
 

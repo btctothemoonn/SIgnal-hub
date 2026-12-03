@@ -4,11 +4,15 @@ import Link from "next/link";
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { KpiStrip, KpiTile } from "@/components/kpi-tile";
+import { FreshnessBadge, useNow } from "@/components/market-context";
 import type { ScorecardEntryView, ScorecardGroup, ScorecardHorizon, ScorecardStatus } from "@/lib/signal-ledger";
 import type { ScorecardData } from "@/lib/signal-scorecard-view";
 
 // 复盘 · 信号实盘记分卡: each board signal's live record next to the backtest it was built on.
 const REFRESH_MS = 5 * 60_000;
+// Settled a few minutes after each hour; two missed hours turn the badge yellow, six red.
+const SCORECARD_LATE_MS = 2 * 60 * 60_000;
+const SCORECARD_STALE_MS = 6 * 60 * 60_000;
 const ENTRY_PREVIEW = 20;
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
@@ -188,6 +192,7 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
   const [range, setRange] = useState<"all" | "recent">("all");
   const [market, setMarket] = useState<"all" | "crypto" | "equities">("all");
   const [refreshing, setRefreshing] = useState(false);
+  const nowMs = useNow(30_000, Date.parse(initialData.generatedAt));
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -223,7 +228,8 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
           <span>统计起点 {dateFormatter.format(data.startedAt)}（上线后开始累计，不回填历史）</span>
-          <span>· {snap ? `${timeFormatter.format(Date.parse(snap.computedAt))} 更新，每小时结算` : "等待第一次结算"}</span>
+          <span>· <FreshnessBadge label="结算" atMs={snap ? Date.parse(snap.computedAt) : null} nowMs={nowMs} warnMs={SCORECARD_LATE_MS}
+            staleMs={SCORECARD_STALE_MS} empty="等待第一次结算" />{snap ? " · 每小时结算" : null}</span>
           <span>· 手续费按双边 {snap?.feePct ?? 0.1}% 计</span>
         </p>
         <button type="button" onClick={() => void refresh()} disabled={refreshing} aria-label="刷新记分卡"

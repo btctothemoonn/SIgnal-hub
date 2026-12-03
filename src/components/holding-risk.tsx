@@ -5,6 +5,7 @@
 // exit line Signal Hub watches and pushes for.
 
 import { useCallback, useEffect, useState } from "react";
+import { FreshnessBadge, useNow } from "@/components/market-context";
 import type { BinanceFuturesPosition, BinanceHoldingSnapshot } from "@/lib/binance-holdings";
 import { formatUsdtPrice } from "@/lib/holding-display";
 import {
@@ -28,6 +29,9 @@ export type HoldingRiskData = {
 export type RiskRow = RiskPositionInput & { risk: PositionRisk };
 
 type RiskResponse = { success: boolean; risk?: HoldingRiskData; error?: string };
+// The worker recomputes beta hourly and retries a failed fetch after ten minutes.
+const STATS_LATE_MS = 2 * 60 * 60_000;
+const STATS_STALE_MS = 6 * 60 * 60_000;
 
 /** Loads with the Binance tab and again whenever the positions snapshot refreshes (`refreshKey`). */
 export function useHoldingRisk(enabled: boolean, refreshKey: string | null = null) {
@@ -180,6 +184,7 @@ export function PortfolioRiskCard({ rows, snapshot, risk, error }: { rows: RiskR
   const book = portfolioRisk(rows, riskEquity(snapshot), risk?.stats ?? null);
   const scenario = risk?.rules.scenarioPct ?? HOLDING_RISK_RULES.scenarioPct;
   const statsAt = risk?.stats?.computedAt ? new Date(risk.stats.computedAt) : null;
+  const nowMs = useNow(60_000);
   const tile = (label: string, value: string, hint?: string, tone = "text-foreground", hintTone = "text-muted") => (
     <div key={label} className="min-w-0 bg-background/55 px-2.5 py-2">
       <div className="text-[10px] font-semibold text-muted">{label}</div>
@@ -226,8 +231,8 @@ export function PortfolioRiskCard({ rows, snapshot, risk, error }: { rows: RiskR
         )}
       </div>
       <p className="mt-2 text-[10px] leading-relaxed text-muted">
-        beta 和相关性按近 30 天小时收益计算（美股合约对 QQQ）
-        {statsAt ? ` · ${statsAt.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })} 更新` : ""}
+        beta 和相关性按近 30 天小时收益计算（美股合约对 QQQ），每小时重算 ·{" "}
+        <FreshnessBadge label="更新" atMs={statsAt ? statsAt.getTime() : null} nowMs={nowMs} warnMs={STATS_LATE_MS} staleMs={STATS_STALE_MS} empty="计算中" />
         {book.missingBeta.length ? ` · 缺数据：${book.missingBeta.map(s => s.replace(/USDT$/, "")).join("、")}` : ""}
         {error ? ` · ${error}` : ""}
       </p>

@@ -4,7 +4,9 @@ import Link from "next/link";
 import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { KpiStrip, KpiTile } from "@/components/kpi-tile";
+import { EventCalendarStrip, FreshnessBadge, MacroEventTag, MarketTemperatureStrip } from "@/components/market-context";
 import type { AlertWave } from "@/lib/market-alert-flow";
+import type { CalendarEvent } from "@/lib/market-calendar";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import { RUNNER_BACKTEST, RUNNER_RULES, type RunnerCoin, type RunnerExit, type RunnerRunning, type RunnerWatch } from "@/lib/market-runners";
 import type { MarketRunnerBoardData } from "@/lib/market-runners-view";
@@ -17,14 +19,16 @@ const HOUR_MS = 3_600_000;
 const REFRESH_MIN_GAP_MS = 15_000;
 // The lifecycle is recomputed a few minutes after each hour; flag it once two hours pass without one.
 const RUNNERS_STALE_MS = 2 * HOUR_MS;
+const RUNNERS_LATE_MS = 75 * 60_000;
+// The newest quote is normally under 30 s old and the board reloads each minute; 3 minutes means the feed stalled.
+const QUOTES_LATE_MS = 3 * 60_000;
+const QUOTES_STALE_MS = 10 * 60_000;
+const NO_EVENTS: CalendarEvent[] = [];
 const RUN_CARD_LIMIT = 4;
 // The live zone shows at most three hours after the last hourly close.
 const LIVE_ZONE_MAX_MS = 3 * HOUR_MS;
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
-const secondFormatter = new Intl.DateTimeFormat("zh-CN", {
-  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZone: "Asia/Shanghai",
-});
 const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai",
 });
@@ -55,15 +59,6 @@ function money(value: number | null | undefined) {
 function tone(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value) || value === 0) return "text-muted";
   return value > 0 ? "text-success" : "text-danger";
-}
-
-function age(at: number, nowMs: number) {
-  const ms = nowMs - at;
-  if (!Number.isFinite(ms)) return "—";
-  if (ms < 60_000) return "刚刚";
-  if (ms < HOUR_MS) return `${Math.floor(ms / 60_000)} 分钟前`;
-  if (ms < 24 * HOUR_MS) return `${Math.floor(ms / HOUR_MS)} 小时前`;
-  return `${Math.floor(ms / (24 * HOUR_MS))} 天前`;
 }
 
 function SymbolLink({ symbol, className = "" }: { symbol: string; className?: string }) {
@@ -179,13 +174,14 @@ function CardMetrics({ coin, ticker, liquidation }: { coin: RunnerCoin; ticker?:
   );
 }
 
-function CardHeader({ coin, ticker, pill, pillClass }: { coin: RunnerCoin; ticker?: Ticker; pill: string; pillClass: string }) {
+function CardHeader({ coin, ticker, pill, pillClass, tags }: { coin: RunnerCoin; ticker?: Ticker; pill: string; pillClass: string; tags?: ReactNode }) {
   const live = ticker?.price ?? coin.price;
   return (
     <header className="flex items-start justify-between gap-2">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <SymbolLink symbol={coin.symbol} className="text-lg" />
         <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${pillClass}`}>{pill}</span>
+        {tags}
       </div>
       <div className="shrink-0 text-right">
         <span className="block font-mono text-base font-extrabold tabular-nums text-foreground">{price(live)}</span>
@@ -195,7 +191,9 @@ function CardHeader({ coin, ticker, pill, pillClass }: { coin: RunnerCoin; ticke
   );
 }
 
-function RunCard({ coin, ticker, minutes, liquidation }: { coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null }) {
+function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS }: {
+  coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[];
+}) {
   const live = ticker?.price ?? coin.price;
   const day = Math.max(1, Math.ceil((coin.asOfMs - coin.baseAt) / (24 * HOUR_MS)));
   const drawdown = 100 * (1 - live / Math.max(coin.peak, live));
@@ -206,7 +204,8 @@ function RunCard({ coin, ticker, minutes, liquidation }: { coin: RunnerRunning; 
   return (
     <li id={`coin-${coin.symbol}`} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={`${topping ? "见顶迹象" : "主升中"} · 第 ${day} 天`}
-        pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"} />
+        pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}
+        tags={<MacroEventTag events={events} atMs={coin.startedAt} />} />
       <p className="mt-1.5 text-[13px] text-muted">
         起涨 <b className="font-mono text-foreground">{price(coin.base)}</b> <span className="text-[11px]">{dateTimeFormatter.format(coin.baseAt)}</span>
         {" → "}现价 <b className="text-success">{pct(100 * (live / coin.base - 1), 0)}</b>
@@ -232,12 +231,15 @@ function RunCard({ coin, ticker, minutes, liquidation }: { coin: RunnerRunning; 
   );
 }
 
-function ExitCard({ coin, ticker, minutes, liquidation }: { coin: RunnerExit; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null }) {
+function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS }: {
+  coin: RunnerExit; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[];
+}) {
   const live = ticker?.price ?? coin.price;
   const since = 100 * (live / coin.triggerPrice - 1);
   return (
     <li id={`coin-${coin.symbol}`} className="min-w-0 rounded-xl border border-danger/25 bg-workspace-surface p-4">
-      <CardHeader coin={coin} ticker={ticker} pill={`庄撤退 · ${coin.strength === "strong" ? "强" : "中"}`} pillClass="bg-danger-soft text-danger" />
+      <CardHeader coin={coin} ticker={ticker} pill={`庄撤退 · ${coin.strength === "strong" ? "强" : "中"}`} pillClass="bg-danger-soft text-danger"
+        tags={<MacroEventTag events={events} atMs={coin.triggeredAt} />} />
       <p className="mt-1.5 text-[13px] text-muted">
         前期 <b className="text-success">{pct(coin.pumpPct, 0)}</b> <span className="font-mono text-[11px]">{price(coin.base)} → {price(coin.peak)}</span>
         {" · "}已从高点回撤 <b className="text-danger">-{(100 * (1 - live / coin.peak)).toFixed(1)}%</b>
@@ -364,6 +366,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   const stale = !data.runners || nowMs - computedAt > RUNNERS_STALE_MS;
   const R = RUNNER_RULES, B = RUNNER_BACKTEST;
   // null while the liquidation stream has gaps; undefined from an older API response.
+  const events = data.context?.calendar.events ?? NO_EVENTS;
   const liquidationOf = (symbol: string) => (data.liquidations === undefined ? undefined : data.liquidations === null ? null : data.liquidations[symbol]);
 
   return (
@@ -372,10 +375,9 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
       <p className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
         <span className={`inline-block size-2 rounded-full ${connection === "live" && online === total && !stale ? "bg-success" : "bg-warning"}`} />
         <span>行情 {online}/{total} 在线</span>
-        <span>· 报价 {quoteAt ? <time data-quote-time dateTime={new Date(quoteAt).toISOString()} className="font-mono tabular-nums">{secondFormatter.format(quoteAt)}</time> : "—"}</span>
-        <span className={stale ? "text-warning" : undefined}>
-          · 阶段 {data.runners ? `${age(computedAt, nowMs)}更新 · 整点重算，离场与撤退每 15 分钟确认` : "尚未计算，等待下一个整点"}
-        </span>
+        <span data-quote-time>· <FreshnessBadge label="报价" atMs={quoteAt || null} nowMs={nowMs} warnMs={QUOTES_LATE_MS} staleMs={QUOTES_STALE_MS} /></span>
+        <span>· <FreshnessBadge label="阶段" atMs={data.runners ? computedAt : null} nowMs={nowMs} warnMs={RUNNERS_LATE_MS}
+          staleMs={RUNNERS_STALE_MS} empty="尚未计算，等待下一个整点" />{data.runners ? " · 整点重算，离场与撤退每 15 分钟确认" : null}</span>
         {data.runners ? <span>· 覆盖 {data.runners.universe} 个合约</span> : null}
         {connection === "retrying" ? <span className="text-warning">· 连接重试中</span> : null}
       </p>
@@ -385,6 +387,13 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
         {refreshing ? "刷新中" : "刷新"}
       </button>
       </div>
+
+      {data.context ? (
+        <div className="grid min-w-0 items-start gap-3 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <MarketTemperatureStrip temperature={data.context.temperature} nowMs={nowMs} />
+          <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="crypto" />
+        </div>
+      ) : null}
 
       <KpiStrip label="妖币雷达概览">
         <KpiTile label="主升中" value={running.length} valueClassName="text-success" hint={`7 天 ≥+${R.runGainPct}% 且贴近高点`} />
@@ -405,14 +414,14 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
             {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
           </button> : null}
           note={<>{B.coins} 个合约的回测里，此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}：扣费后基本打平，新上线的币上为负。只作观察，不是买点；离场线是纪律，不是预测。</>}>
-          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} />)}
+          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
         </Column>
         <div className="grid min-w-0 gap-4">
           <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
             rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
             empty="当前没有大涨后破位的币"
             note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向），盈亏比 {B.exitStrong.profitFactor}。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
-            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} />)}
+            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
           </Column>
           <section aria-label="启动观察" className="min-w-0 rounded-xl bg-workspace-surface p-4">
             <header className="mb-1 flex items-baseline justify-between gap-2">

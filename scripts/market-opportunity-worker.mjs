@@ -49,7 +49,7 @@ const signalsTask = (async () => {
   do {
     const startedAt = Date.now();
     try {
-      const result = await runMarketSignalsCycle();
+      const result = await runMarketSignalsCycle({ context: {} });
       logWorker("market.signals.done", {
         durationMs: Date.now() - startedAt,
         ...result,

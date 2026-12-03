@@ -442,6 +442,14 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       last_session TEXT,
       symbols_json TEXT NOT NULL
     );
+    -- Market temperature and the calendar sources: one row each, last good value kept on a failed refresh.
+    CREATE TABLE IF NOT EXISTS market_context (
+      key TEXT PRIMARY KEY,
+      json TEXT,
+      ok_at INTEGER,
+      tried_at INTEGER NOT NULL,
+      error TEXT
+    );
   `);
 
   function transaction<T>(fn: () => T): T {
@@ -661,6 +669,26 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
         lastSession: row.last_session === null ? null : String(row.last_session),
         symbols: parseJson<EquitySymbolState[]>(row.symbols_json, []),
       };
+    },
+    readContext<T>(key: string): { value: T | null; okAt: number | null; triedAt: number; error: string | null } | null {
+      const row = db.prepare("SELECT * FROM market_context WHERE key=?").get(key) as Row | undefined;
+      if (!row) return null;
+      return {
+        value: row.json === null ? null : parseJson<T | null>(row.json, null),
+        okAt: row.ok_at === null ? null : Number(row.ok_at),
+        triedAt: Number(row.tried_at),
+        error: row.error === null ? null : String(row.error),
+      };
+    },
+    writeContext(key: string, value: unknown, nowMs: number) {
+      db.prepare(`INSERT INTO market_context(key,json,ok_at,tried_at,error) VALUES (?,?,?,?,NULL)
+        ON CONFLICT(key) DO UPDATE SET json=excluded.json, ok_at=excluded.ok_at, tried_at=excluded.tried_at, error=NULL`)
+        .run(key, JSON.stringify(value), nowMs, nowMs);
+    },
+    /** Records a failed refresh and keeps the last good value. */
+    markContextError(key: string, error: string, nowMs: number) {
+      db.prepare(`INSERT INTO market_context(key,json,ok_at,tried_at,error) VALUES (?,NULL,NULL,?,?)
+        ON CONFLICT(key) DO UPDATE SET tried_at=excluded.tried_at, error=excluded.error`).run(key, nowMs, error.slice(0, 300));
     },
     readRunnerQuarterChecked() {
       const row = db.prepare("SELECT checked_ms FROM market_runner_quarter WHERE id=1").get() as Row | undefined;

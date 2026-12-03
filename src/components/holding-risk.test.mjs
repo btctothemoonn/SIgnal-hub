@@ -10,15 +10,20 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const directory = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(directory, "holding-risk.tsx"), "utf8");
 const temporary = join(directory, `holding-risk.runtime-${process.pid}.mjs`);
+const contextRuntime = join(directory, `market-context.for-holding-risk-${process.pid}.mjs`);
 const lib = (name) => pathToFileURL(join(directory, "..", "lib", `${name}.ts`)).href;
 
 const text = (node) => node.children.map(child => (typeof child === "string" || typeof child === "number" ? String(child) : text(child))).join("");
 
 let renderer;
 try {
-  writeFileSync(temporary, ts.transpileModule(source, {
-    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 }, fileName: "holding-risk.tsx",
-  }).outputText.replace('"@/lib/holding-risk"', `"${lib("holding-risk")}"`).replace('"@/lib/holding-display"', `"${lib("holding-display")}"`), "utf8");
+  const compilerOptions = { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 };
+  // The freshness badge comes from the shared market-context component.
+  writeFileSync(contextRuntime, ts.transpileModule(readFileSync(join(directory, "market-context.tsx"), "utf8"), { compilerOptions, fileName: "market-context.tsx" })
+    .outputText.replace('"@/lib/market-calendar"', `"${lib("market-calendar")}"`).replace('"@/lib/market-temperature"', `"${lib("market-temperature")}"`), "utf8");
+  writeFileSync(temporary, ts.transpileModule(source, { compilerOptions, fileName: "holding-risk.tsx" })
+    .outputText.replace('"@/lib/holding-risk"', `"${lib("holding-risk")}"`).replace('"@/lib/holding-display"', `"${lib("holding-display")}"`)
+    .replace('"@/components/market-context"', `"${pathToFileURL(contextRuntime).href}"`), "utf8");
   const { PortfolioRiskCard, PositionRiskLine, buildRiskRows } = await import(`${pathToFileURL(temporary).href}?run=${Date.now()}`);
 
   const position = (over) => ({ symbol: "AAAUSDT", side: "LONG", amount: 10, entryPrice: 90, markPrice: 80, unrealizedPnl: -100, liquidationPrice: 60,
@@ -85,8 +90,10 @@ try {
   const waiting = text(renderer.root.findByProps({ "data-holding-portfolio-risk": true }));
   assert.match(waiting, /beta 计算中/);
   assert.match(waiting, /持仓风控暂时不可用/);
+  assert.equal(renderer.root.findByProps({ "data-freshness-label": "更新" }).props["data-freshness"], "missing", "no stats yet");
   console.log("ok - holding risk line and portfolio card render trail, liquidation order and exposure");
 } finally {
   if (renderer) await act(async () => renderer.unmount());
   rmSync(temporary, { force: true });
+  rmSync(contextRuntime, { force: true });
 }

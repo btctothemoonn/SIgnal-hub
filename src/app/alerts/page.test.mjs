@@ -39,4 +39,12 @@ assert.match(read("../../lib/market-runners-view.ts"), /getRecentLiquidations/);
 assert.match(runners, /B\.coins/);
 assert.match(runners, /只作观察，不是买点/);
 
+// Tier 2 (2026-12-03): market temperature and the event calendar on top, data-age badges, event tags on cards.
+for (const name of ["MarketTemperatureStrip", "EventCalendarStrip", "MacroEventTag", "FreshnessBadge"]) assert.match(runners, new RegExp(name));
+for (const name of ["EventCalendarStrip", "EarningsTag", "FreshnessBadge"]) assert.match(equities, new RegExp(name));
+assert.match(read("../../lib/market-runners-view.ts"), /readMarketContext\(signals, "crypto", nowMs\)/);
+assert.match(read("../../lib/market-equities-view.ts"), /readMarketContext\(signals, "equities", nowMs\)/);
+assert.match(readFileSync(new URL("../../../scripts/market-opportunity-worker.mjs", import.meta.url), "utf8"), /runMarketSignalsCycle\(\{ context: \{\} \}\)/,
+  "the worker turns on the temperature and calendar refresh");
+
 console.log("ok - alerts page renders the signals board");

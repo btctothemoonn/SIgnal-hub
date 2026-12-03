@@ -18,6 +18,7 @@ import {
   type LedgerHourBar,
 } from "./signal-ledger.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
+import { runMarketContext, type MarketContextResult } from "./market-context-worker.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { ALERT_OUTCOME_BAR_MS, fillAlertOutcome, seedFromEvent, type AlertOutcomeRow } from "./market-alert-outcomes.ts";
 import {
@@ -77,6 +78,7 @@ export type MarketSignalsCycleResult = {
   runnerChecks: { boundaryMs: number; symbols: number; events: number } | null;
   equities: { hourMs: number; symbols: number; breakdowns: number; strong: number } | null;
   ledger: { recorded: number; settled: number; open: number; funding: number; pushed: number };
+  context?: { temperature: MarketContextResult["temperature"]; calendar: MarketContextResult["calendar"] } | null;
   errors: string[];
 };
 
@@ -508,6 +510,8 @@ export async function runMarketSignalsCycle(input: {
   alerts?: AlertsStore;
   signals?: MarketSignalsStore;
   client?: BinanceMarketClient;
+  /** Market temperature and calendar refresh; the worker turns it on, unit tests of other steps leave it off. */
+  context?: { fetchImpl?: (url: string, init?: RequestInit) => Promise<Response> };
 } = {}): Promise<MarketSignalsCycleResult> {
   const env = input.env ?? process.env;
   const cycleStartedAt = Date.now();
@@ -557,6 +561,16 @@ export async function runMarketSignalsCycle(input: {
       await runEquities({ signals, client, nowMs, result });
     } catch (error) {
       result.errors.push(`equities: ${safeError(error)}`);
+    }
+    // Market temperature (hourly) and the event calendar (each source on its own cadence).
+    if (input.context) {
+      try {
+        const context = await runMarketContext({ signals, client, nowMs, env, coinSymbols, fetchImpl: input.context.fetchImpl });
+        result.context = { temperature: context.temperature, calendar: context.calendar };
+        result.errors.push(...context.errors.map(error => `context ${error}`));
+      } catch (error) {
+        result.errors.push(`context: ${safeError(error)}`);
+      }
     }
     // Settle once per new hour of stored bars (crypto or equities), not on every five-minute cycle.
     const settle = Boolean(result.positioning || result.equities);

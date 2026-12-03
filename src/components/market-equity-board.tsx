@@ -2,9 +2,11 @@
 
 import Link from "next/link";
 import { RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { KpiStrip, KpiTile } from "@/components/kpi-tile";
+import { EarningsTag, EventCalendarStrip, FreshnessBadge } from "@/components/market-context";
 import type { AlertWave } from "@/lib/market-alert-flow";
+import type { CalendarEvent } from "@/lib/market-calendar";
 import { getMarketAlertWorkerView } from "@/lib/market-alerts-health";
 import { EQUITY_BACKTEST, EQUITY_RULES } from "@/lib/market-equities";
 import type { MarketEquityBoardData } from "@/lib/market-equities-view";
@@ -22,7 +24,15 @@ const OFF_HOURS_LIMIT = 12;
 const GAP_LIMIT = 8;
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
-const secondFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
+// The newest quote is normally under 30 s old and the board reloads each minute; the session snapshot is
+// recomputed a few minutes after each hour.
+const QUOTES_LATE_MS = 3 * 60_000;
+const QUOTES_STALE_MS = 10 * 60_000;
+const SNAPSHOT_LATE_MS = 75 * 60_000;
+const SNAPSHOT_STALE_MS = 3 * HOUR_MS;
+
+// Earnings of the board's names, for the tag next to each symbol.
+const CalendarContext = createContext<{ events: readonly CalendarEvent[]; nowMs: number }>({ events: [], nowMs: 0 });
 
 const PHASE_LABEL = { open: "美股盘中", pre: "美股盘前", post: "美股盘后", overnight: "美股夜间休市", closed: "美股休市（周末或假日）" } as const;
 
@@ -59,6 +69,7 @@ function duration(ms: number) {
 }
 
 function SymbolCell({ symbol, leveraged }: { symbol: string; leveraged: Leveraged }) {
+  const { events, nowMs } = useContext(CalendarContext);
   return (
     <span className="min-w-0">
       <Link href={`/news?symbol=${encodeURIComponent(symbol)}`} prefetch={false} aria-label={`查看 ${base(symbol)} 实时行情`}
@@ -66,6 +77,7 @@ function SymbolCell({ symbol, leveraged }: { symbol: string; leveraged: Leverage
       {leveraged.length ? <span className="block truncate text-[10.5px] font-bold text-info">
         {leveraged.map(l => `${base(l.symbol)} ${l.multiple > 0 ? `${l.multiple}x` : `反向 ${-l.multiple}x`}`).join(" · ")}
       </span> : null}
+      {events.length ? <span className="block empty:hidden"><EarningsTag events={events} symbol={symbol} nowMs={nowMs} /></span> : null}
     </span>
   );
 }
@@ -261,6 +273,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const progress = open && market.session
     ? (nowMs - market.session.open) / (market.session.close - market.session.open) : sinceClose / closedSpan;
   const R = EQUITY_RULES, B = EQUITY_BACKTEST;
+  const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs }), [data.context, nowMs]);
   const offHours = (
     <Section label="休市异动" dot="bg-warning" count={`${data.offHours.length} 个 · 按幅度排序`}
       rule={`币安美股合约在美股休市时也在交易。这里列出相对上一个收盘价涨跌 ${R.offHoursMovePct}% 以上的标的，财报和新闻常在这时先反映出来。`}
@@ -286,13 +299,15 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   );
 
   return (
+    <CalendarContext.Provider value={calendarValue}>
     <div className="grid min-w-0 gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
           <span className={`inline-block size-2 rounded-full ${connection === "live" && online === workers.length ? "bg-success" : "bg-warning"}`} />
           <span>行情 {online}/{workers.length} 在线</span>
-          <span>· 报价 {data.quoteAt ? <time data-quote-time dateTime={new Date(data.quoteAt).toISOString()} className="font-mono tabular-nums">{secondFormatter.format(data.quoteAt)}</time> : "—"}</span>
-          <span>· 交易日数据 {data.computedAt ? `${timeFormatter.format(Date.parse(data.computedAt))} 更新，每小时重算` : "尚未计算，等待下一个整点"}</span>
+          <span data-quote-time>· <FreshnessBadge label="报价" atMs={data.quoteAt || null} nowMs={nowMs} warnMs={QUOTES_LATE_MS} staleMs={QUOTES_STALE_MS} /></span>
+          <span>· <FreshnessBadge label="交易日数据" atMs={data.computedAt ? Date.parse(data.computedAt) : null} nowMs={nowMs}
+            warnMs={SNAPSHOT_LATE_MS} staleMs={SNAPSHOT_STALE_MS} empty="尚未计算，等待下一个整点" />{data.computedAt ? " · 每小时重算" : null}</span>
           {connection === "retrying" ? <span className="text-warning">· 连接重试中</span> : null}
         </p>
         <button type="button" onClick={refreshNow} disabled={refreshing} aria-label="刷新行情"
@@ -311,6 +326,8 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         <span>{open && market.session ? <>距收盘 <b>{duration(market.session.close - nowMs)}</b></>
           : <>距开盘 <b>{duration(market.next.open - nowMs)}</b> <small className="text-xs text-muted">（北京时间 {timeFormatter.format(market.next.open)}）</small></>}</span>
       </div>
+
+      {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" /> : null}
 
       <KpiStrip label="美股异动概览">
         <KpiTile label={open ? "今日跳空" : "休市异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一收盘 ±${R.offHoursMovePct}% 以上`} />
@@ -350,5 +367,6 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </div>
       </div>
     </div>
+    </CalendarContext.Provider>
   );
 }
