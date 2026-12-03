@@ -107,7 +107,8 @@ function GroupCard({ group, min }: { group: ScorecardGroup; min: number }) {
         <Chip>{group.direction === "long" ? "做多方向" : "做空方向"}</Chip>
         <span className="ml-auto"><StatusBadge status={group.status} n={t?.n ?? 0} min={min} /></span>
       </header>
-      {t || group.mode === "trade" ? (
+      {/* Watched signals with a simulated-trade backtest (主升, 启动观察, 庄撤退 · 中) show it before their first live trade too. */}
+      {t || group.mode === "trade" || bt?.trades !== undefined ? (
         <table className="mt-3 w-full text-xs tabular-nums">
           <thead>
             <tr className="text-left text-muted">
@@ -208,8 +209,8 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
   const snap = data.snapshot;
   const min = snap?.minTrades ?? 20;
   const groups = (snap?.groups[range] ?? []).filter(group => market === "all" || group.market === market);
-  const tradeGroups = groups.filter(group => group.mode === "trade" || group.trade);
-  const observeGroups = groups.filter(group => !(group.mode === "trade" || group.trade));
+  const tradeGroups = groups.filter(group => group.mode === "trade");
+  const observeGroups = groups.filter(group => group.mode !== "trade");
   const lights = (snap?.groups.all ?? []).filter(group => group.status !== "observe");
   const count = (status: ScorecardStatus) => lights.filter(group => group.status === status).length;
   const entries = (snap?.entries ?? []).filter(entry => market === "all" || entry.market === market);
@@ -269,7 +270,7 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
 
       {observeGroups.length ? (
         <section aria-label="观察信号" className="grid min-w-0 gap-3">
-          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">不模拟交易，只看之后的价格变化</span></h2>
+          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">回测里没有可交易的优势：照样记录和结算，不亮状态灯、不发失效提醒</span></h2>
           <div className="grid min-w-0 items-start gap-3 lg:grid-cols-2">{observeGroups.map(group => <GroupCard key={group.key} group={group} min={min} />)}</div>
         </section>
       ) : null}

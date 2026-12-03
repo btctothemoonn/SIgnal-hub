@@ -163,3 +163,33 @@ test("the hourly check carries the trail and the exit thresholds for the next 15
     ["EXITUSDT", series([...flat(210), ...ramp(24, 1, 3), ...flat(12, 2.4), 2.0])]]), 0);
   assert.deepEqual(quiet.checks, []);
 });
+
+test("OI change reads contracts when available, and the card shows how far OI is off its peak", () => {
+  const closes = [...flat(200), ...ramp(48, 1, 2), ...flat(10, 1.95)];
+  const n = closes.length;
+  // Contracts peak at 1000 during the climb, then 30% of them close; the USD value would hide that behind the price.
+  const qty = i => (i < 200 ? 400 : i < 248 ? 400 + 600 * (i - 199) / 48 : 700);
+  const coin = classifyRunner("OIUSDT", series(closes, i => ({ oiQty: qty(i), oiValue: qty(i) * closes[i] })));
+  assert.equal(coin?.stage, "running");
+  assert.equal(coin.oiOffPeakPct, 30);
+  assert.equal(coin.oi24Pct, Number((100 * (qty(n - 1) / qty(n - 25) - 1)).toPrecision(6)));
+  // Without contracts it falls back to the USD value on both ends.
+  const valueOnly = classifyRunner("OIUSDT", series(closes, i => ({ oiValue: qty(i) * closes[i] })));
+  assert.equal(valueOnly.oi24Pct, Number((100 * (qty(n - 1) * closes[n - 1] / (qty(n - 25) * closes[n - 25]) - 1)).toPrecision(6)));
+  // Watch coins have no move to measure from.
+  const watch = classifyRunner("WOIUSDT", series([...flat(200), ...ramp(72, 1, 1.4)], () => ({ oiQty: 100 })));
+  assert.equal(watch?.stage, "watch");
+  assert.equal(watch.oiOffPeakPct, null);
+});
+
+test("an exit measures OI off its peak at the trigger hour", () => {
+  // +150% pump, then a 35% drop that breaks the 12h low; contracts fall 25% from their peak by the trigger.
+  const closes = [...flat(200), ...ramp(48, 1, 2.5), ...flat(12, 2.4), 1.6, ...flat(3, 1.7)];
+  const trigger = 260;
+  // Peak of 1000 contracts at hour 248, down to 750 at the trigger, then collapsing after it.
+  const qty = i => (i < 248 ? 500 + i : i <= trigger ? 1000 - 250 * (i - 248) / 12 : 100);
+  const coin = classifyRunner("EXUSDT", series(closes, i => ({ oiQty: qty(i) })));
+  assert.equal(coin?.stage, "exit");
+  assert.equal(coin.strength, "medium");
+  assert.equal(coin.oiOffPeakPct, 25, "later OI changes do not move the trigger-time reading");
+});

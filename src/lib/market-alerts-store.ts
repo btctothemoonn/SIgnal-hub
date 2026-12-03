@@ -29,6 +29,7 @@ import { createMarketBriefStore } from "./market-alert-brief-store.ts";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import { createTriggerRecorder, initializeTriggerReceipts } from "./market-trigger-snapshots.ts";
 import { initializeAlertsRetention, pruneAlertsRetention } from "./market-alerts-retention.ts";
+import { initializeLiquidationHourly, readRecentLiquidations } from "./market-liquidation-hourly.ts";
 import type { MarketPushObservation } from "./important-push-types.ts";
 
 type DbValue = string | number | null;
@@ -263,6 +264,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   db.exec("PRAGMA synchronous=NORMAL;");
   const briefStore = createMarketBriefStore(db);
   initializeAlertsRetention(db);
+  initializeLiquidationHourly(db);
   const { prune: pruneVolumeObservations, ...volumeObservations } = createVolumeObservationStore(db, transaction);
   const recordTrigger = createTriggerRecorder(db);
   initializeTriggerReceipts(db);
@@ -2058,6 +2060,8 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     recordOpportunityDiagnostic,
     pruneOpportunityDiagnostics,
     recordMarketLiquidation,
+    /** Long/short liquidations over the last hour per symbol, or null when the stream had gaps. */
+    getRecentLiquidations: (symbols: readonly string[], nowMs: number) => readRecentLiquidations(db, symbols, nowMs),
     pruneMarketAlertsRetention,
     getBoardAlerts,
     listAlertEvents,

@@ -31,5 +31,12 @@ assert.match(runners, /RUNNER_BACKTEST/, "shows the replay results next to the l
 assert.match(runners, /刷新行情/, "a manual refresh reads the board at once");
 assert.match(runners, /data-live-price/, "the hourly chart is extended to the live quote");
 assert.match(read("../api/market-runners/route.ts"), /getMarketRunnerBoardData/);
+// Derivatives on the cards: OI in contracts, OI off its peak since the move began, and the last hour's liquidations.
+for (const label of ["OI 24h", "OI 较峰值", "爆仓 1h", "数据不全"]) assert.match(runners, new RegExp(label));
+assert.match(runners, /oiOffPeakWarnPct/);
+assert.match(read("../../lib/market-runners-view.ts"), /getRecentLiquidations/);
+// The notes quote the 517-coin replay, and 主升 is presented as a watch, not an entry.
+assert.match(runners, /B\.coins/);
+assert.match(runners, /只作观察，不是买点/);
 
 console.log("ok - alerts page renders the signals board");

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   LEDGER_RULES,
+  SCORECARD_DEFINITIONS,
   boardScorecard,
   buildScorecardSnapshot,
   createSignalLedgerRepo,
@@ -194,25 +195,32 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
 // ---- scorecard
 {
   const trade = (grossPct) => ({ exitAt: T, exitPrice: 1, reason: "trail", grossPct, feePct: 0.1, fundingPct: 0, netPct: grossPct - 0.1, holdHours: 10 });
-  const rows = (n, gross, over = {}) => Array.from({ length: n }, (_, i) => ledgerRow({ id: `r${over.kind ?? "run"}${i}${gross}`, kind: "runner_run", direction: "long",
-    status: "settled", outcome: { horizons: { "24h": { pct: gross } }, trade: trade(gross), lastBarAt: T }, ...over }));
+  // Strong exits are the board's one trade signal left; 主升 and 启动观察 are watched (see below).
+  const rows = (n, gross, over = {}) => Array.from({ length: n }, (_, i) => ledgerRow({ id: `r${over.kind ?? "exit"}${i}${gross}`, kind: "runner_exit",
+    variant: "strong", direction: "short", status: "settled", outcome: { horizons: { "24h": { pct: gross } }, trade: trade(gross), lastBarAt: T }, ...over }));
+  const runRows = (n, gross) => rows(n, gross, { kind: "runner_run", variant: null, direction: "long" });
   const find = (groups, key) => groups.find(group => group.key === key);
 
-  assert.equal(find(summarizeLedger(rows(5, 3)), "run").status, "insufficient");
-  // 7 wins of +10 and 13 losses of -3: win rate 35%, PF 70/39 = 1.79 -> ok.
-  const okRun = find(summarizeLedger([...rows(7, 10), ...rows(13, -3)]), "run");
-  assert.equal(okRun.status, "ok");
-  assert.equal(okRun.trade.n, 20);
-  assert.equal(okRun.trade.winRatePct, 35);
-  assert.equal(okRun.trade.profitFactor, 1.79);
-  assert.equal(okRun.horizons.find(h => h.key === "24h").hitPct, 35);
+  assert.equal(find(summarizeLedger(rows(5, 3)), "exitStrong").status, "insufficient");
+  // 7 wins of +10 and 13 losses of -3: win rate 35% (not significantly under the backtest's 49%), PF 70/39 = 1.79 -> ok.
+  const okExit = find(summarizeLedger([...rows(7, 10), ...rows(13, -3)]), "exitStrong");
+  assert.equal(okExit.status, "ok");
+  assert.equal(okExit.trade.n, 20);
+  assert.equal(okExit.trade.winRatePct, 35);
+  assert.equal(okExit.trade.profitFactor, 1.79);
   // PF under 1 -> failing.
-  assert.equal(find(summarizeLedger([...rows(7, 3), ...rows(13, -3)]), "run").status, "failing");
-  // PF above 1 but a win rate far under the backtest's 33%: 2 wins out of 40 -> weak.
-  assert.equal(find(summarizeLedger([...rows(2, 100), ...rows(38, -1)]), "run").status, "weak");
+  assert.equal(find(summarizeLedger([...rows(7, 3), ...rows(13, -3)]), "exitStrong").status, "failing");
+  // PF above 1 but a win rate far under the backtest's 49%: 2 wins out of 40 -> weak.
+  assert.equal(find(summarizeLedger([...rows(2, 100), ...rows(38, -1)]), "exitStrong").status, "weak");
   // Late entries are counted but left out of the statistics.
-  const withLate = find(summarizeLedger([...rows(3, 5), ...rows(4, -50, { late: true })]), "run");
+  const withLate = find(summarizeLedger([...rows(3, 5), ...rows(4, -50, { late: true })]), "exitStrong");
   assert.deepEqual([withLate.counts.total, withLate.counts.late, withLate.trade.n], [7, 4, 3]);
+  // 主升 broke even in the 517-coin replay: its trades are simulated and summarized, but it never gets a light.
+  const watchedRun = find(summarizeLedger([...runRows(7, 3), ...runRows(13, -3)]), "run");
+  assert.deepEqual([watchedRun.mode, watchedRun.status, watchedRun.trade.n, watchedRun.trade.profitFactor], ["observe", "observe", 20, 0.54]);
+  assert.equal(find(summarizeLedger([...runRows(7, 10), ...runRows(13, -3)]), "run").horizons.find(h => h.key === "24h").hitPct, 35);
+  assert.equal(find(summarizeLedger(runRows(3, 2)), "watch").status, "observe");
+  assert.equal(find(summarizeLedger(rows(3, 2, { variant: "medium" })), "exitMedium").trade.n, 3, "medium exits are simulated too");
   // Observe groups never get a status light; the compare subset only takes large gaps.
   const gaps = [
     ledgerRow({ id: "g1", kind: "equity_gap", variant: "down", direction: "short", detail: { gapPct: -9 }, outcome: { horizons: { day: { pct: 1 }, next: { pct: -3 } }, trade: null, lastBarAt: T } }),
@@ -223,10 +231,10 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.deepEqual(gapDown.horizons.filter(h => h.key === "next").map(h => [h.subset, h.n, h.meanPct, h.hitPct]), [["all", 2, -1, 50], ["compare", 1, -3, 100]]);
   assert.equal(gapDown.backtest.horizons.next, -2);
 
-  const snapshot = buildScorecardSnapshot([...rows(2, 4)], T, START);
+  const snapshot = buildScorecardSnapshot([...runRows(2, 4)], T, START);
   assert.equal(snapshot.entries.length, 2);
   assert.equal(snapshot.entries[0].horizons["24h"], 4);
-  assert.deepEqual(boardScorecard(snapshot, ["run"]), { run: { n: 2, winRatePct: 100, profitFactor: null, status: "insufficient" } });
+  assert.deepEqual(boardScorecard(snapshot, ["run"]), { run: { n: 2, winRatePct: 100, profitFactor: null, status: "observe" } });
 }
 
 // ---- storage
@@ -301,31 +309,43 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.deepEqual(funding, [["RUNUSDT", row.entryAt, last + 2 * H]]);
   assert.equal(after.status, "open", "horizons up to 7 days are still pending");
   assert.equal(signals.ledger.readScorecard().groups.all.find(group => group.key === "run").counts.late, 1);
+
+  // A release that changes the groups rebuilds the stored snapshot on the next cycle, without waiting for a new hour.
+  signals.ledger.writeScorecard({ ...signals.ledger.readScorecard(), definitions: undefined, computedAt: "2026-01-01T00:00:00.000Z" });
+  const quiet = await runMarketSignalsCycle({ env: {}, nowMs: last + 2 * H + 15 * 60_000, alerts, signals, client });
+  assert.deepEqual([quiet.errors, quiet.positioning, quiet.equities, quiet.ledger.recorded], [[], null, null, 0], "no new hour of bars");
+  const rebuilt = signals.ledger.readScorecard();
+  assert.deepEqual([rebuilt.definitions, rebuilt.computedAt], [SCORECARD_DEFINITIONS, new Date(last + 2 * H + 15 * 60_000).toISOString()]);
+  await runMarketSignalsCycle({ env: {}, nowMs: last + 2 * H + 20 * 60_000, alerts, signals, client });
+  assert.equal(signals.ledger.readScorecard().computedAt, rebuilt.computedAt, "same definitions: not rebuilt every cycle");
   signals.close();
 }
 
 // ---- red-light push: once per change, at most weekly, never from the first snapshot
 {
   const trade = (grossPct) => ({ exitAt: T, exitPrice: 1, reason: "trail", grossPct, feePct: 0.1, fundingPct: 0, netPct: grossPct - 0.1, holdHours: 10 });
-  const rows = (n, gross) => Array.from({ length: n }, (_, i) => ledgerRow({ id: `p${i}${gross}`, kind: "runner_run", direction: "long", status: "settled",
-    outcome: { horizons: {}, trade: trade(gross), lastBarAt: T } }));
+  const rows = (n, gross, kind = "runner_exit") => Array.from({ length: n }, (_, i) => ledgerRow({ id: `p${kind}${i}${gross}`, kind, variant: kind === "runner_exit" ? "strong" : null,
+    direction: kind === "runner_exit" ? "short" : "long", status: "settled", outcome: { horizons: {}, trade: trade(gross), lastBarAt: T } }));
   const healthy = buildScorecardSnapshot([...rows(7, 10), ...rows(13, -3)], T, START);
   const failing = buildScorecardSnapshot([...rows(7, 3), ...rows(13, -3)], T + H, START);
   assert.deepEqual(scorecardStatusPushes(null, failing, T + H, () => null), []);
+  // A watched signal losing money never pushes.
+  const runLosing = buildScorecardSnapshot([...rows(7, 3, "runner_run"), ...rows(13, -3, "runner_run")], T + H, START);
+  assert.deepEqual(scorecardStatusPushes(buildScorecardSnapshot(rows(20, 5, "runner_run"), T, START), runLosing, T + H, () => null), []);
   const [push] = scorecardStatusPushes(healthy, failing, T + H, () => null);
-  assert.equal(push.key, "run");
-  assert.deepEqual([push.event.source, push.event.stage, push.event.episodeId, push.event.target], ["signals", "scorecard_status", `scorecard:run:${T + H}`, "/review"]);
+  assert.equal(push.key, "exitStrong");
+  assert.deepEqual([push.event.source, push.event.stage, push.event.episodeId, push.event.target], ["signals", "scorecard_status", `scorecard:exitStrong:${T + H}`, "/review"]);
   assert.ok(push.event.sourcePublishedAt, "signals pushes need sourcePublishedAt to be delivered");
   const [later] = scorecardStatusPushes(healthy, failing, T + 9 * 24 * H, () => T + H);
   assert.notEqual(later.event.episodeId, push.event.episodeId, "a later red light is a new episode, not a repeat the device skips");
-  assert.match(push.event.title, /主升 可能失效/);
+  assert.match(push.event.title, /庄撤退 · 强 可能失效/);
   assert.deepEqual(scorecardStatusPushes(failing, failing, T + 2 * H, () => null), [], "still red: no repeat");
   assert.deepEqual(scorecardStatusPushes(healthy, failing, T + H, () => T), [], "pushed within the week");
 
   const signals = openMarketSignalsStore(":memory:");
   signals.ledger.writeScorecard(failing);
   signals.queueScorecardPush(push.key, push.event, T + H);
-  assert.equal(signals.ledger.lastStatusPushAt("run"), T + H);
+  assert.equal(signals.ledger.lastStatusPushAt("exitStrong"), T + H);
   assert.deepEqual(signals.readAfter(0, 10).map(row => row.event.id), [push.event.id]);
   assert.equal(signals.revalidate(push.event, T + 2 * H), true);
   signals.ledger.writeScorecard(healthy);

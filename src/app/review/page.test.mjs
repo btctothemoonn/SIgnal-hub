@@ -24,6 +24,8 @@ for (const label of ["交易信号", "观察信号", "最近信号", "上线以�
   assert.match(card, new RegExp(label));
 }
 assert.match(card, /\/api\/scorecard/);
+// Watched signals with a simulated-trade backtest show the trade table before their first live trade.
+assert.match(card, /group\.mode === "trade" \|\| bt\?\.trades !== undefined/);
 
 // Board KPI tiles show the backtest next to the live record and link here.
 for (const board of ["market-runner-board.tsx", "market-equity-board.tsx"]) {

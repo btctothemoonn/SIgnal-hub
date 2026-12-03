@@ -1,6 +1,6 @@
 // Multi-day run lifecycle on closed 1h closes. The board has two jobs: follow a coin that keeps rising
 // (a "妖币" run) until its structure breaks, and flag the exit once a very large pump starts to unwind.
-// Thresholds come from a 2026-05..2026-11 replay over 367 Binance USDT perpetuals; see docs/market-runners.md.
+// Thresholds come from a 2026-05..2026-11 replay over 517 Binance USDT perpetuals; see docs/market-runners.md.
 
 const HOUR_MS = 3_600_000;
 
@@ -30,21 +30,26 @@ export const RUNNER_RULES = {
   sparkHours: 240,
   // Trail breaks and exit breakdowns are confirmed on 15-minute closes between the hourly recomputes.
   quarterMs: 15 * 60_000,
+  // Open interest this far below its peak since the move began is highlighted on the card. In the replay,
+  // 100-200% exits with OI already 20% off its peak broke even; the rest lost (research/runner-derivatives).
+  oiOffPeakWarnPct: 20,
 } as const;
 
 // Replay results shown next to the live signals (fees excluded). Update together with docs/market-runners.md.
+// All 517 USDT perpetuals trading in 2026-12 (the first replay used a partial download of 367 older listings).
 export const RUNNER_BACKTEST = {
   period: "2026-05 ~ 2026-11",
-  coins: 367,
-  run: { trades: 515, winRatePct: 33, meanPct: 2.8, profitFactor: 1.23 },
-  exitStrong: { trades: 104, winRatePct: 56, meanPct: 5.0, profitFactor: 1.71 },
-  // The 100-200% bucket alone: 257 trades at >=100% minus the 104 strong ones.
-  exitMedium: { trades: 153, winRatePct: 41 },
+  coins: 517,
+  run: { trades: 1170, winRatePct: 25, meanPct: 0.3, profitFactor: 1.03 },
+  exitStrong: { trades: 234, winRatePct: 49, meanPct: 2.0, profitFactor: 1.22 },
+  // The 100-200% bucket alone.
+  exitMedium: { trades: 327, winRatePct: 43, meanPct: -0.9, profitFactor: 0.9 },
   // Three rising daily closes (the 启动观察 conditions) traded with the same 25% trail; the live scorecard compares 启动观察 with it.
-  staircase: { trades: 877, winRatePct: 37, meanPct: 1.9, profitFactor: 1.2 },
+  staircase: { trades: 1646, winRatePct: 30, meanPct: 0.4, profitFactor: 1.05 },
 } as const;
 
-export type RunnerBar = { hourMs: number; close: number; oiValue: number | null; funding: number | null };
+/** `oiQty` is open interest in contracts (unaffected by price); `oiValue` is the same in USD. */
+export type RunnerBar = { hourMs: number; close: number; oiValue: number | null; oiQty?: number | null; funding: number | null };
 
 type RunnerBase = {
   symbol: string;
@@ -52,6 +57,8 @@ type RunnerBase = {
   asOfMs: number;
   price: number;
   oi24Pct: number | null;
+  /** How far open interest sits below its peak since the move began: now for a run, at the trigger for an exit. */
+  oiOffPeakPct: number | null;
   funding: number | null;
   spark: number[];
   /** Close time of spark[0]; points are one hour apart. */
@@ -205,10 +212,25 @@ function evaluateRunner(symbol: string, input: readonly RunnerBar[], events: rea
   const sparkFrom = Math.max(0, n - (R.sparkHours - 1));
   let funding: number | null = null;
   for (let k = n; k >= Math.max(0, n - 8) && funding === null; k--) funding = bars[k].funding;
-  const oiNow = bars[n].oiValue, oiThen = bars[n - 24]?.oiValue ?? null;
+  // Contracts when both ends have them, so a price move alone does not read as new positions.
+  const oiAt = (i: number, qty: boolean) => (i < 0 ? null : (qty ? bars[i].oiQty : bars[i].oiValue) ?? null);
+  const hasQty = (i: number) => oiAt(i, true) !== null;
+  const oiChange = (from: number, to: number) => {
+    const qty = hasQty(to) && hasQty(from);
+    const a = oiAt(from, qty), b = oiAt(to, qty);
+    return a && b ? round(100 * (b / a - 1)) : null;
+  };
+  const oiOffPeak = (fromMs: number, to: number) => {
+    const qty = hasQty(to), now = oiAt(to, qty);
+    if (!now) return null;
+    let peak = now;
+    for (let k = to; k >= 0 && closeAt(k) >= fromMs; k--) peak = Math.max(peak, oiAt(k, qty) ?? 0);
+    return round(100 * (1 - now / peak));
+  };
   const base: RunnerBase = {
     symbol, asOfMs: closeAt(n), price,
-    oi24Pct: oiNow && oiThen ? round(100 * (oiNow / oiThen - 1)) : null,
+    oi24Pct: oiChange(n - 24, n),
+    oiOffPeakPct: null,
     funding,
     spark: closes.slice(sparkFrom).map(round),
     sparkStartMs: closeAt(sparkFrom),
@@ -236,7 +258,7 @@ function evaluateRunner(symbol: string, input: readonly RunnerBar[], events: rea
   if (done) {
     const pumpPct = 100 * (done.peak / done.base - 1);
     return { check, coin: {
-      ...base, stage: "exit", strength: pumpPct >= R.exitStrongPumpPct ? "strong" : "medium",
+      ...base, oiOffPeakPct: oiOffPeak(done.baseAt, Math.min(done.idx, n)), stage: "exit", strength: pumpPct >= R.exitStrongPumpPct ? "strong" : "medium",
       triggeredAt: done.triggeredAt, triggerPrice: done.triggerPrice,
       base: done.base, baseAt: done.baseAt, peak: done.peak, peakAt: done.peakAt,
       pumpPct: round(pumpPct), drawdownPct: round(100 * (1 - price / done.peak)),
@@ -246,7 +268,7 @@ function evaluateRunner(symbol: string, input: readonly RunnerBar[], events: rea
     const peak = closes[activeRun.peakIdx], low = closes[activeRun.baseIdx];
     const drawdownPct = 100 * (1 - price / peak);
     return { check, coin: {
-      ...base, stage: drawdownPct >= R.toppingDrawdownPct ? "topping" : "running",
+      ...base, oiOffPeakPct: oiOffPeak(closeAt(activeRun.baseIdx), n), stage: drawdownPct >= R.toppingDrawdownPct ? "topping" : "running",
       startedAt: closeAt(activeRun.startIdx), base: low, baseAt: closeAt(activeRun.baseIdx), peak, peakAt: closeAt(activeRun.peakIdx),
       trail: round(peak * (1 - R.trailPct / 100)),
       gainPct: round(100 * (price / low - 1)), peakGainPct: round(100 * (peak / low - 1)), drawdownPct: round(drawdownPct),

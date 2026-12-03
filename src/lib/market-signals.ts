@@ -567,7 +567,7 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
     // Hourly closes with OI and funding per symbol, oldest first, for the multi-day run lifecycle.
     readPositioningSeries(fromMs: number, symbols: ReadonlySet<string>) {
       const out = new Map<string, RunnerBar[]>();
-      for (const row of db.prepare("SELECT symbol, hour_ms, close, oi_value, funding FROM market_positioning_hourly WHERE hour_ms>=? ORDER BY symbol, hour_ms").all(fromMs) as Row[]) {
+      for (const row of db.prepare("SELECT symbol, hour_ms, close, oi_value, oi_quantity, funding FROM market_positioning_hourly WHERE hour_ms>=? ORDER BY symbol, hour_ms").all(fromMs) as Row[]) {
         const symbol = String(row.symbol);
         if (!symbols.has(symbol)) continue;
         let bars = out.get(symbol);
@@ -575,6 +575,7 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
         bars.push({
           hourMs: Number(row.hour_ms), close: Number(row.close),
           oiValue: row.oi_value === null ? null : Number(row.oi_value),
+          oiQty: row.oi_quantity === null ? null : Number(row.oi_quantity),
           funding: row.funding === null ? null : Number(row.funding),
         });
       }

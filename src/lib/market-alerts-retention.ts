@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { MARKET_PUSH_FRESH_MS } from "./important-push-policy.ts";
+import { rollupLiquidationHours } from "./market-liquidation-hourly.ts";
 import { MARKET_OPPORTUNITY_RULES } from "./market-opportunity-config.ts";
 
 export const ALERTS_RETENTION_BATCH_SIZE = 5000;
@@ -31,6 +32,8 @@ type RetentionResult = {
   diagnostics: number;
   aiRuns: number;
   liquidations: number;
+  /** Finished hours rolled up into market_liquidation_hourly before the minutes are pruned. */
+  liquidationHours?: number;
   events: number;
   scanTimesBackfilled: number;
 };
@@ -106,6 +109,8 @@ export function pruneAlertsRetention(
     )
   `);
 
+  // Keep an hourly copy of the liquidations before their minutes reach the 30-day cutoff.
+  const liquidationHours = rollupLiquidationHours(db, nowMs);
   const beforeLiquidations = nowMs - ALERTS_LIQUIDATION_RETENTION_MS;
   const deleteLiquidations = db.prepare(`
     DELETE FROM market_liquidation_minutes
@@ -143,5 +148,5 @@ export function pruneAlertsRetention(
       events < batchSize
     ) break;
   }
-  return { ran: true, ...totals };
+  return { ran: true, ...totals, liquidationHours };
 }

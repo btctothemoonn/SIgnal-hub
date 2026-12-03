@@ -9,8 +9,8 @@ import * as worker from './web-push-worker.ts';
 const H = 3_600_000, D = 24 * H;
 const at = Date.parse('2026-12-03T10:00:00Z');
 const trade = grossPct => ({ exitAt: at, exitPrice: 1, reason: 'trail', grossPct, feePct: 0.1, fundingPct: 0, netPct: grossPct - 0.1, holdHours: 10 });
-const rows = (n, gross) => Array.from({ length: n }, (_, i) => ({ id: `r${i}:${gross}`, kind: 'runner_run', market: 'crypto', symbol: 'AUSDT',
-  direction: 'long', variant: null, signalAt: at - 10 * D, seenAt: at - 10 * D, entryAt: at - 10 * D, entryPrice: 1, seenPrice: null, late: false,
+const rows = (n, gross) => Array.from({ length: n }, (_, i) => ({ id: `r${i}:${gross}`, kind: 'runner_exit', market: 'crypto', symbol: 'AUSDT',
+  direction: 'short', variant: 'strong', signalAt: at - 10 * D, seenAt: at - 10 * D, entryAt: at - 10 * D, entryPrice: 1, seenPrice: null, late: false,
   detail: {}, status: 'settled', outcome: { horizons: {}, trade: trade(gross), lastBarAt: at } }));
 const healthy = nowMs => buildScorecardSnapshot([...rows(7, 10), ...rows(13, -3)], nowMs, at - 30 * D);
 const failing = nowMs => buildScorecardSnapshot([...rows(7, 3), ...rows(13, -3)], nowMs, at - 30 * D);

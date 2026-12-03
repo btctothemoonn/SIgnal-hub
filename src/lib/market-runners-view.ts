@@ -34,16 +34,19 @@ export function getMarketRunnerBoardData(nowMs = Date.now()) {
   const charted = coins.filter(coin => coin.stage !== "watch");
   const minutesFrom = Math.min(...charted.map(coin => coin.asOfMs), nowMs);
   const minutes = store.getCardMinuteCloses(charted.map(coin => coin.symbol), Math.max(minutesFrom, nowMs - MINUTE_CHART_MS), nowMs);
+  // Last hour's liquidations for the cards; null while the liquidation stream has gaps.
+  const liquidations = store.getRecentLiquidations(coins.map(coin => coin.symbol), nowMs);
   return {
     generatedAt: now,
     runners: snapshot ? { ...snapshot, coins } : null,
     minutes,
+    liquidations,
     flow: { total: waves.length, alerts: events.filter(event => boardSymbols.has(event.symbol)).length, waves: waves.slice(0, FLOW_LIMIT) },
     tickers,
     health,
     latestUpdatedAt,
     positioningAt: meta.lastPositioningAt,
-    // Live results of the two trade signals since the scorecard started, next to their backtest.
+    // Live results since the scorecard started, next to their backtest.
     scorecard,
   };
 }

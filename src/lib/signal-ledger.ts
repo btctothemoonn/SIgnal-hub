@@ -498,15 +498,20 @@ const RB = RUNNER_BACKTEST, EB = EQUITY_BACKTEST;
 const longRule = `收盘进场，-${LEDGER_RULES.long.stopPct}% 硬止损（小时最低价），小时收盘跌破进场后最高收盘 ×${1 - LEDGER_RULES.long.trailPct / 100} 离场，最多 14 天`;
 const shortRule = `收盘做空，收盘站上前高止损，从最低收盘反弹 ${LEDGER_RULES.short.bouncePct}% 离场，最多 14 天`;
 
+// Kinds settled as a simulated trade (the rest only record moves over fixed horizons).
+const SIMULATED_KINDS = new Set<LedgerKind>(["runner_run", "runner_watch", "runner_exit", "equity_breakdown"]);
+
 export const SCORECARD_GROUPS: readonly GroupDef[] = [
-  { key: "run", label: "主升", kind: "runner_run", direction: "long", mode: "trade", rule: longRule,
-    backtest: { period: RB.period, trades: RB.run.trades, winRatePct: RB.run.winRatePct, meanPct: RB.run.meanPct, profitFactor: RB.run.profitFactor, note: "7 天 ≥+50% 且贴近高点" } },
+  // 主升 and 启动观察 broke even over all 517 coins (research/runner-derivatives), so they are watched, not traded:
+  // their trades are still simulated and shown, but they never raise a failing alert.
+  { key: "run", label: "主升", kind: "runner_run", direction: "long", mode: "observe", rule: longRule,
+    backtest: { period: RB.period, trades: RB.run.trades, winRatePct: RB.run.winRatePct, meanPct: RB.run.meanPct, profitFactor: RB.run.profitFactor, note: "7 天 ≥+50% 且贴近高点；回测扣费后打平，仅观察" } },
   { key: "exitStrong", label: "庄撤退 · 强", kind: "runner_exit", variant: "strong", direction: "short", mode: "trade", rule: shortRule,
     backtest: { period: RB.period, trades: RB.exitStrong.trades, winRatePct: RB.exitStrong.winRatePct, meanPct: RB.exitStrong.meanPct, profitFactor: RB.exitStrong.profitFactor, note: `前期涨幅 ≥${RUNNER_RULES.exitStrongPumpPct}%` } },
   { key: "exitMedium", label: "庄撤退 · 中", kind: "runner_exit", variant: "medium", direction: "short", mode: "observe", rule: shortRule,
-    backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, note: "回测基本打平，仅作提醒" } },
-  { key: "watch", label: "启动观察", kind: "runner_watch", direction: "long", mode: "trade", rule: longRule,
-    backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径" } },
+    backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, meanPct: RB.exitMedium.meanPct, profitFactor: RB.exitMedium.profitFactor, note: "回测亏损，仅作提醒" } },
+  { key: "watch", label: "启动观察", kind: "runner_watch", direction: "long", mode: "observe", rule: longRule,
+    backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径，扣费后打平，仅观察" } },
   { key: "breakdown", label: "美股 · 大涨后破位", kind: "equity_breakdown", direction: "short", mode: "trade",
     rule: `收盘做空，收盘站上前高止损，从最低收盘反弹 ${LEDGER_RULES.breakdown.bouncePct}% 离场，最多 ${LEDGER_RULES.breakdown.maxSessions} 个交易日`,
     backtest: { period: EB.period, trades: EB.breakdown.trades, winRatePct: EB.breakdown.winRatePct, meanPct: EB.breakdown.meanPct, profitFactor: EB.breakdown.profitFactor, note: `回撤 ≥${EQUITY_RULES.strongBreakdownPct}% 时盈亏比 ${EB.breakdown.strongProfitFactor}` } },
@@ -525,6 +530,17 @@ export const SCORECARD_GROUPS: readonly GroupDef[] = [
   { key: "strong", label: "美股 · 强势榜", kind: "equity_strong", direction: "long", mode: "observe", rule: "新进入强势榜时的收盘价",
     backtest: { period: EB.period, horizons: { s10: -0.5 }, note: "回测追强势股平均亏损；同期随机持有 10 天平均 -0.5%" } },
 ];
+
+// Fingerprint of everything a release can change in the groups (labels, modes, rules, backtest numbers) plus the
+// fee. The worker rebuilds a stored snapshot whose fingerprint differs, so a release shows its numbers on the next
+// five-minute cycle instead of after the next hour of bars.
+export const SCORECARD_DEFINITIONS = (() => {
+  const text = JSON.stringify([LEDGER_RULE_VERSION, LEDGER_RULES.feePct, LEDGER_RULES.minTrades,
+    SCORECARD_GROUPS.map(({ key, label, mode, rule, direction, backtest }) => [key, label, mode, rule, direction, backtest])]);
+  let hash = 0x811c9dc5; // FNV-1a, 32-bit
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  return (hash >>> 0).toString(16).padStart(8, "0");
+})();
 
 function median(values: number[]) {
   if (!values.length) return null;
@@ -591,7 +607,7 @@ export function summarizeLedger(rows: readonly LedgerEntry[], sinceMs = -Infinit
     const members = rows.filter(row => row.kind === def.kind && (def.variant === undefined || row.variant === def.variant) && row.signalAt >= sinceMs);
     const onTime = members.filter(row => !row.late);
     const settled = onTime.filter(row => row.status === "settled" || row.outcome?.trade);
-    const trade = def.mode === "trade" || def.kind === "runner_exit" ? tradeStats(settled) : null;
+    const trade = SIMULATED_KINDS.has(def.kind) ? tradeStats(settled) : null;
     return {
       key: def.key, market: def.kind.startsWith("runner_") ? "crypto" : "equities", label: def.label, direction: def.direction,
       mode: def.mode, rule: def.rule,
@@ -618,6 +634,8 @@ export type ScorecardEntryView = Pick<LedgerEntry,
 
 export type ScorecardSnapshot = {
   computedAt: string;
+  /** SCORECARD_DEFINITIONS when built; missing in snapshots written before it existed. */
+  definitions?: string;
   startedAt: number;
   feePct: number;
   minTrades: number;
@@ -630,7 +648,7 @@ export type ScorecardSnapshot = {
 export function buildScorecardSnapshot(rows: readonly LedgerEntry[], nowMs: number, startedAt: number): ScorecardSnapshot {
   const sorted = [...rows].sort((a, b) => b.signalAt - a.signalAt || a.id.localeCompare(b.id));
   return {
-    computedAt: new Date(nowMs).toISOString(), startedAt, feePct: LEDGER_RULES.feePct, minTrades: LEDGER_RULES.minTrades, total: rows.length,
+    computedAt: new Date(nowMs).toISOString(), definitions: SCORECARD_DEFINITIONS, startedAt, feePct: LEDGER_RULES.feePct, minTrades: LEDGER_RULES.minTrades, total: rows.length,
     groups: { all: summarizeLedger(sorted), recent: summarizeLedger(sorted, nowMs - SCORECARD_WINDOW_MS) },
     entries: sorted.slice(0, SCORECARD_RECENT_LIMIT).map(row => ({
       id: row.id, kind: row.kind, market: row.market, symbol: row.symbol, direction: row.direction, variant: row.variant,

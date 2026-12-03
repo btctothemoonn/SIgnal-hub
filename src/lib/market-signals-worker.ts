@@ -9,6 +9,7 @@ import {
   needsFunding,
   buildScorecardSnapshot,
   scorecardStatusPushes,
+  SCORECARD_DEFINITIONS,
   runnerLedgerCandidates,
   settleCryptoEntry,
   settleEquityEntry,
@@ -566,9 +567,10 @@ export async function runMarketSignalsCycle(input: {
         result.errors.push(`ledger: ${safeError(error)}`);
       }
     }
-    if (settle || result.ledger.recorded > 0 || !signals.ledger.readScorecard()) {
+    const previous = signals.ledger.readScorecard();
+    // Also rebuild when a release changed the groups' definitions, so the page never shows stale backtest numbers.
+    if (settle || result.ledger.recorded > 0 || previous?.definitions !== SCORECARD_DEFINITIONS) {
       try {
-        const previous = signals.ledger.readScorecard();
         const next = buildScorecardSnapshot(signals.ledger.list(), nowMs, signals.ledger.startedAt());
         signals.ledger.writeScorecard(next);
         for (const { key, event } of scorecardStatusPushes(previous, next, nowMs, groupKey => signals.ledger.lastStatusPushAt(groupKey))) {

@@ -104,6 +104,12 @@ try {
     db.prepare("SELECT symbol FROM market_liquidation_minutes").all().map((row) => row.symbol),
     ["KEEPUSDT"],
   );
+  // Both minutes were rolled up into the long-term hourly table before the old one was pruned.
+  assert.deepEqual(
+    db.prepare("SELECT symbol, long_usdt, short_usdt FROM market_liquidation_hourly ORDER BY hour_ms").all().map(row => ({ ...row })),
+    [{ symbol: "OLDUSDT", long_usdt: 0, short_usdt: 100 }, { symbol: "KEEPUSDT", long_usdt: 100, short_usdt: 0 }],
+  );
+  assert.equal(limited.liquidationHours > 0, true);
   const remainingOldDiagnostics = db.prepare(`
     SELECT COUNT(*) AS value FROM market_opportunity_diagnostics WHERE created_at=?
   `).get(oldDiagnostic).value;

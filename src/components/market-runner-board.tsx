@@ -11,6 +11,7 @@ import type { MarketRunnerBoardData } from "@/lib/market-runners-view";
 import { liveHint, liveWinRate } from "@/lib/scorecard-format";
 
 type Ticker = MarketRunnerBoardData["tickers"][number];
+type Liquidation = { longUsdt: number; shortUsdt: number };
 
 const HOUR_MS = 3_600_000;
 const REFRESH_MIN_GAP_MS = 15_000;
@@ -46,7 +47,8 @@ function pct(value: number | null | undefined, digits = 1) {
 
 function money(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value) || value <= 0) return "—";
-  return new Intl.NumberFormat("zh-CN", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 1 })
+  // Below 万 the compact form keeps full digits, so drop the decimal (US$5916, not US$5915.9).
+  return new Intl.NumberFormat("zh-CN", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: value < 10_000 ? 0 : 1 })
     .format(value).replace(/\.0(?=\D|$)/g, "");
 }
 
@@ -139,12 +141,34 @@ function liveQuote(ticker?: Ticker) {
   return ticker ? { price: ticker.price, at: Date.parse(ticker.updatedAt) } : undefined;
 }
 
-function CardMetrics({ coin, ticker }: { coin: RunnerCoin; ticker?: Ticker }) {
+function oiPeakNote(coin: RunnerCoin) {
+  if (coin.stage === "exit") {
+    return coin.strength === "medium"
+      ? `触发时 OI 比本轮峰值低 ${RUNNER_RULES.oiOffPeakWarnPct}% 以上的中档撤退，回测基本打平；未回落的回测亏损`
+      : "触发时持仓量（合约张数）比本轮起涨以来的峰值低多少";
+  }
+  return "持仓量（合约张数）比本轮起涨以来的峰值低多少；价格还在高位而 OI 已明显回落，说明有人在离场";
+}
+
+function CardMetrics({ coin, ticker, liquidation }: { coin: RunnerCoin; ticker?: Ticker; liquidation?: Liquidation | null }) {
+  const offPeak = coin.oiOffPeakPct ?? null;
   return (
     <dl className="mt-2 flex flex-wrap gap-x-4 gap-y-1 border-t border-line pt-2 text-xs text-muted">
-      <div className="flex gap-1"><dt>OI 24h</dt><dd className={`font-semibold tabular-nums ${tone(coin.oi24Pct)}`}>{pct(coin.oi24Pct)}</dd></div>
+      <div className="flex gap-1" title="持仓量（合约张数）24 小时变化"><dt>OI 24h</dt><dd className={`font-semibold tabular-nums ${tone(coin.oi24Pct)}`}>{pct(coin.oi24Pct)}</dd></div>
+      {coin.stage !== "watch" ? (
+        <div className="flex gap-1" title={oiPeakNote(coin)} data-oi-off-peak>
+          <dt>OI 较峰值</dt>
+          <dd className={`font-semibold tabular-nums ${offPeak != null && offPeak >= RUNNER_RULES.oiOffPeakWarnPct ? "text-warning" : "text-foreground"}`}>
+            {offPeak == null ? "—" : offPeak === 0 ? "峰值" : `-${offPeak.toFixed(1)}%`}</dd>
+        </div>
+      ) : null}
       <div className="flex gap-1"><dt>资金费率</dt><dd className={`font-semibold tabular-nums ${coin.funding != null && Math.abs(coin.funding) >= 0.0003 ? "text-warning" : "text-foreground"}`}>
         {coin.funding == null ? "—" : `${(coin.funding * 100).toFixed(3)}%`}</dd></div>
+      <div className="flex gap-1" title="近 1 小时被强平的多头 / 空头仓位（币安强平推送，每秒最多一笔，偏低估）" data-liquidation>
+        <dt>爆仓 1h</dt>
+        <dd className="font-semibold tabular-nums text-foreground">{liquidation === undefined ? "—" : liquidation === null ? "数据不全"
+          : <>多 <span className={liquidation.longUsdt > 0 ? "text-danger" : undefined}>{liquidation.longUsdt > 0 ? money(liquidation.longUsdt) : "0"}</span> · 空 <span className={liquidation.shortUsdt > 0 ? "text-success" : undefined}>{liquidation.shortUsdt > 0 ? money(liquidation.shortUsdt) : "0"}</span></>}</dd>
+      </div>
       <div className="flex gap-1"><dt>24h 成交额</dt><dd className="font-semibold tabular-nums text-foreground">{money(ticker?.quoteVolume)}</dd></div>
       <div className="flex gap-1"><dt>市值</dt><dd className="font-semibold tabular-nums text-foreground">{money(ticker?.marketCapUsd)}</dd></div>
       <Link href={`/news?symbol=${encodeURIComponent(coin.symbol)}`} prefetch={false} aria-label={`打开 ${base(coin.symbol)} 实时 K 线`}
@@ -171,7 +195,7 @@ function CardHeader({ coin, ticker, pill, pillClass }: { coin: RunnerCoin; ticke
   );
 }
 
-function RunCard({ coin, ticker, minutes }: { coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[] }) {
+function RunCard({ coin, ticker, minutes, liquidation }: { coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null }) {
   const live = ticker?.price ?? coin.price;
   const day = Math.max(1, Math.ceil((coin.asOfMs - coin.baseAt) / (24 * HOUR_MS)));
   const drawdown = 100 * (1 - live / Math.max(coin.peak, live));
@@ -203,12 +227,12 @@ function RunCard({ coin, ticker, minutes }: { coin: RunnerRunning; ticker?: Tick
       <div aria-hidden className="relative mt-1.5 h-2 rounded-full bg-linear-to-r from-warning/50 to-success/50">
         <span className="absolute -top-1 h-4 w-1 -translate-x-1/2 rounded bg-foreground" style={{ left: `${position}%` }} />
       </div>
-      <CardMetrics coin={coin} ticker={ticker} />
+      <CardMetrics coin={coin} ticker={ticker} liquidation={liquidation} />
     </li>
   );
 }
 
-function ExitCard({ coin, ticker, minutes }: { coin: RunnerExit; ticker?: Ticker; minutes?: MinuteClose[] }) {
+function ExitCard({ coin, ticker, minutes, liquidation }: { coin: RunnerExit; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null }) {
   const live = ticker?.price ?? coin.price;
   const since = 100 * (live / coin.triggerPrice - 1);
   return (
@@ -227,7 +251,7 @@ function ExitCard({ coin, ticker, minutes }: { coin: RunnerExit; ticker?: Ticker
         <span>触发后 <b className={tone(-since)}>{pct(since)}</b></span>
       </p>
       <p className="mt-1.5 text-[11.5px] text-muted">失效条件：收盘收复高点 {price(coin.peak)}</p>
-      <CardMetrics coin={coin} ticker={ticker} />
+      <CardMetrics coin={coin} ticker={ticker} liquidation={liquidation} />
     </li>
   );
 }
@@ -339,6 +363,8 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   const computedAt = data.runners ? Date.parse(data.runners.computedAt) : NaN;
   const stale = !data.runners || nowMs - computedAt > RUNNERS_STALE_MS;
   const R = RUNNER_RULES, B = RUNNER_BACKTEST;
+  // null while the liquidation stream has gaps; undefined from an older API response.
+  const liquidationOf = (symbol: string) => (data.liquidations === undefined ? undefined : data.liquidations === null ? null : data.liquidations[symbol]);
 
   return (
     <div className="grid min-w-0 gap-3">
@@ -378,15 +404,15 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
             className="mt-3 w-full rounded-lg border border-line bg-workspace-surface px-3 py-2 text-xs font-medium text-muted hover:text-foreground">
             {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
           </button> : null}
-          note={<>回测中此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}：多数小亏，靠少数翻倍单盈利。离场线是纪律，不是预测。</>}>
-          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} />)}
+          note={<>{B.coins} 个合约的回测里，此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}：扣费后基本打平，新上线的币上为负。只作观察，不是买点；离场线是纪律，不是预测。</>}>
+          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} />)}
         </Column>
         <div className="grid min-w-0 gap-4">
           <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
             rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
             empty="当前没有大涨后破位的币"
-            note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向）。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的只有 {B.exitMedium.winRatePct}%，仅作提醒。</>}>
-            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} />)}
+            note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向），盈亏比 {B.exitStrong.profitFactor}。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
+            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} />)}
           </Column>
           <section aria-label="启动观察" className="min-w-0 rounded-xl bg-workspace-surface p-4">
             <header className="mb-1 flex items-baseline justify-between gap-2">
