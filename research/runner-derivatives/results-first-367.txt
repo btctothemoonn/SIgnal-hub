@@ -1,0 +1,73 @@
+symbols 367
+# Baseline by period (all / May-Aug / Sep-Nov)
+  主升       n= 625 win= 27.8% mean=  1.0% PF=1.11 net PF=1.10 | n= 350 win= 26.9% mean=  1.5% PF=1.15 net PF=1.14 | n= 275 win= 29.1% mean=  0.5% PF=1.05 net PF=1.04
+  三日阶梯     n=1002 win= 32.9% mean=  1.5% PF=1.18 net PF=1.16 | n= 618 win= 30.3% mean=  0.7% PF=1.08 net PF=1.07 | n= 384 win= 37.2% mean=  2.7% PF=1.34 net PF=1.32
+  撤退 强     n= 106 win= 55.7% mean=  4.4% PF=1.57 net PF=1.55 | n=  65 win= 58.5% mean=  6.0% PF=2.02 net PF=2.00 | n=  41 win= 51.2% mean=  1.8% PF=1.17 net PF=1.16
+  撤退 中     n= 158 win= 39.9% mean= -1.7% PF=0.82 net PF=0.81 | n=  95 win= 38.9% mean= -1.9% PF=0.80 net PF=0.79 | n=  63 win= 41.3% mean= -1.4% PF=0.85 net PF=0.84
+# Baseline (should match docs/market-runners.md)
+  主升          n= 625 win= 27.8% mean=  1.0% PF=1.11 net PF=1.10
+  撤退 ≥100%    n= 264 win= 46.2% mean=  0.7% PF=1.09 net PF=1.07
+  撤退 强 ≥200% n= 106 win= 55.7% mean=  4.4% PF=1.57 net PF=1.55
+  撤退 中       n= 158 win= 39.9% mean= -1.7% PF=0.82 net PF=0.81
+
+## H1 主升：OI 24h >0 且资金费 ≤0  (signal better = adopt label)
+  missing derivatives data: 0 of 625
+  all
+    signal   n= 151 win= 19.9% mean= -0.8% PF=0.92 net PF=0.92
+    control  n= 474 win= 30.4% mean=  1.6% PF=1.17 net PF=1.16
+  May-Aug
+    signal   n=  87 win= 20.7% mean= -1.9% PF=0.82 net PF=0.81
+    control  n= 263 win= 28.9% mean=  2.6% PF=1.26 net PF=1.25
+  Sep-Nov (validation)
+    signal   n=  64 win= 18.8% mean=  0.7% PF=1.06 net PF=1.05
+    control  n= 211 win= 32.2% mean=  0.4% PF=1.05 net PF=1.03
+
+## H2 主升：资金费 ≥0.03% 且 OI 24h ≥+50%  (signal worse = adopt downgrade)
+  missing derivatives data: 0 of 625
+  all
+    signal   n=   9 win= 33.3% mean=  9.3% PF=2.06 net PF=2.04
+    control  n= 616 win= 27.8% mean=  0.9% PF=1.09 net PF=1.08
+  May-Aug
+    signal   n=   3 win= 33.3% mean= 27.0% PF=3.70 net PF=3.67
+    control  n= 347 win= 26.8% mean=  1.3% PF=1.13 net PF=1.12
+  Sep-Nov (validation)
+    signal   n=   6 win= 33.3% mean=  0.4% PF=1.05 net PF=1.04
+    control  n= 269 win= 29.0% mean=  0.5% PF=1.05 net PF=1.04
+
+## H3b 中档撤退：OI 较峰值回落 ≥20%  (signal better = usable filter)
+  missing derivatives data: 0 of 158
+  all
+    signal   n= 105 win= 40.0% mean= -1.5% PF=0.83 net PF=0.82
+    control  n=  53 win= 39.6% mean= -2.1% PF=0.80 net PF=0.79
+  May-Aug
+    signal   n=  68 win= 36.8% mean= -2.5% PF=0.73 net PF=0.72
+    control  n=  27 win= 44.4% mean= -0.4% PF=0.96 net PF=0.95
+  Sep-Nov (validation)
+    signal   n=  37 win= 45.9% mean=  0.4% PF=1.05 net PF=1.03
+    control  n=  26 win= 34.6% mean= -3.9% PF=0.63 net PF=0.62
+
+## H4 撤退：OI 1h ≤-5% 且主动买卖比 ≤0.7  (signal better = continuation)
+  missing derivatives data: 0 of 264
+  all
+    signal   n=   0
+    control  n= 264 win= 46.2% mean=  0.7% PF=1.09 net PF=1.07
+  May-Aug
+    signal   n=   0
+    control  n= 160 win= 46.9% mean=  1.3% PF=1.17 net PF=1.15
+  Sep-Nov (validation)
+    signal   n=   0
+    control  n= 104 win= 45.2% mean= -0.2% PF=0.98 net PF=0.97
+
+  H4 forward 24h short-side return (mean):
+    all      signal n=0 —  control n=264 2.4%
+    May-Aug  signal n=0 —  control n=160 2.5%
+    Sep-Nov  signal n=0 —  control n=104 2.2%
+
+## H3a 高位 OI 回落 ≥20% 提前做空（撤退规则管理）
+  all: H3a n= 162 win= 43.2% mean=  0.9% PF=1.11 net PF=1.09
+    later 撤退 signal within 14d: 112; median lead 35h; mean entry price edge 15.1%; those 撤退 trades n= 112 win= 43.8% mean=  1.5% PF=1.18 net PF=1.16
+  May-Aug: H3a n= 102 win= 37.3% mean= -0.9% PF=0.89 net PF=0.88
+    later 撤退 signal within 14d: 82; median lead 35h; mean entry price edge 12.6%; those 撤退 trades n=  82 win= 43.9% mean=  3.8% PF=1.48 net PF=1.47
+  Sep-Nov (validation): H3a n=  60 win= 53.3% mean=  3.9% PF=1.55 net PF=1.53
+    later 撤退 signal within 14d: 30; median lead 30h; mean entry price edge 21.9%; those 撤退 trades n=  30 win= 43.3% mean= -4.8% PF=0.53 net PF=0.53
+  baseline 撤退 for comparison: all n= 264 win= 46.2% mean=  0.7% PF=1.09 net PF=1.07; validation n= 104 win= 45.2% mean= -0.2% PF=0.98 net PF=0.97
