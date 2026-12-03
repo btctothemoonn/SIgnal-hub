@@ -35,22 +35,19 @@ assert.equal(response.headers.get('cache-control'), 'private, no-store');
 const beforeHoldings = calls.length;
 const readonlyOptions = {
   env: { ...env, TRADER_INTERNAL_TOKEN: undefined },
-  loadBinanceHoldings: async () => ({
-    updatedAt: new Date().toISOString(), warnings: [],
-    summary: { futuresAvailableBalance: 80, futuresMarginBalance: 100 },
-    futuresPositions: [{ symbol: 'BTCUSDT', side: 'SHORT', amount: -0.1, notional: 100, entryPrice: 1010,
-      markPrice: 1000, unrealizedPnl: 1, liquidationPrice: 0, leverage: 3 }],
-  }),
 };
 const readonly = await (await run(req('status'), 'status', readonlyOptions)).json();
 assert.equal(readonly.enabled, false);
 assert.equal(readonly.mode, 'readonly');
-assert.equal(readonly.error, null);
-assert.equal(readonly.accounts[0].connected, true);
-assert.equal(readonly.accounts[0].availableBalance, 80);
-assert.equal(readonly.accounts[0].positions[0].size, 0.1);
-assert.equal(readonly.accounts[0].positions[0].side, 'short');
-assert.equal(calls.length, beforeHoldings, 'read-only holdings do not call the order service');
+assert.ok(readonly.error);
+assert.equal(readonly.accounts[0].configured, false);
+assert.equal(readonly.accounts[0].connected, false);
+assert.equal(readonly.accounts[0].availableBalance, null);
+assert.equal(readonly.accounts[0].equity, null);
+assert.deepEqual(readonly.accounts[0].positions, []);
+assert.equal(calls.length, beforeHoldings, 'an unconfigured trader makes no upstream request');
+const routeSource = (await import('node:fs')).readFileSync(new URL('../app/api/trade/status/route.ts', import.meta.url), 'utf8');
+assert.doesNotMatch(routeSource, /binance-holdings|loadBinanceHoldings/, 'trade status must not wire in Holding credentials or cache');
 assert.equal((await run(new Request('https://hub.example/api/trade/status'), 'status', readonlyOptions)).status, 401);
 csrf = status.csrfToken;
 cookies += `; signal_hub_trade_csrf=${csrf}`;
