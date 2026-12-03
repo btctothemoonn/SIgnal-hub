@@ -82,6 +82,22 @@ export function summarizeFuturesExposure() {
 }
 
 export function writeBrowserStorage() {}
+
+export function useHoldingRisk() {
+  return { risk: null, error: null, reload() {}, async saveTrail() {} };
+}
+
+export function buildRiskRows() {
+  return [];
+}
+
+export function PositionRiskLine() {
+  return null;
+}
+
+export function PortfolioRiskCard() {
+  return React.createElement("div", { "data-portfolio-risk-stub": true });
+}
 `,
     "utf8",
   );
@@ -216,6 +232,7 @@ export function writeBrowserStorage() {}
   assert.match(peakDrawdownText, /最高.*\$130\.00/);
 
   assert.equal(renderer.root.findAllByProps({ "data-holding-monitor-stub": true }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ "data-portfolio-risk-stub": true }).length, 1, "the portfolio risk card sits next to the positions");
   await act(async () => renderer.root.findByProps({ id: "holding-tab-us-stocks" }).props.onClick());
   assert.equal(renderer.root.findAllByProps({ "data-holding-monitor-stub": true }).length, 0);
   await act(async () => renderer.root.findByProps({ id: "holding-tab-tracked-accounts" }).props.onClick());

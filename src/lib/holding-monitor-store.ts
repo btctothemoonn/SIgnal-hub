@@ -7,7 +7,8 @@ import type { PushEvent, SequencedPushEvent } from './important-push-types.ts';
 
 type Side = 'LONG' | 'SHORT';
 export type HoldingMonitorPositionInput = {symbol:string;side:Side;amount:number;markPrice:number;fundingRate?:number|null;oiChangePct?:number|null;metricsAt?:string|null};
-export type HoldingMonitorObservation = {id:string;symbol:string;kind:string;direction?:Side;title:string;body:string;occurredAt:string;important:boolean};
+// side: only the position on that side receives it (holding-risk.ts trail lines); priority overrides the adverse/favourable default.
+export type HoldingMonitorObservation = {id:string;symbol:string;kind:string;side?:Side;direction?:Side;priority?:0|1;title:string;body:string;occurredAt:string;important:boolean};
 type Position = {key:string;symbol:string;side:Side;openedAt:string;markPrice:number;fundingRate:number|null;oiChangePct:number|null;metricsAt:string|null;missing:number;epoch:string};
 type State = {account:string|null;updatedAt:string|null;lastSuccessAt:string|null;error:string|null;failures:number;sourceFailures?:number;criticalSourceFailures?:number;healthyScans?:number;outage:string|null;outageNotified?:boolean;lastHealthPushAt?:number|null;positions:Position[]};
 const freshMs = 180_000;
@@ -28,7 +29,9 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
     CREATE TABLE IF NOT EXISTS holding_monitor_events(id TEXT PRIMARY KEY,position_key TEXT,epoch TEXT,kind TEXT NOT NULL,at INTEGER NOT NULL,json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS holding_monitor_events_time ON holding_monitor_events(at);
     CREATE TABLE IF NOT EXISTS holding_monitor_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,json TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS holding_monitor_cooldowns(key TEXT PRIMARY KEY,at INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS holding_monitor_cooldowns(key TEXT PRIMARY KEY,at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS holding_risk_settings(position_key TEXT PRIMARY KEY,trail_pct REAL NOT NULL,updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS holding_risk_stats(id INTEGER PRIMARY KEY CHECK(id=1),computed_at INTEGER NOT NULL,json TEXT NOT NULL);`);
   function read():State {const row=db.prepare('SELECT json FROM holding_monitor_state WHERE id=1').get();return row?JSON.parse(String(row.json)):emptyState();}
   function save(state:State) {db.prepare('INSERT OR REPLACE INTO holding_monitor_state VALUES(1,?)').run(JSON.stringify(state));}
   function transaction<T>(fn:()=>T):T {db.exec('BEGIN IMMEDIATE');try {const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}
@@ -104,7 +107,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
         const at=Date.parse(observation.occurredAt);
         if(!Number.isFinite(at) || at>nowMs || nowMs-at>ttlMs) continue;
         for(const position of next) {
-          if(position.missing || position.symbol!==observation.symbol || at<=Date.parse(position.openedAt)) continue;
+          if(position.missing || position.symbol!==observation.symbol || (observation.side && observation.side!==position.side) || at<=Date.parse(position.openedAt)) continue;
           const id=`holding:${position.epoch}:${observation.id}`;
           const adverse=observation.direction && observation.direction!==position.side;
           const title=`${position.symbol} · ${position.side==='LONG'?'多仓':'空仓'} · ${observation.title}`.slice(0,120);
@@ -115,7 +118,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
           const cooldownKey=`${position.epoch}:${observation.kind}:${observation.direction??''}`;
           const last=Number(db.prepare('SELECT at FROM holding_monitor_cooldowns WHERE key=?').get(cooldownKey)?.at??0);
           if(last && nowMs-last<cooldownMs) continue;
-          append({id,source:'holding',stage:'holding_alert',episodeId:id,priority:adverse?0:1,title,body,target:'/holding',occurredAt:new Date(nowMs).toISOString(),sourcePublishedAt:observation.occurredAt,expiresAt:new Date(at+ttlMs).toISOString(),ruleVersion:'holding-v1',evidence:[position.key,position.epoch]});
+          append({id,source:'holding',stage:'holding_alert',episodeId:id,priority:observation.priority??(adverse?0:1),title,body,target:'/holding',occurredAt:new Date(nowMs).toISOString(),sourcePublishedAt:observation.occurredAt,expiresAt:new Date(at+ttlMs).toISOString(),ruleVersion:'holding-v1',evidence:[position.key,position.epoch]});
           db.prepare('INSERT OR REPLACE INTO holding_monitor_cooldowns VALUES(?,?)').run(cooldownKey,nowMs);
         }
       }
@@ -128,6 +131,14 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
   }
   return {
     applyScan,fail,
+    /** Per-position trail % overrides, keyed `SYMBOL:SIDE`; they outlive the position so a re-open keeps them. */
+    readRiskSettings():Record<string,number> {return Object.fromEntries(db.prepare('SELECT position_key,trail_pct FROM holding_risk_settings').all().map(r=>[String(r.position_key),Number(r.trail_pct)]));},
+    setRiskTrail(key:string,trailPct:number|null,nowMs=Date.now()) {
+      if(trailPct===null) db.prepare('DELETE FROM holding_risk_settings WHERE position_key=?').run(key);
+      else db.prepare('INSERT OR REPLACE INTO holding_risk_settings VALUES(?,?,?)').run(key,trailPct,nowMs);
+    },
+    writeRiskStats(stats:object,nowMs:number) {db.prepare('INSERT OR REPLACE INTO holding_risk_stats VALUES(1,?,?)').run(nowMs,JSON.stringify(stats));},
+    readRiskStats():{computedAt:number;stats:unknown}|null {const row=db.prepare('SELECT computed_at,json FROM holding_risk_stats WHERE id=1').get();return row?{computedAt:Number(row.computed_at),stats:JSON.parse(String(row.json))}:null;},
     snapshot(nowMs=Date.now()) {
       const state=read();
       const stale=!state.lastSuccessAt || nowMs-Date.parse(state.lastSuccessAt)>freshMs;

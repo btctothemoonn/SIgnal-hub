@@ -18,6 +18,13 @@ import {
 } from "@/lib/holding-layout";
 import { USStockHoldingPanel } from "@/components/us-stock-holding-panel";
 import { HoldingMonitorPanel } from "@/components/holding-monitor-panel";
+import {
+  PortfolioRiskCard,
+  PositionRiskLine,
+  buildRiskRows,
+  useHoldingRisk,
+  type HoldingRiskData,
+} from "@/components/holding-risk";
 import { writeBrowserStorage } from "@/lib/browser-storage-store";
 import type {
   BinanceFuturesEquityPoint,
@@ -634,10 +641,16 @@ function FuturesPositionCards({
   positions,
   snapshot,
   history,
+  risk = null,
+  riskError = null,
+  onSaveTrail,
 }: {
   positions: BinanceFuturesPosition[];
   snapshot: BinanceHoldingSnapshot;
   history: BinanceFuturesEquityPoint[];
+  risk?: HoldingRiskData | null;
+  riskError?: string | null;
+  onSaveTrail?: (symbol: string, side: "LONG" | "SHORT", trailPct: number | null) => Promise<void>;
 }) {
   if (positions.length === 0) {
     return <EmptyState>暂无合约持仓</EmptyState>;
@@ -645,6 +658,10 @@ function FuturesPositionCards({
 
   const rows = buildFuturesExposureRows(positions);
   const exposure = summarizeFuturesExposure(rows);
+  // Holding risk (holding-risk.tsx): trail line, liquidation order and loss to stop per position.
+  const riskRows = buildRiskRows(positions, snapshot, risk);
+  const riskRowOf = new Map(riskRows.map((row) => [`${row.symbol}:${row.side}`, row]));
+  const saveTrail = onSaveTrail ?? (async () => {});
 
   return (
     <section className="space-y-3">
@@ -862,6 +879,13 @@ function FuturesPositionCards({
                     </div>
                   </div>
                 </div>
+                {riskRowOf.get(`${position.symbol}:${position.side}`) ? (
+                  <PositionRiskLine
+                    row={riskRowOf.get(`${position.symbol}:${position.side}`)!}
+                    risk={risk}
+                    onSaveTrail={(trailPct) => saveTrail(position.symbol, position.side, trailPct)}
+                  />
+                ) : null}
               </article>
             );
           })}
@@ -934,6 +958,7 @@ function FuturesPositionCards({
             </div>
           ) : null}
           </aside>
+          <PortfolioRiskCard rows={riskRows} snapshot={snapshot} risk={risk} error={riskError} />
         </div>
       </div>
     </section>
@@ -1304,6 +1329,7 @@ export function HoldingPanel() {
   const [trackedState, setTrackedState] = useState<LoadState>("idle");
   const [trackedError, setTrackedError] = useState<string | null>(null);
   const trackedAbortRef = useRef<AbortController | null>(null);
+  const holdingRisk = useHoldingRisk(activeHoldingView === "binance", snapshot?.updatedAt ?? null);
 
   const load = useCallback(async ({ force = false }: { force?: boolean } = {}) => {
     abortRef.current?.abort();
@@ -1618,6 +1644,9 @@ export function HoldingPanel() {
             positions={snapshot.futuresPositions}
             snapshot={snapshot}
             history={equityHistory}
+            risk={holdingRisk.risk}
+            riskError={holdingRisk.error}
+            onSaveTrail={holdingRisk.saveTrail}
           />
           <SpotBalanceCards balances={snapshot.spotBalances} />
           <div className="rounded-md border border-line/70 bg-background/45 px-4 py-3 text-xs font-semibold leading-5 text-muted">

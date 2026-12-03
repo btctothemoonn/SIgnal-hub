@@ -102,4 +102,28 @@ try {
   assert.deepEqual(s3.readAfter(0,100).map(x=>x.event.id.split(':').at(-1)),['up','down'],'adverse move after a favourable one still notifies; same direction stays cooled down');
  } finally {s3.close();}
 }
-console.log('ok - holding health only pages for price-scan gaps, with cooldown; alert cooldown per direction');
+{
+ // Holding risk: a side-scoped observation reaches only that side; priority overrides the default.
+ const s4=openHoldingMonitorStore(':memory:');
+ try {
+  const short={...position,side:'SHORT',amount:-1};
+  const up=(t,obs)=>s4.applyScan({account:'a',positions:[position,short],observedAt:new Date(t).toISOString(),observations:obs,nowMs:t});
+  up(now,[]);
+  up(now+60000,[{id:'risk:trail-breach:x',symbol:'BTCUSDT',side:'LONG',kind:'trail_breach',priority:0,title:'跌破离场线',body:'离场线 75',occurredAt:new Date(now+60000).toISOString(),important:true}]);
+  const pushed=s4.readAfter(0,100).map(x=>x.event);
+  assert.equal(pushed.length,1,'the short position does not get the long position\'s trail line');
+  assert.deepEqual([pushed[0].priority,pushed[0].evidence[0]],[0,'BTCUSDT:LONG']);
+  assert.doesNotMatch(pushed[0].body,/相反/,'no direction: not called adverse');
+  assert.equal(s4.snapshot(now+60000).events.filter(e=>e.kind==='trail_breach').length,1);
+
+  assert.deepEqual(s4.readRiskSettings(),{});
+  s4.setRiskTrail('BTCUSDT:LONG',18,now);
+  s4.setRiskTrail('ETHUSDT:SHORT',30,now);
+  s4.setRiskTrail('ETHUSDT:SHORT',null,now);
+  assert.deepEqual(s4.readRiskSettings(),{'BTCUSDT:LONG':18});
+  assert.equal(s4.readRiskStats(),null);
+  s4.writeRiskStats({pairs:[]},now);
+  assert.deepEqual(s4.readRiskStats(),{computedAt:now,stats:{pairs:[]}});
+ } finally {s4.close();}
+}
+console.log('ok - holding health only pages for price-scan gaps, with cooldown; alert cooldown per direction; risk observations by side');

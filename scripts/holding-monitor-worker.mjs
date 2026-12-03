@@ -9,6 +9,9 @@ import { evaluateRestVolatilitySignal } from '../src/lib/market-alerts-core.ts';
 import { getMarketAlertsConfig } from '../src/lib/market-alerts-config.ts';
 import { getMarketAlertWorkerView } from '../src/lib/market-alerts-health.ts';
 import { holdingNewsSourceError } from '../src/lib/holding-news-health.ts';
+import { getCachedBinancePositionPeakTrackings } from '../src/lib/binance-position-drawdown.ts';
+import { HOLDING_RISK_RULES, buildHoldingRiskStats, holdingRiskObservations, positionRisk } from '../src/lib/holding-risk.ts';
+import { fetchHoldingRiskSeries, holdingBenchmarkOf, readHoldingSignalContext } from '../src/lib/holding-risk-sources.ts';
 import { loadWorkerEnv, installWorkerShutdown, waitFor, logWorker } from './market-alerts-worker-runtime.mjs';
 
 await loadWorkerEnv();
@@ -18,6 +21,10 @@ const monitor=openHoldingMonitorStore();const market=openMarketAlertsStore();con
 const metricCache=new Map();
 let premiumCache=[];let premiumsAt=0;
 let previousAccount=null;
+// Beta/correlation inputs change slowly: refresh hourly, or at once when the held symbols change; after a
+// failed kline fetch, retry in 10 minutes.
+const RISK_STATS_MS=3600000,RISK_STATS_RETRY_MS=600000;
+let riskStatsKey='';let riskStatsDueAt=0;
 const fingerprint=config=>createHash('sha256').update(config.apiKey+'|'+config.futuresBaseUrl+'|'+config.portfolioBaseUrl).digest('hex');
 try {
  do {
@@ -76,11 +83,39 @@ try {
    const squeezeHealth=market.getMarketAlertsSnapshot({limit:1}).health.squeeze;
    if(symbols.length && !getMarketAlertWorkerView(squeezeHealth,now).online) sourceError ??= '轧空扫描延迟或离线';
    const enriched=positions.map(p=>({...p,...readHoldingMetrics(premiumCache.find(v=>v.symbol===p.symbol)??null,metricCache.get(p.symbol)?.rows??[],now)}));
+   // Trail lines (holding-risk.ts): best price since open from the shared peak tracking, per-position trail %.
+   let riskObservations=[];let riskContext=null;
+   try {
+    const trackings=symbols.length?await getCachedBinancePositionPeakTrackings(holdings).catch(()=>[]):[];
+    const settings=monitor.readRiskSettings();
+    const equity=holdings.summary.futuresMarginBalance;
+    const risky=positions.map(p=>{
+     const tracking=trackings.find(t=>t.symbol===p.symbol && t.side===p.side);
+     const input={...p,favorablePrice:tracking?.favorablePrice??null};
+     return {...input,risk:positionRisk(input,settings[`${p.symbol}:${p.side}`]??HOLDING_RISK_RULES.trailPct,equity)};
+    });
+    const context=readHoldingSignalContext();
+    riskObservations=holdingRiskObservations({positions:risky,runner:context.runner,equities:context.equities,observedAt:new Date(started).toISOString()});
+    riskContext=context;
+   } catch {logWorker('holding.monitor.risk_failed');}
    if(enriched.some(p=>p.fundingRate===null || p.oiChangePct===null)) sourceError ??= '部分行情数据暂不可用';
    if(account!==fingerprint(await getBinanceConfig())) throw new Error('account_changed');
    scanSignal.throwIfAborted();
-   if(!controller.signal.aborted) monitor.applyScan({account,observedAt:new Date(started).toISOString(),positions:enriched,observations:collectHoldingObservations(enriched,events,[...items.values()]),nowMs:now,sourceError:priceScanFailed?'部分持仓价格扫描暂不可用':sourceError,sourceCritical:priceScanFailed});
+   if(!controller.signal.aborted) monitor.applyScan({account,observedAt:new Date(started).toISOString(),positions:enriched,observations:[...collectHoldingObservations(enriched,events,[...items.values()]),...riskObservations],nowMs:now,sourceError:priceScanFailed?'部分持仓价格扫描暂不可用':sourceError,sourceCritical:priceScanFailed});
    logWorker('holding.monitor.cycle',{positions:positions.length,status:sourceError?'degraded':'live'});
+   // After the scan, so the kline fetches never delay an alert.
+   const riskKey=symbols.slice().sort().join(',');
+   if(riskContext && symbols.length && (riskKey!==riskStatsKey || Date.now()>=riskStatsDueAt) && !controller.signal.aborted) {
+    try {
+     const benchmarkOf=holdingBenchmarkOf(riskContext);
+     const statsAt=Date.now();
+     const {series,failed}=await fetchHoldingRiskSeries(client,symbols,benchmarkOf,statsAt);
+     // Without the benchmark closes every beta would read as missing: keep the previous stats instead.
+     if(!symbols.some(symbol=>failed.includes(benchmarkOf(symbol)))) monitor.writeRiskStats(buildHoldingRiskStats({symbols,series,benchmarkOf,nowMs:statsAt}),statsAt);
+     riskStatsKey=riskKey;riskStatsDueAt=statsAt+(failed.length?RISK_STATS_RETRY_MS:RISK_STATS_MS);
+     logWorker('holding.monitor.risk_stats',{symbols:symbols.length,failed:failed.length});
+    } catch {logWorker('holding.monitor.risk_stats_failed');}
+   }
   } catch {
    monitor.fail('持仓读取失败，已保留上次持仓',Date.now());
    logWorker('holding.monitor.failed');

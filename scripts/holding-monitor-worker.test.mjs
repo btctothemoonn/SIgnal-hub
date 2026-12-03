@@ -15,4 +15,10 @@ assert.match(worker,/holdingNewsSourceError\(newsStatus,now\)/);
 assert.doesNotMatch(worker,/!newsStatus\.connected \|\| newsStatus\.error/);
 assert.match(deploy,/signal-hub-holding-monitor/);
 assert.match(deploy,/holding-monitor-worker\.mjs/);
-console.log('ok - holding worker uses Holding credentials, rejects partial snapshots and deploys independently');
+// Holding risk (docs/holding-risk.md): trail/board observations join the scan; beta stats refresh after it.
+assert.match(worker,/observations:\[\.\.\.collectHoldingObservations\(enriched,events,\[\.\.\.items\.values\(\)\]\),\.\.\.riskObservations\]/);
+assert.match(worker,/settings\[`\$\{p\.symbol\}:\$\{p\.side\}`\]\?\?HOLDING_RISK_RULES\.trailPct/);
+assert.ok(worker.indexOf('fetchHoldingRiskSeries(client')>worker.indexOf('monitor.applyScan('),'kline fetches never delay an alert');
+assert.match(worker,/failed\.includes\(benchmarkOf\(symbol\)\)/,'missing benchmark closes keep the previous stats');
+assert.match(worker,/RISK_STATS_RETRY_MS/);
+console.log('ok - holding worker uses Holding credentials, rejects partial snapshots and deploys independently; risk joins the scan');
