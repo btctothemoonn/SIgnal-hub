@@ -130,6 +130,23 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
+
+  // Older snapshots may omit the peak time or encode it as null.
+  for (const coin of board.runners.coins) {
+    if (coin.symbol === "RUNNERUSDT") delete coin.peakAt;
+    if (coin.symbol === "RISERUSDT") coin.peakAt = null;
+  }
+  await page.route("**/api/market-runners", route => route.fulfill({ json: board }));
+  await page.getByRole("button", { name: "刷新行情" }).click();
+  await expect(runner.getByText("高点 2.0000", { exact: true })).toBeVisible();
+  await expect(riser.getByText("高点 1.9000", { exact: true })).toBeVisible();
+  await expect(runner.getByText("见顶迹象", { exact: true })).toBeVisible();
+  await expect(riser.getByText("主升中", { exact: true })).toBeVisible();
+  for (const card of [runner, riser]) {
+    const chart = card.getByRole("img");
+    await expect(chart.getByText("起涨", { exact: true })).toBeVisible();
+    await expect(chart.getByText("高点", { exact: true })).toHaveCount(0);
+  }
   await page.getByRole("link", { name: "美股与 ETF", exact: true }).click();
   await expect(page).toHaveURL(/\/alerts\/equities$/);
   expect(errors).toEqual([]);

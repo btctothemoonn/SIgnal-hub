@@ -74,6 +74,10 @@ type Mark = { at: number; label: string; className: string; below?: boolean; pri
 
 type MinuteClose = { at: number; close: number };
 
+function hasMarketTime(at: number) {
+  return Number.isFinite(at) && new Date(at).getTime() > 0;
+}
+
 function RunnerSpark({ coin, marks, line, live, minutes = [], className }: {
   coin: RunnerCoin; marks: Mark[]; line?: number; live?: { price: number; at: number }; minutes?: MinuteClose[]; className: string;
 }) {
@@ -116,6 +120,7 @@ function RunnerSpark({ coin, marks, line, live, minutes = [], className }: {
         <text x={W - 4} y={Math.min(H - 2, y(line) + 15)} textAnchor="end" fill="currentColor" fontSize={13} fontWeight={700}>离场线</text>
       </g> : null}
       {marks.map(mark => {
+        if (!hasMarketTime(mark.at)) return null;
         // A mark after the last hourly close (a 15-minute exit) sits in the live zone at its trigger price.
         const i = index(mark.at);
         const inLive = mark.at > coin.asOfMs && mark.price != null && zoneW > 0;
@@ -200,17 +205,20 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
   coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[]; nowMs: number;
 }) {
   const live = ticker?.price ?? coin.price;
-  // The rise runs from the start low to the peak; a topping card also counts the time since that peak.
-  const rise = stageSpan(coin.peakAt - coin.baseAt);
-  const sincePeak = stageSpan(Math.max(0, Math.max(nowMs, coin.asOfMs) - coin.peakAt));
+  const hasPeakTime = hasMarketTime(coin.peakAt);
   const drawdown = 100 * (1 - live / Math.max(coin.peak, live));
   // Topping is a display state: follow the live price so the pill agrees with the drawdown beside it.
   const topping = drawdown >= RUNNER_RULES.toppingDrawdownPct;
+  let pill = topping ? "见顶迹象" : "主升中";
+  if (hasPeakTime) {
+    pill += ` · 上升 ${stageSpan(coin.peakAt - coin.baseAt)}`;
+    if (topping) pill += ` · 见顶 ${stageSpan(Math.max(nowMs, coin.asOfMs) - coin.peakAt)}`;
+  }
   const room = 100 * (1 - coin.trail / live);
   const position = Math.max(0, Math.min(100, 100 * (live - coin.trail) / (Math.max(coin.peak, live) - coin.trail || 1)));
   return (
     <li id={`coin-${coin.symbol}`} className="min-w-0 rounded-xl bg-workspace-surface p-4">
-      <CardHeader coin={coin} ticker={ticker} pill={topping ? `见顶迹象 · 上升 ${rise} · 见顶 ${sincePeak}` : `主升中 · 上升 ${rise}`}
+      <CardHeader coin={coin} ticker={ticker} pill={pill}
         pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}
         tags={<MacroEventTag events={events} atMs={coin.startedAt} />} />
       <p className="mt-1.5 text-[13px] text-muted">
@@ -230,7 +238,7 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
           : <span>还有 <b className="text-foreground">{room.toFixed(1)}%</b> 空间</span>}
         <span>
           高点 <b className="font-mono text-foreground">{price(coin.peak)}</b>
-          {Number.isFinite(coin.peakAt) ? (
+          {hasPeakTime ? (
             <>{" "}<time dateTime={new Date(coin.peakAt).toISOString()} className="text-[11px] tabular-nums whitespace-nowrap">{dateTimeFormatter.format(coin.peakAt)}</time></>
           ) : null}
         </span>

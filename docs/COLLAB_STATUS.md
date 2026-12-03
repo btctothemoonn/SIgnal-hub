@@ -7,6 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
+| Codex | `codex/runner-peak-release` | `.worktrees/codex-runner-peak-release` | 验收并发布反重力 `6655a17`，用线上雷达样本核对桌面与手机高点时间 | 雷达卡片、对应回归与本协作表 | 已授权上线，发布前验收通过。4 张线上样本在 1440/390/320px 的价格与北京时间一致；缺失或 null 时省略时间、时长和图标记。351 个 Node 测试文件、Chrome 49/49、tsc 与生产构建通过 | 2026-12-04 |
 | Antigravity | `agy/runner-peak-time` | `.worktrees/agy-runner-peak-time` | 雷达卡片「高点 xxx」旁补充北京时间高点时间（复用已有 `peakAt` 与 `dateTimeFormatter`，与「起涨」同格式，不动后端） | `src/components/market-runner-board.tsx`、`e2e/market-runners.spec.ts`、`src/app/alerts/page.test.mjs`、`docs/COLLAB_STATUS.md` | 已基于 `a3602a6` 完成开发与验证：VPS 隔离 worktree 实测 351 个 Node 测试文件、tsc、ESLint（0 错误，改动文件 0 警告）、生产构建及 `e2e/market-runners.spec.ts` Chromium 回归（1440px/390px）全过；仅推 feature 分支，未合并 `main`，未部署 VPS，待用户确认上线 | 2026-12-04 |
 | Codex | `codex/dec04-release-integration` | `.worktrees/codex-dec04-release-integration` | 集成 `69ac545` 验收记录与 `1acc5eb` 交易账户隔离，核对最新主干并整体验证 | `docs/COLLAB_STATUS.md`、交易状态接口及测试 | 已基于 `c0e2a26` 集成验证。351 个 Node 测试文件、49 项 Chrome 回归、类型检查及生产构建通过；真实 HTTP 验证小号未配置、在线与服务断开三种状态。待用户确认上线 | 2026-12-04 |
 | Codex | `codex/dec04-release-acceptance` | `.worktrees/codex-dec04-acceptance` | 验收 c0e2a26 和协作表未验收项 | 验收文档、隔离测试 | 本次验收完成，详见[验收记录](codex-acceptance-2026-12-04.md) | 2026-12-04 |
