@@ -223,12 +223,17 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
         { at: coin.baseAt, label: "起涨", className: "text-info", below: true },
         { at: coin.peakAt, label: "高点", className: "text-accent" },
       ]} />
-      <div className="flex justify-between gap-2 text-[11.5px] text-muted">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[11.5px] text-muted">
         <span>离场线 <b className="font-mono text-foreground">{price(coin.trail)}</b></span>
         {live < coin.trail
           ? <b className="text-danger">现价已跌破离场线，15 分钟收盘确认</b>
           : <span>还有 <b className="text-foreground">{room.toFixed(1)}%</b> 空间</span>}
-        <span>高点 <b className="font-mono text-foreground">{price(coin.peak)}</b></span>
+        <span>
+          高点 <b className="font-mono text-foreground">{price(coin.peak)}</b>
+          {Number.isFinite(coin.peakAt) ? (
+            <>{" "}<time dateTime={new Date(coin.peakAt).toISOString()} className="text-[11px] tabular-nums whitespace-nowrap">{dateTimeFormatter.format(coin.peakAt)}</time></>
+          ) : null}
+        </span>
       </div>
       <div aria-hidden className="relative mt-1.5 h-2 rounded-full bg-linear-to-r from-warning/50 to-success/50">
         <span className="absolute -top-1 h-4 w-1 -translate-x-1/2 rounded bg-foreground" style={{ left: `${position}%` }} />

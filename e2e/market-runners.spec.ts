@@ -110,7 +110,11 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai",
   });
   await expect(runner.getByText(cardDate.format(peak - 48 * H), { exact: true })).toBeVisible();
+  await expect(runner).toContainText(`高点 2.0000 ${cardDate.format(peak)}`);
+  await expect(runner.getByText(cardDate.format(peak), { exact: true })).toBeVisible();
   await expect(riser.getByText(cardDate.format(last + H - 18 * H), { exact: true })).toBeVisible();
+  await expect(riser).toContainText(`高点 1.9000 ${cardDate.format(last + H)}`);
+  await expect(riser.getByText(cardDate.format(last + H), { exact: true })).toBeVisible();
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
     await expect(runner.getByText(`见顶迹象 · 上升 2 天 · 见顶 ${sincePeakHours} 小时`, { exact: true })).toBeVisible();
