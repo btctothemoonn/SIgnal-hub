@@ -114,6 +114,11 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await pane.locator("[data-signal-utility-strip]").getByRole("button", { name: "返回上次阅读", exact: true }).click();
     await expect(pane).toContainText("已返回上次阅读位置");
     expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)).toBe(false);
+    // Read marks survive a full reload (the fixtures reload without the later Telegram copy).
+    await page.reload();
+    await pane.getByRole("button", { name: "12h", exact: true }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(row).toHaveAttribute("data-signal-feed-unread-count", "0");
     expect(errors).toEqual([]);
     await page.screenshot({ path: `test-results/signal-feed-aggregation-${viewport.width}.png`, fullPage: false });
   });

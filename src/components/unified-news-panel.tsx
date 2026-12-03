@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import { SIGNAL_FEED_READ_KEY, parseReadMarks, serializeReadMarks } from "@/lib/signal-feed-read-store";
 import { groupFeedMedia, isMediaPage, playableMediaUrl, xVideoUrl } from "@/lib/feed-media";
 import { SignalFeedFloatingNavigation } from "@/components/signal-feed-floating-navigation";
 import {
@@ -736,6 +737,21 @@ export function UnifiedNewsPanel({
   const [authorMenuOpen, setAuthorMenuOpen] = useState(false);
   const [authorSearch, setAuthorSearch] = useState("");
   const [readItems, setReadItems] = useState<Set<string>>(new Set());
+  // Read marks survive a reload: loaded once after mount, saved whenever they change.
+  const readMarks = useRef<Map<string, number> | null>(null);
+  useEffect(() => {
+    let raw: string | null = null;
+    try { raw = window.localStorage.getItem(SIGNAL_FEED_READ_KEY); } catch { /* storage blocked */ }
+    const marks = parseReadMarks(raw, Date.now());
+    readMarks.current = marks;
+    if (marks.size) queueMicrotask(() => setReadItems((current) => new Set([...marks.keys(), ...current])));
+  }, []);
+  useEffect(() => {
+    if (!readMarks.current) return;
+    try {
+      window.localStorage.setItem(SIGNAL_FEED_READ_KEY, serializeReadMarks(readMarks.current, readItems, Date.now()));
+    } catch { /* storage full or blocked */ }
+  }, [readItems]);
   const [feedRenderWindow, setFeedRenderWindow] = useState({
     key: "",
     count: SIGNAL_FEED_RENDER_BATCH_SIZE,
