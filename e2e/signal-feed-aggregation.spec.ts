@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 const telegramMessage = {
   id: "alpha:11", channelRef: "alpha", channelTitle: "Alpha channel", channelUsername: "alpha", channelId: "11",
@@ -123,3 +123,66 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await page.screenshot({ path: `test-results/signal-feed-aggregation-${viewport.width}.png`, fullPage: false });
   });
 }
+
+test("Signal read marks survive closing the tab and remain local to the browser profile", async ({ page, context, browser, baseURL }) => {
+  const otherStory = {
+    ...telegramMessage, id: "alpha:13", messageUrl: "https://t.me/alpha/13",
+    text: "Separate launch report https://news.example/articles/launch",
+  };
+  const thirdSource = {
+    ...telegramMessage, id: "beta:12", channelRef: "beta", channelTitle: "Beta channel", channelUsername: "beta", channelId: "12",
+    channelLink: "https://t.me/beta", messageUrl: "https://t.me/beta/12", createdAt: "2026-10-02T02:00:00.000Z",
+    text: "Another source https://news.example/articles/protocol",
+  };
+  const feed = [telegramMessage, otherStory];
+  async function serveFeed(profile: BrowserContext) {
+    await profile.route("**/api/telegram?**", route => route.fulfill({ json: { ...telegramSnapshot, feed } }));
+    await profile.route("**/api/x?**", route => route.fulfill({ json: xSnapshot }));
+    await profile.route("**/api/{telegram,x}/events", route => route.fulfill({ status: 204 }));
+  }
+  async function expectUnread(tab: Page, report: number, other: number) {
+    const pane = tab.locator("section[data-signal-feed-pane][data-mobile-command-feed]");
+    await pane.getByRole("button", { name: "12h", exact: true }).click();
+    const cards = pane.locator("article[data-signal-feed-item-id]");
+    await expect(cards).toHaveCount(2);
+    const group = cards.filter({ hasText: "Protocol release" });
+    const single = cards.filter({ hasText: "Separate launch report" });
+    await expect(group).toHaveAttribute("data-signal-feed-unread-count", String(report));
+    await expect(single).toHaveAttribute("data-signal-feed-unread-count", String(other));
+    return { group, single };
+  }
+
+  await serveFeed(context);
+  await page.goto("/login?next=%2F");
+  await page.locator('input[name="password"]').fill(process.env.SIGNAL_E2E_PASSWORD!);
+  await page.locator('button[type="submit"]').click();
+  await expect(page).toHaveURL(/\/$/);
+  const warning = page.getByRole("alertdialog");
+  if (await warning.isVisible()) await warning.getByRole("button", { name: "知道了", exact: true }).click();
+  const { group, single } = await expectUnread(page, 2, 1);
+  await group.press("Enter");
+  await single.press("Enter");
+  await expectUnread(page, 0, 0);
+  await page.reload();
+  await expectUnread(page, 0, 0);
+  await page.close();
+
+  const reopened = await context.newPage();
+  await reopened.goto("/");
+  await expectUnread(reopened, 0, 0);
+  feed.push(thirdSource);
+  await reopened.reload();
+  const updated = await expectUnread(reopened, 1, 0);
+  await expect(updated.group.getByText("新增 1 条未读", { exact: true })).toBeVisible();
+
+  // Keep the same login, but give this profile a new localStorage.
+  const freshProfile = await browser.newContext({ baseURL, storageState: { cookies: await context.cookies(), origins: [] } });
+  try {
+    await serveFeed(freshProfile);
+    const freshTab = await freshProfile.newPage();
+    await freshTab.goto("/");
+    await expectUnread(freshTab, 3, 1);
+  } finally {
+    await freshProfile.close();
+  }
+});
