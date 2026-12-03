@@ -14,12 +14,14 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   const signals = openMarketSignalsStore(marketSignalsDbPath({ SIGNAL_HUB_RUNTIME_DIR: runtime }));
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
+  const now = Date.now();
+  // The last hourly close is an hour old, so the live zone has an hour of minutes to draw.
+  const last = Math.floor(now / H) * H - 2 * H;
   try {
-    const now = Date.now();
-    // The last hourly close is an hour old, so the live zone has an hour of minutes to draw.
-    const last = Math.floor(now / H) * H - 2 * H;
     const coins = {
-      RUNNERUSDT: [...flat(200), ...ramp(48, 1, 2), ...flat(10, 1.95)],
+      // Both runs have a unique low: RUNNER rises for 48h and peaks 10 bars before the last close.
+      RUNNERUSDT: [...flat(199, 1.04), 1, ...ramp(48, 1, 2), ...flat(10, 1.95)],
+      RISERUSDT: [...flat(239, 1.04), 1, ...ramp(18, 1, 1.9)],
       // Pumped +200% and broke down on the latest hour.
       DUMPUSDT: [...flat(221), ...ramp(24, 1, 3), ...flat(12, 2.4), 2.0],
       CLIMBUSDT: [...flat(186), ...ramp(24, 1, 1.05), ...ramp(24, 1.05, 1.15), ...ramp(24, 1.15, 1.3)],
@@ -97,12 +99,31 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   const before = await quoteTime.getAttribute("datetime");
   const refreshed = page.waitForResponse(response => response.url().endsWith("/api/market-runners") && response.ok());
   await page.getByRole("button", { name: "刷新行情" }).click();
-  await refreshed;
+  const board = await (await refreshed).json();
   await expect(page.getByRole("button", { name: "刷新行情" })).toBeEnabled();
   await expect(quoteTime).toHaveAttribute("datetime", before!);
 
+  const peak = last + H - 10 * H;
+  const sincePeakHours = Math.round((Date.parse(board.generatedAt) - peak) / H);
+  const riser = running.locator("#coin-RISERUSDT");
+  const cardDate = new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai",
+  });
+  await expect(runner.getByText(cardDate.format(peak - 48 * H), { exact: true })).toBeVisible();
+  await expect(riser.getByText(cardDate.format(last + H - 18 * H), { exact: true })).toBeVisible();
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
+    await expect(runner.getByText(`见顶迹象 · 上升 2 天 · 见顶 ${sincePeakHours} 小时`, { exact: true })).toBeVisible();
+    await expect(riser.getByText("主升中 · 上升 18 小时", { exact: true })).toBeVisible();
+    const [left, top, below] = await Promise.all([running.boundingBox(), watch.boundingBox(), exits.boundingBox()]);
+    expect(below!.y).toBeGreaterThanOrEqual(top!.y + top!.height - 1);
+    if (viewport.width === 1440) {
+      expect(top!.x).toBeGreaterThanOrEqual(left!.x + left!.width - 1);
+      expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(1);
+      expect(Math.abs(top!.x - below!.x)).toBeLessThanOrEqual(1);
+    } else {
+      expect(top!.y).toBeGreaterThanOrEqual(left!.y + left!.height - 1);
+    }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
   await page.getByRole("link", { name: "美股与 ETF", exact: true }).click();

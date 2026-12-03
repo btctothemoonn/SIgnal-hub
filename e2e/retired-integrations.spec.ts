@@ -24,7 +24,7 @@ test("retired integrations have no settings, navigation, or active endpoints", a
   await page.getByRole("button", { name: "更多", exact: true }).click();
   const moreLinks = page.getByRole("navigation", { name: "更多页面" }).getByRole("link");
   expect(await moreLinks.evaluateAll(items => items.map(item => item.getAttribute("href"))))
-    .toEqual(["/intel", "/stocks", "/settings"]);
+    .toEqual(["/intel", "/stocks", "/review", "/settings"]);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("navigation", { name: "更多页面" })).toHaveCount(0);
 

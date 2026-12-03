@@ -179,33 +179,47 @@ test('browser subscription failure displays its safe setup stage', async ({ page
 });
 
 test('news links open their preserved edition and select crypto or markets', async ({ page }) => {
-  const at = new Date().toISOString();
-  const dateKey = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-  const snapshot: DailyBriefSnapshot = { success: true, status: 'generated', configured: true,
-    period: { key: dateKey, dateKey, label: '通知对应的历史简报', startAt: at, endAt: at, timeZone: 'Asia/Shanghai' },
-    generatedAt: at, model: 'local-test', candidateCount: 2, sourceCounts: { Reuters: 2 }, error: null,
-    brief: { title: '保存的通知简报', marketPulse: '', priorityLine: '', watchVariables: [],
-      items: ['BTC / 加密货币', '宏观 / 地缘政治 / 原油'].map((topic, index) => ({
-        rank: index + 1, importance: 'high', title: `本地重要新闻定位 ${index}`, topic,
-        sourceNames: ['Reuters'], sourceUrls: [], imageUrl: null, whatHappened: '本地事实', investmentImpact: '本地影响', watchNext: '实施',
-        pushAssessedAt: at, pushAssessment: { exceptional: true, category: '已公布的重大政策决定', severity: 5, fact: '正式政策', impact: '重要影响', candidateIndexes: [index + 1] },
-        validatedSources: [{ sourceId: `browser-${index}`, canonicalUrl: `https://www.reuters.com/world/browser-${index}`, source: 'Reuters', publishedAt: at, timeBasis: 'publication' }],
-      })) } };
+  const editions = [
+    { title: '加密市场历史简报', headline: '比特币储备法案正式生效', topic: 'BTC / 加密货币', slug: 'bitcoin-reserve', tab: /币圈/ },
+    { title: '宏观市场历史简报', headline: '美联储公布利率决议', topic: '宏观 / 地缘政治 / 原油', slug: 'fed-rates', tab: /宏观市场/ },
+  ];
+  const now = Date.now();
   const db = new DatabaseSync(process.env.DAILY_BRIEF_DB!);
-  let targets: string[];
-  try { targets = createImportantNewsPushStore(db).appendGeneratedBrief(snapshot, Date.parse(at)).events.map(event => event.target); } finally { db.close(); }
-  expect(targets!).toHaveLength(2);
+  const targets: string[] = [];
+  try {
+    const store = createImportantNewsPushStore(db);
+    // Each historical edition can publish one exceptional item.
+    for (const [index, item] of editions.entries()) {
+      const generatedMs = now - (editions.length - index) * 86_400_000;
+      const at = new Date(generatedMs).toISOString();
+      const dateKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(generatedMs);
+      const snapshot: DailyBriefSnapshot = { success: true, status: 'generated', configured: true,
+        period: { key: dateKey, dateKey, label: '通知对应的历史简报', startAt: at, endAt: at, timeZone: 'Asia/Shanghai' },
+        generatedAt: at, model: 'local-test', candidateCount: 1, sourceCounts: { Reuters: 1 }, error: null,
+        brief: { title: item.title, marketPulse: '', priorityLine: '', watchVariables: [], items: [{
+          rank: 1, importance: 'high', title: item.headline, topic: item.topic,
+          sourceNames: ['Reuters'], sourceUrls: [], imageUrl: null, whatHappened: item.headline, investmentImpact: '本地影响', watchNext: '实施',
+          pushAssessedAt: at, pushAssessment: { exceptional: true, category: '已公布的重大政策决定', severity: 5, fact: item.headline, impact: '重要影响', candidateIndexes: [1] },
+          validatedSources: [{ sourceId: item.slug, canonicalUrl: `https://www.reuters.com/world/${item.slug}`, source: 'Reuters', publishedAt: at, timeBasis: 'publication' }],
+        }] } };
+      const { events } = store.appendGeneratedBrief(snapshot, generatedMs);
+      expect(events).toHaveLength(1);
+      targets.push(events[0].target);
+    }
+  } finally { db.close(); }
+  expect(new Set(targets).size).toBe(editions.length);
   await page.goto('/login?next=/intel');
   await page.getByLabel('Admin password').fill(process.env.SIGNAL_E2E_PASSWORD!);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.waitForURL('**/intel');
-  await expect(page.getByText('保存的通知简报', { exact: true })).toHaveCount(0);
-  for (const [index, target] of targets!.entries()) {
+  for (const { title } of editions) await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  for (const [index, item] of editions.entries()) {
+    const target = targets[index];
     await page.goto(target);
-    await expect(page.getByText('保存的通知简报', { exact: true })).toBeVisible();
-    await expect(page.getByRole('tab', { name: index === 0 ? /币圈/ : /宏观市场/ })).toHaveAttribute('aria-selected', 'true');
-    const card = page.locator('article').filter({ hasText: `本地重要新闻定位 ${index}` });
+    await expect(page.getByText(item.title, { exact: true })).toBeVisible();
+    await expect(page.getByRole('tab', { name: item.tab })).toHaveAttribute('aria-selected', 'true');
+    const card = page.locator('article').filter({ hasText: item.headline });
     await expect(card).toBeInViewport();
-    await expect(card).toHaveAttribute('id', /^news-push-news:/);
+    await expect(card).toHaveAttribute('id', decodeURIComponent(new URL(page.url()).hash.slice(1)));
   }
 });

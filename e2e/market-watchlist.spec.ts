@@ -80,10 +80,10 @@ test("persisted watchlist renders three candidates, retains recap scope through 
     expect(store.saveMarketBriefCache(reports, "watchlist-e2e", nowMs)).toBe(true);
 
     await page.setViewportSize({ width: 1440, height: 1080 });
-    await page.goto("/login?next=%2Falerts");
+    await page.goto("/login?next=%2Falerts%2Flegacy");
     await page.locator('input[name="password"]').fill(process.env.SIGNAL_E2E_PASSWORD!);
     await page.locator('button[type="submit"]').click();
-    await expect(page).toHaveURL(/\/alerts$/);
+    await expect(page).toHaveURL(/\/alerts\/legacy$/);
     const brief = page.locator("[data-market-alert-brief]");
     const rows = brief.locator("[data-market-brief-symbol]");
     await expect(brief.getByRole("button", { name: "跟踪清单", exact: true })).toHaveAttribute("aria-pressed", "true");
@@ -111,9 +111,17 @@ test("persisted watchlist renders three candidates, retains recap scope through 
 
     await brief.getByRole("button", { name: "跟踪清单", exact: true }).click();
     await page.setViewportSize({ width: 390, height: 844 });
+    // The legacy board presents the selected brief as a headline on phones.
+    await expect(brief.getByText(reports["3h"].headline!, { exact: true })).toBeVisible();
     await expect(rows).toHaveCount(3);
-    await expect(trendRow.getByText("小时强势", { exact: true })).toBeVisible();
-    await expect(trendRow.getByText("短线整理", { exact: true })).toBeVisible();
+    await expect(trendRow).toBeHidden();
+    await brief.getByRole("button", { name: "24h 回顾", exact: true }).click();
+    await expect(brief.getByText(updatedHeadline, { exact: true })).toBeVisible();
+    await expect(rows).toHaveCount(5);
+    await expect(rows.first()).toBeHidden();
+    await brief.getByRole("button", { name: "跟踪清单", exact: true }).click();
+    await expect(brief.getByText(reports["3h"].headline!, { exact: true })).toBeVisible();
+    await expect(rows).toHaveCount(3);
     await expect(brief).not.toContainText("数据可能已过期");
     expect(await brief.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
     expect(await brief.evaluate((element) => {
