@@ -206,7 +206,6 @@ async function runPositioning(input: {
   signals: MarketSignalsStore;
   client: BinanceMarketClient;
   nowMs: number;
-  cycleStartedAt: number;
   rules: MarketSignalRules;
   result: MarketSignalsCycleResult;
   coinSymbols: Set<string>;
@@ -220,9 +219,7 @@ async function runPositioning(input: {
   if (meta.lastPositioningHourMs !== null && meta.lastPositioningHourMs >= hourMs) return marks;
 
   const [tickers, premium] = await Promise.all([client.getTickers24h(), client.getPremiumIndex()]);
-  const receivedAtMs = nowMs + Math.max(0, Date.now() - input.cycleStartedAt);
   const funding = new Map<string, number>();
-  const fundingSamples: Array<{ symbol: string; rate: number; observedAtMs: number }> = [];
   for (const row of premium) {
     const rate = exchangeNumber(row.lastFundingRate);
     const symbol = String(row.symbol ?? "");
@@ -230,12 +227,7 @@ async function runPositioning(input: {
     if (symbol && mark !== null && mark > 0) marks.set(symbol, mark);
     if (rate === null || !symbol) continue;
     funding.set(symbol, rate);
-    const observedAtMs = exchangeNumber(row.time);
-    if (observedAtMs !== null && Number.isSafeInteger(observedAtMs) && observedAtMs > 0 && observedAtMs <= receivedAtMs) {
-      fundingSamples.push({ symbol, rate, observedAtMs });
-    }
   }
-  signals.upsertFundingRates(fundingSamples);
   const universe = tickers
     .filter((row) => Number(row.quoteVolume) >= rules.positioningMinQuoteVolume)
     .map((row) => String(row.symbol))
@@ -543,7 +535,7 @@ export async function runMarketSignalsCycle(input: {
     }
     let marks: Map<string, number> | undefined;
     try {
-      marks = await runPositioning({ signals, client, nowMs, cycleStartedAt, rules, result, coinSymbols });
+      marks = await runPositioning({ signals, client, nowMs, rules, result, coinSymbols });
     } catch (error) {
       result.errors.push(`positioning: ${safeError(error)}`);
     }

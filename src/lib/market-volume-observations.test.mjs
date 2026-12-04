@@ -38,13 +38,13 @@ try {
     } finally { reader.close(); }
   }
   store.recordCardMinutes([bar(21, 1_000, "XUSDC"), { ...bar(21, 1_000, "BADUSDT"), low: 103 }], closeTime(22));
-  assert.deepEqual(store.getCardCandles(["XUSDC", "BADUSDT"], closeTime(22)), {});
-  assert.equal(store.getCardCandles(["BTCUSDT"], closeTime(22)).BTCUSDT.length, 23);
+  assert.deepEqual(store.getCardMinuteCloses(["XUSDC", "BADUSDT"], at(0), closeTime(22)), {});
+  assert.equal(store.getCardMinuteCloses(["BTCUSDT"], at(0), closeTime(22)).BTCUSDT.length, 23);
   store.recordCardMinutes(run(61, (i) => bar(140 + i, 10_000, "AAPLUSDT", false)), closeTime(200));
-  const cards = store.getCardCandles(["AAPLUSDT"], closeTime(200));
-  assert.equal(cards.AAPLUSDT.length, 60);
-  assert.deepEqual(cards.AAPLUSDT[0], { at: at(141), open: 100, high: 102, low: 99, close: 101 });
-  assert.equal(cards.AAPLUSDT.at(-1).at, at(200));
+  const cards = store.getCardMinuteCloses(["AAPLUSDT"], at(140), closeTime(200));
+  assert.equal(cards.AAPLUSDT.length, 61);
+  assert.deepEqual(cards.AAPLUSDT[0], { at: closeTime(140), close: 101 });
+  assert.equal(cards.AAPLUSDT.at(-1).at, closeTime(200));
   assert.equal(store.getMarketAlertsSnapshot({ limit: 10 }).events.length, 0);
   store.recordLiquidationCoverage(at(2), at(4));
   store.recordLiquidationCoverage(at(3), at(4));
@@ -53,14 +53,14 @@ try {
     assert.deepEqual(db.prepare("SELECT minute_at FROM market_liquidation_coverage ORDER BY minute_at").all().map(r => r.minute_at), [at(2), at(3)]);
     store.pruneMarketAlertsRetention(at(200) + 31 * 86_400_000);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM market_liquidation_coverage").get().n, 0);
-    assert.deepEqual(store.getCardCandles(["AAPLUSDT"], closeTime(200)).AAPLUSDT ?? [], []);
+    assert.deepEqual(store.getCardMinuteCloses(["AAPLUSDT"], at(0), closeTime(200)).AAPLUSDT ?? [], []);
   } finally { db.close(); }
 } finally {
   store.close();
   rmSync(dir, { recursive: true, force: true });
 }
 
-// The board needs a four-hour view but its quote can advance after the most recent 5m close.
+// The run board's live zone reads minute closes after the last hourly close.
 {
   const chart = openMarketAlertsStore(":memory:");
   try {
@@ -74,21 +74,7 @@ try {
       quoteVolume: i, observeVolume: false,
     }));
     chart.recordCardMinutes(bars.filter((_, i) => i !== 9), now);
-    let five = chart.getCardFiveMinuteCandles([symbol], now)[symbol];
-    assert.equal(five.length, 47, "a missing minute leaves a full gap");
-    assert.deepEqual(five[0], { at: start, open: 100, high: 114, low: 90, close: 105, quoteVolume: 10 });
-    assert.equal(five.at(-1).at, end - step, "the current 5m bucket is unfinished");
-    assert.deepEqual(chart.getLatestCardMinutes([symbol], now), { [symbol]: { at: end + 2 * minute, close: 343 } });
-    assert.deepEqual(chart.getLatestCardMinutes([symbol], now + 61 * minute), {});
-    const native = (at, close = 105) => [at, "100", "110", "90", String(close), "8", at + step - 1, "333"];
-    chart.recordCardFiveMinuteKlines(symbol, [native(start, 103), native(start + step),
-      native(start - step), native(end), native(start + minute), native(start, 200)], now);
-    five = chart.getCardFiveMinuteCandles([symbol], now)[symbol];
-    assert.equal(five.length, 48);
-    assert.deepEqual(five[0], { at: start, open: 100, high: 110, low: 90, close: 103, quoteVolume: 333 });
-    assert.equal(five[1].at, start + step);
-    assert.equal(chart.getCardFiveMinuteCandles([symbol], now + 6 * 60 * minute)[symbol], undefined);
-    assert.deepEqual(chart.getCardCandles([symbol], now)[symbol].at(-1).close, 343);
+    assert.equal(chart.getCardMinuteCloses([symbol], start, now)[symbol].length, 242, "a missing minute stays missing");
     // Minute closes after a given time, keyed by close time, for the run board's live zone.
     const closes = chart.getCardMinuteCloses([symbol, "NONEUSDT"], end - 2 * minute, now);
     assert.deepEqual(closes, { [symbol]: [
@@ -163,11 +149,8 @@ try {
   const streams = new URL(usedUrl).searchParams.get("streams").split("/");
   assert.deepEqual(streams.filter(s => s.startsWith("aaplusdt")), ["aaplusdt@kline_1m"]);
   assert.deepEqual(requests.filter(([symbol]) => symbol === "AAPLUSDT"), [["AAPLUSDT", "1m"]]);
-  const btcFive = wsStore.getCardFiveMinuteCandles(["BTCUSDT"], wall).BTCUSDT.find(bar => bar.at === fiveAt);
-  assert.equal(btcFive.close, 106, "the normal WS seed retains the native five-minute close");
-  assert.equal(btcFive.quoteVolume, 77_000);
-  assert.deepEqual(wsStore.getCardCandles(["BTCUSDT"], wall).BTCUSDT.slice(-2).map(c => c.at), [at(180), at(181)]);
-  assert.equal(wsStore.getCardCandles(["AAPLUSDT"], wall).AAPLUSDT.at(-1).at, at(180));
+  assert.deepEqual(wsStore.getCardMinuteCloses(["BTCUSDT"], at(0), wall).BTCUSDT.slice(-2).map(c => c.at), [closeTime(180), closeTime(181)]);
+  assert.equal(wsStore.getCardMinuteCloses(["AAPLUSDT"], at(0), wall).AAPLUSDT.at(-1).at, closeTime(180));
   const reader = new DatabaseSync(wsPath);
   try {
     assert.deepEqual(reader.prepare("SELECT minute_at FROM market_liquidation_coverage ORDER BY minute_at").all().map(r => r.minute_at), [at(181), at(182), at(183)]);

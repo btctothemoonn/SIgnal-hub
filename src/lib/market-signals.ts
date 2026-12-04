@@ -388,11 +388,6 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       PRIMARY KEY(symbol, hour_ms)
     );
     CREATE INDEX IF NOT EXISTS idx_market_positioning_hour ON market_positioning_hourly(hour_ms);
-    CREATE TABLE IF NOT EXISTS market_card_funding (
-      symbol TEXT PRIMARY KEY,
-      rate REAL NOT NULL,
-      observed_at_ms INTEGER NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS market_symbol_class (
       symbol TEXT PRIMARY KEY,
       underlying_type TEXT NOT NULL,
@@ -535,14 +530,6 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       return db.prepare("SELECT * FROM market_signals WHERE signal_at>=? ORDER BY signal_at DESC")
         .all(new Date(sinceMs).toISOString())
         .map((row) => rowToSignal(row as Row));
-    },
-    upsertFundingRates(rows: Array<{ symbol: string; rate: number; observedAtMs: number }>) {
-      transaction(() => {
-        const stmt = db.prepare(`INSERT INTO market_card_funding(symbol,rate,observed_at_ms) VALUES (?,?,?)
-          ON CONFLICT(symbol) DO UPDATE SET rate=excluded.rate, observed_at_ms=excluded.observed_at_ms
-          WHERE excluded.observed_at_ms >= market_card_funding.observed_at_ms`);
-        for (const row of rows) stmt.run(row.symbol, row.rate, row.observedAtMs);
-      });
     },
     upsertPositioning(rows: Array<{
       symbol: string; hourMs: number; close: number; high?: number | null; low?: number | null;

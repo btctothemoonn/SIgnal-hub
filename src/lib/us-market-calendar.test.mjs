@@ -21,6 +21,11 @@ test("sessions open at 09:30 New York in both offsets, skip weekends and holiday
   assert.deepEqual(usSessionOn(utc(2026, 11, 27)), { key: "2026-11-27", open: utc(2026, 11, 27, 14, 30), close: utc(2026, 11, 27, 18), early: true });
   assert.deepEqual(usSessionsBetween(utc(2026, 11, 25), utc(2026, 12, 1, 23)).map(s => s.key),
     ["2026-11-25", "2026-11-27", "2026-11-30", "2026-12-01"]);
+  // 2028: New Year's Day is a Saturday, so the last session of 2027 still trades; Good Friday and July 3 early close.
+  assert.equal(usSessionOn(utc(2027, 12, 31))?.key, "2027-12-31");
+  assert.equal(usSessionOn(utc(2028, 4, 14)), null, "Good Friday 2028");
+  assert.equal(usSessionOn(utc(2028, 7, 3))?.early, true);
+  assert.equal(usSessionOn(utc(2028, 11, 23)), null, "Thanksgiving 2028");
 });
 
 test("market state: open, post, overnight, pre and weekend", () => {
