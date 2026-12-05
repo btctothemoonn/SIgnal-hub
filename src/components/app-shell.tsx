@@ -7,6 +7,7 @@ import {
   Activity,
   ChartNoAxesCombined,
   ClipboardCheck,
+  Crosshair,
   Ellipsis,
   LogOut,
   Newspaper,
@@ -29,6 +30,7 @@ export type AppShellNavKey =
   | "holding"
   | "stocks"
   | "review"
+  | "watch"
   | "settings";
 
 export type AppShellStatusPill = {
@@ -59,6 +61,7 @@ const shellNavItems: readonly ShellNavItemConfig[] = [
   },
   { key: "holding", label: "Holding", href: "/holding", icon: WalletCards },
   { key: "stocks", label: "STOCKS", href: "/stocks", icon: ChartNoAxesCombined },
+  { key: "watch", label: "重点币", href: "/watch", icon: Crosshair },
   { key: "review", label: "复盘", href: "/review", icon: ClipboardCheck },
   { key: "settings", label: "设置", href: "/settings", icon: Settings },
 ] as const;

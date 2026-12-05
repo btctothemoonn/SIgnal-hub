@@ -1,0 +1,397 @@
+// Five-minute cycle for the 重点监控币 page: market + derivatives, the Korean premium, on-chain transfers and the
+// key balances, plus slower holder (GoPlus) and TVL (DefiLlama) snapshots. Each step fails on its own and keeps the
+// last good value; the chain cursor only moves after a batch of blocks is fully stored.
+import type { EnvLike } from "./important-push-types.ts";
+import { addressBook, getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
+import { classifyTransfer, hourlyFlows, makeResolver, type Transfer, type TransferKind } from "./watch-coin-flows.ts";
+import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchCoinStore } from "./watch-coin-store.ts";
+
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+export const WATCH_RULES = {
+  /** Free BSC nodes answer eth_getLogs for at most 49,999 blocks and keep ~1.5 days (~290k blocks at 0.45 s). */
+  logChunkBlocks: 5_000,
+  maxChunksPerCycle: 60,
+  /** First run and recovery after an outage: start ~25 hours back. */
+  backfillBlocks: 200_000,
+  /** Beyond this the node no longer has the logs; record a gap instead of silently reading empty ranges. */
+  maxCatchUpBlocks: 260_000,
+  confirmations: 3,
+  /** A deposit address that sweeps into an exchange within this window marks the earlier large transfer. */
+  sweepWindowMs: 48 * 3_600_000,
+  probeRefreshMs: 7 * 86_400_000,
+  maxProbesPerCycle: 40,
+  /** A recipient with this many distinct senders in one batch gets probed as a possible hot wallet. */
+  probeFanIn: 5,
+  holdersRefreshMs: 55 * 60_000,
+  tvlRefreshMs: 6 * 3_600_000,
+  fetchTimeoutMs: 20_000,
+} as const;
+
+const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const USER_AGENT = "SignalHub-watch-coin/1.0";
+const hex = (value: number) => `0x${value.toString(16)}`;
+const topicAddress = (topic: string) => `0x${topic.slice(26)}`.toLowerCase();
+
+export type MarketSnapshot = {
+  price: number; markPrice: number | null; change24hPct: number | null; high24h: number | null; low24h: number | null;
+  quoteVolume24h: number | null; funding: number | null; nextFundingAt: number | null;
+  oiUsd: number | null; oiContracts: number | null; cmcCirculating: number | null;
+  globalLongShort: number | null; globalLongPct: number | null; topLongShort: number | null; takerBuySell: number | null;
+  /** Hourly closes, oldest first: [openMs, open, high, low, close, quoteVolume]. */
+  klines: [number, number, number, number, number, number][];
+};
+export type BithumbSnapshot = { krwPrice: number; usdtKrw: number; usdPrice: number; premiumPct: number | null; volume24hUsd: number; change24hPct: number | null };
+export type HolderRow = { address: string; balance: number; pct: number; isContract: boolean };
+export type HoldersSnapshot = {
+  holderCount: number | null; holders: HolderRow[];
+  flags: { label: string; ok: boolean }[];
+  dexLiquidityUsd: number | null;
+};
+export type TvlSnapshot = { tvl: number; series: [number, number][] };
+
+export type WatchCoinCycleResult = {
+  coin: string;
+  market: boolean; bithumb: boolean;
+  chain: { fromBlock: number; toBlock: number; transfers: number; large: number; gap: boolean } | null;
+  balances: number; holders: boolean; tvl: boolean; events: number;
+  errors: string[];
+};
+
+function message(error: unknown) {
+  return (error instanceof Error ? error.message : String(error)).replace(/(key|token|apikey)=[^&\s]+/gi, "$1=…").slice(0, 200);
+}
+
+async function getJson<T>(fetchImpl: FetchLike, url: string): Promise<T> {
+  const response = await fetchImpl(url, { headers: { "user-agent": USER_AGENT }, signal: AbortSignal.timeout(WATCH_RULES.fetchTimeoutMs) });
+  if (!response.ok) throw new Error(`${new URL(url).host} HTTP ${response.status}`);
+  return response.json() as Promise<T>;
+}
+
+function rpcClient(coin: WatchCoinConfig, fetchImpl: FetchLike) {
+  return async function rpc<T>(method: string, params: unknown[]): Promise<T> {
+    let lastError: unknown;
+    for (const url of coin.chain.rpc) {
+      try {
+        const response = await fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": USER_AGENT },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          signal: AbortSignal.timeout(WATCH_RULES.fetchTimeoutMs),
+        });
+        if (!response.ok) throw new Error(`${new URL(url).host} HTTP ${response.status}`);
+        const body = await response.json() as { result?: T; error?: { message?: string } };
+        if (body.error) throw new Error(`${method}: ${body.error.message ?? "rpc error"}`);
+        return body.result as T;
+      } catch (error) { lastError = error; }
+    }
+    throw lastError;
+  };
+}
+type Rpc = ReturnType<typeof rpcClient>;
+
+const n = (value: unknown) => {
+  const parsed = typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : null;
+};
+const first = (rows: unknown) => (Array.isArray(rows) ? (rows.at(-1) as Record<string, unknown> | undefined) ?? {} : {});
+
+async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promise<MarketSnapshot> {
+  const base = "https://fapi.binance.com";
+  const s = encodeURIComponent(coin.perp);
+  const settle = <T>(promise: Promise<T>) => promise.catch(() => null);
+  const [premium, ticker, oiHist, globalLs, topLs, taker, klines] = await Promise.all([
+    getJson<Record<string, unknown>>(fetchImpl, `${base}/fapi/v1/premiumIndex?symbol=${s}`),
+    getJson<Record<string, unknown>>(fetchImpl, `${base}/fapi/v1/ticker/24hr?symbol=${s}`),
+    settle(getJson<unknown>(fetchImpl, `${base}/futures/data/openInterestHist?symbol=${s}&period=5m&limit=1`)),
+    settle(getJson<unknown>(fetchImpl, `${base}/futures/data/globalLongShortAccountRatio?symbol=${s}&period=5m&limit=1`)),
+    settle(getJson<unknown>(fetchImpl, `${base}/futures/data/topLongShortPositionRatio?symbol=${s}&period=5m&limit=1`)),
+    settle(getJson<unknown>(fetchImpl, `${base}/futures/data/takerlongshortRatio?symbol=${s}&period=5m&limit=1`)),
+    settle(getJson<unknown[][]>(fetchImpl, `${base}/fapi/v1/klines?symbol=${s}&interval=1h&limit=336`)),
+  ]);
+  const price = n(ticker.lastPrice);
+  if (price === null) throw new Error("ticker without lastPrice");
+  const oi = first(oiHist);
+  const global = first(globalLs);
+  return {
+    price,
+    markPrice: n(premium.markPrice),
+    change24hPct: n(ticker.priceChangePercent),
+    high24h: n(ticker.highPrice),
+    low24h: n(ticker.lowPrice),
+    quoteVolume24h: n(ticker.quoteVolume),
+    funding: n(premium.lastFundingRate),
+    nextFundingAt: n(premium.nextFundingTime),
+    oiUsd: n(oi.sumOpenInterestValue),
+    oiContracts: n(oi.sumOpenInterest),
+    cmcCirculating: n(oi.CMCCirculatingSupply),
+    globalLongShort: n(global.longShortRatio),
+    globalLongPct: n(global.longAccount) === null ? null : 100 * Number(global.longAccount),
+    topLongShort: n(first(topLs).longShortRatio),
+    takerBuySell: n(first(taker).buySellRatio),
+    klines: (klines ?? []).map(row => [Number(row[0]), Number(row[1]), Number(row[2]), Number(row[3]), Number(row[4]), Number(row[7])] as MarketSnapshot["klines"][number])
+      .filter(row => row.every(Number.isFinite)),
+  };
+}
+
+async function refreshBithumb(coin: WatchCoinConfig, fetchImpl: FetchLike, binancePrice: number | null): Promise<BithumbSnapshot | null> {
+  if (!coin.bithumb) return null;
+  type Ticker = { status: string; data?: Record<string, string> };
+  const [coinTicker, usdtTicker] = await Promise.all([
+    getJson<Ticker>(fetchImpl, `https://api.bithumb.com/public/ticker/${coin.bithumb}`),
+    getJson<Ticker>(fetchImpl, "https://api.bithumb.com/public/ticker/USDT_KRW"),
+  ]);
+  const krwPrice = n(coinTicker.data?.closing_price);
+  const usdtKrw = n(usdtTicker.data?.closing_price);
+  if (coinTicker.status !== "0000" || krwPrice === null || usdtKrw === null || usdtKrw <= 0) throw new Error("bithumb ticker unavailable");
+  const usdPrice = krwPrice / usdtKrw;
+  const open = n(coinTicker.data?.prev_closing_price);
+  return {
+    krwPrice, usdtKrw, usdPrice,
+    // Against USDT on the same exchange, so the KRW/USD rate itself does not show up as a premium.
+    premiumPct: binancePrice ? 100 * (usdPrice / binancePrice - 1) : null,
+    volume24hUsd: (n(coinTicker.data?.acc_trade_value_24H) ?? 0) / usdtKrw,
+    change24hPct: open ? 100 * (krwPrice / open - 1) : null,
+  };
+}
+
+type RawLog = { blockNumber: string; blockTimestamp?: string; transactionHash: string; logIndex: string; topics: string[]; data: string; removed?: boolean };
+
+function toTransfer(log: RawLog, decimals: number): Transfer | null {
+  if (log.removed || log.topics.length < 3) return null;
+  const raw = BigInt(log.data === "0x" ? 0 : log.data);
+  const scale = BigInt(10) ** BigInt(Math.max(0, decimals - 6));
+  return {
+    block: parseInt(log.blockNumber, 16),
+    txHash: log.transactionHash,
+    logIndex: parseInt(log.logIndex, 16),
+    from: topicAddress(log.topics[1]),
+    to: topicAddress(log.topics[2]),
+    amount: Number(raw / scale) / 1e6,
+    atMs: log.blockTimestamp ? parseInt(log.blockTimestamp, 16) * 1000 : NaN,
+  };
+}
+
+async function probeAddresses(store: WatchCoinStore, rpc: Rpc, addresses: Iterable<string>, nowMs: number, book: Map<string, unknown>, budget: { left: number }) {
+  for (const address of addresses) {
+    if (budget.left <= 0) break;
+    if (book.has(address)) continue;
+    const known = store.readProbe(address);
+    if (known && nowMs - known.checkedAt < WATCH_RULES.probeRefreshMs) continue;
+    const [nonce, code] = await Promise.all([
+      rpc<string>("eth_getTransactionCount", [address, "latest"]),
+      rpc<string>("eth_getCode", [address, "latest"]),
+    ]);
+    store.writeProbe(address, { nonce: parseInt(nonce, 16), isContract: code.length > 2 }, nowMs);
+    budget.left -= 1;
+  }
+}
+
+async function runChain(input: {
+  coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; price: number | null; result: WatchCoinCycleResult;
+}) {
+  const { coin, store, rpc, nowMs, price, result } = input;
+  const latest = parseInt(await rpc<string>("eth_blockNumber", []), 16) - WATCH_RULES.confirmations;
+  const cursor = store.readCursor(coin.symbol);
+  let from = cursor ? cursor.block + 1 : latest - WATCH_RULES.backfillBlocks + 1;
+  let gap: { from: number; to: number } | undefined;
+  if (cursor && latest - cursor.block > WATCH_RULES.maxCatchUpBlocks) {
+    from = latest - WATCH_RULES.backfillBlocks + 1;
+    gap = { from: cursor.block + 1, to: from - 1 };
+  }
+  if (from > latest) return;
+  const book = addressBook(coin);
+  const budget = { left: WATCH_RULES.maxProbesPerCycle };
+  const summary = { fromBlock: from, toBlock: from - 1, transfers: 0, large: 0, gap: Boolean(gap) };
+  result.chain = summary;
+  for (let chunk = 0; chunk < WATCH_RULES.maxChunksPerCycle && from <= latest; chunk++) {
+    const to = Math.min(latest, from + WATCH_RULES.logChunkBlocks - 1);
+    const logs = await rpc<RawLog[]>("eth_getLogs", [{ address: coin.contract, topics: [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }]);
+    const transfers = logs.map(log => toTransfer(log, coin.decimals)).filter((t): t is Transfer => t !== null && Number.isFinite(t.atMs));
+    // Probe the counterparties that could be unlabeled hot wallets: both sides of large transfers, and fan-in targets.
+    const senders = new Map<string, Set<string>>();
+    const candidates = new Set<string>();
+    for (const t of transfers) {
+      if (!senders.has(t.to)) senders.set(t.to, new Set());
+      senders.get(t.to)!.add(t.from);
+      if (price !== null && t.amount * price >= coin.thresholds.largeUsd) { candidates.add(t.from); candidates.add(t.to); }
+    }
+    for (const [address, set] of senders) if (set.size >= WATCH_RULES.probeFanIn) candidates.add(address);
+    await probeAddresses(store, rpc, candidates, nowMs, book, budget);
+    const resolve = makeResolver(coin, store.allProbes());
+
+    const large: StoredTransfer[] = [];
+    for (const t of transfers) {
+      // Without any price the batch still feeds the hourly totals, but no single transfer can be judged large.
+      if (price === null) continue;
+      const usd = t.amount * price;
+      if (usd < coin.thresholds.storeUsd) continue;
+      large.push({ ...t, kind: classifyTransfer(t, resolve), usd, viaExchange: null });
+    }
+    store.commitBlocks(coin.symbol, { toBlock: to, nowMs, large, flows: hourlyFlows(transfers, resolve), gap });
+    gap = undefined;
+
+    // Sweeps: a deposit address forwarding into an exchange re-labels the earlier large transfer into it.
+    for (const t of transfers) {
+      const target = resolve(t.to);
+      if (target?.role !== "exchange" || resolve(t.from)) continue;
+      for (const earlier of store.unattributedInto(coin.symbol, t.from, t.atMs - WATCH_RULES.sweepWindowMs)) {
+        if (earlier.atMs <= t.atMs) store.markDepositVia(coin.symbol, earlier.txHash, earlier.logIndex, target.label);
+      }
+    }
+    for (const t of large) recordTransferEvent(store, coin, t, result);
+    summary.toBlock = to;
+    summary.transfers += transfers.length;
+    summary.large += large.filter(t => (t.usd ?? 0) >= coin.thresholds.largeUsd).length;
+    from = to + 1;
+  }
+}
+
+const EVENT_KINDS: ReadonlySet<TransferKind> = new Set(["unlock", "project_deposit", "project_out"]);
+function recordTransferEvent(store: WatchCoinStore, coin: WatchCoinConfig, t: StoredTransfer, result: WatchCoinCycleResult) {
+  if (!EVENT_KINDS.has(t.kind) || (t.usd ?? 0) < coin.thresholds.largeUsd) return;
+  if (store.recordEvent(coin.symbol, { atMs: t.atMs, kind: t.kind, key: `${t.txHash}:${t.logIndex}`, detail: { from: t.from, to: t.to, amount: t.amount, usd: t.usd, tx: t.txHash } })) {
+    result.events += 1;
+  }
+}
+
+async function balanceOf(rpc: Rpc, coin: WatchCoinConfig, address: string) {
+  const data = `0x70a08231${address.replace(/^0x/, "").padStart(64, "0")}`;
+  const raw = BigInt(await rpc<string>("eth_call", [{ to: coin.contract, data }, "latest"]));
+  return Number(raw / BigInt(10) ** BigInt(Math.max(0, coin.decimals - 6))) / 1e6;
+}
+
+/** Known wallets (vesting, project, treasury) plus the latest top holders. */
+export function trackedAddresses(coin: WatchCoinConfig, holders: HoldersSnapshot | null) {
+  const set = new Set(coin.addresses.filter(a => ["vesting", "project", "treasury"].includes(a.role)).map(a => a.address.toLowerCase()));
+  for (const holder of holders?.holders ?? []) set.add(holder.address.toLowerCase());
+  return [...set];
+}
+
+async function runBalances(input: { coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; result: WatchCoinCycleResult }) {
+  const { coin, store, rpc, nowMs, result } = input;
+  const holders = store.readSnapshot<HoldersSnapshot>(coin.symbol, "holders")?.value ?? null;
+  let vesting: number | null = null;
+  for (const address of trackedAddresses(coin, holders)) {
+    const balance = await balanceOf(rpc, coin, address);
+    const previous = store.recordBalance(coin.symbol, address, balance, nowMs);
+    result.balances += 1;
+    if (address === coin.vestingContract) {
+      vesting = balance;
+      // The schedule says when; this says it actually happened and how much left the contract.
+      if (previous !== null && previous - balance >= 1) {
+        if (store.recordEvent(coin.symbol, { atMs: nowMs, kind: "vesting_release", key: String(nowMs), detail: { amount: previous - balance, balance } })) result.events += 1;
+      }
+    }
+  }
+  return vesting;
+}
+
+async function refreshHolders(coin: WatchCoinConfig, fetchImpl: FetchLike): Promise<HoldersSnapshot> {
+  type GoPlus = { code: number; result?: Record<string, Record<string, unknown>> };
+  const body = await getJson<GoPlus>(fetchImpl, `https://api.gopluslabs.io/api/v1/token_security/56?contract_addresses=${coin.contract}`);
+  const row = body.result?.[coin.contract] ?? Object.values(body.result ?? {})[0];
+  if (!row) throw new Error(`goplus code ${body.code}`);
+  const holders = (Array.isArray(row.holders) ? row.holders : []) as Record<string, unknown>[];
+  const dex = (Array.isArray(row.dex) ? row.dex : []) as Record<string, unknown>[];
+  const flag = (key: string, label: string, okWhen: "0" | "1") => ({ label, ok: String(row[key]) === okWhen });
+  return {
+    holderCount: n(row.holder_count),
+    holders: holders.map(h => ({
+      address: String(h.address).toLowerCase(), balance: Number(h.balance), pct: 100 * Number(h.percent), isContract: Number(h.is_contract) === 1,
+    })).filter(h => Number.isFinite(h.balance)),
+    flags: [
+      flag("is_open_source", "合约开源", "1"),
+      flag("is_mintable", "不可增发", "0"),
+      flag("is_proxy", "不可升级（非代理）", "0"),
+      flag("hidden_owner", "无隐藏所有者", "0"),
+      flag("transfer_pausable", "不能暂停转账", "0"),
+      flag("is_blacklisted", "无黑名单", "0"),
+      { label: "无买卖税", ok: Number(row.buy_tax ?? 0) === 0 && Number(row.sell_tax ?? 0) === 0 },
+    ],
+    dexLiquidityUsd: dex.length ? dex.reduce((sum, d) => sum + (Number(d.liquidity) || 0), 0) : null,
+  };
+}
+
+async function refreshTvl(coin: WatchCoinConfig, fetchImpl: FetchLike): Promise<TvlSnapshot | null> {
+  if (!coin.defillama) return null;
+  const body = await getJson<{ tvl?: { date: number; totalLiquidityUSD: number }[] }>(fetchImpl, `https://api.llama.fi/protocol/${coin.defillama}`);
+  const series = (body.tvl ?? []).slice(-120).map(p => [p.date * 1000, p.totalLiquidityUSD] as [number, number]);
+  if (!series.length) throw new Error("defillama: empty tvl");
+  return { tvl: series.at(-1)![1], series };
+}
+
+function due(row: { okAt: number | null; triedAt: number; error: string | null } | null, refreshMs: number, nowMs: number) {
+  if (!row) return true;
+  if (row.error) return nowMs - row.triedAt >= 10 * 60_000;
+  return row.okAt === null || nowMs - row.okAt >= refreshMs;
+}
+
+export async function runWatchCoinCycle(input: { env?: EnvLike; nowMs?: number; store?: WatchCoinStore; fetchImpl?: FetchLike } = {}): Promise<WatchCoinCycleResult> {
+  const env = input.env ?? process.env;
+  const nowMs = input.nowMs ?? Date.now();
+  const coin = getWatchCoin(env);
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const store = input.store ?? openWatchCoinStore(watchCoinDbPath(env));
+  const rpc = rpcClient(coin, fetchImpl);
+  const key = coin.symbol;
+  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, errors: [] };
+  const step = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
+    try { return await fn(); } catch (error) {
+      result.errors.push(`${name}: ${message(error)}`);
+      store.markSnapshotError(key, name, message(error), nowMs);
+      return null;
+    }
+  };
+  try {
+    const market = await step("market", async () => {
+      const value = await refreshMarket(coin, fetchImpl);
+      store.writeSnapshot(key, "market", value, nowMs);
+      result.market = true;
+      return value;
+    });
+    const binancePrice = market?.price ?? null;
+    const bithumb = await step("bithumb", async () => {
+      const value = await refreshBithumb(coin, fetchImpl, binancePrice);
+      if (value) { store.writeSnapshot(key, "bithumb", value, nowMs); result.bithumb = true; }
+      return value;
+    });
+    // USD values of transfers: Binance now, else Bithumb now, else the last stored price (never older than a day).
+    const lastMarket = store.readSnapshot<MarketSnapshot>(key, "market");
+    const price = binancePrice ?? bithumb?.usdPrice
+      ?? (lastMarket?.okAt && nowMs - lastMarket.okAt < 86_400_000 ? lastMarket.value?.price ?? null : null);
+    if (due(store.readSnapshot(key, "holders"), WATCH_RULES.holdersRefreshMs, nowMs)) {
+      await step("holders", async () => { store.writeSnapshot(key, "holders", await refreshHolders(coin, fetchImpl), nowMs); result.holders = true; });
+    }
+    if (due(store.readSnapshot(key, "tvl"), WATCH_RULES.tvlRefreshMs, nowMs)) {
+      await step("tvl", async () => {
+        const value = await refreshTvl(coin, fetchImpl);
+        if (value) { store.writeSnapshot(key, "tvl", value, nowMs); result.tvl = true; }
+      });
+    }
+    await step("chain", async () => {
+      await runChain({ coin, store, rpc, nowMs, price, result });
+      store.writeSnapshot(key, "chain", { at: nowMs, ...result.chain }, nowMs);
+    });
+    const vesting = await step("balances", async () => {
+      const value = await runBalances({ coin, store, rpc, nowMs, result });
+      store.writeSnapshot(key, "balances", { at: nowMs, count: result.balances }, nowMs);
+      return value;
+    });
+    store.writePoint(key, {
+      atMs: Math.floor(nowMs / 60_000) * 60_000,
+      price: market?.price ?? null,
+      oiUsd: market?.oiUsd ?? null,
+      funding: market?.funding ?? null,
+      globalLongShort: market?.globalLongShort ?? null,
+      topLongShort: market?.topLongShort ?? null,
+      takerBuySell: market?.takerBuySell ?? null,
+      premiumPct: bithumb?.premiumPct ?? null,
+      vestingBalance: vesting,
+    });
+    store.prune(key, nowMs);
+    return result;
+  } finally {
+    if (!input.store) store.close();
+  }
+}

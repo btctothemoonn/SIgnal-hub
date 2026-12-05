@@ -1,0 +1,220 @@
+// SQLite for the watched coin: its own file, so the coin page never contends with the signals database.
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { EnvLike } from "./important-push-types.ts";
+import { getRuntimeDataPath } from "./runtime-storage.ts";
+import type { HourFlow, Transfer, TransferKind } from "./watch-coin-flows.ts";
+
+export function watchCoinDbPath(env: EnvLike = process.env) {
+  return env.WATCH_COIN_DB?.trim() || getRuntimeDataPath(env, "market-alerts", "watch-coin.sqlite");
+}
+
+export type StoredTransfer = Transfer & { kind: TransferKind; usd: number | null; viaExchange: string | null };
+
+/** One 5-minute sample of the market and the key balances. */
+export type WatchPoint = {
+  atMs: number;
+  price: number | null;
+  oiUsd: number | null;
+  funding: number | null;
+  globalLongShort: number | null;
+  topLongShort: number | null;
+  takerBuySell: number | null;
+  premiumPct: number | null;
+  vestingBalance: number | null;
+};
+
+type Row = Record<string, unknown>;
+const num = (value: unknown) => (value === null || value === undefined ? null : Number(value));
+const parse = <T>(value: unknown): T | null => {
+  try { return typeof value === "string" ? (JSON.parse(value) as T) : null; } catch { return null; }
+};
+
+export function openWatchCoinStore(path = watchCoinDbPath()) {
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL;");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS wc_cursor (coin TEXT PRIMARY KEY, block INTEGER NOT NULL, at_ms INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS wc_transfers (
+      coin TEXT NOT NULL, tx TEXT NOT NULL, log_index INTEGER NOT NULL,
+      block INTEGER NOT NULL, at_ms INTEGER NOT NULL, from_addr TEXT NOT NULL, to_addr TEXT NOT NULL,
+      amount REAL NOT NULL, usd REAL, kind TEXT NOT NULL, via_exchange TEXT,
+      PRIMARY KEY(coin, tx, log_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_wc_transfers_time ON wc_transfers(coin, at_ms);
+    CREATE INDEX IF NOT EXISTS idx_wc_transfers_to ON wc_transfers(coin, to_addr, at_ms);
+    CREATE TABLE IF NOT EXISTS wc_flow_hourly (
+      coin TEXT NOT NULL, hour_ms INTEGER NOT NULL,
+      ex_in REAL NOT NULL, ex_out REAL NOT NULL, dex_buy REAL NOT NULL, dex_sell REAL NOT NULL, transfers INTEGER NOT NULL,
+      PRIMARY KEY(coin, hour_ms)
+    );
+    -- Coverage of the hourly totals: the free node keeps ~1.5 days of logs, so a long outage leaves real gaps.
+    CREATE TABLE IF NOT EXISTS wc_gaps (coin TEXT NOT NULL, from_block INTEGER NOT NULL, to_block INTEGER NOT NULL, at_ms INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS wc_points (
+      coin TEXT NOT NULL, at_ms INTEGER NOT NULL, price REAL, oi_usd REAL, funding REAL,
+      global_ls REAL, top_ls REAL, taker REAL, premium_pct REAL, vesting_balance REAL,
+      PRIMARY KEY(coin, at_ms)
+    );
+    CREATE TABLE IF NOT EXISTS wc_snapshot (
+      coin TEXT NOT NULL, key TEXT NOT NULL, json TEXT, ok_at INTEGER, tried_at INTEGER NOT NULL, error TEXT,
+      PRIMARY KEY(coin, key)
+    );
+    CREATE TABLE IF NOT EXISTS wc_address_probe (
+      address TEXT PRIMARY KEY, nonce INTEGER NOT NULL, is_contract INTEGER NOT NULL, checked_at INTEGER NOT NULL
+    );
+    -- Balance history of the tracked wallets (top holders + known addresses), one row per change.
+    CREATE TABLE IF NOT EXISTS wc_balances (
+      coin TEXT NOT NULL, address TEXT NOT NULL, at_ms INTEGER NOT NULL, balance REAL NOT NULL,
+      PRIMARY KEY(coin, address, at_ms)
+    );
+    CREATE TABLE IF NOT EXISTS wc_events (
+      coin TEXT NOT NULL, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL,
+      PRIMARY KEY(coin, kind, key)
+    );
+  `);
+
+  function transaction<T>(fn: () => T): T {
+    db.exec("BEGIN IMMEDIATE;");
+    try { const value = fn(); db.exec("COMMIT;"); return value; } catch (error) { db.exec("ROLLBACK;"); throw error; }
+  }
+
+  const insertTransfer = db.prepare(`INSERT OR IGNORE INTO wc_transfers
+    (coin, tx, log_index, block, at_ms, from_addr, to_addr, amount, usd, kind, via_exchange) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const upsertFlow = db.prepare(`INSERT INTO wc_flow_hourly (coin, hour_ms, ex_in, ex_out, dex_buy, dex_sell, transfers)
+    VALUES (?,?,?,?,?,?,?) ON CONFLICT(coin, hour_ms) DO UPDATE SET
+      ex_in = ex_in + excluded.ex_in, ex_out = ex_out + excluded.ex_out, dex_buy = dex_buy + excluded.dex_buy,
+      dex_sell = dex_sell + excluded.dex_sell, transfers = transfers + excluded.transfers`);
+
+  const rowToTransfer = (row: Row): StoredTransfer => ({
+    block: Number(row.block), txHash: String(row.tx), logIndex: Number(row.log_index), atMs: Number(row.at_ms),
+    from: String(row.from_addr), to: String(row.to_addr), amount: Number(row.amount), usd: num(row.usd),
+    kind: String(row.kind) as TransferKind, viaExchange: row.via_exchange ? String(row.via_exchange) : null,
+  });
+
+  return {
+    close: () => db.close(),
+    transaction,
+    readCursor(coin: string) {
+      const row = db.prepare("SELECT block, at_ms FROM wc_cursor WHERE coin = ?").get(coin) as Row | undefined;
+      return row ? { block: Number(row.block), atMs: Number(row.at_ms) } : null;
+    },
+    /** One batch of blocks: the large transfers, the hourly totals and the cursor move together or not at all. */
+    commitBlocks(coin: string, input: { toBlock: number; nowMs: number; large: StoredTransfer[]; flows: HourFlow[]; gap?: { from: number; to: number } }) {
+      transaction(() => {
+        for (const t of input.large) {
+          insertTransfer.run(coin, t.txHash, t.logIndex, t.block, t.atMs, t.from, t.to, t.amount, t.usd, t.kind, t.viaExchange);
+        }
+        for (const f of input.flows) upsertFlow.run(coin, f.hourMs, f.exIn, f.exOut, f.dexBuy, f.dexSell, f.transfers);
+        if (input.gap) db.prepare("INSERT INTO wc_gaps VALUES (?,?,?,?)").run(coin, input.gap.from, input.gap.to, input.nowMs);
+        db.prepare(`INSERT INTO wc_cursor (coin, block, at_ms) VALUES (?,?,?)
+          ON CONFLICT(coin) DO UPDATE SET block = excluded.block, at_ms = excluded.at_ms`).run(coin, input.toBlock, input.nowMs);
+      });
+    },
+    /** Large transfers into `address` since `sinceMs` that are not yet attributed to an exchange. */
+    unattributedInto(coin: string, address: string, sinceMs: number) {
+      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND to_addr = ? AND at_ms >= ? AND kind = 'transfer'`)
+        .all(coin, address, sinceMs) as Row[]).map(rowToTransfer);
+    },
+    markDepositVia(coin: string, txHash: string, logIndex: number, exchange: string) {
+      db.prepare("UPDATE wc_transfers SET kind = 'deposit_via', via_exchange = ? WHERE coin = ? AND tx = ? AND log_index = ?")
+        .run(exchange, coin, txHash, logIndex);
+    },
+    listTransfers(coin: string, sinceMs: number, minUsd: number, limit = 200) {
+      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND at_ms >= ? AND COALESCE(usd, 0) >= ?
+        ORDER BY at_ms DESC, log_index DESC LIMIT ?`).all(coin, sinceMs, minUsd, limit) as Row[]).map(rowToTransfer);
+    },
+    listFlows(coin: string, sinceMs: number): HourFlow[] {
+      return (db.prepare("SELECT * FROM wc_flow_hourly WHERE coin = ? AND hour_ms >= ? ORDER BY hour_ms").all(coin, sinceMs) as Row[])
+        .map(row => ({
+          hourMs: Number(row.hour_ms), exIn: Number(row.ex_in), exOut: Number(row.ex_out),
+          dexBuy: Number(row.dex_buy), dexSell: Number(row.dex_sell), transfers: Number(row.transfers),
+        }));
+    },
+    listGaps(coin: string, sinceMs: number) {
+      return (db.prepare("SELECT * FROM wc_gaps WHERE coin = ? AND at_ms >= ? ORDER BY at_ms DESC").all(coin, sinceMs) as Row[])
+        .map(row => ({ fromBlock: Number(row.from_block), toBlock: Number(row.to_block), atMs: Number(row.at_ms) }));
+    },
+    writePoint(coin: string, point: WatchPoint) {
+      db.prepare(`INSERT OR REPLACE INTO wc_points VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+        coin, point.atMs, point.price, point.oiUsd, point.funding, point.globalLongShort, point.topLongShort,
+        point.takerBuySell, point.premiumPct, point.vestingBalance,
+      );
+    },
+    listPoints(coin: string, sinceMs: number): WatchPoint[] {
+      return (db.prepare("SELECT * FROM wc_points WHERE coin = ? AND at_ms >= ? ORDER BY at_ms").all(coin, sinceMs) as Row[])
+        .map(row => ({
+          atMs: Number(row.at_ms), price: num(row.price), oiUsd: num(row.oi_usd), funding: num(row.funding),
+          globalLongShort: num(row.global_ls), topLongShort: num(row.top_ls), takerBuySell: num(row.taker),
+          premiumPct: num(row.premium_pct), vestingBalance: num(row.vesting_balance),
+        }));
+    },
+    readSnapshot<T>(coin: string, key: string) {
+      const row = db.prepare("SELECT * FROM wc_snapshot WHERE coin = ? AND key = ?").get(coin, key) as Row | undefined;
+      if (!row) return null;
+      return { value: parse<T>(row.json), okAt: num(row.ok_at), triedAt: Number(row.tried_at), error: row.error ? String(row.error) : null };
+    },
+    writeSnapshot(coin: string, key: string, value: unknown, nowMs: number) {
+      db.prepare(`INSERT INTO wc_snapshot (coin, key, json, ok_at, tried_at, error) VALUES (?,?,?,?,?,NULL)
+        ON CONFLICT(coin, key) DO UPDATE SET json = excluded.json, ok_at = excluded.ok_at, tried_at = excluded.tried_at, error = NULL`)
+        .run(coin, key, JSON.stringify(value), nowMs, nowMs);
+    },
+    markSnapshotError(coin: string, key: string, error: string, nowMs: number) {
+      db.prepare(`INSERT INTO wc_snapshot (coin, key, json, ok_at, tried_at, error) VALUES (?,?,NULL,NULL,?,?)
+        ON CONFLICT(coin, key) DO UPDATE SET tried_at = excluded.tried_at, error = excluded.error`).run(coin, key, nowMs, error);
+    },
+    readProbe(address: string) {
+      const row = db.prepare("SELECT * FROM wc_address_probe WHERE address = ?").get(address) as Row | undefined;
+      return row ? { nonce: Number(row.nonce), isContract: Number(row.is_contract) === 1, checkedAt: Number(row.checked_at) } : null;
+    },
+    writeProbe(address: string, probe: { nonce: number; isContract: boolean }, nowMs: number) {
+      db.prepare("INSERT OR REPLACE INTO wc_address_probe VALUES (?,?,?,?)").run(address, probe.nonce, probe.isContract ? 1 : 0, nowMs);
+    },
+    allProbes() {
+      return (db.prepare("SELECT * FROM wc_address_probe").all() as Row[])
+        .map(row => ({ address: String(row.address), nonce: Number(row.nonce), isContract: Number(row.is_contract) === 1 }));
+    },
+    /** Records a balance only when it changed, so the table is a change log. Returns the previous balance. */
+    recordBalance(coin: string, address: string, balance: number, nowMs: number) {
+      const last = db.prepare("SELECT balance FROM wc_balances WHERE coin = ? AND address = ? ORDER BY at_ms DESC LIMIT 1")
+        .get(coin, address) as Row | undefined;
+      const previous = last ? Number(last.balance) : null;
+      if (previous === null || Math.abs(previous - balance) >= 1) {
+        db.prepare("INSERT OR REPLACE INTO wc_balances VALUES (?,?,?,?)").run(coin, address, nowMs, balance);
+      }
+      return previous;
+    },
+    /** Latest balance and the balance as of `sinceMs` (for the 24h change column). */
+    balanceChange(coin: string, address: string, sinceMs: number) {
+      const latest = db.prepare("SELECT balance, at_ms FROM wc_balances WHERE coin = ? AND address = ? ORDER BY at_ms DESC LIMIT 1")
+        .get(coin, address) as Row | undefined;
+      const before = db.prepare("SELECT balance FROM wc_balances WHERE coin = ? AND address = ? AND at_ms <= ? ORDER BY at_ms DESC LIMIT 1")
+        .get(coin, address, sinceMs) as Row | undefined;
+      const first = db.prepare("SELECT MIN(at_ms) AS first FROM wc_balances WHERE coin = ? AND address = ?").get(coin, address) as Row | undefined;
+      return {
+        balance: latest ? Number(latest.balance) : null,
+        changedAt: latest ? Number(latest.at_ms) : null,
+        before: before ? Number(before.balance) : null,
+        trackedSince: first?.first == null ? null : Number(first.first),
+      };
+    },
+    recordEvent(coin: string, event: { atMs: number; kind: string; key: string; detail: unknown }) {
+      const result = db.prepare("INSERT OR IGNORE INTO wc_events VALUES (?,?,?,?,?)")
+        .run(coin, event.atMs, event.kind, event.key, JSON.stringify(event.detail));
+      return Number(result.changes) > 0;
+    },
+    listEvents(coin: string, sinceMs: number) {
+      return (db.prepare("SELECT * FROM wc_events WHERE coin = ? AND at_ms >= ? ORDER BY at_ms DESC").all(coin, sinceMs) as Row[])
+        .map(row => ({ atMs: Number(row.at_ms), kind: String(row.kind), key: String(row.key), detail: parse<Record<string, unknown>>(row.json) }));
+    },
+    prune(coin: string, nowMs: number) {
+      // Points every 5 minutes: 90 days is ~26k rows. Transfers and flows are small and kept a year.
+      db.prepare("DELETE FROM wc_points WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 90 * 86_400_000);
+      db.prepare("DELETE FROM wc_transfers WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 365 * 86_400_000);
+      db.prepare("DELETE FROM wc_flow_hourly WHERE coin = ? AND hour_ms < ?").run(coin, nowMs - 365 * 86_400_000);
+    },
+  };
+}
+
+export type WatchCoinStore = ReturnType<typeof openWatchCoinStore>;

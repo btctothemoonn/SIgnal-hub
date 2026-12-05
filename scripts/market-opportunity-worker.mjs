@@ -5,6 +5,7 @@ import { runMarketOpportunityScan } from "../src/lib/market-opportunity-worker.t
 import { runMarketBriefCheck } from "../src/lib/market-alert-brief-worker.ts";
 import { MARKET_BRIEF_INTERVAL_MS } from "../src/lib/market-alert-brief-types.ts";
 import { runMarketSignalsCycle } from "../src/lib/market-signals-worker.ts";
+import { runWatchCoinCycle } from "../src/lib/watch-coin-worker.ts";
 import {
   installWorkerShutdown,
   loadWorkerEnv,
@@ -63,6 +64,22 @@ const signalsTask = (async () => {
   } while (!once && !controller.signal.aborted);
 })();
 
+// 重点监控币 (/watch): market, Bithumb, on-chain transfers and balances. Its own loop, so a slow RPC never delays
+// the signals cycle. The free BSC node keeps ~1.5 days of logs, so this must keep running every five minutes.
+const WATCH_COIN_INTERVAL_MS = 5 * 60_000;
+const watchCoinTask = (async () => {
+  do {
+    const startedAt = Date.now();
+    try {
+      const result = await runWatchCoinCycle();
+      logWorker("watch.coin.done", { durationMs: Date.now() - startedAt, ...result, errors: result.errors.slice(0, 5) });
+    } catch (error) {
+      logWorker("watch.coin.error", { error: safeError(error) });
+    }
+    if (!once) await waitFor(nextWorkerDelay(WATCH_COIN_INTERVAL_MS, startedAt), controller.signal);
+  } while (!once && !controller.signal.aborted);
+})();
+
 do {
   const cycleStartedAt = Date.now();
   try {
@@ -82,4 +99,5 @@ do {
 } while (!once && !controller.signal.aborted);
 await briefTask;
 await signalsTask;
+await watchCoinTask;
 closeMarketAlertsStore();
