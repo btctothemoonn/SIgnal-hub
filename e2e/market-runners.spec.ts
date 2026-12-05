@@ -26,6 +26,8 @@ test("the crypto board shows each coin once in its run stage, with merged minute
       DUMPUSDT: [...flat(221), ...ramp(24, 1, 3), ...flat(12, 2.4), 2.0],
       CLIMBUSDT: [...flat(186), ...ramp(24, 1, 1.05), ...ramp(24, 1.05, 1.15), ...ramp(24, 1.15, 1.3)],
       QUIETUSDT: flat(258),
+      // +200% over its base and still at the high: tagged 强主升.
+      ROCKETUSDT: [...flat(210), ...ramp(48, 1, 3)],
     };
     signals.replaceSymbolClasses([...Object.keys(coins), "SWINGUSDT"].map(symbol => ({ symbol, underlyingType: "COIN", activeUsdtPerpetual: true })), now);
     for (const [symbol, closes] of Object.entries(coins)) {
@@ -74,6 +76,9 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   await expect(runner).toContainText("现价已跌破离场线");
   await expect(runner).toContainText("离场线 1.5000");
   await expect(runner).toContainText("OI 24h+50.0%");
+  // RUNNER's run is +100%, under the +150% strong-run tag.
+  await expect(runner.getByText("强主升 · 待验证")).toHaveCount(0);
+  await expect(running.locator("#coin-ROCKETUSDT").getByText("强主升 · 待验证")).toBeVisible();
   // The hourly line is extended to the live quote, which is under the trail here.
   await expect(runner.getByRole("img", { name: "RUNNER 近 10 天小时收盘价，现价 1.4500" })).toBeVisible();
   await expect(runner.locator("[data-live-price]")).toHaveCount(1);

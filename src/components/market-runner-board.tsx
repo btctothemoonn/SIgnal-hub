@@ -220,7 +220,15 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
     <li id={`coin-${coin.symbol}`} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={pill}
         pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}
-        tags={<MacroEventTag events={events} atMs={coin.startedAt} />} />
+        tags={<>
+          {coin.peakGainPct >= RUNNER_RULES.strongRunGainPct ? (
+            <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-bold text-accent"
+              title={`本轮涨幅已达 +${RUNNER_RULES.strongRunGainPct}%。回测里这类主升表现更好，但属事后发现，正在用实盘数据验证`}>
+              强主升 · 待验证
+            </span>
+          ) : null}
+          <MacroEventTag events={events} atMs={coin.startedAt} />
+        </>} />
       <p className="mt-1.5 text-[13px] text-muted">
         起涨 <b className="font-mono text-foreground">{price(coin.base)}</b> <span className="text-[11px]">{dateTimeFormatter.format(coin.baseAt)}</span>
         {" → "}现价 <b className="text-success">{pct(100 * (live / coin.base - 1), 0)}</b>

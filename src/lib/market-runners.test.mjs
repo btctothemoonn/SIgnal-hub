@@ -193,3 +193,8 @@ test("an exit measures OI off its peak at the trigger hour", () => {
   assert.equal(coin.strength, "medium");
   assert.equal(coin.oiOffPeakPct, 25, "later OI changes do not move the trigger-time reading");
 });
+
+test("the strong-run tag threshold is +150% and only a display rule", () => {
+  assert.equal(RUNNER_RULES.strongRunGainPct, 150);
+  assert.ok(RUNNER_RULES.strongRunGainPct > RUNNER_RULES.runGainPct);
+});

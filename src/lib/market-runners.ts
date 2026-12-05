@@ -12,6 +12,9 @@ export const RUNNER_RULES = {
   runNearHighHours: 72,
   // A run ends when the close falls 25% below its highest close since the run began.
   trailPct: 25,
+  // A run that has reached +150% over its base is tagged 强主升. Display only: a preregistered
+  // hypothesis (docs/market-runners.md, H5) awaiting live scorecard data, not a stage.
+  strongRunGainPct: 150,
   // A live run 15% below its peak is shown as topping.
   toppingDrawdownPct: 15,
   // Exit: the 72h peak sits at least +100% above its prior 7-day low, the close is 30% off that peak,
