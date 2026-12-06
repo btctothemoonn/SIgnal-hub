@@ -5,7 +5,8 @@ import { autoEntity, classifyTransfer, hourlyFlows, makeResolver } from "./watch
 import { openWatchCoinStore } from "./watch-coin-store.ts";
 import { summarizeUnlocks, unlockSchedule, vestingCheck } from "./watch-coin-unlocks.ts";
 import { downsample } from "./watch-coin-view.ts";
-import { runWatchCoinCycle } from "./watch-coin-worker.ts";
+import { buildWatchPushes } from "./watch-coin-push.ts";
+import { pushEnabled, runWatchCoinCycle } from "./watch-coin-worker.ts";
 
 const coin = getWatchCoin({});
 assert.equal(coin.symbol, "BTW");
@@ -80,7 +81,8 @@ const log = (block, index, from, to, tokens) => ({
 const LOGS = [
   log(990_000, 0, USER, DEPOSIT, 200_000),  // large: to an unknown address ...
   log(995_000, 1, DEPOSIT, HOT, 200_000),   // ... which then sweeps to a hot wallet
-  log(996_000, 0, PROJECT, GATE, 1_000_000),
+  log(998_000, 0, PROJECT, GATE, 1_000_000),
+  log(998_500, 0, USER, GATE, 400_000),          // top-10 holder #2 deposits $1.2M
   log(997_000, 0, POOL, USER, 10),
 ];
 let vestingBalance = 7_291_857_721;
@@ -122,44 +124,84 @@ function fakeFetch(url, init) {
 }
 
 const store = openWatchCoinStore(":memory:");
-const first = await runWatchCoinCycle({ env: {}, nowMs: now, store, fetchImpl: fakeFetch });
+const queued = [];
+const pushSink = events => queued.push(...events);
+const first = await runWatchCoinCycle({ env: {}, nowMs: now, store, fetchImpl: fakeFetch, pushSink });
 assert.deepEqual(first.errors, []);
 assert.equal(first.market && first.bithumb && first.holders && first.tvl, true);
 assert.equal(first.chain.fromBlock, LATEST - 200_000 + 1);
 assert.equal(first.chain.toBlock, LATEST);
 assert.equal(getLogsCalls, 40);
-assert.equal(first.chain.transfers, 4);
+assert.equal(first.chain.transfers, 5);
 const stored = store.listTransfers("BTW", 0, 0);
 const byTx = Object.fromEntries(stored.map(t => [parseInt(t.block, 10), t]));
 assert.equal(byTx[990_000].kind, "deposit_via", "the sweep re-labels the earlier transfer");
 assert.equal(byTx[990_000].viaExchange, "未命名交易所热钱包");
-assert.equal(byTx[996_000].kind, "project_deposit");
+assert.equal(byTx[998_000].kind, "project_deposit");
 assert.equal(byTx[997_000], undefined, "small transfers only feed the hourly totals");
 assert.equal(store.listEvents("BTW", 0).filter(e => e.kind === "project_deposit").length, 1);
 const bithumb = store.readSnapshot("BTW", "bithumb").value;
 assert.ok(Math.abs(bithumb.premiumPct - 100 * (4140 / 1380 / 3 - 1)) < 1e-9);
 assert.equal(store.listPoints("BTW", 0).length, 1);
+// Pushes: the project deposit and the holder deposit are fresh (< 1 h); the swept deposit happened 83 min ago.
+assert.deepEqual(queued.map(e => e.title), ["BTW：项目方往交易所转币", "BTW：前十大户充值交易所"]);
+assert.equal(queued[0].priority, 1);
+assert.equal(queued[0].stage, "watch_coin");
+assert.equal(queued[0].target, "/watch");
+assert.match(queued[0].body, /项目方 · 解锁接收 → Gate：100 万 枚 \$300 万/);
+assert.match(queued[1].body, /前十大户 #2 → Gate/);
+assert.equal(first.pushed, 2);
 
 // Next cycle: nothing new on chain, but the vesting contract released a tranche.
 vestingBalance -= 101_628_456;
-const second = await runWatchCoinCycle({ env: {}, nowMs: now + 300_000, store, fetchImpl: fakeFetch });
+const second = await runWatchCoinCycle({ env: {}, nowMs: now + 300_000, store, fetchImpl: fakeFetch, pushSink });
 assert.equal(second.chain, null, "cursor already at the head");
 const release = store.listEvents("BTW", 0).find(e => e.kind === "vesting_release");
 assert.equal(Math.round(release.detail.amount), 101_628_456);
+assert.equal(queued.at(-1).title, "BTW：解锁已释放");
+assert.equal(second.pushed, 1, "nothing on chain repeats a push");
 
 // A long outage beyond the node's log retention records a gap instead of reading empty ranges.
 store.commitBlocks("BTW", { toBlock: LATEST - 400_000, nowMs: now, large: [], flows: [] });
-const third = await runWatchCoinCycle({ env: {}, nowMs: now + 600_000, store, fetchImpl: fakeFetch });
+const third = await runWatchCoinCycle({ env: {}, nowMs: now + 600_000, store, fetchImpl: fakeFetch, pushSink });
 assert.equal(third.chain.gap, true);
 assert.equal(store.listGaps("BTW", 0).length, 1);
 
 // A failed source keeps the last good snapshot and records the error.
 const failing = (url, init) => (url.includes("bithumb") ? Promise.resolve(new Response("", { status: 503 })) : fakeFetch(url, init));
-const fourth = await runWatchCoinCycle({ env: {}, nowMs: now + 900_000, store, fetchImpl: failing });
+const fourth = await runWatchCoinCycle({ env: {}, nowMs: now + 900_000, store, fetchImpl: failing, pushSink });
 assert.match(fourth.errors.join(";"), /bithumb/);
 const kept = store.readSnapshot("BTW", "bithumb");
 assert.ok(kept.value && kept.error, "last good value kept, error recorded");
 store.close();
+
+// Unlock reminder: once, inside the 24 h window.
+const reminderStore = openWatchCoinStore(":memory:");
+const reminders = [];
+const beforeUnlock = Date.parse("2027-01-01T12:00:00Z");
+await runWatchCoinCycle({ env: {}, nowMs: beforeUnlock, store: reminderStore, fetchImpl: fakeFetch, pushSink: e => reminders.push(...e) });
+await runWatchCoinCycle({ env: {}, nowMs: beforeUnlock + 300_000, store: reminderStore, fetchImpl: fakeFetch, pushSink: e => reminders.push(...e) });
+const unlockPushes = reminders.filter(e => e.title.includes("解锁临近"));
+assert.equal(unlockPushes.length, 1);
+assert.match(unlockPushes[0].body, /01\/02 16:00（北京时间）解锁 1\.02 亿 枚/);
+reminderStore.close();
+
+// Grouping and freshness of the push builder.
+const at = now - 10 * 60_000;
+const grouped = buildWatchPushes(coin, [
+  ...[1, 2, 3, 4].map(i => ({ atMs: at + i, kind: "big_deposit", key: `t${i}`, detail: { fromLabel: "a", toLabel: "Gate", amount: 400_000, usd: 1_200_000 } })),
+  { atMs: now - 2 * 3_600_000, kind: "project_out", key: "old", detail: { amount: 1, usd: 1 } },
+  { atMs: at, kind: "dex_buy", key: "x", detail: {} },
+], now);
+assert.equal(grouped.length, 1, "stale and non-push kinds are dropped");
+assert.equal(grouped[0].title, "BTW：大额充值交易所 ×4（合计 $480 万）");
+assert.match(grouped[0].body, /另有 1 笔/);
+assert.equal(pushEnabled({}), true);
+assert.equal(pushEnabled({ WATCH_COIN_PUSH: "false" }), false);
+
+// Web Push accepts the stage only until it expires.
+const signalsSource = readFileSync(new URL("./market-signals.ts", import.meta.url), "utf8");
+assert.match(signalsSource, /event\.stage === "watch_coin"\) return Date\.parse\(event\.expiresAt\) > nowMs/);
 
 // --- Wiring: page, API, nav, worker loop.
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");

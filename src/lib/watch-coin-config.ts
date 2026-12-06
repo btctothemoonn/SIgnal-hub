@@ -53,6 +53,12 @@ export type WatchCoinConfig = {
     largeUsd: number;
     /** Stored (for later filtering) from this value; smaller ones only feed the hourly flow totals. */
     storeUsd: number;
+    /** Push: a top-10 holder moving at least this much into an exchange. */
+    holderDepositUsd: number;
+    /** Push: anyone moving at least this much into an exchange in one transfer. */
+    bigDepositUsd: number;
+    /** Push: reminder this long before each scheduled unlock. */
+    unlockReminderMs: number;
   };
   diligence: {
     asOf: string;
@@ -149,7 +155,7 @@ const BTW: WatchCoinConfig = {
     { address: "0xbf93f4589ad734b78dd9044c3cdb42c714111429", label: "PancakeSwap V3 池", role: "dex", basis: "GoPlus" },
     { address: "0x28e2ea090877bf75740558f6bfb36a5ffee9e9df", label: "Uniswap V4", role: "dex", basis: "GoPlus" },
   ],
-  thresholds: { largeUsd: 100_000, storeUsd: 20_000 },
+  thresholds: { largeUsd: 100_000, storeUsd: 20_000, holderDepositUsd: 500_000, bigDepositUsd: 1_000_000, unlockReminderMs: 24 * 3_600_000 },
   diligence: {
     asOf: "2026-12-05",
     overview: [

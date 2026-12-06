@@ -3,7 +3,11 @@
 // last good value; the chain cursor only moves after a batch of blocks is fully stored.
 import type { EnvLike } from "./important-push-types.ts";
 import { addressBook, getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
-import { classifyTransfer, hourlyFlows, makeResolver, type Transfer, type TransferKind } from "./watch-coin-flows.ts";
+import { classifyTransfer, hourlyFlows, makeResolver, type Resolver, type Transfer, type TransferKind } from "./watch-coin-flows.ts";
+import { buildWatchPushes, type WatchEvent } from "./watch-coin-push.ts";
+import { summarizeUnlocks } from "./watch-coin-unlocks.ts";
+import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
+import type { PushEvent } from "./important-push-types.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchCoinStore } from "./watch-coin-store.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -54,9 +58,27 @@ export type WatchCoinCycleResult = {
   coin: string;
   market: boolean; bithumb: boolean;
   chain: { fromBlock: number; toBlock: number; transfers: number; large: number; gap: boolean } | null;
-  balances: number; holders: boolean; tvl: boolean; events: number;
+  balances: number; holders: boolean; tvl: boolean; events: number; pushed: number;
   errors: string[];
 };
+
+/** Collects the events recorded this cycle (first time only) for the push step, with readable party labels. */
+type EventLog = { store: WatchCoinStore; coin: WatchCoinConfig; result: WatchCoinCycleResult; recorded: WatchEvent[] };
+function record(log: EventLog, event: WatchEvent) {
+  if (log.store.recordEvent(log.coin.symbol, { atMs: event.atMs, kind: event.kind, key: event.key, detail: event.detail })) {
+    log.result.events += 1;
+    log.recorded.push(event);
+  }
+}
+
+function labeler(coin: WatchCoinConfig, resolve: Resolver, holders: readonly string[]) {
+  return (address: string) => {
+    const entity = resolve(address);
+    if (entity) return entity.label;
+    const rank = holders.indexOf(address);
+    return rank >= 0 ? `前十大户 #${rank + 1}` : `${address.slice(0, 6)}…${address.slice(-4)}`;
+  };
+}
 
 function message(error: unknown) {
   return (error instanceof Error ? error.message : String(error)).replace(/(key|token|apikey)=[^&\s]+/gi, "$1=…").slice(0, 200);
@@ -188,9 +210,10 @@ async function probeAddresses(store: WatchCoinStore, rpc: Rpc, addresses: Iterab
 }
 
 async function runChain(input: {
-  coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; price: number | null; result: WatchCoinCycleResult;
+  coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; price: number | null; result: WatchCoinCycleResult; log: EventLog;
 }) {
-  const { coin, store, rpc, nowMs, price, result } = input;
+  const { coin, store, rpc, nowMs, price, result, log } = input;
+  const holders = (store.readSnapshot<HoldersSnapshot>(coin.symbol, "holders")?.value?.holders ?? []).map(h => h.address);
   const latest = parseInt(await rpc<string>("eth_blockNumber", []), 16) - WATCH_RULES.confirmations;
   const cursor = store.readCursor(coin.symbol);
   let from = cursor ? cursor.block + 1 : latest - WATCH_RULES.backfillBlocks + 1;
@@ -219,6 +242,7 @@ async function runChain(input: {
     for (const [address, set] of senders) if (set.size >= WATCH_RULES.probeFanIn) candidates.add(address);
     await probeAddresses(store, rpc, candidates, nowMs, book, budget);
     const resolve = makeResolver(coin, store.allProbes());
+    const label = labeler(coin, resolve, holders);
 
     const large: StoredTransfer[] = [];
     for (const t of transfers) {
@@ -236,10 +260,13 @@ async function runChain(input: {
       const target = resolve(t.to);
       if (target?.role !== "exchange" || resolve(t.from)) continue;
       for (const earlier of store.unattributedInto(coin.symbol, t.from, t.atMs - WATCH_RULES.sweepWindowMs)) {
-        if (earlier.atMs <= t.atMs) store.markDepositVia(coin.symbol, earlier.txHash, earlier.logIndex, target.label);
+        if (earlier.atMs > t.atMs) continue;
+        store.markDepositVia(coin.symbol, earlier.txHash, earlier.logIndex, target.label);
+        // Known only now (at the sweep), so it is dated at the sweep for the push freshness check.
+        recordTransferEvent(log, { ...earlier, kind: "deposit_via", viaExchange: target.label, atMs: t.atMs }, holders, label);
       }
     }
-    for (const t of large) recordTransferEvent(store, coin, t, result);
+    for (const t of large) recordTransferEvent(log, t, holders, label);
     summary.toBlock = to;
     summary.transfers += transfers.length;
     summary.large += large.filter(t => (t.usd ?? 0) >= coin.thresholds.largeUsd).length;
@@ -247,12 +274,21 @@ async function runChain(input: {
   }
 }
 
-const EVENT_KINDS: ReadonlySet<TransferKind> = new Set(["unlock", "project_deposit", "project_out"]);
-function recordTransferEvent(store: WatchCoinStore, coin: WatchCoinConfig, t: StoredTransfer, result: WatchCoinCycleResult) {
-  if (!EVENT_KINDS.has(t.kind) || (t.usd ?? 0) < coin.thresholds.largeUsd) return;
-  if (store.recordEvent(coin.symbol, { atMs: t.atMs, kind: t.kind, key: `${t.txHash}:${t.logIndex}`, detail: { from: t.from, to: t.to, amount: t.amount, usd: t.usd, tx: t.txHash } })) {
-    result.events += 1;
-  }
+const PROJECT_KINDS: ReadonlySet<TransferKind> = new Set(["unlock", "project_deposit", "project_out"]);
+const DEPOSIT_KINDS: ReadonlySet<TransferKind> = new Set(["deposit", "deposit_via"]);
+function recordTransferEvent(log: EventLog, t: StoredTransfer, holders: readonly string[], label: (address: string) => string) {
+  const { coin } = log;
+  const usdValue = t.usd ?? 0;
+  let kind: string | null = null;
+  if (PROJECT_KINDS.has(t.kind) && usdValue >= coin.thresholds.largeUsd) kind = t.kind;
+  else if (DEPOSIT_KINDS.has(t.kind) && holders.includes(t.from) && usdValue >= coin.thresholds.holderDepositUsd) kind = "holder_deposit";
+  else if (DEPOSIT_KINDS.has(t.kind) && usdValue >= coin.thresholds.bigDepositUsd) kind = "big_deposit";
+  if (!kind) return;
+  const toLabel = t.kind === "deposit_via" ? `${label(t.to)}（归集到 ${t.viaExchange}）` : label(t.to);
+  record(log, {
+    atMs: t.atMs, kind, key: `${t.txHash}:${t.logIndex}`,
+    detail: { from: t.from, to: t.to, fromLabel: label(t.from), toLabel, amount: t.amount, usd: t.usd, tx: t.txHash },
+  });
 }
 
 async function balanceOf(rpc: Rpc, coin: WatchCoinConfig, address: string) {
@@ -268,8 +304,8 @@ export function trackedAddresses(coin: WatchCoinConfig, holders: HoldersSnapshot
   return [...set];
 }
 
-async function runBalances(input: { coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; result: WatchCoinCycleResult }) {
-  const { coin, store, rpc, nowMs, result } = input;
+async function runBalances(input: { coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; result: WatchCoinCycleResult; log: EventLog; price: number | null }) {
+  const { coin, store, rpc, nowMs, result, log, price } = input;
   const holders = store.readSnapshot<HoldersSnapshot>(coin.symbol, "holders")?.value ?? null;
   let vesting: number | null = null;
   for (const address of trackedAddresses(coin, holders)) {
@@ -280,7 +316,8 @@ async function runBalances(input: { coin: WatchCoinConfig; store: WatchCoinStore
       vesting = balance;
       // The schedule says when; this says it actually happened and how much left the contract.
       if (previous !== null && previous - balance >= 1) {
-        if (store.recordEvent(coin.symbol, { atMs: nowMs, kind: "vesting_release", key: String(nowMs), detail: { amount: previous - balance, balance } })) result.events += 1;
+        const amount = previous - balance;
+        record(log, { atMs: nowMs, kind: "vesting_release", key: String(nowMs), detail: { amount, balance, usd: price === null ? null : amount * price } });
       }
     }
   }
@@ -327,7 +364,36 @@ function due(row: { okAt: number | null; triedAt: number; error: string | null }
   return row.okAt === null || nowMs - row.okAt >= refreshMs;
 }
 
-export async function runWatchCoinCycle(input: { env?: EnvLike; nowMs?: number; store?: WatchCoinStore; fetchImpl?: FetchLike } = {}): Promise<WatchCoinCycleResult> {
+export function pushEnabled(env: EnvLike) {
+  return !["0", "false", "off", "no"].includes(env.WATCH_COIN_PUSH?.trim().toLowerCase() ?? "");
+}
+
+function defaultPushSink(env: EnvLike) {
+  return (events: PushEvent[]) => {
+    const signals = openMarketSignalsStore(marketSignalsDbPath(env));
+    try { for (const event of events) signals.queueWatchCoinPush(event); } finally { signals.close(); }
+  };
+}
+
+/** One reminder per scheduled unlock, once it is within the reminder window. */
+function recordUnlockReminder(log: EventLog, nowMs: number, price: number | null) {
+  const { coin, store } = log;
+  const next = summarizeUnlocks(coin, nowMs).next;
+  if (!next || next.atMs - nowMs > coin.thresholds.unlockReminderMs) return;
+  const balance = (address: string) => store.balanceChange(coin.symbol, address.toLowerCase(), nowMs).balance ?? 0;
+  const held = coin.addresses.filter(a => ["vesting", "project", "treasury"].includes(a.role)).reduce((sum, a) => sum + balance(a.address), 0);
+  const float = coin.totalSupply - held;
+  record(log, {
+    atMs: nowMs, kind: "unlock_reminder", key: String(next.atMs),
+    detail: { unlockAt: next.atMs, amount: next.amount, usd: price === null ? null : price * next.amount, pctOfFloat: float > 0 ? (100 * next.amount) / float : 0 },
+  });
+}
+
+export async function runWatchCoinCycle(input: {
+  env?: EnvLike; nowMs?: number; store?: WatchCoinStore; fetchImpl?: FetchLike;
+  /** Where pushes go; the worker uses the signals outbox that Web Push already reads. */
+  pushSink?: (events: PushEvent[]) => void;
+} = {}): Promise<WatchCoinCycleResult> {
   const env = input.env ?? process.env;
   const nowMs = input.nowMs ?? Date.now();
   const coin = getWatchCoin(env);
@@ -335,7 +401,8 @@ export async function runWatchCoinCycle(input: { env?: EnvLike; nowMs?: number; 
   const store = input.store ?? openWatchCoinStore(watchCoinDbPath(env));
   const rpc = rpcClient(coin, fetchImpl);
   const key = coin.symbol;
-  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, errors: [] };
+  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, errors: [] };
+  const log: EventLog = { store, coin, result, recorded: [] };
   const step = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
     try { return await fn(); } catch (error) {
       result.errors.push(`${name}: ${message(error)}`);
@@ -370,11 +437,11 @@ export async function runWatchCoinCycle(input: { env?: EnvLike; nowMs?: number; 
       });
     }
     await step("chain", async () => {
-      await runChain({ coin, store, rpc, nowMs, price, result });
+      await runChain({ coin, store, rpc, nowMs, price, result, log });
       store.writeSnapshot(key, "chain", { at: nowMs, ...result.chain }, nowMs);
     });
     const vesting = await step("balances", async () => {
-      const value = await runBalances({ coin, store, rpc, nowMs, result });
+      const value = await runBalances({ coin, store, rpc, nowMs, result, log, price });
       store.writeSnapshot(key, "balances", { at: nowMs, count: result.balances }, nowMs);
       return value;
     });
@@ -389,6 +456,14 @@ export async function runWatchCoinCycle(input: { env?: EnvLike; nowMs?: number; 
       premiumPct: bithumb?.premiumPct ?? null,
       vestingBalance: vesting,
     });
+    recordUnlockReminder(log, nowMs, price);
+    if (pushEnabled(env)) {
+      await step("push", async () => {
+        const pushes = buildWatchPushes(coin, log.recorded, nowMs);
+        if (pushes.length) (input.pushSink ?? defaultPushSink(env))(pushes);
+        result.pushed = pushes.length;
+      });
+    }
     store.prune(key, nowMs);
     return result;
   } finally {

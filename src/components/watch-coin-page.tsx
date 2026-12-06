@@ -4,6 +4,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { FreshnessBadge, useNow } from "@/components/market-context";
 import { WatchCoinChart } from "@/components/watch-coin-chart";
+import { KIND_LABEL } from "@/lib/watch-coin-flows";
+import { PUSH_KINDS } from "@/lib/watch-coin-push";
 import type { PartyView, TransferView, WatchCoinView } from "@/lib/watch-coin-view";
 
 const MINUTE_MS = 60_000;
@@ -332,22 +334,26 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           <p className="mt-2 text-[11.5px] text-muted">
             链上 DEX 流动性 {usd(holders.value?.dexLiquidityUsd)}，交易几乎都在中心化交易所。
           </p>
-          <h3 className="mb-1 mt-3 text-[12px] font-bold text-foreground">链上事件 · 近 30 天</h3>
+          <h3 className="mb-1 mt-3 text-[12px] font-bold text-foreground">链上事件与推送记录 · 近 30 天</h3>
           {data.events.length ? (
             <ul className="space-y-1 text-[12px]">
               {data.events.map(e => (
                 <li key={`${e.kind}-${e.atMs}`} className="flex gap-2">
                   <span className="font-mono text-muted">{dateTime.format(e.atMs)}</span>
-                  <span className={e.kind === "project_deposit" ? "font-semibold text-danger" : "text-foreground"}>
-                    {e.kind === "vesting_release" ? `解锁合约转出 ${compact(Number(e.detail?.amount))} 枚`
-                      : e.kind === "project_deposit" ? `项目方充值交易所 ${compact(Number(e.detail?.amount))} 枚`
-                        : e.kind === "project_out" ? `项目方转出 ${compact(Number(e.detail?.amount))} 枚`
-                          : e.kind === "unlock" ? `解锁释放 ${compact(Number(e.detail?.amount))} 枚` : e.kind}
+                  <span className={PUSH_KINDS[e.kind]?.priority === 1 ? "font-semibold text-danger" : "text-foreground"}>
+                    {PUSH_KINDS[e.kind]?.label ?? KIND_LABEL[e.kind as keyof typeof KIND_LABEL] ?? e.kind}
+                    {e.kind === "unlock_reminder" ? ` · ${compact(Number(e.detail?.amount))} 枚`
+                      : e.kind === "vesting_release" ? ` · ${compact(Number(e.detail?.amount))} 枚`
+                        : e.detail?.amount != null ? ` · ${String(e.detail.fromLabel ?? "")} → ${String(e.detail.toLabel ?? "")} ${compact(Number(e.detail.amount))} 枚 ${usd(Number(e.detail.usd))}` : ""}
                   </span>
                 </li>
               ))}
             </ul>
           ) : <p className="text-[12px] text-muted">暂无。解锁合约转出、项目方转币会记在这里。</p>}
+          <p className="mt-2 text-[11.5px] leading-relaxed text-muted" data-watch-push-rules>
+            推送（开启「重要通知」的设备）：项目方地址或 Safe 转出 ≥ {usd(coin.thresholds.largeUsd)}（充值交易所时标明），前十大户充值交易所 ≥ {usd(coin.thresholds.holderDepositUsd)}，
+            任意单笔充值 ≥ {usd(coin.thresholds.bigDepositUsd)}，解锁到账，解锁前 {Math.round(coin.thresholds.unlockReminderMs / 3_600_000)} 小时提醒。同一轮同类合并成一条。
+          </p>
         </Section>
       </div>
 

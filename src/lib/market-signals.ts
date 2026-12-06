@@ -749,9 +749,14 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
         ledger.markStatusPush(key, nowMs);
       });
     },
+    /** 重点币 pushes ride the signals outbox; each event id is unique, so a retry never queues twice. */
+    queueWatchCoinPush(event: PushEvent) {
+      outbox.appendEvent(event);
+    },
     readAfter: outbox.readAfter,
     getBaseline: () => ({ lastSequence: outbox.getBaseline().lastSequence }),
     revalidate(event: PushEvent, nowMs: number) {
+      if (event.source === "signals" && event.stage === "watch_coin") return Date.parse(event.expiresAt) > nowMs;
       // A scorecard push still goes out only while that signal's light is red.
       if (event.source === "signals" && event.stage === "scorecard_status" && event.episodeId.startsWith("scorecard:")) {
         const key = event.episodeId.split(":")[1];
