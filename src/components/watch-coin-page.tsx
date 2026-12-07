@@ -387,7 +387,7 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           {data.reserves.total !== null ? (
             <>
               <div className="grid grid-cols-2 gap-2">
-                <Stat label="交易所合计" value={compact(data.reserves.total)} sub={`枚 · 占总量 ${pct((100 * data.reserves.total) / coin.totalSupply, 1, false)}`} />
+                <Stat label="热钱包合计" value={compact(data.reserves.total)} sub={`枚 · 占总量 ${pct((100 * data.reserves.total) / coin.totalSupply, 1, false)}`} />
                 <Stat label="24h 变化" value={data.reserves.change24h === null ? "—" : `${data.reserves.change24h >= 0 ? "+" : ""}${compact(data.reserves.change24h)}`}
                   valueClass={tone(data.reserves.change24h === null ? null : -data.reserves.change24h)} sub={data.reserves.change24h === null ? "满 24 小时后显示" : data.reserves.change24h > 0 ? "流入交易所（偏抛压）" : "流出交易所"} />
               </div>
@@ -406,7 +406,7 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
                   ))}
                 </tbody>
               </table>
-              <p className="mt-1 text-[11px] text-muted">只算 BSC 上已识别的热钱包（BscScan 标签＋自动识别）；Binance 合约账户里的币不在链上，看不到。</p>
+              <p className="mt-1 text-[11px] text-muted">只算 BSC 上已识别的热钱包（BscScan 标签＋自动识别）。热钱包只留周转用的币，交易所的大头在用户充值地址和冷钱包里，链上认不全，所以这个数远小于交易所实际持有量。只看变化方向；资金进出交易所以上面的净流入为准。Binance 合约账户里的币不在链上，看不到。</p>
             </>
           ) : <p className="text-sm text-muted">等待第一次读取</p>}
         </Section>

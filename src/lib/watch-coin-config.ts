@@ -182,6 +182,7 @@ const BTW: WatchCoinConfig = {
     { address: "0xcd3e5e5ca176af4958ee33e346cc5ee93eca73d7", label: "Safe 多签（约 12%）", role: "treasury", basis: "链上已确认：2026-04 和 07 由项目地址转入约 12.8 亿枚，份额与合作方 12% 吻合" },
     { address: "0x8dafd691ef82f90b23fddb10a67d782f04073bd3", label: "部署地址", role: "project", basis: "链上已确认：铸造时收到全部 100 亿枚" },
     { address: "0x0d0707963952f2fba59dd06f2b425ace40b492fe", label: "Gate", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x1ab4973a48dc892cd9971ece8e01dcc7688f8f23", label: "Bitget", role: "exchange", basis: "BscScan 标签（Bitget 6）；2026-12-07 核对：nonce 1,300 万，BTW 进出 318 笔" },
     { address: "0x4982085c9e2f89f2ecb8131eca71afad896e89cb", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
     { address: "0x0211f3cedbef3143223d3acf0e589747933e8527", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
     { address: "0x2e8f79ad740de90dc5f5a9f0d8d9661a60725e64", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
