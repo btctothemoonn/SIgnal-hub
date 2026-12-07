@@ -5,7 +5,7 @@ import {
   getXHybridTweetFetchDecision,
   markXHybridTweetFetch,
 } from "./x-pipeline-store.ts";
-import { summarizeTweetFetchQuality } from "./x-hybrid-tweet-quality.ts";
+import { summarizeTweetFetchQuality } from "./tweet-quality.ts";
 
 export type GuardedTweetByIdFetchResult = {
   status:

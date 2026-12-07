@@ -32,7 +32,7 @@ assert.match(
 );
 assert.match(
   launcher,
-  /if \(-not \$WithWorkers\) \{[\s\S]*signal-hub-telegram[\s\S]*signal-hub-x-hybrid[\s\S]*signal-hub-monitor985[\s\S]*signal-hub-alpha-summary[\s\S]*\} else \{/,
+  /if \(-not \$WithWorkers\) \{[\s\S]*signal-hub-telegram[\s\S]*signal-hub-monitor985[\s\S]*signal-hub-alpha-summary[\s\S]*\} else \{/,
   "worker startup must be gated behind -WithWorkers",
 );
 assert.doesNotMatch(

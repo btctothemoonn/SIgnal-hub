@@ -72,13 +72,6 @@ scripts=(
   market-volatility-ws-worker.mjs market-squeeze-worker.mjs market-opportunity-worker.mjs
 )
 
-hybrid_enabled=0
-if "$NODE_BIN" --env-file-if-exists="$APP_DIR/.env.local" -e 'const enabled=v=>["1","true","yes","on"].includes((v||"").trim().toLowerCase()); process.exit(enabled(process.env.TWITTER_CONNECTOR_ENABLED) && enabled(process.env.X_HYBRID_ENABLED) ? 0 : 1)'; then
-  hybrid_enabled=1
-  services+=(signal-hub-x-hybrid)
-  scripts+=(x-hybrid-worker.mjs)
-fi
-
 push_enabled=0
 if "$NODE_BIN" --env-file-if-exists="$APP_DIR/.env.local" -e 'process.exit(process.env.WEB_PUSH_ENABLED === "true" ? 0 : 1)'; then
   push_enabled=1
@@ -124,7 +117,7 @@ retired_services=()
 retired_enabled=()
 retired_active=()
 retirement_started=0
-for service in signal-hub-douyin signal-hub-wecom-receiver; do
+for service in signal-hub-douyin signal-hub-wecom-receiver signal-hub-x-hybrid; do
   if ! systemctl cat "$service" >/dev/null 2>&1; then continue; fi
   retired_services+=("$service")
   if [[ "$(systemctl is-enabled "$service" 2>/dev/null || true)" == "enabled" ]]; then
@@ -231,9 +224,6 @@ done
 deployment_activated_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 activate "$release"
 sudo systemctl daemon-reload
-if [[ "$hybrid_enabled" == "0" ]] && systemctl cat signal-hub-x-hybrid >/dev/null 2>&1; then
-  sudo systemctl disable --now signal-hub-x-hybrid
-fi
 if [[ "$wss_enabled" == "0" ]] && systemctl cat signal-hub-x-pipeline >/dev/null 2>&1; then
   sudo systemctl disable --now signal-hub-x-pipeline
 fi
@@ -274,5 +264,24 @@ for service in "${retired_services[@]}"; do
 done
 trap - ERR
 trap - TERM INT
+
+# Keep the active release plus the newest older ones for rollback; never fail a live deploy over cleanup.
+keep_releases="${SIGNAL_HUB_KEEP_RELEASES:-3}"
+if [[ "$keep_releases" =~ ^[1-9][0-9]*$ ]]; then
+  kept=0
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" && -d "$candidate" && ! -L "$candidate" ]] || continue
+    if [[ "$candidate" == "$release" || "$candidate" == "$previous_release" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if (( kept < keep_releases )); then
+      kept=$((kept + 1))
+      continue
+    fi
+    rm -rf -- "$candidate" || echo "Could not remove old release $candidate" >&2
+  done < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+fi
+
 echo "Active release: $release"
 echo "Previous release: ${previous_release:-none}"

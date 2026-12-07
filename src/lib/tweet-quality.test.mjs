@@ -3,7 +3,7 @@ import {
   isCompleteReferencedTweet,
   isLikelyAbruptlyCutText,
   summarizeTweetFetchQuality,
-} from "./x-hybrid-tweet-quality.ts";
+} from "./tweet-quality.ts";
 
 function feedItem(overrides = {}) {
   return {

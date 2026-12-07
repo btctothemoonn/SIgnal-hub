@@ -13,7 +13,7 @@ assert.equal(names.length, SIGNAL_HUB_SYSTEMD_SERVICES.length);
 assert.equal(new Set(names).size, names.length);
 assert.ok(names.includes("signal-hub-web"));
 assert.ok(names.includes("signal-hub-telegram"));
-assert.ok(names.includes("signal-hub-x-hybrid"));
+assert.ok(!names.includes("signal-hub-x-hybrid"));
 assert.ok(names.includes("signal-hub-tiger-holdings"));
 assert.ok(!names.includes("signal-hub-douyin"));
 assert.ok(!names.includes("signal-hub-wecom-receiver"));
@@ -39,5 +39,3 @@ console.log("ok - signal hub service registry");
 
 assert.ok(!getEnabledSignalHubSystemdServices({}).some(service => service.name === "signal-hub-x-owned-reader"));
 assert.ok(getEnabledSignalHubSystemdServices({ X_OWNED_READER_ENABLED: "true" }).some(service => service.name === "signal-hub-x-owned-reader"));
-assert.ok(!getEnabledSignalHubSystemdServices({}).some(service => service.name === "signal-hub-x-hybrid"));
-assert.ok(!getEnabledSignalHubSystemdServices({ X_HYBRID_ENABLED: "true", TWITTER_CONNECTOR_ENABLED: "false" }).some(service => service.name === "signal-hub-x-hybrid"));

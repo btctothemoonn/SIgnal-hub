@@ -36,6 +36,11 @@ import {
   upsertTelegramPipelineMessage,
 } from "../src/lib/telegram-pipeline-store.ts";
 import { createChannelUpdatePoller } from "./telegram-channel-updates.mjs";
+import {
+  TELEGRAM_MEDIA_RETENTION_INTERVAL_MS,
+  getTelegramMediaRetentionDays,
+  pruneTelegramMedia,
+} from "../src/lib/telegram-media-retention.ts";
 
 function log(event, data = {}) {
   console.log(JSON.stringify({ at: new Date().toISOString(), event, ...data }));
@@ -647,6 +652,18 @@ async function main() {
   });
   void poll(channels);
   setInterval(() => { void poll(channels); }, 1000);
+
+  const pruneMedia = async () => {
+    try {
+      const retentionDays = getTelegramMediaRetentionDays();
+      const { removed, bytes } = await pruneTelegramMedia(config.mediaDir, { retentionDays });
+      if (removed) log("telegram_media_pruned", { removed, bytes, retentionDays });
+    } catch (error) {
+      log("telegram_media_prune_failed", { error: String(error) });
+    }
+  };
+  void pruneMedia();
+  setInterval(() => { void pruneMedia(); }, TELEGRAM_MEDIA_RETENTION_INTERVAL_MS);
 
   setInterval(async () => {
     try {

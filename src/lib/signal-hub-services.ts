@@ -1,4 +1,4 @@
-import { isX6551WsEnabled, isXHybridEnabled } from "./x-pipeline-config.ts";
+import { isX6551WsEnabled } from "./x-pipeline-config.ts";
 
 export type SignalHubSystemdService = {
   name: string;
@@ -23,12 +23,6 @@ export const SIGNAL_HUB_SYSTEMD_SERVICES: SignalHubSystemdService[] = [
     label: "Telegram 采集",
     category: "collector",
     required: true,
-  },
-  {
-    name: "signal-hub-x-hybrid",
-    label: "6551 补缺（已停用）",
-    category: "collector",
-    required: false,
   },
   {
     name: "signal-hub-monitor985",
@@ -88,7 +82,6 @@ export const SIGNAL_HUB_SYSTEMD_SERVICES: SignalHubSystemdService[] = [
 
 export function isSignalHubServiceEnabled(name: string, env: Record<string, string | undefined> = process.env) {
   if (name === "signal-hub-x-pipeline") return isX6551WsEnabled(env);
-  if (name === "signal-hub-x-hybrid") return isXHybridEnabled(env);
   if (name === "signal-hub-x-owned-reader") {
     return ["1", "true", "yes", "on"].includes(env.X_OWNED_READER_ENABLED?.trim().toLowerCase() || "");
   }

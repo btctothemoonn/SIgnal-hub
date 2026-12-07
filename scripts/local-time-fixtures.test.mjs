@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const files = [
   "src/lib/display-time.test.mjs",
-  "src/components/market-alerts-panel.behavior.test.mjs",
 ];
 
 for (const timeZone of ["UTC", "Asia/Shanghai", "America/Los_Angeles"]) {

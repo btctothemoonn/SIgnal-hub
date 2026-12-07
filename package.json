@@ -28,8 +28,6 @@
     "x:pipeline": "node --experimental-strip-types --experimental-transform-types scripts/x-pipeline-worker.mjs",
     "x:pipeline:once": "node --experimental-strip-types --experimental-transform-types scripts/x-pipeline-worker.mjs --once",
     "x:pipeline:import-cache": "node --experimental-strip-types --experimental-transform-types scripts/x-pipeline-import-cache.mjs",
-    "x:hybrid": "node --experimental-strip-types --experimental-transform-types scripts/x-hybrid-worker.mjs",
-    "x:hybrid:once": "node --experimental-strip-types --experimental-transform-types scripts/x-hybrid-worker.mjs --once",
     "x:monitor985": "node --experimental-strip-types --experimental-transform-types scripts/monitor985-worker.mjs",
     "x:monitor985:once": "node --experimental-strip-types --experimental-transform-types scripts/monitor985-worker.mjs --once",
     "alpha-summary:prewarm": "node --experimental-strip-types --experimental-transform-types scripts/alpha-summary-worker.mjs",

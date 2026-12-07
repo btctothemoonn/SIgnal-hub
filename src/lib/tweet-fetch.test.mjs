@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { guardedTweetByIdFetch } from "./x-hybrid-tweet-fetch.ts";
+import { guardedTweetByIdFetch } from "./tweet-fetch.ts";
 import { initXPipelineDb } from "./x-pipeline-store.ts";
 
 const db = new DatabaseSync(":memory:");

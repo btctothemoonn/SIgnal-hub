@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, symlinkSync, realpathSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -9,8 +9,8 @@ if (process.platform !== "linux") {
   process.exit(0);
 }
 const source = readFileSync(new URL("./deploy-vps.sh", import.meta.url), "utf8");
-const retired = ["signal-hub-douyin", "signal-hub-wecom-receiver"];
-for (const [failure, pushEnabled, oldPush, hybridEnabled = "1", wssEnabled = "0"] of [["none", "1", false, "1", "1"], ["none", "0", false, "0"], ["build", "1", false], ["readiness", "1", false, "1", "1"], ["readiness", "1", true], ["transient-service", "1", false], ["failed-service", "1", false], ["retirement", "1", false]]) {
+const retired = ["signal-hub-douyin", "signal-hub-wecom-receiver", "signal-hub-x-hybrid"];
+for (const [failure, pushEnabled, oldPush, wssEnabled = "0"] of [["none", "1", false, "1"], ["none", "0", false], ["build", "1", false], ["readiness", "1", false, "1"], ["readiness", "1", true], ["transient-service", "1", false], ["failed-service", "1", false], ["retirement", "1", false]]) {
   const root = mkdtempSync(join(tmpdir(), "signal-release-test-"));
   try {
     const app = join(root, "app");
@@ -24,6 +24,13 @@ for (const [failure, pushEnabled, oldPush, hybridEnabled = "1", wssEnabled = "0"
     writeFileSync(join(old, "scripts/x-pipeline-worker.mjs"), "// historical worker exists but is inactive");
     if (oldPush) writeFileSync(join(old, "scripts/web-push-worker.mjs"), "// older worker");
     writeFileSync(join(app, ".signal-hub/marker"), "preserve runtime");
+    const releases = join(root, "releases");
+    const stale = ["aaa0001-old", "aaa0002-old", "aaa0003-old", "aaa0004-old"];
+    stale.forEach((name, index) => {
+      mkdirSync(join(releases, name), { recursive: true });
+      const at = new Date(Date.UTC(2026, 0, 1 + index));
+      utimesSync(join(releases, name), at, at);
+    });
     symlinkSync(old, current);
     const run = (command, args) => {
       const result = spawnSync(command, args, { cwd: app, encoding: "utf8" });
@@ -48,8 +55,8 @@ esac
 if [[ "$1" == "is-active" && "$3" == "signal-hub-x-pipeline" ]]; then
   if ! grep -q '^restart .*signal-hub-x-pipeline' "$TEST_SERVICES_LOG"; then exit 3; fi
 fi
-if [[ "$1" == "is-active" && "$3" == "signal-hub-wecom-receiver" ]]; then exit 3; fi
-if [[ "$1" == "is-active" && "$3" == "signal-hub-x-hybrid" ]]; then
+if [[ "$1" == "is-active" && ( "$3" == "signal-hub-wecom-receiver" || "$3" == "signal-hub-x-hybrid" ) ]]; then exit 3; fi
+if [[ "$1" == "is-active" && "$3" == "signal-hub-monitor985" ]]; then
   if [[ "$TEST_FAILURE" == "failed-service" ]]; then exit 3; fi
   if [[ "$TEST_FAILURE" == "transient-service" && ! -f "$TEST_SERVICES_LOG.recovered" ]]; then
     touch "$TEST_SERVICES_LOG.recovered"
@@ -61,8 +68,6 @@ fi`);
 case "$*" in
   *"WEB_PUSH_ENABLED"*) [[ "$TEST_PUSH_ENABLED" == "1" ]] || exit 1 ;;
   *"X_6551_WS_ENABLED"*) [[ "$TEST_WSS_ENABLED" == "1" ]] || exit 1 ;;
-  *"X_HYBRID_ENABLED"*) [[ "$TEST_HYBRID_ENABLED" == "1" ]] || exit 1 ;;
-  *"TWITTER_CONNECTOR_ENABLED"*) [[ "$TEST_HYBRID_ENABLED" == "1" ]] || exit 1 ;;
   *"next build"*)
     [[ "$(readlink -f "$SIGNAL_HUB_CURRENT_LINK")" == "$TEST_OLD_RELEASE" ]]
     [[ ! -L .signal-hub ]] || exit 32
@@ -73,7 +78,6 @@ case "$*" in
 esac`);
     mkdirSync(join(root, 'enabled'));
     writeFileSync(join(root, 'enabled/signal-hub-web-push'), oldPush ? '1' : '0');
-    writeFileSync(join(root, 'enabled/signal-hub-x-hybrid'), '1');
     writeFileSync(join(root, 'enabled/signal-hub-x-pipeline'), '0');
     for (const service of retired) writeFileSync(join(root, 'enabled', service), '1');
     const result = spawnSync("bash", [join(app, "scripts/deploy-vps.sh")], {
@@ -82,7 +86,7 @@ esac`);
         SIGNAL_HUB_RELEASES_DIR: join(root, "releases"), SIGNAL_HUB_CURRENT_LINK: current,
         SIGNAL_HUB_NODE_BIN: join(bin, "node"), SIGNAL_HUB_PNPM_BIN: join(bin, "pnpm"),
         SIGNAL_HUB_DEPLOY_REEXEC: "1", TEST_FAILURE: failure, TEST_OLD_RELEASE: old,
-        TEST_PUSH_ENABLED: pushEnabled, TEST_HYBRID_ENABLED: hybridEnabled, TEST_WSS_ENABLED: wssEnabled, TEST_ENABLED_DIR: join(root, 'enabled'), TEST_SERVICES_LOG: join(root,"services.log"), TEST_UNITS_LOG: join(root,"units.log") },
+        TEST_PUSH_ENABLED: pushEnabled, TEST_WSS_ENABLED: wssEnabled, TEST_ENABLED_DIR: join(root, 'enabled'), TEST_SERVICES_LOG: join(root,"services.log"), TEST_UNITS_LOG: join(root,"units.log") },
     });
     const success = failure === "none" || failure === "transient-service";
     assert.equal(result.status, success ? 0 : failure === "build" ? 8 : failure === "failed-service" ? 1 : failure === "retirement" ? 10 : 9, result.stdout + result.stderr);
@@ -100,13 +104,12 @@ esac`);
       assert.equal(/^restart .*signal-hub-web-push/m.test(services), pushEnabled === "1");
       if (pushEnabled === "0") assert.match(services, /disable --now signal-hub-web-push/);
       assert.equal(readFileSync(join(root, 'enabled/signal-hub-web-push'), 'utf8'), pushEnabled);
-      assert.equal(/^restart .*signal-hub-x-hybrid/m.test(services), hybridEnabled === "1");
       assert.equal(/^restart .*signal-hub-x-pipeline/m.test(services), wssEnabled === "1");
       assert.equal(readFileSync(join(root, 'enabled/signal-hub-x-pipeline'), 'utf8'), wssEnabled);
-      if (hybridEnabled === "0") {
-        assert.equal(readFileSync(join(root, 'enabled/signal-hub-x-hybrid'), 'utf8'), '0');
-        assert.equal(readFileSync(join(root, 'enabled/signal-hub-x-pipeline'), 'utf8'), '0');
-      }
+      const left = readdirSync(releases).sort();
+      assert.equal(left.length, 3, `keeps the new release plus the two newest older ones: ${left}`);
+      assert.ok(left.includes("aaa0004-old") && left.includes("aaa0003-old"), `${left}`);
+      assert.ok(left.some(name => !name.startsWith("aaa")), "the new release survives rotation");
     } else {
       assert.equal(realpathSync(current), old, "a failed build or startup must keep/restore the old release");
       if (failure !== "build") {
@@ -123,7 +126,7 @@ esac`);
           assert.equal(readFileSync(join(root, 'enabled/signal-hub-web-push'), 'utf8'), '0', 'missing worker stays disabled after reboot');
         }
         if (failure === "retirement") {
-          assert.match(services, /^enable signal-hub-douyin signal-hub-wecom-receiver$/m);
+          assert.match(services, /^enable signal-hub-douyin signal-hub-wecom-receiver signal-hub-x-hybrid$/m);
           assert.match(services, /^start signal-hub-douyin$/m);
           assert.doesNotMatch(services, /^start .*signal-hub-wecom-receiver/m);
         } else {
@@ -131,6 +134,7 @@ esac`);
         }
       }
       for (const service of retired) assert.equal(readFileSync(join(root, 'enabled', service), 'utf8'), '1');
+      for (const name of stale) assert.ok(existsSync(join(releases, name)), "a failed deploy never rotates releases");
     }
     assert.equal(readFileSync(join(app, ".signal-hub/marker"), "utf8"), "preserve runtime");
   } finally {

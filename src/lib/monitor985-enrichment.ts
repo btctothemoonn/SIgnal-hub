@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { TwitterFeedItem, TwitterRealtimeUpdate } from "./6551-twitter.ts";
-import { isFullTweetByIdCacheHit } from "./x-hybrid-tweet-cache.ts";
-import { guardedTweetByIdFetch } from "./x-hybrid-tweet-fetch.ts";
+import { isFullTweetByIdCacheHit } from "./tweet-cache.ts";
+import { guardedTweetByIdFetch } from "./tweet-fetch.ts";
 import { isXPipelineEnabled } from "./x-pipeline-config.ts";
 
 function isMonitor985Item(feedItem: TwitterFeedItem): boolean {

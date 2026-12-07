@@ -49,11 +49,6 @@ export function isMonitor985Enabled(env: Record<string, string | undefined> = pr
   return ["1", "true", "yes", "on"].includes(raw || "");
 }
 
-export function isXHybridEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  const raw = env.X_HYBRID_ENABLED?.trim().toLowerCase();
-  return isXPipelineEnabled(env) && ["1", "true", "yes", "on"].includes(raw || "");
-}
-
 export function hasXPipelineDataSource(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {

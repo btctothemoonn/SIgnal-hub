@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { isFullTweetByIdCacheHit } from "./x-hybrid-tweet-cache.ts";
+import { isFullTweetByIdCacheHit } from "./tweet-cache.ts";
 
 assert.equal(isFullTweetByIdCacheHit(null, "1"), false);
 assert.equal(

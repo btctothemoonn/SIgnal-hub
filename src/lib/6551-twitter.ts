@@ -7,7 +7,7 @@ import {
 } from "./runtime-config.ts";
 import { createSnapshotCache } from "./snapshot-cache.ts";
 import { isXPipelineEnabled } from "./x-pipeline-config.ts";
-import { isLikelyAbruptlyCutText, isCompleteReferencedTweet } from "./x-hybrid-tweet-quality.ts";
+import { isLikelyAbruptlyCutText, isCompleteReferencedTweet } from "./tweet-quality.ts";
 import {
   deletePersistedTwitterSnapshot,
   mergePersistedRealtimeTwitterUpdate,

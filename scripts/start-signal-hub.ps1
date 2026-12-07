@@ -195,7 +195,6 @@ try {
 
   if (-not $WithWorkers) {
     Stop-ManagedNodeProcess -Name "signal-hub-telegram"
-    Stop-ManagedNodeProcess -Name "signal-hub-x-hybrid"
     Stop-ManagedNodeProcess -Name "signal-hub-monitor985"
     Stop-ManagedNodeProcess -Name "signal-hub-alpha-summary"
     Stop-ManagedNodeProcess -Name "signal-hub-daily-brief"
@@ -210,16 +209,6 @@ try {
       -Name "signal-hub-telegram" `
       -Arguments @("--experimental-strip-types", "--experimental-transform-types", "scripts\telegram-pipeline-worker.mjs") `
       -RestartExisting
-
-    $xHybridEnabled = Get-ProjectEnvValue "X_HYBRID_ENABLED"
-    if (-not $xHybridEnabled -or (Test-EnvEnabled $xHybridEnabled)) {
-      Start-ManagedNodeProcess `
-        -Name "signal-hub-x-hybrid" `
-        -Arguments @("--experimental-strip-types", "--experimental-transform-types", "scripts\x-hybrid-worker.mjs") `
-        -RestartExisting
-    } else {
-      Write-Host "signal-hub-x-hybrid disabled (X_HYBRID_ENABLED=false)"
-    }
 
     if (Test-EnvEnabled (Get-ProjectEnvValue "MONITOR985_ENABLED")) {
       Start-ManagedNodeProcess `
