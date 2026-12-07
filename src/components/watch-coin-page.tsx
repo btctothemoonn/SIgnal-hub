@@ -210,19 +210,19 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
         })() : null}
       </section>
 
-      <Section id="history" title="交易所资金流 · 全部历史（按天）"
+      <Section id="history" title={`交易所资金流 · 近 ${data.history?.days ?? 90} 天（按天）`}
         aside={data.history
           ? data.history.status === "done"
-            ? `已补齐到合约部署${data.history.coveredFromMs ? `（${dateOnly.format(data.history.coveredFromMs)} 起）` : ""}`
+            ? `已补齐${data.history.coveredFromMs ? `（${dateOnly.format(data.history.coveredFromMs)} 起）` : ""}`
             : `历史补抓中 ${data.history.progressPct.toFixed(0)}%${data.history.coveredFromMs ? ` · 已到 ${dateOnly.format(data.history.coveredFromMs)}` : ""}`
           : "只有上线后的数据（未配置归档节点）"}>
         <DailyFlows days={data.daily} />
         <p className="mt-2 text-[11.5px] text-muted">
-          柱子 = 每天净流入交易所（红：流入，偏抛压；绿：流出）；蓝线 = 从第一天起的累计净流入。按 UTC 日统计，单位：枚。
+          柱子 = 每天净流入交易所（红：流入，偏抛压；绿：流出）；蓝线 = 窗口内的累计净流入。按 UTC 日统计，单位：枚。更早的只补了项目方、Safe、跨链合约的转账（见「项目方与跨链记录」）。
         </p>
         {data.topDeposits.length ? (
           <div className="mt-3 overflow-x-auto">
-            <h3 className="mb-1 text-[12px] font-semibold text-muted">历史最大的充值（含疑似充值、项目方充值）</h3>
+            <h3 className="mb-1 text-[12px] font-semibold text-muted">窗口内最大的充值（含疑似充值、项目方充值）</h3>
             <table className="w-full min-w-[560px] text-left text-[12.5px]">
               <thead className="text-[11px] text-muted"><tr><th className="py-1">时间</th><th>类型</th><th className="text-right">数量</th><th className="text-right">当时价值</th><th className="pl-4">从</th><th className="pl-3">到</th></tr></thead>
               <tbody>

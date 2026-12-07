@@ -44,6 +44,12 @@ export type WatchCoinConfig = {
    */
   chain: { id: "bsc"; name: string; explorer: string; rpc: string[]; deployBlock: number };
   /**
+   * With an archive node, all transfers are backfilled this many days back (hourly flows, exchange deposits). The key
+   * addresses (project, treasury, bridge, deployer) are scanned back to deployment regardless. Raising it later resumes
+   * the backfill from where it stopped.
+   */
+  historyDays: number;
+  /**
    * Uniswap-V3-style pool (with a stablecoin) whose `slot0` at a past block prices the archive backfill. Read from the
    * archive node itself, so old transfers are priced at their own hours with no third-party price service.
    */
@@ -108,6 +114,7 @@ const BTW: WatchCoinConfig = {
     rpc: ["https://bsc-rpc.publicnode.com"],
     deployBlock: 72_170_674,
   },
+  historyDays: 90,
   // BTW/USDT 0.3%, created at TGE; token0 = BTW, token1 = BSC USDT (18 decimals).
   pricePool: { address: "0xf7b5a9b7ef764606f900c9c1db39afc682049bc4", baseIsToken0: true, baseDecimals: 18, quoteDecimals: 18 },
   contract: "0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa",

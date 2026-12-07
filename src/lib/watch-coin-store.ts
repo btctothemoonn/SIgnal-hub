@@ -72,7 +72,8 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
     -- Archive backfill, newest first: blocks [floor_block, next_block] are still to do; until_block is where live began.
     CREATE TABLE IF NOT EXISTS wc_history (
       coin TEXT PRIMARY KEY, next_block INTEGER NOT NULL, floor_block INTEGER NOT NULL, until_block INTEGER NOT NULL,
-      started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, covered_from_ms INTEGER
+      started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, covered_from_ms INTEGER,
+      history_days INTEGER
     );
     -- Exchange hot-wallet balances each cycle: { address: tokens } plus their total.
     CREATE TABLE IF NOT EXISTS wc_reserves (
@@ -84,6 +85,9 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
       PRIMARY KEY(coin, kind, key)
     );
   `);
+
+  // Databases created before history_days existed.
+  try { db.exec("ALTER TABLE wc_history ADD COLUMN history_days INTEGER"); } catch { /* already there */ }
 
   function transaction<T>(fn: () => T): T {
     db.exec("BEGIN IMMEDIATE;");
@@ -140,6 +144,7 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
       return row ? {
         nextBlock: Number(row.next_block), floorBlock: Number(row.floor_block), untilBlock: Number(row.until_block),
         startedAt: Number(row.started_at), updatedAt: Number(row.updated_at), doneAt: num(row.done_at), coveredFromMs: num(row.covered_from_ms),
+        days: num(row.history_days),
       } : null;
     },
     /**
@@ -147,12 +152,23 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
      * hourly totals and gap records are cleared and rebuilt by the backfill; adding them up again would double count.
      * Stored transfers stay (inserts are idempotent and keep their deposit-address marks).
      */
-    startHistory(coin: string, input: { floorBlock: number; untilBlock: number; nowMs: number }) {
+    startHistory(coin: string, input: { floorBlock: number; untilBlock: number; nowMs: number; days: number }) {
       transaction(() => {
         db.prepare("DELETE FROM wc_flow_hourly WHERE coin = ?").run(coin);
         db.prepare("DELETE FROM wc_gaps WHERE coin = ?").run(coin);
-        db.prepare("INSERT OR REPLACE INTO wc_history VALUES (?,?,?,?,?,?,NULL,NULL)")
-          .run(coin, input.untilBlock, input.floorBlock, input.untilBlock, input.nowMs, input.nowMs);
+        db.prepare(`INSERT OR REPLACE INTO wc_history (coin, next_block, floor_block, until_block, started_at, updated_at, history_days)
+          VALUES (?,?,?,?,?,?,?)`).run(coin, input.untilBlock, input.floorBlock, input.untilBlock, input.nowMs, input.nowMs, input.days);
+      });
+    },
+    /** A longer window: lower the floor and resume below where the backfill stopped (next_block is kept). */
+    extendHistory(coin: string, input: { floorBlock: number; days: number; nowMs: number }) {
+      db.prepare("UPDATE wc_history SET floor_block = ?, history_days = ?, done_at = NULL, updated_at = ? WHERE coin = ?")
+        .run(input.floorBlock, input.days, input.nowMs, coin);
+    },
+    /** Transfers found by the key-address scan, older than the backfill window: stored, but not in the hourly totals. */
+    insertTransfers(coin: string, transfers: StoredTransfer[]) {
+      transaction(() => {
+        for (const t of transfers) insertTransfer.run(coin, t.txHash, t.logIndex, t.block, t.atMs, t.from, t.to, t.amount, t.usd, t.kind, t.viaExchange);
       });
     },
     /** One backfilled batch [fromBlock, toBlock]: transfers, hourly totals and the history cursor move together. */
@@ -180,11 +196,11 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
       return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND kind IN (${marks}) AND COALESCE(usd, 0) >= ?
         ORDER BY at_ms DESC LIMIT ?`).all(coin, ...kinds, minUsd, limit) as Row[]).map(rowToTransfer);
     },
-    /** Largest transfers of the given kinds over the whole stored history. */
-    topTransfers(coin: string, kinds: readonly TransferKind[], limit: number) {
+    /** Largest transfers of the given kinds since `sinceMs`. */
+    topTransfers(coin: string, kinds: readonly TransferKind[], sinceMs: number, limit: number) {
       const marks = kinds.map(() => "?").join(",");
-      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND kind IN (${marks}) ORDER BY COALESCE(usd, 0) DESC LIMIT ?`)
-        .all(coin, ...kinds, limit) as Row[]).map(rowToTransfer);
+      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND kind IN (${marks}) AND at_ms >= ? ORDER BY COALESCE(usd, 0) DESC LIMIT ?`)
+        .all(coin, ...kinds, sinceMs, limit) as Row[]).map(rowToTransfer);
     },
     /** Large transfers into `address` since `sinceMs` that are not yet attributed to an exchange. */
     unattributedInto(coin: string, address: string, sinceMs: number) {

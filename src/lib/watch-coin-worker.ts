@@ -68,7 +68,7 @@ export type WatchCoinCycleResult = {
   market: boolean; bithumb: boolean;
   chain: { fromBlock: number; toBlock: number; transfers: number; large: number; gap: boolean } | null;
   balances: number; holders: boolean; tvl: boolean; events: number; pushed: number;
-  lockups: number; reserves: number; listings: boolean;
+  lockups: number; reserves: number; listings: boolean; keyHistory: number | null;
   history: { fromBlock: number; toBlock: number; transfers: number; done: boolean } | null;
   errors: string[];
 };
@@ -129,16 +129,20 @@ type Rpc = ReturnType<typeof rpcClient>;
 
 /** Node limits ("limited to 5000 block range", "exceeds max results 10000") answer with a split, not a failure. */
 const RANGE_LIMIT = /range|max results|exceed|too many|limit/i;
-async function getLogs(rpc: Rpc, coin: WatchCoinConfig, from: number, to: number): Promise<RawLog[]> {
+async function getLogs(
+  rpc: Rpc, coin: WatchCoinConfig, from: number, to: number,
+  options: { topics?: (string | null)[]; budget?: { left: number } } = {},
+): Promise<RawLog[]> {
+  if (options.budget && options.budget.left-- <= 0) throw new Error("eth_getLogs request budget used up");
   try {
-    return await rpc<RawLog[]>("eth_getLogs", [{ address: coin.contract, topics: [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }]);
+    return await rpc<RawLog[]>("eth_getLogs", [{ address: coin.contract, topics: options.topics ?? [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }]);
   } catch (error) {
     const text = message(error);
     // Rate limiting is not a range problem: splitting would only multiply the requests.
     if (to - from + 1 <= WATCH_RULES.minSplitBlocks || !RANGE_LIMIT.test(text) || /rate|429|credits/i.test(text)) throw error;
     const mid = Math.floor((from + to) / 2);
-    const older = await getLogs(rpc, coin, from, mid);
-    return older.concat(await getLogs(rpc, coin, mid + 1, to));
+    const older = await getLogs(rpc, coin, from, mid, options);
+    return older.concat(await getLogs(rpc, coin, mid + 1, to, options));
   }
 }
 
@@ -375,6 +379,60 @@ async function poolPriceAt(rpc: Rpc, coin: WatchCoinConfig, block: number) {
   }
 }
 
+const DAY_MS = 86_400_000;
+
+/** First block at or after `atMs` within [lo, hi] (binary search on block timestamps; ~26 calls). */
+async function blockAtTime(rpc: Rpc, lo: number, hi: number, atMs: number) {
+  const timeOf = async (block: number) => parseInt((await rpc<{ timestamp: string }>("eth_getBlockByNumber", [hex(block), false])).timestamp, 16) * 1000;
+  if (await timeOf(lo) >= atMs) return lo;
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (await timeOf(mid) >= atMs) hi = mid; else lo = mid;
+  }
+  return hi;
+}
+
+/**
+ * Key addresses (project, treasury, bridge, deployer) back to deployment, below the backfill window: few transfers,
+ * found with topic filters in a handful of requests. Stored and recorded as events (never pushed); not in the hourly
+ * totals, which only cover the backfill window.
+ */
+async function runKeyHistory(input: { coin: WatchCoinConfig; store: WatchCoinStore; archive: Rpc; nowMs: number; log: EventLog; result: WatchCoinCycleResult }) {
+  const { coin, store, archive, nowMs, log, result } = input;
+  const history = store.readHistory(coin.symbol);
+  if (!history) return;
+  const until = history.floorBlock - 1;
+  const done = store.readSnapshot<{ until: number }>(coin.symbol, "key_history")?.value;
+  if (done && done.until >= until) return;
+  if (until < coin.chain.deployBlock) {
+    store.writeSnapshot(coin.symbol, "key_history", { until, transfers: 0 }, nowMs);
+    return;
+  }
+  const pad = (address: string) => `0x${address.replace(/^0x/, "").padStart(64, "0")}`;
+  const keys = coin.addresses.filter(a => a.role === "project" || a.role === "treasury" || a.role === "vesting").map(a => a.address.toLowerCase());
+  const budget = { left: 400 };
+  const seen = new Map<string, RawLog>();
+  for (const address of keys) {
+    for (const topics of [[TRANSFER_TOPIC, pad(address)], [TRANSFER_TOPIC, null, pad(address)]]) {
+      for (const raw of await getLogs(archive, coin, coin.chain.deployBlock, until, { topics, budget })) seen.set(`${raw.transactionHash}:${raw.logIndex}`, raw);
+    }
+  }
+  const transfers = toTransfers([...seen.values()], coin);
+  const prices = new Map<number, number | null>();
+  for (const t of transfers) if (!prices.has(t.block)) prices.set(t.block, await poolPriceAt(archive, coin, t.block));
+  const ctx = batchContext(coin, store, archive, nowMs, log);
+  const resolve = makeResolver(coin, store.allProbes());
+  const label = labeler(coin, resolve, ctx.holders);
+  const stored: StoredTransfer[] = transfers.map(t => {
+    const price = prices.get(t.block) ?? null;
+    return { ...t, kind: classifyTransfer(t, resolve), usd: price === null ? null : t.amount * price, viaExchange: null };
+  });
+  store.insertTransfers(coin.symbol, stored);
+  for (const t of stored) recordTransferEvent(log, t, ctx.holders, label);
+  store.writeSnapshot(coin.symbol, "key_history", { until, transfers: stored.length }, nowMs);
+  result.keyHistory = stored.length;
+}
+
 /**
  * Archive backfill from where live collection began down to the token's deployment, newest first so the recent
  * weeks fill in first. Events found here are recorded for the page; they are far older than an hour, so none push.
@@ -382,10 +440,16 @@ async function poolPriceAt(rpc: Rpc, coin: WatchCoinConfig, block: number) {
 async function runHistory(input: { coin: WatchCoinConfig; store: WatchCoinStore; archive: Rpc; nowMs: number; result: WatchCoinCycleResult; log: EventLog }) {
   const { coin, store, archive, nowMs, result, log } = input;
   let history = store.readHistory(coin.symbol);
+  const days = coin.historyDays;
   if (!history) {
     const cursor = store.readCursor(coin.symbol);
     if (!cursor) return;
-    store.startHistory(coin.symbol, { floorBlock: coin.chain.deployBlock, untilBlock: cursor.block, nowMs });
+    const floorBlock = await blockAtTime(archive, coin.chain.deployBlock, cursor.block, nowMs - days * DAY_MS);
+    store.startHistory(coin.symbol, { floorBlock, untilBlock: cursor.block, nowMs, days });
+    history = store.readHistory(coin.symbol)!;
+  } else if (days > (history.days ?? Infinity)) {
+    const floorBlock = await blockAtTime(archive, coin.chain.deployBlock, history.untilBlock, nowMs - days * DAY_MS);
+    if (floorBlock < history.floorBlock) store.extendHistory(coin.symbol, { floorBlock, days, nowMs });
     history = store.readHistory(coin.symbol)!;
   }
   if (history.doneAt !== null) return;
@@ -691,7 +755,7 @@ export async function runWatchCoinCycle(input: {
   };
   const rpc = chain.live;
   const key = coin.symbol;
-  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, history: null, lockups: 0, reserves: 0, listings: false, errors: [] };
+  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, history: null, lockups: 0, reserves: 0, listings: false, keyHistory: null, errors: [] };
   const log: EventLog = { store, coin, result, recorded: [] };
   const step = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
     try { return await fn(); } catch (error) {
@@ -733,6 +797,7 @@ export async function runWatchCoinCycle(input: {
     if (chain.archive) {
       const archive = chain.archive;
       await step("history", () => runHistory({ coin, store, archive, nowMs, result, log }));
+      await step("key_history", () => runKeyHistory({ coin, store, archive, nowMs, log, result }));
     }
     const vesting = await step("balances", async () => {
       const value = await runBalances({ coin, store, rpc, nowMs, result, log, price });

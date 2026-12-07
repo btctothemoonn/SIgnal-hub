@@ -71,7 +71,7 @@ export type WatchCoinView = {
   /** Project, treasury and bridge-in transfers since TGE (largest moves of the supply that is not on the market). */
   projectMoves: TransferView[];
   /** Archive backfill progress; null when no archive node is configured. */
-  history: { status: "pending" | "running" | "done"; progressPct: number; coveredFromMs: number | null; doneAt: number | null } | null;
+  history: { status: "pending" | "running" | "done"; progressPct: number; coveredFromMs: number | null; doneAt: number | null; days: number } | null;
   /** Exchange in/out per UTC day over everything stored (tokens). */
   daily: { dayMs: number; exIn: number; exOut: number }[];
   topDeposits: TransferView[];
@@ -195,8 +195,8 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
     const history: WatchCoinView["history"] = historyRow ? {
       status: historyRow.doneAt !== null ? "done" : "running",
       progressPct: Math.min(100, Math.max(0, (100 * (historyRow.untilBlock - historyRow.nextBlock)) / Math.max(1, historyRow.untilBlock - historyRow.floorBlock + 1))),
-      coveredFromMs: historyRow.coveredFromMs, doneAt: historyRow.doneAt,
-    } : archive ? { status: "pending", progressPct: 0, coveredFromMs: null, doneAt: null } : null;
+      coveredFromMs: historyRow.coveredFromMs, doneAt: historyRow.doneAt, days: historyRow.days ?? coin.historyDays,
+    } : archive ? { status: "pending", progressPct: 0, coveredFromMs: null, doneAt: null, days: coin.historyDays } : null;
 
     return {
       generatedAt: nowMs,
@@ -255,7 +255,7 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
       projectMoves: store.transfersOfKinds(key, ["unlock", "project_deposit", "project_out"], coin.thresholds.largeUsd, 40).map(toView),
       history,
       daily: [...dailyMap.values()].sort((a, b) => a.dayMs - b.dayMs),
-      topDeposits: store.topTransfers(key, ["deposit", "deposit_via", "project_deposit"], 15).map(toView),
+      topDeposits: store.topTransfers(key, ["deposit", "deposit_via", "project_deposit"], nowMs - coin.historyDays * DAY_MS, 15).map(toView),
       transfers,
       points: downsample(store.listPoints(key, nowMs - 7 * DAY_MS), 15 * 60_000),
       events: store.listEvents(key, nowMs - 30 * DAY_MS).map(e => ({ atMs: e.atMs, kind: e.kind, detail: e.detail })),
