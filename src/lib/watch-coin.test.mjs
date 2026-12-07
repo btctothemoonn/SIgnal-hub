@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { getWatchCoin, WATCH_COINS } from "./watch-coin-config.ts";
+import { getWatchCoin, getWatchCoins, WATCH_COINS } from "./watch-coin-config.ts";
 import { autoEntity, classifyTransfer, hourlyFlows, makeResolver } from "./watch-coin-flows.ts";
 import { openWatchCoinStore } from "./watch-coin-store.ts";
 import { summarizeUnlocks, unlockSchedule, vestingCheck } from "./watch-coin-unlocks.ts";
@@ -16,6 +16,21 @@ const coin = getWatchCoin({});
 assert.equal(coin.symbol, "BTW");
 assert.equal(getWatchCoin({ WATCH_COIN: "btw" }).symbol, "BTW");
 assert.equal(getWatchCoin({ WATCH_COIN: "NOPE" }).symbol, "BTW", "unknown coin falls back to the default");
+// Multi-coin: WATCH_COINS lists the watched coins; unknown or repeated symbols are skipped, and a symbol picks one.
+assert.deepEqual(getWatchCoins({}).map(c => c.symbol), ["BTW"]);
+assert.deepEqual(getWatchCoins({ WATCH_COINS: "btw, nope,BTW" }).map(c => c.symbol), ["BTW"]);
+assert.deepEqual(getWatchCoins({ WATCH_COINS: "nope" }).map(c => c.symbol), ["BTW"], "nothing known falls back to BTW");
+assert.equal(getWatchCoin({}, "btw").symbol, "BTW");
+assert.equal(getWatchCoin({}, "nope").symbol, "BTW");
+{
+  const XYZ = { ...WATCH_COINS.BTW, symbol: "XYZ", name: "Test Coin" };
+  WATCH_COINS.XYZ = XYZ;
+  try {
+    assert.deepEqual(getWatchCoins({ WATCH_COINS: "XYZ,BTW" }).map(c => c.symbol), ["XYZ", "BTW"]);
+    assert.equal(getWatchCoin({ WATCH_COINS: "XYZ,BTW" }).symbol, "XYZ", "the first watched coin is the default");
+    assert.equal(getWatchCoin({ WATCH_COINS: "XYZ,BTW" }, "btw").symbol, "BTW");
+  } finally { delete WATCH_COINS.XYZ; }
+}
 for (const entry of Object.values(WATCH_COINS)) {
   for (const a of entry.addresses) assert.equal(a.address, a.address.toLowerCase(), `${a.label} address must be lower case`);
   assert.equal(entry.vestingContract, entry.vestingContract.toLowerCase());
@@ -387,6 +402,8 @@ assert.equal(poolPrice(`0x${"0".repeat(64)}`, coin.pricePool), null);
     assert.equal(again.history, null, "a finished backfill does not run again");
     const view = getWatchCoinData(env, now + 20 * 60_000);
     assert.equal(view.history.status, "done");
+    assert.deepEqual(view.coins, [{ symbol: "BTW", name: coin.name }], "the switcher lists the watched coins");
+    assert.equal(getWatchCoinData(env, now + 20 * 60_000, "nope").coin.symbol, "BTW", "an unwatched symbol falls back");
     // Lockups on the page: claimed + claimable matches the schedule (the admin withdrawal above leaves both unchanged).
     assert.equal(view.lockups.value.length, 4);
     assert.equal(view.unlocks.check.status, "match");
@@ -448,7 +465,7 @@ assert.match(read("../app/watch/page.tsx"), /activeNav="watch"/);
 assert.match(read("../app/api/watch-coin/route.ts"), /no-store/);
 assert.match(read("../components/app-shell.tsx"), /key: "watch", label: "重点币", href: "\/watch"/);
 const worker = read("../../scripts/market-opportunity-worker.mjs");
-assert.match(worker, /runWatchCoinCycle\(\)/);
+assert.match(worker, /runWatchCoinCycles\(\)/);
 assert.match(worker, /await watchCoinTask/);
 const page = read("../components/watch-coin-page.tsx");
 for (const label of ["交易所资金流 · 近", "窗口内最大的充值", "尽调", "解锁", "筹码与估值", "交易所链上资金流", "链上大额转账", "前十持仓", "合约安全", "韩元溢价"]) assert.match(page, new RegExp(label));

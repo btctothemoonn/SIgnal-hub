@@ -5,7 +5,7 @@ import { runMarketOpportunityScan } from "../src/lib/market-opportunity-worker.t
 import { runMarketBriefCheck } from "../src/lib/market-alert-brief-worker.ts";
 import { MARKET_BRIEF_INTERVAL_MS } from "../src/lib/market-alert-brief-types.ts";
 import { runMarketSignalsCycle } from "../src/lib/market-signals-worker.ts";
-import { runWatchCoinCycle } from "../src/lib/watch-coin-worker.ts";
+import { runWatchCoinCycles } from "../src/lib/watch-coin-worker.ts";
 import {
   installWorkerShutdown,
   loadWorkerEnv,
@@ -71,8 +71,10 @@ const watchCoinTask = (async () => {
   do {
     const startedAt = Date.now();
     try {
-      const result = await runWatchCoinCycle();
-      logWorker("watch.coin.done", { durationMs: Date.now() - startedAt, ...result, errors: result.errors.slice(0, 5) });
+      // One line per coin (WATCH_COINS), each failing on its own inside the cycle.
+      for (const result of await runWatchCoinCycles()) {
+        logWorker("watch.coin.done", { ...result, errors: result.errors.slice(0, 5) });
+      }
     } catch (error) {
       logWorker("watch.coin.error", { error: safeError(error) });
     }

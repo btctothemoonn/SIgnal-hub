@@ -2,7 +2,7 @@
 // key balances, plus slower holder (GoPlus) and TVL (DefiLlama) snapshots. Each step fails on its own and keeps the
 // last good value; the chain cursor only moves after a batch of blocks is fully stored.
 import type { EnvLike } from "./important-push-types.ts";
-import { addressBook, archiveRpc, ethereumRpc, getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
+import { addressBook, archiveRpc, ethereumRpc, getWatchCoin, getWatchCoins, type WatchCoinConfig } from "./watch-coin-config.ts";
 import { autoEntity, classifyTransfer, hourlyFlows, makeResolver, type Resolver, type Transfer, type TransferKind } from "./watch-coin-flows.ts";
 import { buildWatchPushes, type WatchEvent } from "./watch-coin-push.ts";
 import { summarizeUnlocks } from "./watch-coin-unlocks.ts";
@@ -440,8 +440,8 @@ async function runKeyHistory(input: { coin: WatchCoinConfig; store: WatchCoinSto
  * Archive backfill from where live collection began down to the token's deployment, newest first so the recent
  * weeks fill in first. Events found here are recorded for the page; they are far older than an hour, so none push.
  */
-async function runHistory(input: { coin: WatchCoinConfig; store: WatchCoinStore; archive: Rpc; nowMs: number; result: WatchCoinCycleResult; log: EventLog }) {
-  const { coin, store, archive, nowMs, result, log } = input;
+async function runHistory(input: { coin: WatchCoinConfig; store: WatchCoinStore; archive: Rpc; nowMs: number; result: WatchCoinCycleResult; log: EventLog; budgetMs: number }) {
+  const { coin, store, archive, nowMs, result, log, budgetMs } = input;
   let history = store.readHistory(coin.symbol);
   const days = coin.historyDays;
   if (!history) {
@@ -462,7 +462,7 @@ async function runHistory(input: { coin: WatchCoinConfig; store: WatchCoinStore;
   result.history = summary;
   let next = history.nextBlock;
   for (let chunk = 0; chunk < WATCH_RULES.historyMaxChunks && next >= history.floorBlock; chunk++) {
-    if (Date.now() - startedAt > WATCH_RULES.historyBudgetMs) break;
+    if (Date.now() - startedAt > budgetMs) break;
     const from = Math.max(history.floorBlock, next - WATCH_RULES.archiveChunkBlocks + 1);
     const transfers = toTransfers(await getLogs(archive, coin, from, next), coin);
     // One price per batch (50k blocks, a few hours): the pool's price at the batch's last block.
@@ -743,12 +743,16 @@ function recordUnlockReminder(log: EventLog, nowMs: number, price: number | null
 
 export async function runWatchCoinCycle(input: {
   env?: EnvLike; nowMs?: number; store?: WatchCoinStore; fetchImpl?: FetchLike;
+  /** Which coin (default: WATCH_COIN / the first watched coin). */
+  coin?: string;
+  /** Archive backfill time for this coin this cycle; shared out when several coins are watched. */
+  historyBudgetMs?: number;
   /** Where pushes go; the worker uses the signals outbox that Web Push already reads. */
   pushSink?: (events: PushEvent[]) => void;
 } = {}): Promise<WatchCoinCycleResult> {
   const env = input.env ?? process.env;
   const nowMs = input.nowMs ?? Date.now();
-  const coin = getWatchCoin(env);
+  const coin = getWatchCoin(env, input.coin);
   const fetchImpl = input.fetchImpl ?? fetch;
   const store = input.store ?? openWatchCoinStore(watchCoinDbPath(env));
   const archiveEndpoints = archiveRpc(env);
@@ -799,7 +803,7 @@ export async function runWatchCoinCycle(input: {
     });
     if (chain.archive) {
       const archive = chain.archive;
-      await step("history", () => runHistory({ coin, store, archive, nowMs, result, log }));
+      await step("history", () => runHistory({ coin, store, archive, nowMs, result, log, budgetMs: input.historyBudgetMs ?? WATCH_RULES.historyBudgetMs }));
       await step("key_history", () => runKeyHistory({ coin, store, archive, nowMs, log, result }));
     }
     const vesting = await step("balances", async () => {
@@ -852,4 +856,18 @@ export async function runWatchCoinCycle(input: {
   } finally {
     if (!input.store) store.close();
   }
+}
+
+/** Every watched coin in turn; the archive backfill time is split so a cycle stays within the 5-minute loop. */
+export async function runWatchCoinCycles(input: { env?: EnvLike; fetchImpl?: FetchLike; pushSink?: (events: PushEvent[]) => void } = {}) {
+  const env = input.env ?? process.env;
+  const coins = getWatchCoins(env);
+  const historyBudgetMs = Math.max(20_000, Math.floor(WATCH_RULES.historyBudgetMs / coins.length));
+  const results: (WatchCoinCycleResult & { durationMs: number })[] = [];
+  for (const coin of coins) {
+    const startedAt = Date.now();
+    const result = await runWatchCoinCycle({ ...input, env, coin: coin.symbol, historyBudgetMs });
+    results.push({ ...result, durationMs: Date.now() - startedAt });
+  }
+  return results;
 }

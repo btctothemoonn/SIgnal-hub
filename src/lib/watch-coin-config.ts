@@ -260,9 +260,19 @@ const BTW: WatchCoinConfig = {
 
 export const WATCH_COINS: Record<string, WatchCoinConfig> = { BTW };
 
-export function getWatchCoin(env: EnvLike = process.env): WatchCoinConfig {
-  const key = env.WATCH_COIN?.trim().toUpperCase() || "BTW";
+/** One coin: `symbol` when given and known, else WATCH_COIN, else the first watched coin. */
+export function getWatchCoin(env: EnvLike = process.env, symbol?: string | null): WatchCoinConfig {
+  const wanted = symbol?.trim().toUpperCase();
+  if (wanted && WATCH_COINS[wanted]) return WATCH_COINS[wanted];
+  const key = env.WATCH_COIN?.trim().toUpperCase() || getWatchCoins(env)[0]?.symbol || "BTW";
   return WATCH_COINS[key] ?? BTW;
+}
+
+/** The coins collected and shown: WATCH_COINS (comma separated), else WATCH_COIN, else BTW. Unknown symbols are skipped. */
+export function getWatchCoins(env: EnvLike = process.env): WatchCoinConfig[] {
+  const list = (env.WATCH_COINS ?? env.WATCH_COIN ?? "BTW").split(/[\s,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+  const coins = [...new Set(list)].map(s => WATCH_COINS[s]).filter((c): c is WatchCoinConfig => Boolean(c));
+  return coins.length ? coins : [BTW];
 }
 
 /** Ethereum RPC for the lockups: WATCH_COIN_ETH_RPC (keys, env only) first, then the coin's free node. */

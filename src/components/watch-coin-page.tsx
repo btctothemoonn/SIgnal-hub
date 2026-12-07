@@ -146,12 +146,12 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
     let cancelled = false;
     const timer = setInterval(async () => {
       try {
-        const response = await fetch("/api/watch-coin", { cache: "no-store" });
+        const response = await fetch(`/api/watch-coin?coin=${encodeURIComponent(initialData.coin.symbol)}`, { cache: "no-store" });
         if (response.ok && !cancelled) setData(await response.json() as WatchCoinView);
       } catch { /* keep the last data; the freshness badges show the age */ }
     }, REFRESH_MS);
     return () => { cancelled = true; clearInterval(timer); };
-  }, []);
+  }, [initialData.coin.symbol]);
 
   const { coin, market, bithumb, supply, unlocks, flows, holders, tvl } = data;
   const m = market.value;
@@ -168,9 +168,17 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
       {/* Header: the numbers to glance at first. */}
       <section className="rounded-xl bg-workspace-surface p-3 sm:p-4" data-watch-section="header">
         <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-          <div className="flex items-baseline gap-2">
+          <div className="flex flex-wrap items-baseline gap-2">
             <h1 className="text-lg font-extrabold text-foreground">{coin.symbol}</h1>
             <span className="text-sm text-muted">{coin.name} · {coin.chainName}</span>
+            {data.coins.length > 1 ? (
+              <nav className="flex flex-wrap gap-1" aria-label="切换重点币" data-watch-coins>
+                {data.coins.map(c => (
+                  <a key={c.symbol} href={`/watch?coin=${c.symbol}`}
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${c.symbol === coin.symbol ? "bg-brand text-brand-contrast" : "bg-workspace-surface-raised text-muted hover:text-foreground"}`}>{c.symbol}</a>
+                ))}
+              </nav>
+            ) : null}
           </div>
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted">
             <FreshnessBadge label="行情" atMs={market.okAt} nowMs={nowMs} warnMs={10 * MINUTE_MS} staleMs={30 * MINUTE_MS} failed={Boolean(market.error)} />

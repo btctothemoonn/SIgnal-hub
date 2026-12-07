@@ -1,5 +1,5 @@
 // Everything the 重点监控币 page shows, read from the worker's store; the web process never calls an outside API.
-import { getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
+import { getWatchCoin, getWatchCoins, type WatchCoinConfig } from "./watch-coin-config.ts";
 import { BEARISH_KINDS, KIND_LABEL, makeResolver, type HourFlow, type TransferKind } from "./watch-coin-flows.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchPoint } from "./watch-coin-store.ts";
 import { readFileSync } from "node:fs";
@@ -42,6 +42,8 @@ export type HolderView = {
 
 export type WatchCoinView = {
   generatedAt: number;
+  /** All watched coins, for the switcher. */
+  coins: { symbol: string; name: string }[];
   coin: Pick<WatchCoinConfig, "symbol" | "name" | "perp" | "contract" | "totalSupply" | "tgeAt" | "allocations" | "diligence" | "thresholds" | "shortRisk"> & {
     chainName: string; explorer: string; vestingContract: string;
   };
@@ -98,8 +100,10 @@ function fresh<T>(row: { value: T | null; okAt: number | null; error: string | n
   return row ? { value: row.value, okAt: row.okAt, error: row.error } : { value: null, okAt: null, error: null };
 }
 
-export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCoinView {
-  const coin = getWatchCoin(env);
+export function getWatchCoinData(env = process.env, nowMs = Date.now(), symbol?: string | null): WatchCoinView {
+  const watched = getWatchCoins(env);
+  // Only watched coins are shown; anything else falls back to the first one.
+  const coin = watched.find(c => c.symbol === symbol?.trim().toUpperCase()) ?? getWatchCoin(env);
   const store = openWatchCoinStore(watchCoinDbPath(env));
   try {
     const key = coin.symbol;
@@ -200,6 +204,7 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
 
     return {
       generatedAt: nowMs,
+      coins: watched.map(c => ({ symbol: c.symbol, name: c.name })),
       coin: {
         symbol: coin.symbol, name: coin.name, perp: coin.perp, contract: coin.contract, totalSupply: coin.totalSupply, tgeAt: coin.tgeAt,
         allocations: coin.allocations, diligence: coin.diligence, thresholds: coin.thresholds, shortRisk: coin.shortRisk,

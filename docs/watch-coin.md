@@ -5,7 +5,9 @@
 ## 换币
 
 1. 在 `src/lib/watch-coin-config.ts` 的 `WATCH_COINS` 里加一项：合约、Binance 永续代码、Bithumb 市场（没有就填 `null`）、DefiLlama slug、分配与解锁分段、已知地址、尽调文字和来源。
-2. VPS `.env.local` 设 `WATCH_COIN=<代码>`，重启 `signal-hub-market-opportunity`。
+2. VPS `.env.local` 设 `WATCH_COINS=BTW,<代码>`（逗号分隔，同时监控多个；只换一个也可以用旧的 `WATCH_COIN=<代码>`），重启 `signal-hub-market-opportunity`。
+   - 每 5 分钟依次跑每个币；归档补数的 90 秒预算按币数平分（每个币至少 20 秒），所以新币的 90 天回补会比单币时慢。
+   - 页面 `/watch` 默认显示列表里的第一个，顶部按钮切换（`/watch?coin=<代码>`，接口 `/api/watch-coin?coin=<代码>`）；不在列表里的代码回到第一个。推送按币各自去重。
 3. 数据按币分开存放，换回旧币时历史还在。目前只支持 BSC 代币；其他链需要给 `chain` 加实现。
 
 ## 数据与刷新

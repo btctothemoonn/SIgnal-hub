@@ -5,8 +5,9 @@ import { getWatchCoinData } from "@/lib/watch-coin-view";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-export default function WatchPage() {
-  const data = getWatchCoinData();
+export default async function WatchPage({ searchParams }: { searchParams: Promise<{ coin?: string | string[] }> }) {
+  const params = await searchParams;
+  const data = getWatchCoinData(process.env, Date.now(), Array.isArray(params.coin) ? params.coin[0] : params.coin);
   return (
     <AppShell
       activeNav="watch"
@@ -19,7 +20,7 @@ export default function WatchPage() {
         tone: "text-info",
       }]}
     >
-      <WatchCoinPage initialData={data} />
+      <WatchCoinPage key={data.coin.symbol} initialData={data} />
     </AppShell>
   );
 }
