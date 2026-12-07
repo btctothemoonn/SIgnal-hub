@@ -427,10 +427,13 @@ async function runKeyHistory(input: { coin: WatchCoinConfig; store: WatchCoinSto
     const price = prices.get(t.block) ?? null;
     return { ...t, kind: classifyTransfer(t, resolve), usd: price === null ? null : t.amount * price, viaExchange: null };
   });
-  store.insertTransfers(coin.symbol, stored);
-  for (const t of stored) recordTransferEvent(log, t, ctx.holders, label);
-  store.writeSnapshot(coin.symbol, "key_history", { until, transfers: stored.length }, nowMs);
-  result.keyHistory = stored.length;
+  // Dust (0–10 tokens to look-alike addresses: address poisoning) is dropped; before the pool existed there is no
+  // price, so large amounts are kept by size.
+  const kept = stored.filter(t => (t.usd ?? 0) >= coin.thresholds.storeUsd || (t.usd === null && t.amount >= coin.thresholds.bridgeInTokens));
+  store.insertTransfers(coin.symbol, kept);
+  for (const t of kept) recordTransferEvent(log, t, ctx.holders, label);
+  store.writeSnapshot(coin.symbol, "key_history", { until, transfers: kept.length }, nowMs);
+  result.keyHistory = kept.length;
 }
 
 /**

@@ -312,6 +312,8 @@ assert.equal(poolPrice(`0x${"0".repeat(64)}`, coin.pricePool), null);
     log(705_000, 0, USER, GATE, 400_000),        // an old direct deposit, priced at that day's close
     log(699_999, 0, USER, GATE, 1),              // before deployment: never read
     log(710_000, 0, PROJECT, GATE, 2_000_000),   // an old project deposit: outside a short window, found by the key scan
+    log(701_000, 0, PROJECT, USER, 5_000_000),   // before the pool existed: no price, kept by size
+    log(711_000, 0, PROJECT, "0x7d455713a6e14967fa145c7f5204122aebfd9999", 0),  // address-poisoning dust: dropped
   ];
   const archiveCalls = [];
   const poolCalls = [];
@@ -415,7 +417,11 @@ assert.equal(poolPrice(`0x${"0".repeat(64)}`, coin.pricePool), null);
       assert.ok(Math.abs(stored[710_000].usd - 2_000_000 * 0.5) < 0.01, "priced at its own block");
       const inWindow = ARCHIVE_LOGS.filter(l => parseInt(l.blockNumber, 16) >= floor).length;
       assert.equal(shortStore.listFlows("BTW", 0).reduce((sum, f) => sum + f.transfers, 0), inWindow, "the key scan never adds to the flows");
-      assert.equal(short.keyHistory, 1);
+      assert.equal(short.keyHistory, 2, "dust dropped; the unpriced 5M kept");
+      assert.equal(stored[701_000].usd, null);
+      assert.equal(stored[711_000], undefined);
+      const shortView = getWatchCoinData(shortEnv, now + 1000);
+      assert.ok(shortView.projectMoves.some(t => t.amount === 5_000_000 && t.usd === null), "unpriced large project moves are listed");
       const rerun = await runWatchCoinCycle({ env: shortEnv, nowMs: now + 300_000, store: shortStore, fetchImpl: archiveFetch, pushSink: () => {} });
       assert.equal(rerun.keyHistory, null, "the key scan runs once");
 

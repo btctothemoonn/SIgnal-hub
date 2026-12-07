@@ -190,11 +190,12 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
         AND at_ms >= ? AND at_ms <= ? ORDER BY at_ms LIMIT 1`).get(coin, address, fromMs, toMs) as Row | undefined;
       return row ? String(row.to_addr) : null;
     },
-    /** Latest transfers of the given kinds, newest first. */
-    transfersOfKinds(coin: string, kinds: readonly TransferKind[], minUsd: number, limit: number) {
+    /** Latest transfers of the given kinds, newest first: worth `minUsd`, or unpriced (before any pool) but `minTokens`. */
+    transfersOfKinds(coin: string, kinds: readonly TransferKind[], minUsd: number, minTokens: number, limit: number) {
       const marks = kinds.map(() => "?").join(",");
-      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND kind IN (${marks}) AND COALESCE(usd, 0) >= ?
-        ORDER BY at_ms DESC LIMIT ?`).all(coin, ...kinds, minUsd, limit) as Row[]).map(rowToTransfer);
+      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND kind IN (${marks})
+        AND (COALESCE(usd, 0) >= ? OR (usd IS NULL AND amount >= ?))
+        ORDER BY at_ms DESC LIMIT ?`).all(coin, ...kinds, minUsd, minTokens, limit) as Row[]).map(rowToTransfer);
     },
     /** Largest transfers of the given kinds since `sinceMs`. */
     topTransfers(coin: string, kinds: readonly TransferKind[], sinceMs: number, limit: number) {

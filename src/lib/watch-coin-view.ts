@@ -252,7 +252,7 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
       },
       position: readPosition(coin.perp),
       listings: fresh(store.readSnapshot<ListingsSnapshot>(key, "listings")),
-      projectMoves: store.transfersOfKinds(key, ["unlock", "project_deposit", "project_out"], coin.thresholds.largeUsd, 40).map(toView),
+      projectMoves: store.transfersOfKinds(key, ["unlock", "project_deposit", "project_out"], coin.thresholds.largeUsd, coin.thresholds.bridgeInTokens, 60).map(toView),
       history,
       daily: [...dailyMap.values()].sort((a, b) => a.dayMs - b.dayMs),
       topDeposits: store.topTransfers(key, ["deposit", "deposit_via", "project_deposit"], nowMs - coin.historyDays * DAY_MS, 15).map(toView),
