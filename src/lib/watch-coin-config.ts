@@ -35,7 +35,16 @@ export type WatchCoinConfig = {
   symbol: string;
   name: string;
   perp: string;
-  chain: { id: "bsc"; name: string; explorer: string; rpc: string[] };
+  /**
+   * `rpc` is the free node for live polling (it keeps ~1.5 days of logs). Archive nodes come from the
+   * WATCH_COIN_BSC_RPC env (comma separated, they carry API keys) and enable full history from `deployBlock`.
+   */
+  chain: { id: "bsc"; name: string; explorer: string; rpc: string[]; deployBlock: number };
+  /**
+   * Uniswap-V3-style pool (with a stablecoin) whose `slot0` at a past block prices the archive backfill. Read from the
+   * archive node itself, so old transfers are priced at their own hours with no third-party price service.
+   */
+  pricePool: { address: string; baseIsToken0: boolean; baseDecimals: number; quoteDecimals: number } | null;
   contract: string;
   decimals: number;
   totalSupply: number;
@@ -80,7 +89,10 @@ const BTW: WatchCoinConfig = {
     explorer: "https://bscscan.com",
     // Free full nodes keep only about 1.5 days of logs, so the worker must poll steadily (every 5 minutes).
     rpc: ["https://bsc-rpc.publicnode.com"],
+    deployBlock: 72_170_674,
   },
+  // BTW/USDT 0.3%, created at TGE; token0 = BTW, token1 = BSC USDT (18 decimals).
+  pricePool: { address: "0xf7b5a9b7ef764606f900c9c1db39afc682049bc4", baseIsToken0: true, baseDecimals: 18, quoteDecimals: 18 },
   contract: "0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa",
   decimals: 18,
   totalSupply: 10_000_000_000,
@@ -196,6 +208,11 @@ export const WATCH_COINS: Record<string, WatchCoinConfig> = { BTW };
 export function getWatchCoin(env: EnvLike = process.env): WatchCoinConfig {
   const key = env.WATCH_COIN?.trim().toUpperCase() || "BTW";
   return WATCH_COINS[key] ?? BTW;
+}
+
+/** Archive RPC endpoints with keys, from env only (never in the repo or in logs). */
+export function archiveRpc(env: EnvLike = process.env) {
+  return (env.WATCH_COIN_BSC_RPC ?? "").split(/[\s,]+/).map(url => url.trim()).filter(url => /^https:\/\//.test(url));
 }
 
 export function addressBook(coin: WatchCoinConfig) {

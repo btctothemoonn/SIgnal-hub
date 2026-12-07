@@ -1,7 +1,7 @@
 // Everything the 重点监控币 page shows, read from the worker's store; the web process never calls an outside API.
 import { getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
 import { BEARISH_KINDS, KIND_LABEL, makeResolver, type HourFlow, type TransferKind } from "./watch-coin-flows.ts";
-import { openWatchCoinStore, watchCoinDbPath, type WatchPoint } from "./watch-coin-store.ts";
+import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchPoint } from "./watch-coin-store.ts";
 import { summarizeUnlocks, vestingCheck, type UnlockEvent } from "./watch-coin-unlocks.ts";
 import type { BithumbSnapshot, HoldersSnapshot, MarketSnapshot, TvlSnapshot } from "./watch-coin-worker.ts";
 
@@ -43,6 +43,11 @@ export type WatchCoinView = {
     check: ReturnType<typeof vestingCheck>;
     tranches: WatchCoinConfig["tranches"];
   };
+  /** Archive backfill progress; null when no archive node is configured. */
+  history: { status: "pending" | "running" | "done"; progressPct: number; coveredFromMs: number | null; doneAt: number | null } | null;
+  /** Exchange in/out per UTC day over everything stored (tokens). */
+  daily: { dayMs: number; exIn: number; exOut: number }[];
+  topDeposits: TransferView[];
   flows: { hours: HourFlow[]; last24h: { exIn: number; exOut: number; net: number; dexBuy: number; dexSell: number; transfers: number }; trackedSince: number | null };
   transfers: TransferView[];
   points: WatchPoint[];
@@ -120,10 +125,26 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
     const sum = (pick: (h: HourFlow) => number) => recent.reduce((total, h) => total + pick(h), 0);
     const allFlows = store.listFlows(key, 0);
 
-    const transfers: TransferView[] = store.listTransfers(key, nowMs - 7 * DAY_MS, coin.thresholds.largeUsd, 150).map(t => ({
+    const toView = (t: StoredTransfer): TransferView => ({
       atMs: t.atMs, tx: t.txHash, kind: t.kind, kindLabel: KIND_LABEL[t.kind], bearish: BEARISH_KINDS.has(t.kind),
       amount: t.amount, usd: t.usd, from: party(t.from), to: party(t.to), viaExchange: t.viaExchange,
-    }));
+    });
+    const transfers = store.listTransfers(key, nowMs - 7 * DAY_MS, coin.thresholds.largeUsd, 150).map(toView);
+    const dailyMap = new Map<number, { dayMs: number; exIn: number; exOut: number }>();
+    for (const h of allFlows) {
+      const dayMs = Math.floor(h.hourMs / DAY_MS) * DAY_MS;
+      const row = dailyMap.get(dayMs) ?? { dayMs, exIn: 0, exOut: 0 };
+      row.exIn += h.exIn;
+      row.exOut += h.exOut;
+      dailyMap.set(dayMs, row);
+    }
+    const historyRow = store.readHistory(key);
+    const archive = Boolean((chainRow?.value as { archive?: boolean } | null)?.archive);
+    const history: WatchCoinView["history"] = historyRow ? {
+      status: historyRow.doneAt !== null ? "done" : "running",
+      progressPct: Math.min(100, Math.max(0, (100 * (historyRow.untilBlock - historyRow.nextBlock)) / Math.max(1, historyRow.untilBlock - historyRow.floorBlock + 1))),
+      coveredFromMs: historyRow.coveredFromMs, doneAt: historyRow.doneAt,
+    } : archive ? { status: "pending", progressPct: 0, coveredFromMs: null, doneAt: null } : null;
 
     return {
       generatedAt: nowMs,
@@ -165,6 +186,9 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
         last24h: { exIn: sum(h => h.exIn), exOut: sum(h => h.exOut), net: sum(h => h.exIn - h.exOut), dexBuy: sum(h => h.dexBuy), dexSell: sum(h => h.dexSell), transfers: sum(h => h.transfers) },
         trackedSince: allFlows[0]?.hourMs ?? null,
       },
+      history,
+      daily: [...dailyMap.values()].sort((a, b) => a.dayMs - b.dayMs),
+      topDeposits: store.topTransfers(key, ["deposit", "deposit_via", "project_deposit"], 15).map(toView),
       transfers,
       points: downsample(store.listPoints(key, nowMs - 7 * DAY_MS), 15 * 60_000),
       events: store.listEvents(key, nowMs - 30 * DAY_MS).map(e => ({ atMs: e.atMs, kind: e.kind, detail: e.detail })),

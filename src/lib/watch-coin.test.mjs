@@ -4,9 +4,13 @@ import { getWatchCoin, WATCH_COINS } from "./watch-coin-config.ts";
 import { autoEntity, classifyTransfer, hourlyFlows, makeResolver } from "./watch-coin-flows.ts";
 import { openWatchCoinStore } from "./watch-coin-store.ts";
 import { summarizeUnlocks, unlockSchedule, vestingCheck } from "./watch-coin-unlocks.ts";
-import { downsample } from "./watch-coin-view.ts";
+import { downsample, getWatchCoinData } from "./watch-coin-view.ts";
 import { buildWatchPushes } from "./watch-coin-push.ts";
-import { pushEnabled, runWatchCoinCycle } from "./watch-coin-worker.ts";
+import { poolPrice, pushEnabled, runWatchCoinCycle } from "./watch-coin-worker.ts";
+import { archiveRpc } from "./watch-coin-config.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const coin = getWatchCoin({});
 assert.equal(coin.symbol, "BTW");
@@ -203,6 +207,96 @@ assert.equal(pushEnabled({ WATCH_COIN_PUSH: "false" }), false);
 const signalsSource = readFileSync(new URL("./market-signals.ts", import.meta.url), "utf8");
 assert.match(signalsSource, /event\.stage === "watch_coin"\) return Date\.parse\(event\.expiresAt\) > nowMs/);
 
+// --- Archive node: full history back to deployment, newest first, without double counting.
+assert.deepEqual(archiveRpc({ WATCH_COIN_BSC_RPC: " https://a.test/k1, https://b.test/k2\nhttp://plain.test ,," }), ["https://a.test/k1", "https://b.test/k2"]);
+assert.deepEqual(archiveRpc({}), []);
+// slot0 of the real BTW/USDT pool: sqrtPriceX96 → USD per BTW.
+const slot0 = price => `0x${BigInt(Math.round(Math.sqrt(price) * 2 ** 96)).toString(16).padStart(64, "0")}${"0".repeat(64 * 6)}`;
+assert.ok(Math.abs(poolPrice(slot0(2.361), coin.pricePool) - 2.361) < 1e-9);
+assert.ok(Math.abs(poolPrice(slot0(4), { ...coin.pricePool, baseIsToken0: false }) - 0.25) < 1e-9, "base as token1 inverts");
+assert.equal(poolPrice("0x", coin.pricePool), null, "before the pool existed");
+assert.equal(poolPrice(`0x${"0".repeat(64)}`, coin.pricePool), null);
+{
+  const DEPOSIT2 = "0x3333333333333333333333333333333333333333";
+  const ARCHIVE_LOGS = [
+    ...LOGS,
+    log(760_000, 0, DEPOSIT2, GATE, 1_000_000),  // the sweep, met first when going newest first ...
+    log(720_000, 0, USER, DEPOSIT2, 1_000_000),  // ... then the transfer into the deposit address, 11 h earlier
+    log(705_000, 0, USER, GATE, 400_000),        // an old direct deposit, priced at that day's close
+    log(699_999, 0, USER, GATE, 1),              // before deployment: never read
+  ];
+  const archiveCalls = [];
+  const poolCalls = [];
+  const publicOld = [];
+  const archiveFetch = (url, init) => {
+    const json = body => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    if (url.startsWith("https://archive.test/")) {
+      const { method, params } = JSON.parse(init.body);
+      if (method === "eth_getLogs") {
+        const from = parseInt(params[0].fromBlock, 16), to = parseInt(params[0].toBlock, 16);
+        archiveCalls.push([from, to]);
+        // A node cap: wide ranges come back as an error and must be split, not dropped.
+        if (to - from + 1 > 20_000) return json({ error: { message: "query exceeds max results 10000, retry with the range" } });
+        return json({ result: ARCHIVE_LOGS.filter(l => parseInt(l.blockNumber, 16) >= from && parseInt(l.blockNumber, 16) <= to) });
+      }
+      if (method === "eth_call" && params[0].to === coin.pricePool.address) {
+        // The pool's price at that block: $0.5 before block 800k, $2 after; it did not exist before 702k.
+        const block = parseInt(params[1], 16);
+        poolCalls.push(block);
+        return json({ result: block < 702_000 ? "0x" : slot0(block < 800_000 ? 0.5 : 2) });
+      }
+      return fakeFetch(url.replace("archive.test", "publicnode"), init);
+    }
+    if (url.includes("publicnode")) {
+      const { method, params } = JSON.parse(init.body);
+      if (method === "eth_getLogs") {
+        const from = parseInt(params[0].fromBlock, 16);
+        if (from <= LATEST - 200_000) publicOld.push(from);
+        return json({ error: { message: "exceed maximum block range: 5000" } });
+      }
+    }
+    return fakeFetch(url, init);
+  };
+  const deployBlock = coin.chain.deployBlock;
+  coin.chain.deployBlock = 700_000;
+  const dir = mkdtempSync(join(tmpdir(), "watch-archive-"));
+  const env = { WATCH_COIN_BSC_RPC: "https://archive.test/0123456789abcdef0123456789abcdef", WATCH_COIN_DB: join(dir, "wc.sqlite") };
+  const archiveStore = openWatchCoinStore(env.WATCH_COIN_DB);
+  const pushes = [];
+  try {
+    const cycle = await runWatchCoinCycle({ env, nowMs: now, store: archiveStore, fetchImpl: archiveFetch, pushSink: e => pushes.push(...e) });
+    assert.deepEqual(cycle.errors, []);
+    assert.equal(cycle.history.fromBlock, 700_000);
+    assert.equal(cycle.history.done, true);
+    assert.ok(poolCalls.length > 0 && poolCalls.every(block => block % 50_000 === 0 || block === LATEST), "one pool price per batch, at its last block");
+    assert.ok(archiveCalls.every(([from, to]) => to - from + 1 <= 50_000 && from >= 700_000), "batches stay within 50k blocks and above deployment");
+    assert.ok(archiveCalls.some(([from, to]) => to - from + 1 > 20_000), "wide batches are tried first");
+    assert.deepEqual(publicOld, [], "old ranges never go to the free node, which answers them with nothing");
+    // The live range was read twice (live, then the backfill from where live began) yet counts once.
+    const flowsTotal = archiveStore.listFlows("BTW", 0).reduce((sum, f) => sum + f.transfers, 0);
+    assert.equal(flowsTotal, ARCHIVE_LOGS.length - 1);
+    const old = archiveStore.listTransfers("BTW", 0, 0).filter(t => t.block < 800_000);
+    const byBlock = Object.fromEntries(old.map(t => [t.block, t]));
+    assert.equal(byBlock[705_000].kind, "deposit");
+    assert.ok(Math.abs(byBlock[705_000].usd - 400_000 * 0.5) < 0.01, "priced at the pool's price back then, not today's $3");
+    assert.equal(byBlock[720_000].kind, "deposit_via", "the later sweep (already stored) marks the earlier transfer");
+    assert.equal(byBlock[720_000].viaExchange, "Gate");
+    assert.ok(archiveStore.listEvents("BTW", 0).some(e => e.key.startsWith(byBlock[720_000].txHash)), "old events are recorded for the page");
+    assert.ok(pushes.every(e => !e.body.includes("Gate：100 万") || e.title.includes("项目方")), "old events never push");
+    const again = await runWatchCoinCycle({ env, nowMs: now + 20 * 60_000, store: archiveStore, fetchImpl: archiveFetch, pushSink: e => pushes.push(...e) });
+    assert.equal(again.history, null, "a finished backfill does not run again");
+    const view = getWatchCoinData(env, now + 20 * 60_000);
+    assert.equal(view.history.status, "done");
+    assert.equal(view.history.progressPct, 100);
+    assert.equal(view.daily.reduce((sum, d) => sum + d.exIn, 0) > 0, true);
+    assert.equal(view.topDeposits[0].kind, "project_deposit", "largest first");
+    assert.ok(view.topDeposits.some(t => t.kind === "deposit_via"), "deposit addresses included");
+  } finally {
+    archiveStore.close();
+    coin.chain.deployBlock = deployBlock;
+  }
+}
+
 // --- Wiring: page, API, nav, worker loop.
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 assert.match(read("../app/watch/page.tsx"), /activeNav="watch"/);
@@ -212,7 +306,7 @@ const worker = read("../../scripts/market-opportunity-worker.mjs");
 assert.match(worker, /runWatchCoinCycle\(\)/);
 assert.match(worker, /await watchCoinTask/);
 const page = read("../components/watch-coin-page.tsx");
-for (const label of ["尽调", "解锁", "筹码与估值", "交易所链上资金流", "链上大额转账", "前十持仓", "合约安全", "韩元溢价"]) assert.match(page, new RegExp(label));
+for (const label of ["全部历史", "历史最大的充值", "尽调", "解锁", "筹码与估值", "交易所链上资金流", "链上大额转账", "前十持仓", "合约安全", "韩元溢价"]) assert.match(page, new RegExp(label));
 assert.match(page, /\/api\/watch-coin/);
 assert.doesNotMatch(read("./watch-coin-view.ts"), /fetch\(/, "the web process never calls outside APIs");
 

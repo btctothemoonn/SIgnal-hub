@@ -2,7 +2,7 @@
 // key balances, plus slower holder (GoPlus) and TVL (DefiLlama) snapshots. Each step fails on its own and keeps the
 // last good value; the chain cursor only moves after a batch of blocks is fully stored.
 import type { EnvLike } from "./important-push-types.ts";
-import { addressBook, getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
+import { addressBook, archiveRpc, getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
 import { classifyTransfer, hourlyFlows, makeResolver, type Resolver, type Transfer, type TransferKind } from "./watch-coin-flows.ts";
 import { buildWatchPushes, type WatchEvent } from "./watch-coin-push.ts";
 import { summarizeUnlocks } from "./watch-coin-unlocks.ts";
@@ -15,6 +15,12 @@ type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 export const WATCH_RULES = {
   /** Free BSC nodes answer eth_getLogs for at most 49,999 blocks and keep ~1.5 days (~290k blocks at 0.45 s). */
   logChunkBlocks: 5_000,
+  /** With archive nodes: bigger batches; a node's range or result cap splits a batch in halves. */
+  archiveChunkBlocks: 50_000,
+  minSplitBlocks: 500,
+  /** Archive backfill per cycle: newest first, stops after this long so the live data stays fresh. */
+  historyBudgetMs: 90_000,
+  historyMaxChunks: 200,
   maxChunksPerCycle: 60,
   /** First run and recovery after an outage: start ~25 hours back. */
   backfillBlocks: 200_000,
@@ -59,6 +65,7 @@ export type WatchCoinCycleResult = {
   market: boolean; bithumb: boolean;
   chain: { fromBlock: number; toBlock: number; transfers: number; large: number; gap: boolean } | null;
   balances: number; holders: boolean; tvl: boolean; events: number; pushed: number;
+  history: { fromBlock: number; toBlock: number; transfers: number; done: boolean } | null;
   errors: string[];
 };
 
@@ -81,7 +88,11 @@ function labeler(coin: WatchCoinConfig, resolve: Resolver, holders: readonly str
 }
 
 function message(error: unknown) {
-  return (error instanceof Error ? error.message : String(error)).replace(/(key|token|apikey)=[^&\s]+/gi, "$1=…").slice(0, 200);
+  // RPC keys sit in query strings or as a long path segment (Ankr, BlockPI); neither may reach logs or the page.
+  return (error instanceof Error ? error.message : String(error))
+    .replace(/(key|token|apikey)=[^&\s]+/gi, "$1=…")
+    .replace(/\/[0-9a-f]{24,}/gi, "/…")
+    .slice(0, 200);
 }
 
 async function getJson<T>(fetchImpl: FetchLike, url: string): Promise<T> {
@@ -90,10 +101,10 @@ async function getJson<T>(fetchImpl: FetchLike, url: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-function rpcClient(coin: WatchCoinConfig, fetchImpl: FetchLike) {
+function rpcClient(endpoints: readonly string[], fetchImpl: FetchLike) {
   return async function rpc<T>(method: string, params: unknown[]): Promise<T> {
-    let lastError: unknown;
-    for (const url of coin.chain.rpc) {
+    let lastError: unknown = new Error("no rpc endpoint");
+    for (const url of endpoints) {
       try {
         const response = await fetchImpl(url, {
           method: "POST",
@@ -111,6 +122,23 @@ function rpcClient(coin: WatchCoinConfig, fetchImpl: FetchLike) {
   };
 }
 type Rpc = ReturnType<typeof rpcClient>;
+
+/** Node limits ("limited to 5000 block range", "exceeds max results 10000") answer with a split, not a failure. */
+const RANGE_LIMIT = /range|max results|exceed|too many|limit/i;
+async function getLogs(rpc: Rpc, coin: WatchCoinConfig, from: number, to: number): Promise<RawLog[]> {
+  try {
+    return await rpc<RawLog[]>("eth_getLogs", [{ address: coin.contract, topics: [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }]);
+  } catch (error) {
+    const text = message(error);
+    // Rate limiting is not a range problem: splitting would only multiply the requests.
+    if (to - from + 1 <= WATCH_RULES.minSplitBlocks || !RANGE_LIMIT.test(text) || /rate|429|credits/i.test(text)) throw error;
+    const mid = Math.floor((from + to) / 2);
+    return [...await getLogs(rpc, coin, from, mid), ...await getLogs(rpc, coin, mid + 1, to)];
+  }
+}
+
+/** Live polling may fall back to the free node; old ranges must not, because it answers them with an empty list. */
+type Chain = { live: Rpc; archive: Rpc | null };
 
 const n = (value: unknown) => {
   const parsed = typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
@@ -209,69 +237,166 @@ async function probeAddresses(store: WatchCoinStore, rpc: Rpc, addresses: Iterab
   }
 }
 
-async function runChain(input: {
-  coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; price: number | null; result: WatchCoinCycleResult; log: EventLog;
-}) {
-  const { coin, store, rpc, nowMs, price, result, log } = input;
+type BatchContext = {
+  coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; log: EventLog;
+  holders: readonly string[]; book: Map<string, unknown>; budget: { left: number };
+};
+
+/** Shared by live polling and the archive backfill: probe, classify and price one batch of transfers. */
+async function prepareBatch(ctx: BatchContext, transfers: Transfer[], priceAt: (atMs: number) => number | null) {
+  const { coin, store, rpc, nowMs, book, budget, holders } = ctx;
+  // Probe the counterparties that could be unlabeled hot wallets: both sides of large transfers, and fan-in targets.
+  const senders = new Map<string, Set<string>>();
+  const candidates = new Set<string>();
+  for (const t of transfers) {
+    if (!senders.has(t.to)) senders.set(t.to, new Set());
+    senders.get(t.to)!.add(t.from);
+    const price = priceAt(t.atMs);
+    if (price !== null && t.amount * price >= coin.thresholds.largeUsd) { candidates.add(t.from); candidates.add(t.to); }
+  }
+  for (const [address, set] of senders) if (set.size >= WATCH_RULES.probeFanIn) candidates.add(address);
+  await probeAddresses(store, rpc, candidates, nowMs, book, budget);
+  const resolve = makeResolver(coin, store.allProbes());
+  const label = labeler(coin, resolve, holders);
+  const large: StoredTransfer[] = [];
+  for (const t of transfers) {
+    // Without any price the batch still feeds the hourly totals, but no single transfer can be judged large.
+    const price = priceAt(t.atMs);
+    if (price === null) continue;
+    const usd = t.amount * price;
+    if (usd < coin.thresholds.storeUsd) continue;
+    large.push({ ...t, kind: classifyTransfer(t, resolve), usd, viaExchange: null });
+  }
+  return { resolve, label, large, flows: hourlyFlows(transfers, resolve) };
+}
+
+/** After a batch is stored: deposit-address sweeps both ways, then the events. */
+function afterBatch(ctx: BatchContext, transfers: Transfer[], batch: Awaited<ReturnType<typeof prepareBatch>>) {
+  const { coin, store, log, holders } = ctx;
+  const { resolve, label, large } = batch;
+  // A deposit address forwarding into an exchange re-labels the earlier large transfer into it.
+  for (const t of transfers) {
+    const target = resolve(t.to);
+    if (target?.role !== "exchange" || resolve(t.from)) continue;
+    for (const earlier of store.unattributedInto(coin.symbol, t.from, t.atMs - WATCH_RULES.sweepWindowMs)) {
+      if (earlier.atMs > t.atMs) continue;
+      store.markDepositVia(coin.symbol, earlier.txHash, earlier.logIndex, target.label);
+      // Known only now (at the sweep), so it is dated at the sweep for the push freshness check.
+      recordTransferEvent(log, { ...earlier, kind: "deposit_via", viaExchange: target.label, atMs: t.atMs }, holders, label);
+    }
+  }
+  for (const t of large) {
+    // Backfilling newest first, the sweep is already stored when the transfer into the deposit address arrives.
+    if (t.kind === "transfer" && !resolve(t.to)) {
+      const exchange = store.sweptFrom(coin.symbol, t.to, t.atMs, t.atMs + WATCH_RULES.sweepWindowMs);
+      const target = exchange ? resolve(exchange) : null;
+      if (target?.role === "exchange") {
+        store.markDepositVia(coin.symbol, t.txHash, t.logIndex, target.label);
+        t.kind = "deposit_via";
+        t.viaExchange = target.label;
+      }
+    }
+    recordTransferEvent(log, t, holders, label);
+  }
+}
+
+const toTransfers = (logs: RawLog[], coin: WatchCoinConfig) =>
+  logs.map(log => toTransfer(log, coin.decimals)).filter((t): t is Transfer => t !== null && Number.isFinite(t.atMs));
+
+function batchContext(coin: WatchCoinConfig, store: WatchCoinStore, rpc: Rpc, nowMs: number, log: EventLog): BatchContext {
   const holders = (store.readSnapshot<HoldersSnapshot>(coin.symbol, "holders")?.value?.holders ?? []).map(h => h.address);
-  const latest = parseInt(await rpc<string>("eth_blockNumber", []), 16) - WATCH_RULES.confirmations;
+  return { coin, store, rpc, nowMs, log, holders, book: addressBook(coin), budget: { left: WATCH_RULES.maxProbesPerCycle } };
+}
+
+async function runChain(input: {
+  coin: WatchCoinConfig; store: WatchCoinStore; chain: Chain; nowMs: number; price: number | null; result: WatchCoinCycleResult; log: EventLog;
+}) {
+  const { coin, store, chain, nowMs, price, result, log } = input;
+  const latest = parseInt(await chain.live<string>("eth_blockNumber", []), 16) - WATCH_RULES.confirmations;
   const cursor = store.readCursor(coin.symbol);
   let from = cursor ? cursor.block + 1 : latest - WATCH_RULES.backfillBlocks + 1;
   let gap: { from: number; to: number } | undefined;
-  if (cursor && latest - cursor.block > WATCH_RULES.maxCatchUpBlocks) {
+  // Without an archive node, logs older than ~1.5 days are gone: record the gap instead of reading empty ranges.
+  if (!chain.archive && cursor && latest - cursor.block > WATCH_RULES.maxCatchUpBlocks) {
     from = latest - WATCH_RULES.backfillBlocks + 1;
     gap = { from: cursor.block + 1, to: from - 1 };
   }
   if (from > latest) return;
-  const book = addressBook(coin);
-  const budget = { left: WATCH_RULES.maxProbesPerCycle };
+  const chunkBlocks = chain.archive ? WATCH_RULES.archiveChunkBlocks : WATCH_RULES.logChunkBlocks;
   const summary = { fromBlock: from, toBlock: from - 1, transfers: 0, large: 0, gap: Boolean(gap) };
   result.chain = summary;
+  const ctx = batchContext(coin, store, chain.live, nowMs, log);
   for (let chunk = 0; chunk < WATCH_RULES.maxChunksPerCycle && from <= latest; chunk++) {
-    const to = Math.min(latest, from + WATCH_RULES.logChunkBlocks - 1);
-    const logs = await rpc<RawLog[]>("eth_getLogs", [{ address: coin.contract, topics: [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }]);
-    const transfers = logs.map(log => toTransfer(log, coin.decimals)).filter((t): t is Transfer => t !== null && Number.isFinite(t.atMs));
-    // Probe the counterparties that could be unlabeled hot wallets: both sides of large transfers, and fan-in targets.
-    const senders = new Map<string, Set<string>>();
-    const candidates = new Set<string>();
-    for (const t of transfers) {
-      if (!senders.has(t.to)) senders.set(t.to, new Set());
-      senders.get(t.to)!.add(t.from);
-      if (price !== null && t.amount * price >= coin.thresholds.largeUsd) { candidates.add(t.from); candidates.add(t.to); }
-    }
-    for (const [address, set] of senders) if (set.size >= WATCH_RULES.probeFanIn) candidates.add(address);
-    await probeAddresses(store, rpc, candidates, nowMs, book, budget);
-    const resolve = makeResolver(coin, store.allProbes());
-    const label = labeler(coin, resolve, holders);
-
-    const large: StoredTransfer[] = [];
-    for (const t of transfers) {
-      // Without any price the batch still feeds the hourly totals, but no single transfer can be judged large.
-      if (price === null) continue;
-      const usd = t.amount * price;
-      if (usd < coin.thresholds.storeUsd) continue;
-      large.push({ ...t, kind: classifyTransfer(t, resolve), usd, viaExchange: null });
-    }
-    store.commitBlocks(coin.symbol, { toBlock: to, nowMs, large, flows: hourlyFlows(transfers, resolve), gap });
+    const to = Math.min(latest, from + chunkBlocks - 1);
+    const old = latest - from >= WATCH_RULES.backfillBlocks;
+    const logs = await getLogs(old && chain.archive ? chain.archive : chain.live, coin, from, to);
+    const transfers = toTransfers(logs, coin);
+    const batch = await prepareBatch(ctx, transfers, () => price);
+    store.commitBlocks(coin.symbol, { toBlock: to, nowMs, large: batch.large, flows: batch.flows, gap });
     gap = undefined;
-
-    // Sweeps: a deposit address forwarding into an exchange re-labels the earlier large transfer into it.
-    for (const t of transfers) {
-      const target = resolve(t.to);
-      if (target?.role !== "exchange" || resolve(t.from)) continue;
-      for (const earlier of store.unattributedInto(coin.symbol, t.from, t.atMs - WATCH_RULES.sweepWindowMs)) {
-        if (earlier.atMs > t.atMs) continue;
-        store.markDepositVia(coin.symbol, earlier.txHash, earlier.logIndex, target.label);
-        // Known only now (at the sweep), so it is dated at the sweep for the push freshness check.
-        recordTransferEvent(log, { ...earlier, kind: "deposit_via", viaExchange: target.label, atMs: t.atMs }, holders, label);
-      }
-    }
-    for (const t of large) recordTransferEvent(log, t, holders, label);
+    afterBatch(ctx, transfers, batch);
     summary.toBlock = to;
     summary.transfers += transfers.length;
-    summary.large += large.filter(t => (t.usd ?? 0) >= coin.thresholds.largeUsd).length;
+    summary.large += batch.large.filter(t => (t.usd ?? 0) >= coin.thresholds.largeUsd).length;
     from = to + 1;
   }
+}
+
+/** The pool's price at a past block (USD per token), or null before the pool existed or when the call fails. */
+export function poolPrice(slot0: string, pool: NonNullable<WatchCoinConfig["pricePool"]>) {
+  if (!/^0x[0-9a-f]{64,}$/i.test(slot0)) return null;
+  const sqrt = Number(BigInt(slot0.slice(0, 66))) / 2 ** 96;
+  const raw = sqrt * sqrt;  // token1 per token0, in base units
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const price = pool.baseIsToken0
+    ? raw * 10 ** (pool.baseDecimals - pool.quoteDecimals)
+    : (1 / raw) * 10 ** (pool.baseDecimals - pool.quoteDecimals);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+async function poolPriceAt(rpc: Rpc, coin: WatchCoinConfig, block: number) {
+  if (!coin.pricePool) return null;
+  try {
+    return poolPrice(await rpc<string>("eth_call", [{ to: coin.pricePool.address, data: "0x3850c7bd" }, hex(block)]), coin.pricePool);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Archive backfill from where live collection began down to the token's deployment, newest first so the recent
+ * weeks fill in first. Events found here are recorded for the page; they are far older than an hour, so none push.
+ */
+async function runHistory(input: { coin: WatchCoinConfig; store: WatchCoinStore; archive: Rpc; nowMs: number; result: WatchCoinCycleResult; log: EventLog }) {
+  const { coin, store, archive, nowMs, result, log } = input;
+  let history = store.readHistory(coin.symbol);
+  if (!history) {
+    const cursor = store.readCursor(coin.symbol);
+    if (!cursor) return;
+    store.startHistory(coin.symbol, { floorBlock: coin.chain.deployBlock, untilBlock: cursor.block, nowMs });
+    history = store.readHistory(coin.symbol)!;
+  }
+  if (history.doneAt !== null) return;
+  const startedAt = Date.now();
+  const ctx = batchContext(coin, store, archive, nowMs, log);
+  const summary = { fromBlock: history.nextBlock, toBlock: history.nextBlock, transfers: 0, done: false };
+  result.history = summary;
+  let next = history.nextBlock;
+  for (let chunk = 0; chunk < WATCH_RULES.historyMaxChunks && next >= history.floorBlock; chunk++) {
+    if (Date.now() - startedAt > WATCH_RULES.historyBudgetMs) break;
+    const from = Math.max(history.floorBlock, next - WATCH_RULES.archiveChunkBlocks + 1);
+    const transfers = toTransfers(await getLogs(archive, coin, from, next), coin);
+    // One price per batch (50k blocks, a few hours): the pool's price at the batch's last block.
+    const price = transfers.length ? await poolPriceAt(archive, coin, next) : null;
+    const batch = await prepareBatch(ctx, transfers, () => price);
+    const coveredFromMs = transfers.length ? Math.min(...transfers.map(t => t.atMs)) : null;
+    store.commitHistory(coin.symbol, { fromBlock: from, nowMs, large: batch.large, flows: batch.flows, coveredFromMs });
+    afterBatch(ctx, transfers, batch);
+    summary.fromBlock = from;
+    summary.transfers += transfers.length;
+    next = from - 1;
+  }
+  summary.done = next < history.floorBlock;
 }
 
 const PROJECT_KINDS: ReadonlySet<TransferKind> = new Set(["unlock", "project_deposit", "project_out"]);
@@ -399,9 +524,14 @@ export async function runWatchCoinCycle(input: {
   const coin = getWatchCoin(env);
   const fetchImpl = input.fetchImpl ?? fetch;
   const store = input.store ?? openWatchCoinStore(watchCoinDbPath(env));
-  const rpc = rpcClient(coin, fetchImpl);
+  const archiveEndpoints = archiveRpc(env);
+  const chain: Chain = {
+    live: rpcClient([...archiveEndpoints, ...coin.chain.rpc], fetchImpl),
+    archive: archiveEndpoints.length ? rpcClient(archiveEndpoints, fetchImpl) : null,
+  };
+  const rpc = chain.live;
   const key = coin.symbol;
-  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, errors: [] };
+  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, history: null, errors: [] };
   const log: EventLog = { store, coin, result, recorded: [] };
   const step = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
     try { return await fn(); } catch (error) {
@@ -437,9 +567,13 @@ export async function runWatchCoinCycle(input: {
       });
     }
     await step("chain", async () => {
-      await runChain({ coin, store, rpc, nowMs, price, result, log });
-      store.writeSnapshot(key, "chain", { at: nowMs, ...result.chain }, nowMs);
+      await runChain({ coin, store, chain, nowMs, price, result, log });
+      store.writeSnapshot(key, "chain", { at: nowMs, archive: Boolean(chain.archive), ...result.chain }, nowMs);
     });
+    if (chain.archive) {
+      const archive = chain.archive;
+      await step("history", () => runHistory({ coin, store, archive, nowMs, result, log }));
+    }
     const vesting = await step("balances", async () => {
       const value = await runBalances({ coin, store, rpc, nowMs, result, log, price });
       store.writeSnapshot(key, "balances", { at: nowMs, count: result.balances }, nowMs);

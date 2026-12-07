@@ -69,6 +69,11 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
       coin TEXT NOT NULL, address TEXT NOT NULL, at_ms INTEGER NOT NULL, balance REAL NOT NULL,
       PRIMARY KEY(coin, address, at_ms)
     );
+    -- Archive backfill, newest first: blocks [floor_block, next_block] are still to do; until_block is where live began.
+    CREATE TABLE IF NOT EXISTS wc_history (
+      coin TEXT PRIMARY KEY, next_block INTEGER NOT NULL, floor_block INTEGER NOT NULL, until_block INTEGER NOT NULL,
+      started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, covered_from_ms INTEGER
+    );
     CREATE TABLE IF NOT EXISTS wc_events (
       coin TEXT NOT NULL, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL,
       PRIMARY KEY(coin, kind, key)
@@ -111,6 +116,51 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
         db.prepare(`INSERT INTO wc_cursor (coin, block, at_ms) VALUES (?,?,?)
           ON CONFLICT(coin) DO UPDATE SET block = excluded.block, at_ms = excluded.at_ms`).run(coin, input.toBlock, input.nowMs);
       });
+    },
+    readHistory(coin: string) {
+      const row = db.prepare("SELECT * FROM wc_history WHERE coin = ?").get(coin) as Row | undefined;
+      return row ? {
+        nextBlock: Number(row.next_block), floorBlock: Number(row.floor_block), untilBlock: Number(row.until_block),
+        startedAt: Number(row.started_at), updatedAt: Number(row.updated_at), doneAt: num(row.done_at), coveredFromMs: num(row.covered_from_ms),
+      } : null;
+    },
+    /**
+     * Starts the archive backfill of [floorBlock, untilBlock]. Everything stored so far came from those blocks, so the
+     * hourly totals and gap records are cleared and rebuilt by the backfill; adding them up again would double count.
+     * Stored transfers stay (inserts are idempotent and keep their deposit-address marks).
+     */
+    startHistory(coin: string, input: { floorBlock: number; untilBlock: number; nowMs: number }) {
+      transaction(() => {
+        db.prepare("DELETE FROM wc_flow_hourly WHERE coin = ?").run(coin);
+        db.prepare("DELETE FROM wc_gaps WHERE coin = ?").run(coin);
+        db.prepare("INSERT OR REPLACE INTO wc_history VALUES (?,?,?,?,?,?,NULL,NULL)")
+          .run(coin, input.untilBlock, input.floorBlock, input.untilBlock, input.nowMs, input.nowMs);
+      });
+    },
+    /** One backfilled batch [fromBlock, toBlock]: transfers, hourly totals and the history cursor move together. */
+    commitHistory(coin: string, input: { fromBlock: number; nowMs: number; large: StoredTransfer[]; flows: HourFlow[]; coveredFromMs: number | null }) {
+      transaction(() => {
+        for (const t of input.large) {
+          insertTransfer.run(coin, t.txHash, t.logIndex, t.block, t.atMs, t.from, t.to, t.amount, t.usd, t.kind, t.viaExchange);
+        }
+        for (const f of input.flows) upsertFlow.run(coin, f.hourMs, f.exIn, f.exOut, f.dexBuy, f.dexSell, f.transfers);
+        db.prepare(`UPDATE wc_history SET next_block = ?, updated_at = ?,
+            covered_from_ms = COALESCE(?, covered_from_ms),
+            done_at = CASE WHEN ? < floor_block THEN ? ELSE NULL END
+          WHERE coin = ?`).run(input.fromBlock - 1, input.nowMs, input.coveredFromMs, input.fromBlock - 1, input.nowMs, coin);
+      });
+    },
+    /** The exchange-bound transfer `address` made within the window, if any: a deposit address sweeping later. */
+    sweptFrom(coin: string, address: string, fromMs: number, toMs: number) {
+      const row = db.prepare(`SELECT to_addr FROM wc_transfers WHERE coin = ? AND from_addr = ? AND kind = 'deposit'
+        AND at_ms >= ? AND at_ms <= ? ORDER BY at_ms LIMIT 1`).get(coin, address, fromMs, toMs) as Row | undefined;
+      return row ? String(row.to_addr) : null;
+    },
+    /** Largest transfers of the given kinds over the whole stored history. */
+    topTransfers(coin: string, kinds: readonly TransferKind[], limit: number) {
+      const marks = kinds.map(() => "?").join(",");
+      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND kind IN (${marks}) ORDER BY COALESCE(usd, 0) DESC LIMIT ?`)
+        .all(coin, ...kinds, limit) as Row[]).map(rowToTransfer);
     },
     /** Large transfers into `address` since `sinceMs` that are not yet attributed to an exchange. */
     unattributedInto(coin: string, address: string, sinceMs: number) {
@@ -209,10 +259,11 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
         .map(row => ({ atMs: Number(row.at_ms), kind: String(row.kind), key: String(row.key), detail: parse<Record<string, unknown>>(row.json) }));
     },
     prune(coin: string, nowMs: number) {
-      // Points every 5 minutes: 90 days is ~26k rows. Transfers and flows are small and kept a year.
+      // Points every 5 minutes: 90 days is ~26k rows. Transfers (≥ $20k) and hourly flows are small; kept three years
+      // so the archive backfill back to the token's deployment stays.
       db.prepare("DELETE FROM wc_points WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 90 * 86_400_000);
-      db.prepare("DELETE FROM wc_transfers WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 365 * 86_400_000);
-      db.prepare("DELETE FROM wc_flow_hourly WHERE coin = ? AND hour_ms < ?").run(coin, nowMs - 365 * 86_400_000);
+      db.prepare("DELETE FROM wc_transfers WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 3 * 365 * 86_400_000);
+      db.prepare("DELETE FROM wc_flow_hourly WHERE coin = ? AND hour_ms < ?").run(coin, nowMs - 3 * 365 * 86_400_000);
     },
   };
 }

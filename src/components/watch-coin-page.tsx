@@ -86,6 +86,42 @@ function Spark({ values, className = "text-info" }: { values: (number | null)[];
   );
 }
 
+/** Daily net flow into exchanges (bars, red = in) with the running total since the first day (line). */
+function DailyFlows({ days }: { days: WatchCoinView["daily"] }) {
+  if (days.length < 2) return <p className="text-sm text-muted">数据积累中</p>;
+  const nets = days.map(d => d.exIn - d.exOut);
+  const cumulative = nets.reduce<number[]>((sums, net) => [...sums, (sums.at(-1) ?? 0) + net], []);
+  const maxBar = Math.max(1, ...nets.map(Math.abs));
+  const lo = Math.min(0, ...cumulative), hi = Math.max(0, ...cumulative);
+  const width = 100, height = 40;
+  const x = (i: number) => (i + 0.5) * (width / days.length);
+  const y = (v: number) => height - ((v - lo) / Math.max(1, hi - lo)) * height;
+  const line = cumulative.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(2)},${y(v).toFixed(2)}`).join("");
+  return (
+    <div>
+      <div className="relative h-32">
+        <div className="absolute inset-0 flex items-center gap-px">
+          {days.map((d, i) => (
+            <div key={d.dayMs} className="flex h-full min-w-0 flex-1 flex-col justify-center"
+              title={`${dateOnly.format(d.dayMs)}\n充值 ${compact(d.exIn)} · 提币 ${compact(d.exOut)} · 净 ${compact(nets[i])}\n累计净流入 ${compact(cumulative[i])}`}>
+              <div className="flex h-1/2 items-end">{nets[i] > 0 ? <div className="w-full bg-danger/60" style={{ height: `${(100 * nets[i]) / maxBar}%` }} /> : null}</div>
+              <div className="flex h-1/2 items-start">{nets[i] < 0 ? <div className="w-full bg-success/60" style={{ height: `${(-100 * nets[i]) / maxBar}%` }} /> : null}</div>
+            </div>
+          ))}
+        </div>
+        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full text-info" aria-hidden>
+          <path d={line} fill="none" stroke="currentColor" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+        </svg>
+      </div>
+      <div className="mt-1 flex justify-between font-mono text-[10.5px] text-muted">
+        <span>{dateOnly.format(days[0].dayMs)}</span>
+        <span>累计净流入 <b className={tone(-cumulative.at(-1)!)}>{compact(cumulative.at(-1))}</b> 枚</span>
+        <span>{dateOnly.format(days.at(-1)!.dayMs)}</span>
+      </div>
+    </div>
+  );
+}
+
 const KIND_FILTERS = [
   { key: "all", label: "全部" },
   { key: "pressure", label: "抛压相关" },
@@ -153,6 +189,39 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           <Stat label="流通市值 / FDV" value={usd(supply.marketCap)} sub={<>FDV {usd(supply.fdv)}{supply.fdvToTvl ? <> · TVL 的 <b className="text-danger">{compact(supply.fdvToTvl, 0)}</b> 倍</> : null}</>} />
         </div>
       </section>
+
+      <Section id="history" title="交易所资金流 · 全部历史（按天）"
+        aside={data.history
+          ? data.history.status === "done"
+            ? `已补齐到合约部署${data.history.coveredFromMs ? `（${dateOnly.format(data.history.coveredFromMs)} 起）` : ""}`
+            : `历史补抓中 ${data.history.progressPct.toFixed(0)}%${data.history.coveredFromMs ? ` · 已到 ${dateOnly.format(data.history.coveredFromMs)}` : ""}`
+          : "只有上线后的数据（未配置归档节点）"}>
+        <DailyFlows days={data.daily} />
+        <p className="mt-2 text-[11.5px] text-muted">
+          柱子 = 每天净流入交易所（红：流入，偏抛压；绿：流出）；蓝线 = 从第一天起的累计净流入。按 UTC 日统计，单位：枚。
+        </p>
+        {data.topDeposits.length ? (
+          <div className="mt-3 overflow-x-auto">
+            <h3 className="mb-1 text-[12px] font-semibold text-muted">历史最大的充值（含疑似充值、项目方充值）</h3>
+            <table className="w-full min-w-[560px] text-left text-[12.5px]">
+              <thead className="text-[11px] text-muted"><tr><th className="py-1">时间</th><th>类型</th><th className="text-right">数量</th><th className="text-right">当时价值</th><th className="pl-4">从</th><th className="pl-3">到</th></tr></thead>
+              <tbody>
+                {data.topDeposits.map(t => (
+                  <tr key={`${t.tx}-${t.amount}`} className="border-t border-workspace-line-strong">
+                    <td className="py-1.5 font-mono text-[11.5px]"><a href={`${explorer}/tx/${t.tx}`} target="_blank" rel="noreferrer" className="hover:underline">{dateOnly.format(t.atMs)}</a></td>
+                    <td className="font-semibold text-danger">{t.kindLabel}{t.viaExchange ? ` → ${t.viaExchange}` : ""}</td>
+                    <td className="text-right font-mono tabular-nums">{compact(t.amount)}</td>
+                    <td className="text-right font-mono tabular-nums">{usd(t.usd)}</td>
+                    <td className="max-w-[220px] pl-4"><Party party={t.from} explorer={explorer} /></td>
+                    <td className="max-w-[220px] pl-3"><Party party={t.to} explorer={explorer} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="mt-1 text-[11px] text-muted">历史转账按当时 DEX 主池（BTW/USDT）的链上价格估值，每批（约几小时）取一个价格。</p>
+          </div>
+        ) : null}
+      </Section>
 
       <div className="grid gap-3 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <Section id="chart" title="1 小时 K 线 · 近 14 天" aside="黄色箭头 = 月度解锁">
