@@ -6,7 +6,7 @@ import { openWatchCoinStore } from "./watch-coin-store.ts";
 import { summarizeUnlocks, unlockSchedule, vestingCheck } from "./watch-coin-unlocks.ts";
 import { downsample, getWatchCoinData } from "./watch-coin-view.ts";
 import { buildWatchPushes } from "./watch-coin-push.ts";
-import { poolPrice, pushEnabled, runWatchCoinCycle } from "./watch-coin-worker.ts";
+import { earliestAt, poolPrice, pushEnabled, runWatchCoinCycle } from "./watch-coin-worker.ts";
 import { archiveRpc } from "./watch-coin-config.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -294,6 +294,9 @@ assert.match(signalsSource, /event\.stage === "watch_coin"\) return Date\.parse\
 // --- Archive node: full history back to deployment, newest first, without double counting.
 assert.deepEqual(archiveRpc({ WATCH_COIN_BSC_RPC: " https://a.test/k1, https://b.test/k2\nhttp://plain.test ,," }), ["https://a.test/k1", "https://b.test/k2"]);
 assert.deepEqual(archiveRpc({}), []);
+// A busy batch (June 2026 had 100k+ transfers per 50k blocks) must not overflow the stack.
+assert.equal(earliestAt(Array.from({ length: 300_000 }, (_, i) => ({ atMs: 1e12 - i }))), 1e12 - 299_999);
+assert.equal(earliestAt([]), null);
 // slot0 of the real BTW/USDT pool: sqrtPriceX96 → USD per BTW.
 const slot0 = price => `0x${BigInt(Math.round(Math.sqrt(price) * 2 ** 96)).toString(16).padStart(64, "0")}${"0".repeat(64 * 6)}`;
 assert.ok(Math.abs(poolPrice(slot0(2.361), coin.pricePool) - 2.361) < 1e-9);

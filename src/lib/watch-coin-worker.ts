@@ -137,7 +137,8 @@ async function getLogs(rpc: Rpc, coin: WatchCoinConfig, from: number, to: number
     // Rate limiting is not a range problem: splitting would only multiply the requests.
     if (to - from + 1 <= WATCH_RULES.minSplitBlocks || !RANGE_LIMIT.test(text) || /rate|429|credits/i.test(text)) throw error;
     const mid = Math.floor((from + to) / 2);
-    return [...await getLogs(rpc, coin, from, mid), ...await getLogs(rpc, coin, mid + 1, to)];
+    const older = await getLogs(rpc, coin, from, mid);
+    return older.concat(await getLogs(rpc, coin, mid + 1, to));
   }
 }
 
@@ -304,6 +305,13 @@ function afterBatch(ctx: BatchContext, transfers: Transfer[], batch: Awaited<Ret
   }
 }
 
+/** Earliest timestamp without spreading into Math.min: a busy batch holds 100k+ transfers and overflows the stack. */
+export function earliestAt(rows: readonly { atMs: number }[]) {
+  let earliest: number | null = null;
+  for (const row of rows) if (earliest === null || row.atMs < earliest) earliest = row.atMs;
+  return earliest;
+}
+
 const toTransfers = (logs: RawLog[], coin: WatchCoinConfig) =>
   logs.map(log => toTransfer(log, coin.decimals)).filter((t): t is Transfer => t !== null && Number.isFinite(t.atMs));
 
@@ -393,7 +401,7 @@ async function runHistory(input: { coin: WatchCoinConfig; store: WatchCoinStore;
     // One price per batch (50k blocks, a few hours): the pool's price at the batch's last block.
     const price = transfers.length ? await poolPriceAt(archive, coin, next) : null;
     const batch = await prepareBatch(ctx, transfers, () => price);
-    const coveredFromMs = transfers.length ? Math.min(...transfers.map(t => t.atMs)) : null;
+    const coveredFromMs = earliestAt(transfers);
     store.commitHistory(coin.symbol, { fromBlock: from, nowMs, large: batch.large, flows: batch.flows, coveredFromMs });
     afterBatch(ctx, transfers, batch);
     summary.fromBlock = from;
