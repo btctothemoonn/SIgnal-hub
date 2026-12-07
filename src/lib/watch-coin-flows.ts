@@ -12,7 +12,7 @@ export type Transfer = {
 };
 
 export type TransferKind =
-  | "unlock"           // out of the vesting contract
+  | "unlock"           // out of the bridge adapter: lockup tokens claimed on Ethereum and brought to BSC
   | "project_deposit"  // project / treasury wallet into an exchange: the clearest sell-pressure signal
   | "project_out"      // project / treasury wallet to anyone else
   | "deposit"          // into an exchange wallet
@@ -24,7 +24,7 @@ export type TransferKind =
   | "transfer";
 
 export const KIND_LABEL: Record<TransferKind, string> = {
-  unlock: "解锁释放",
+  unlock: "跨链转入（以太坊→BSC）",
   project_deposit: "项目方充值交易所",
   project_out: "项目方转出",
   deposit: "充值交易所",

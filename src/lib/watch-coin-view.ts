@@ -2,8 +2,28 @@
 import { getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
 import { BEARISH_KINDS, KIND_LABEL, makeResolver, type HourFlow, type TransferKind } from "./watch-coin-flows.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchPoint } from "./watch-coin-store.ts";
-import { summarizeUnlocks, vestingCheck, type UnlockEvent } from "./watch-coin-unlocks.ts";
-import type { BithumbSnapshot, HoldersSnapshot, MarketSnapshot, TvlSnapshot } from "./watch-coin-worker.ts";
+import { readFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
+import { summarizeUnlocks, trancheDates, type UnlockEvent } from "./watch-coin-unlocks.ts";
+import type { BithumbSnapshot, HoldersSnapshot, ListingsSnapshot, LockupState, MarketSnapshot, TvlSnapshot } from "./watch-coin-worker.ts";
+
+export type LockupView = LockupState & { vestedBySchedule: number; monthly: number; firstMonth: string; count: number };
+export type PositionView = { side: "LONG" | "SHORT"; amount: number; entryPrice: number; markPrice: number; liquidationPrice: number; unrealizedPnl: number; leverage: number; updatedAt: string };
+
+/** The Binance position in this coin from the holdings snapshot the 持仓 page keeps on disk (no exchange call here). */
+function readPosition(perp: string, cwd = process.cwd()): PositionView | null {
+  try {
+    const parsed = JSON.parse(readFileSync(resolvePath(cwd, ".signal-hub", "binance-holdings-snapshot.json"), "utf8")) as {
+      snapshot?: { updatedAt?: string; futuresPositions?: (Omit<PositionView, "updatedAt"> & { symbol: string })[] };
+    };
+    const position = parsed.snapshot?.futuresPositions?.find(p => p.symbol === perp && p.amount !== 0);
+    if (!position) return null;
+    const { side, amount, entryPrice, markPrice, liquidationPrice, unrealizedPnl, leverage } = position;
+    return { side, amount, entryPrice, markPrice, liquidationPrice, unrealizedPnl, leverage, updatedAt: parsed.snapshot?.updatedAt ?? "" };
+  } catch {
+    return null;
+  }
+}
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -22,7 +42,7 @@ export type HolderView = {
 
 export type WatchCoinView = {
   generatedAt: number;
-  coin: Pick<WatchCoinConfig, "symbol" | "name" | "perp" | "contract" | "totalSupply" | "tgeAt" | "allocations" | "diligence" | "thresholds"> & {
+  coin: Pick<WatchCoinConfig, "symbol" | "name" | "perp" | "contract" | "totalSupply" | "tgeAt" | "allocations" | "diligence" | "thresholds" | "shortRisk"> & {
     chainName: string; explorer: string; vestingContract: string;
   };
   market: Fresh<MarketSnapshot>;
@@ -40,9 +60,16 @@ export type WatchCoinView = {
     upcoming: UnlockEvent[];
     window: { days: number; amount: number }[];
     lockedBySchedule: number;
-    check: ReturnType<typeof vestingCheck>;
+    /** Schedule vs the lockups: claimed + claimable should equal what the schedule has vested so far. */
+    check: { status: "match" | "mismatch" | "unknown"; gap: number | null };
     tranches: WatchCoinConfig["tranches"];
   };
+  lockups: Fresh<LockupView[]> & { claimable: number | null; remaining: number | null; explorer: string | null };
+  reserves: { series: { atMs: number; total: number }[]; total: number | null; change24h: number | null; byExchange: { label: string; amount: number; change24h: number | null }[] };
+  position: PositionView | null;
+  listings: Fresh<ListingsSnapshot>;
+  /** Project, treasury and bridge-in transfers since TGE (largest moves of the supply that is not on the market). */
+  projectMoves: TransferView[];
   /** Archive backfill progress; null when no archive node is configured. */
   history: { status: "pending" | "running" | "done"; progressPct: number; coveredFromMs: number | null; doneAt: number | null } | null;
   /** Exchange in/out per UTC day over everything stored (tokens). */
@@ -53,6 +80,12 @@ export type WatchCoinView = {
   points: WatchPoint[];
   events: { atMs: number; kind: string; detail: Record<string, unknown> | null }[];
 };
+
+function downsampleRows<T extends { atMs: number }>(rows: T[], bucketMs: number) {
+  const buckets = new Map<number, T>();
+  for (const row of rows) buckets.set(Math.floor(row.atMs / bucketMs), row);
+  return [...buckets.values()];
+}
 
 /** One point per bucket (the latest), so the page gets ~700 points for 7 days instead of ~2,000. */
 export function downsample(points: WatchPoint[], bucketMs: number) {
@@ -138,6 +171,25 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
       row.exOut += h.exOut;
       dailyMap.set(dayMs, row);
     }
+    const lockupRow = fresh(store.readSnapshot<LockupState[]>(key, "lockups"));
+    const lockupViews: LockupView[] | null = lockupRow.value?.map(l => {
+      const tranche = coin.tranches.find(t => t.key === l.tranche);
+      const dates = tranche ? trancheDates(tranche) : [];
+      const vested = tranche ? dates.filter(d => d <= nowMs).length * tranche.amount : 0;
+      return { ...l, vestedBySchedule: Math.min(vested, tranche?.total ?? vested), monthly: tranche?.amount ?? 0, firstMonth: tranche?.firstMonth ?? "", count: tranche?.count ?? 0 };
+    }) ?? null;
+    const lockupGap = lockupViews ? lockupViews.reduce((sum, l) => sum + (l.withdrawn + l.available - l.vestedBySchedule), 0) : null;
+    const reserveNow = store.reservesAt(key, nowMs);
+    const reserveBefore = store.reservesAt(key, nowMs - DAY_MS);
+    const exchangeTotals = new Map<string, { amount: number; change: number | null }>();
+    for (const [address, amount] of Object.entries(reserveNow?.balances ?? {})) {
+      const label = resolve(address)?.label ?? `${address.slice(0, 6)}…${address.slice(-4)}`;
+      const row = exchangeTotals.get(label) ?? { amount: 0, change: reserveBefore ? 0 : null };
+      row.amount += amount;
+      if (row.change !== null && reserveBefore && address in reserveBefore.balances) row.change += amount - reserveBefore.balances[address];
+      exchangeTotals.set(label, row);
+    }
+    const common = reserveNow && reserveBefore ? Object.keys(reserveNow.balances).filter(a => a in reserveBefore.balances) : [];
     const historyRow = store.readHistory(key);
     const archive = Boolean((chainRow?.value as { archive?: boolean } | null)?.archive);
     const history: WatchCoinView["history"] = historyRow ? {
@@ -150,7 +202,7 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
       generatedAt: nowMs,
       coin: {
         symbol: coin.symbol, name: coin.name, perp: coin.perp, contract: coin.contract, totalSupply: coin.totalSupply, tgeAt: coin.tgeAt,
-        allocations: coin.allocations, diligence: coin.diligence, thresholds: coin.thresholds,
+        allocations: coin.allocations, diligence: coin.diligence, thresholds: coin.thresholds, shortRisk: coin.shortRisk,
         chainName: coin.chain.name, explorer: coin.chain.explorer, vestingContract: coin.vestingContract,
       },
       market, bithumb, tvl,
@@ -178,7 +230,7 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
         upcoming: unlockSummary.upcoming.slice(0, 18),
         window: unlockSummary.window,
         lockedBySchedule: unlockSummary.lockedByScheduleNow,
-        check: vestingCheck(unlockSummary.lockedByScheduleNow, vestingBalance),
+        check: lockupGap === null ? { status: "unknown", gap: null } : { status: Math.abs(lockupGap) <= 1_000 ? "match" : "mismatch", gap: lockupGap },
         tranches: coin.tranches,
       },
       flows: {
@@ -186,6 +238,21 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now()): WatchCo
         last24h: { exIn: sum(h => h.exIn), exOut: sum(h => h.exOut), net: sum(h => h.exIn - h.exOut), dexBuy: sum(h => h.dexBuy), dexSell: sum(h => h.dexSell), transfers: sum(h => h.transfers) },
         trackedSince: allFlows[0]?.hourMs ?? null,
       },
+      lockups: {
+        ...lockupRow, value: lockupViews,
+        claimable: lockupViews ? lockupViews.reduce((sum, l) => sum + l.available, 0) : null,
+        remaining: lockupViews ? lockupViews.reduce((sum, l) => sum + l.balance, 0) : null,
+        explorer: coin.ethereum?.explorer ?? null,
+      },
+      reserves: {
+        series: downsampleRows(store.listReserves(key, nowMs - 30 * DAY_MS), HOUR_MS),
+        total: reserveNow?.total ?? null,
+        change24h: common.length ? common.reduce((sum, a) => sum + reserveNow!.balances[a] - reserveBefore!.balances[a], 0) : null,
+        byExchange: [...exchangeTotals.entries()].map(([label, v]) => ({ label, amount: v.amount, change24h: v.change })).sort((a, b) => b.amount - a.amount),
+      },
+      position: readPosition(coin.perp),
+      listings: fresh(store.readSnapshot<ListingsSnapshot>(key, "listings")),
+      projectMoves: store.transfersOfKinds(key, ["unlock", "project_deposit", "project_out"], coin.thresholds.largeUsd, 40).map(toView),
       history,
       daily: [...dailyMap.values()].sort((a, b) => a.dayMs - b.dayMs),
       topDeposits: store.topTransfers(key, ["deposit", "deposit_via", "project_deposit"], 15).map(toView),

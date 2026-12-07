@@ -74,6 +74,11 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
       coin TEXT PRIMARY KEY, next_block INTEGER NOT NULL, floor_block INTEGER NOT NULL, until_block INTEGER NOT NULL,
       started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, covered_from_ms INTEGER
     );
+    -- Exchange hot-wallet balances each cycle: { address: tokens } plus their total.
+    CREATE TABLE IF NOT EXISTS wc_reserves (
+      coin TEXT NOT NULL, at_ms INTEGER NOT NULL, total REAL NOT NULL, json TEXT NOT NULL,
+      PRIMARY KEY(coin, at_ms)
+    );
     CREATE TABLE IF NOT EXISTS wc_events (
       coin TEXT NOT NULL, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL,
       PRIMARY KEY(coin, kind, key)
@@ -117,6 +122,19 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
           ON CONFLICT(coin) DO UPDATE SET block = excluded.block, at_ms = excluded.at_ms`).run(coin, input.toBlock, input.nowMs);
       });
     },
+    writeReserves(coin: string, atMs: number, balances: Record<string, number>) {
+      const total = Object.values(balances).reduce((sum, value) => sum + value, 0);
+      db.prepare("INSERT OR REPLACE INTO wc_reserves VALUES (?,?,?,?)").run(coin, atMs, total, JSON.stringify(balances));
+    },
+    /** The latest reserves row at or before `atMs`. */
+    reservesAt(coin: string, atMs: number) {
+      const row = db.prepare("SELECT * FROM wc_reserves WHERE coin = ? AND at_ms <= ? ORDER BY at_ms DESC LIMIT 1").get(coin, atMs) as Row | undefined;
+      return row ? { atMs: Number(row.at_ms), total: Number(row.total), balances: parse<Record<string, number>>(row.json) ?? {} } : null;
+    },
+    listReserves(coin: string, sinceMs: number) {
+      return (db.prepare("SELECT at_ms, total FROM wc_reserves WHERE coin = ? AND at_ms >= ? ORDER BY at_ms").all(coin, sinceMs) as Row[])
+        .map(row => ({ atMs: Number(row.at_ms), total: Number(row.total) }));
+    },
     readHistory(coin: string) {
       const row = db.prepare("SELECT * FROM wc_history WHERE coin = ?").get(coin) as Row | undefined;
       return row ? {
@@ -155,6 +173,12 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
       const row = db.prepare(`SELECT to_addr FROM wc_transfers WHERE coin = ? AND from_addr = ? AND kind = 'deposit'
         AND at_ms >= ? AND at_ms <= ? ORDER BY at_ms LIMIT 1`).get(coin, address, fromMs, toMs) as Row | undefined;
       return row ? String(row.to_addr) : null;
+    },
+    /** Latest transfers of the given kinds, newest first. */
+    transfersOfKinds(coin: string, kinds: readonly TransferKind[], minUsd: number, limit: number) {
+      const marks = kinds.map(() => "?").join(",");
+      return (db.prepare(`SELECT * FROM wc_transfers WHERE coin = ? AND kind IN (${marks}) AND COALESCE(usd, 0) >= ?
+        ORDER BY at_ms DESC LIMIT ?`).all(coin, ...kinds, minUsd, limit) as Row[]).map(rowToTransfer);
     },
     /** Largest transfers of the given kinds over the whole stored history. */
     topTransfers(coin: string, kinds: readonly TransferKind[], limit: number) {
@@ -262,6 +286,7 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
       // Points every 5 minutes: 90 days is ~26k rows. Transfers (≥ $20k) and hourly flows are small; kept three years
       // so the archive backfill back to the token's deployment stays.
       db.prepare("DELETE FROM wc_points WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 90 * 86_400_000);
+      db.prepare("DELETE FROM wc_reserves WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 90 * 86_400_000);
       db.prepare("DELETE FROM wc_transfers WHERE coin = ? AND at_ms < ?").run(coin, nowMs - 3 * 365 * 86_400_000);
       db.prepare("DELETE FROM wc_flow_hourly WHERE coin = ? AND hour_ms < ?").run(coin, nowMs - 3 * 365 * 86_400_000);
     },

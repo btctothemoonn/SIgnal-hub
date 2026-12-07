@@ -22,20 +22,20 @@ for (const entry of Object.values(WATCH_COINS)) {
   assert.ok(Math.abs(entry.allocations.reduce((s, a) => s + a.pct, 0) - 100) < 0.01, "allocations add up to 100%");
 }
 
-// --- Unlock schedule: tranches add up to the 78% locked at TGE, and match the contract balance seen on 2026-12-05.
+// --- Unlock schedule (read from the Ethereum lockups): the four tranches hold the 78% locked at TGE and accrue on the
+// 2nd of each month from April 2026; on 2026-12-05 nine months had accrued (5 claimed on 08-08, 4 claimable).
 const schedule = unlockSchedule(coin);
 assert.equal(Math.round(schedule.reduce((s, e) => s + e.amount, 0)), 7_800_000_000);
 const now = Date.parse("2026-12-05T17:00:00Z");
 const summary = summarizeUnlocks(coin, now);
-assert.equal(summary.past.length, 5, "Aug–Dec 2026");
-assert.equal(summary.releasedByScheduleNow, 5 * 101_628_456);
+assert.equal(summary.past.length, 9, "Apr–Dec 2026");
+assert.equal(summary.releasedByScheduleNow, 9 * 101_628_456);
 assert.equal(summary.next.atMs, Date.parse("2027-01-02T08:00:00Z"));
 assert.equal(summary.next.amount, 101_628_456);
 const march = schedule.find(e => e.atMs === Date.parse("2027-03-02T08:00:00Z"));
-assert.deepEqual(march.parts.map(p => p.key), ["community-ecosystem", "team", "backers"], "team and backer cliffs end in March 2027");
-assert.equal(vestingCheck(summary.lockedByScheduleNow, 7_291_857_721.43).status, "match");
-assert.equal(vestingCheck(summary.lockedByScheduleNow, 7_190_000_000).status, "mismatch");
-assert.equal(vestingCheck(summary.lockedByScheduleNow, null).status, "unknown");
+assert.deepEqual(march.parts.map(p => p.key), ["community", "ecosystem", "team", "backers"], "team and backers start in March 2027");
+assert.equal(coin.ethereum.lockups.length, 4);
+assert.equal(vestingCheck(1, null).status, "unknown");
 assert.equal(schedule.at(-1).parts.at(-1).amount > 0, true, "last release takes the remainder");
 
 // --- Classification.
@@ -91,8 +91,31 @@ const LOGS = [
 ];
 let vestingBalance = 7_291_857_721;
 let getLogsCalls = 0;
+// Ethereum lockups as read on 2026-12-07: community and ecosystem have 4 months claimable.
+const ETH_LOCKUPS = {
+  "0x8549f3c2def32734c27c57f16dc188f8c935bf99": { locked: 2_466_766_667, withdrawn: 300_825_205, available: 240_660_164, balance: 2_165_941_462 },
+  "0x0f614ec11588e9cb53ad3c45de5dd71adc8f6fde": { locked: 1_700_000_000, withdrawn: 207_317_075, available: 165_853_660, balance: 1_492_682_925 },
+  "0x71720ef192f5ae7ff616904feae4a7ec272ab2b4": { locked: 2_000_000_000, withdrawn: 0, available: 0, balance: 2_000_000_000 },
+  "0x729d894f658a12b562f372bf5cb6c039a1531436": { locked: 1_633_233_333, withdrawn: 0, available: 0, balance: 1_633_233_333 },
+};
+let lockupStart = Date.parse("2026-03-02T08:00:00Z") / 1000;
+let upbitMarkets = [{ market: "KRW-BTC" }];
+let binanceSpot = null;
 function fakeFetch(url, init) {
   const json = body => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+  if (url.includes("ethereum-rpc")) {
+    const { method, params } = JSON.parse(init.body);
+    assert.equal(method, "eth_call");
+    const { to, data } = params[0];
+    if (to === coin.ethereum.token) return json({ result: wei(ETH_LOCKUPS[`0x${data.slice(-40)}`].balance) });
+    const l = ETH_LOCKUPS[to];
+    const value = { "0x6ab28bc8": wei(l.locked), "0x830de4b1": wei(l.withdrawn), "0x7bb476f5": wei(l.available), "0x78e97925": `0x${lockupStart.toString(16)}` }[data];
+    return json({ result: value });
+  }
+  if (url === "https://api.upbit.com/v1/market/all") return json(upbitMarkets);
+  if (url.includes("api.binance.com/api/v3/exchangeInfo")) {
+    return binanceSpot ? json({ symbols: [{ status: binanceSpot }] }) : Promise.resolve(new Response(JSON.stringify({ code: -1121, msg: "Invalid symbol." }), { status: 400 }));
+  }
   if (url.includes("/fapi/v1/premiumIndex")) return json({ markPrice: "3", lastFundingRate: "0.0001", nextFundingTime: now + 1000 });
   if (url.includes("/fapi/v1/ticker/24hr")) return json({ lastPrice: "3", priceChangePercent: "9.1", highPrice: "3.8", lowPrice: "2.6", quoteVolume: "381000000" });
   if (url.includes("openInterestHist")) return json([{ sumOpenInterestValue: "59000000", sumOpenInterest: "19800000", CMCCirculatingSupply: "2911399192" }]);
@@ -162,8 +185,40 @@ const second = await runWatchCoinCycle({ env: {}, nowMs: now + 300_000, store, f
 assert.equal(second.chain, null, "cursor already at the head");
 const release = store.listEvents("BTW", 0).find(e => e.kind === "vesting_release");
 assert.equal(Math.round(release.detail.amount), 101_628_456);
-assert.equal(queued.at(-1).title, "BTW：解锁已释放");
+assert.equal(queued.at(-1).title, "BTW：锁仓份额跨链转入 BSC");
 assert.equal(second.pushed, 1, "nothing on chain repeats a push");
+assert.deepEqual(second.errors, []);
+assert.equal(second.lockups, 4);
+assert.ok(second.reserves > 0);
+
+// A one-token bridge test moves the adapter balance too, but is not a release.
+vestingBalance -= 1;
+const bridgeTest = await runWatchCoinCycle({ env: {}, nowMs: now + 360_000, store, fetchImpl: fakeFetch, pushSink });
+assert.equal(bridgeTest.pushed, 0, "bridge tests do not push");
+
+// Ethereum lockups: a claim, an admin withdrawal that bypasses the claim, and a changed start time all push.
+const community = ETH_LOCKUPS["0x8549f3c2def32734c27c57f16dc188f8c935bf99"];
+community.balance -= 240_660_164; community.withdrawn += 240_660_164; community.available = 0;
+const ecosystem = ETH_LOCKUPS["0x0f614ec11588e9cb53ad3c45de5dd71adc8f6fde"];
+ecosystem.balance -= 50_000_000;  // emergencyWithdraw: withdrawnAmount unchanged
+lockupStart -= 30 * 86_400;
+const claimed = await runWatchCoinCycle({ env: {}, nowMs: now + 420_000, store, fetchImpl: fakeFetch, pushSink });
+assert.deepEqual(claimed.errors, []);
+const claimPush = queued.find(e => e.title.startsWith("BTW：以太坊锁仓被领取"));
+assert.match(claimPush.title, /×2/);
+assert.match(claimPush.body, /社区锁仓被领取 2\.41 亿 枚/);
+assert.match(claimPush.body, /生态锁仓被管理员提走（非正常领取） 5000 万 枚/);
+assert.equal(claimPush.priority, 1);
+assert.ok(queued.some(e => e.title.startsWith("BTW：锁仓合约参数被修改")));
+
+// Listings: the first check is the baseline; a market that appears later pushes once.
+upbitMarkets = [...upbitMarkets, { market: "KRW-BTW" }];
+binanceSpot = "PRE_TRADING";
+const listed = await runWatchCoinCycle({ env: {}, nowMs: now + 420_000 + 16 * 60_000, store, fetchImpl: fakeFetch, pushSink });
+assert.equal(listed.listings, true);
+const listingPush = queued.find(e => e.title.startsWith("BTW：新交易所上线"));
+assert.match(listingPush.body, /Upbit 出现 KRW-BTW/);
+assert.match(listingPush.body, /Binance 现货 出现 BTWUSDT（PRE_TRADING）/);
 
 // A long outage beyond the node's log retention records a gap instead of reading empty ranges.
 store.commitBlocks("BTW", { toBlock: LATEST - 400_000, nowMs: now, large: [], flows: [] });
@@ -178,6 +233,35 @@ assert.match(fourth.errors.join(";"), /bithumb/);
 const kept = store.readSnapshot("BTW", "bithumb");
 assert.ok(kept.value && kept.error, "last good value kept, error recorded");
 store.close();
+
+// Exchange reserves and the short-risk signals, against a day of stored history.
+{
+  const riskStore = openWatchCoinStore(":memory:");
+  const T = now + 3 * 86_400_000;
+  // A day ago Gate held 10M; the fake node now answers 87.5M. A wallet only in today's read does not count.
+  riskStore.writeReserves("BTW", T - 24 * 3_600_000 - 60_000, { [GATE]: 10_000_000 });
+  // Four hours ago: 10M contracts at $3 and a -4% premium an hour ago; now 19.7M contracts at $3, funding -0.2%.
+  const point = (atMs, extra) => ({ atMs, price: 3, oiUsd: 30_000_000, funding: 0.0001, globalLongShort: 1, topLongShort: 1, takerBuySell: 1, premiumPct: 0, vestingBalance: null, ...extra });
+  riskStore.writePoint("BTW", point(T - 4 * 3_600_000 - 60_000, {}));
+  riskStore.writePoint("BTW", point(T - 3_600_000 - 60_000, { premiumPct: -4 }));
+  const negative = (url, init) => (url.includes("premiumIndex")
+    ? Promise.resolve(new Response(JSON.stringify({ markPrice: "3", lastFundingRate: "-0.002", nextFundingTime: T + 1000 }), { status: 200 }))
+    : fakeFetch(url, init));
+  const risks = [];
+  const cycle = await runWatchCoinCycle({ env: {}, nowMs: T, store: riskStore, fetchImpl: negative, pushSink: e => risks.push(...e) });
+  assert.deepEqual(cycle.errors, []);
+  const titles = risks.map(e => e.title);
+  const reserve = risks.find(e => e.title === "BTW：交易所储备快速增加");
+  assert.match(reserve.body, /24 小时增加 7751 万 枚（\+775\.1%）/);
+  assert.match(reserve.body, /Gate \+7751 万/);
+  assert.ok(titles.includes("BTW：OI 急升价格不跌（逼空风险）"));
+  assert.match(risks.find(e => e.title.startsWith("BTW：OI")).body, /4 小时内合约持仓（张数）\+97%，价格 \+0\.0%/);
+  assert.ok(titles.includes("BTW：韩元溢价拉升"), "a 4-point jump within an hour");
+  assert.match(risks.find(e => e.title === "BTW：资金费率转负（空头付费）").body, /-0\.200%/);
+  const again = await runWatchCoinCycle({ env: {}, nowMs: T + 300_000, store: riskStore, fetchImpl: negative, pushSink: e => risks.push(...e) });
+  assert.equal(again.pushed, 0, "each signal pushes once per window");
+  riskStore.close();
+}
 
 // Unlock reminder: once, inside the 24 h window.
 const reminderStore = openWatchCoinStore(":memory:");
@@ -287,6 +371,12 @@ assert.equal(poolPrice(`0x${"0".repeat(64)}`, coin.pricePool), null);
     assert.equal(again.history, null, "a finished backfill does not run again");
     const view = getWatchCoinData(env, now + 20 * 60_000);
     assert.equal(view.history.status, "done");
+    // Lockups on the page: claimed + claimable matches the schedule (the admin withdrawal above leaves both unchanged).
+    assert.equal(view.lockups.value.length, 4);
+    assert.equal(view.unlocks.check.status, "match");
+    assert.ok(Math.abs(view.lockups.claimable - 165_853_660) < 1, "community was claimed above; ecosystem still claimable");
+    assert.equal(view.position, null, "no holdings snapshot in the test directory");
+    assert.ok(view.reserves.total > 0);
     assert.equal(view.history.progressPct, 100);
     assert.equal(view.daily.reduce((sum, d) => sum + d.exIn, 0) > 0, true);
     assert.equal(view.topDeposits[0].kind, "project_deposit", "largest first");

@@ -2,8 +2,8 @@
 // key balances, plus slower holder (GoPlus) and TVL (DefiLlama) snapshots. Each step fails on its own and keeps the
 // last good value; the chain cursor only moves after a batch of blocks is fully stored.
 import type { EnvLike } from "./important-push-types.ts";
-import { addressBook, archiveRpc, getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
-import { classifyTransfer, hourlyFlows, makeResolver, type Resolver, type Transfer, type TransferKind } from "./watch-coin-flows.ts";
+import { addressBook, archiveRpc, ethereumRpc, getWatchCoin, type WatchCoinConfig } from "./watch-coin-config.ts";
+import { autoEntity, classifyTransfer, hourlyFlows, makeResolver, type Resolver, type Transfer, type TransferKind } from "./watch-coin-flows.ts";
 import { buildWatchPushes, type WatchEvent } from "./watch-coin-push.ts";
 import { summarizeUnlocks } from "./watch-coin-unlocks.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
@@ -34,6 +34,9 @@ export const WATCH_RULES = {
   /** A recipient with this many distinct senders in one batch gets probed as a possible hot wallet. */
   probeFanIn: 5,
   holdersRefreshMs: 55 * 60_000,
+  listingsRefreshMs: 15 * 60_000,
+  /** Exchange wallets read per cycle (labelled first, then auto-detected hot wallets). */
+  maxReserveWallets: 80,
   tvlRefreshMs: 6 * 3_600_000,
   fetchTimeoutMs: 20_000,
 } as const;
@@ -65,6 +68,7 @@ export type WatchCoinCycleResult = {
   market: boolean; bithumb: boolean;
   chain: { fromBlock: number; toBlock: number; transfers: number; large: number; gap: boolean } | null;
   balances: number; holders: boolean; tvl: boolean; events: number; pushed: number;
+  lockups: number; reserves: number; listings: boolean;
   history: { fromBlock: number; toBlock: number; transfers: number; done: boolean } | null;
   errors: string[];
 };
@@ -440,7 +444,8 @@ async function runBalances(input: { coin: WatchCoinConfig; store: WatchCoinStore
     if (address === coin.vestingContract) {
       vesting = balance;
       // The schedule says when; this says it actually happened and how much left the contract.
-      if (previous !== null && previous - balance >= 1) {
+      // One-token bridge tests also move this balance; only real amounts count.
+      if (previous !== null && previous - balance >= coin.thresholds.bridgeInTokens) {
         const amount = previous - balance;
         record(log, { atMs: nowMs, kind: "vesting_release", key: String(nowMs), detail: { amount, balance, usd: price === null ? null : amount * price } });
       }
@@ -489,6 +494,153 @@ function due(row: { okAt: number | null; triedAt: number; error: string | null }
   return row.okAt === null || nowMs - row.okAt >= refreshMs;
 }
 
+// --- Ethereum lockups: what is claimable, what was claimed, and whether anyone changed the parameters.
+export type LockupState = {
+  key: string; label: string; tranche: string; address: string;
+  locked: number; withdrawn: number; available: number; balance: number; startTime: number;
+};
+const LOCKUP_CALLS = { locked: "0x6ab28bc8", withdrawn: "0x830de4b1", available: "0x7bb476f5", startTime: "0x78e97925" } as const;
+const units = (value: string, decimals: number) => Number(BigInt(value) / BigInt(10) ** BigInt(Math.max(0, decimals - 6))) / 1e6;
+
+async function refreshLockups(coin: WatchCoinConfig, rpc: Rpc): Promise<LockupState[]> {
+  const eth = coin.ethereum!;
+  const call = (to: string, data: string) => rpc<string>("eth_call", [{ to, data }, "latest"]);
+  return Promise.all(eth.lockups.map(async lockup => {
+    const [locked, withdrawn, available, startTime, balance] = await Promise.all([
+      call(lockup.address, LOCKUP_CALLS.locked), call(lockup.address, LOCKUP_CALLS.withdrawn),
+      call(lockup.address, LOCKUP_CALLS.available), call(lockup.address, LOCKUP_CALLS.startTime),
+      call(eth.token, `0x70a08231${lockup.address.replace(/^0x/, "").padStart(64, "0")}`),
+    ]);
+    return {
+      ...lockup,
+      locked: units(locked, coin.decimals), withdrawn: units(withdrawn, coin.decimals), available: units(available, coin.decimals),
+      balance: units(balance, coin.decimals), startTime: Number(BigInt(startTime)) * 1000,
+    };
+  }));
+}
+
+function recordLockupEvents(log: EventLog, previous: LockupState[] | null, current: LockupState[], nowMs: number, price: number | null) {
+  if (!previous) return;
+  for (const now of current) {
+    const before = previous.find(p => p.key === now.key);
+    if (!before) continue;
+    const amount = before.balance - now.balance;
+    if (amount >= log.coin.thresholds.bridgeInTokens) {
+      // A claim raises withdrawnAmount by the same amount; anything else left through the admin's emergencyWithdraw.
+      const viaClaim = now.withdrawn - before.withdrawn >= amount - 1;
+      record(log, {
+        atMs: nowMs, kind: "lockup_claim", key: `${now.key}:${Math.round(now.balance)}`,
+        detail: { label: now.label, amount, usd: price === null ? null : amount * price, viaClaim, available: now.available, balance: now.balance },
+      });
+    }
+    if (before.startTime !== now.startTime || Math.abs(before.locked - now.locked) >= 1) {
+      record(log, {
+        atMs: nowMs, kind: "lockup_changed", key: `${now.key}:${now.startTime}:${Math.round(now.locked)}`,
+        detail: { label: now.label, startBefore: before.startTime, startAfter: now.startTime, lockedBefore: before.locked, lockedAfter: now.locked },
+      });
+    }
+  }
+}
+
+// --- Exchange reserves: the tokens sitting in exchange hot wallets, and how fast that grows.
+async function runReserves(input: { coin: WatchCoinConfig; store: WatchCoinStore; rpc: Rpc; nowMs: number; log: EventLog; price: number | null; result: WatchCoinCycleResult }) {
+  const { coin, store, rpc, nowMs, log, price, result } = input;
+  const probes = store.allProbes();
+  const resolve = makeResolver(coin, probes);
+  const wallets = [...new Set([
+    ...coin.addresses.filter(a => a.role === "exchange").map(a => a.address.toLowerCase()),
+    ...probes.filter(p => autoEntity(p)?.role === "exchange").map(p => p.address),
+  ])].slice(0, WATCH_RULES.maxReserveWallets);
+  const balances: Record<string, number> = {};
+  for (let i = 0; i < wallets.length; i += 8) {
+    const batch = wallets.slice(i, i + 8);
+    const values = await Promise.all(batch.map(address => balanceOf(rpc, coin, address)));
+    batch.forEach((address, index) => { balances[address] = values[index]; });
+  }
+  const atMs = Math.floor(nowMs / 60_000) * 60_000;
+  store.writeReserves(coin.symbol, atMs, balances);
+  result.reserves = wallets.length;
+  // Compare the same wallets a day apart: a newly detected hot wallet must not look like an inflow.
+  const before = store.reservesAt(coin.symbol, nowMs - 24 * 3_600_000);
+  if (!before || nowMs - before.atMs > 26 * 3_600_000) return;
+  let then = 0, now = 0;
+  const byExchange = new Map<string, number>();
+  for (const [address, value] of Object.entries(balances)) {
+    if (!(address in before.balances)) continue;
+    then += before.balances[address];
+    now += value;
+    const label = resolve(address)?.label ?? address;
+    byExchange.set(label, (byExchange.get(label) ?? 0) + value - before.balances[address]);
+  }
+  const delta = now - then;
+  const pct = then > 0 ? (100 * delta) / then : 0;
+  if (delta < coin.thresholds.reserveJumpTokens || pct < coin.thresholds.reserveJumpPct) return;
+  const top = [...byExchange.entries()].filter(([, d]) => d > 0).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([label, d]) => ({ label, amount: d }));
+  record(log, {
+    atMs: nowMs, kind: "reserve_jump", key: String(Math.floor(nowMs / (6 * 3_600_000))),
+    detail: { amount: delta, pct, total: now, usd: price === null ? null : delta * price, top },
+  });
+}
+
+// --- Derivatives and the Korean premium, read against a short position.
+function recordShortRisk(log: EventLog, nowMs: number, market: MarketSnapshot | null, bithumb: BithumbSnapshot | null) {
+  const { coin, store } = log;
+  const rules = coin.shortRisk;
+  const points = store.listPoints(coin.symbol, nowMs - rules.oiWindowMs - 30 * 60_000);
+  const at = (ms: number) => [...points].reverse().find(p => p.atMs <= ms) ?? null;
+  const hourAgo = at(nowMs - 3_600_000);
+  const bucket = (hours: number) => String(Math.floor(nowMs / (hours * 3_600_000)));
+  if (market?.funding != null && market.funding <= rules.fundingRate && (hourAgo?.funding == null || hourAgo.funding > rules.fundingRate)) {
+    record(log, { atMs: nowMs, kind: "funding_negative", key: bucket(8), detail: { funding: market.funding, nextFundingAt: market.nextFundingAt } });
+  }
+  const base = at(nowMs - rules.oiWindowMs);
+  if (market?.oiUsd && market.price && base?.oiUsd && base.price) {
+    // Contracts, not dollars: dollar OI rises with the price alone.
+    const oiChange = 100 * ((market.oiUsd / market.price) / (base.oiUsd / base.price) - 1);
+    const priceChange = 100 * (market.price / base.price - 1);
+    if (oiChange >= rules.oiRisePct && priceChange >= rules.priceFlatPct) {
+      record(log, { atMs: nowMs, kind: "oi_squeeze", key: bucket(4), detail: { oiChange, priceChange, oiUsd: market.oiUsd, hours: rules.oiWindowMs / 3_600_000 } });
+    }
+  }
+  const premium = bithumb?.premiumPct ?? null;
+  if (premium !== null) {
+    const earlier = hourAgo?.premiumPct ?? null;
+    const crossed = premium >= rules.premiumPct && (earlier === null || earlier < rules.premiumPct);
+    const jumped = earlier !== null && premium - earlier >= rules.premiumJumpPts;
+    if (crossed || jumped) record(log, { atMs: nowMs, kind: "premium_spike", key: bucket(4), detail: { premium, earlier } });
+  }
+}
+
+// --- Listings that would move the price: checked every 15 minutes, pushed once when one appears.
+export type ListingsSnapshot = { upbit: string[]; binanceSpot: string | null };
+async function refreshListings(coin: WatchCoinConfig, fetchImpl: FetchLike): Promise<ListingsSnapshot> {
+  const out: ListingsSnapshot = { upbit: [], binanceSpot: null };
+  if (coin.listings.upbit) {
+    const markets = await getJson<{ market?: string }[]>(fetchImpl, "https://api.upbit.com/v1/market/all");
+    out.upbit = markets.map(m => String(m.market ?? "")).filter(m => m.split("-")[1] === coin.listings.upbit);
+  }
+  if (coin.listings.binanceSpot) {
+    const response = await fetchImpl(`https://api.binance.com/api/v3/exchangeInfo?symbol=${coin.listings.binanceSpot}`, {
+      headers: { "user-agent": USER_AGENT }, signal: AbortSignal.timeout(WATCH_RULES.fetchTimeoutMs),
+    });
+    const body = await response.json().catch(() => null) as { code?: number; symbols?: { status?: string }[] } | null;
+    if (response.ok) out.binanceSpot = body?.symbols?.[0]?.status ?? "LISTED";
+    else if (body?.code !== -1121) throw new Error(`api.binance.com HTTP ${response.status}`);  // -1121: no such symbol
+  }
+  return out;
+}
+
+function recordListingEvents(log: EventLog, previous: ListingsSnapshot | null, current: ListingsSnapshot, nowMs: number) {
+  // The first check only sets the baseline: a market that already existed is not news.
+  if (!previous) return;
+  for (const market of current.upbit) {
+    if (!previous.upbit.includes(market)) record(log, { atMs: nowMs, kind: "listing", key: `upbit:${market}`, detail: { venue: "Upbit", market } });
+  }
+  if (current.binanceSpot && !previous.binanceSpot) {
+    record(log, { atMs: nowMs, kind: "listing", key: `binance-spot:${log.coin.listings.binanceSpot}`, detail: { venue: "Binance 现货", market: log.coin.listings.binanceSpot, status: current.binanceSpot } });
+  }
+}
+
 export function pushEnabled(env: EnvLike) {
   return !["0", "false", "off", "no"].includes(env.WATCH_COIN_PUSH?.trim().toLowerCase() ?? "");
 }
@@ -531,7 +683,7 @@ export async function runWatchCoinCycle(input: {
   };
   const rpc = chain.live;
   const key = coin.symbol;
-  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, history: null, errors: [] };
+  const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, history: null, lockups: 0, reserves: 0, listings: false, errors: [] };
   const log: EventLog = { store, coin, result, recorded: [] };
   const step = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
     try { return await fn(); } catch (error) {
@@ -579,6 +731,26 @@ export async function runWatchCoinCycle(input: {
       store.writeSnapshot(key, "balances", { at: nowMs, count: result.balances }, nowMs);
       return value;
     });
+    if (coin.ethereum) {
+      const eth = rpcClient(ethereumRpc(coin, env), fetchImpl);
+      await step("lockups", async () => {
+        const previous = store.readSnapshot<LockupState[]>(key, "lockups")?.value ?? null;
+        const current = await refreshLockups(coin, eth);
+        recordLockupEvents(log, previous, current, nowMs, price);
+        store.writeSnapshot(key, "lockups", current, nowMs);
+        result.lockups = current.length;
+      });
+    }
+    await step("reserves", () => runReserves({ coin, store, rpc, nowMs, log, price, result }));
+    if (due(store.readSnapshot(key, "listings"), WATCH_RULES.listingsRefreshMs, nowMs)) {
+      await step("listings", async () => {
+        const previous = store.readSnapshot<ListingsSnapshot>(key, "listings")?.value ?? null;
+        const current = await refreshListings(coin, fetchImpl);
+        recordListingEvents(log, previous, current, nowMs);
+        store.writeSnapshot(key, "listings", current, nowMs);
+        result.listings = true;
+      });
+    }
     store.writePoint(key, {
       atMs: Math.floor(nowMs / 60_000) * 60_000,
       price: market?.price ?? null,
@@ -591,6 +763,7 @@ export async function runWatchCoinCycle(input: {
       vestingBalance: vesting,
     });
     recordUnlockReminder(log, nowMs, price);
+    recordShortRisk(log, nowMs, market, bithumb);
     if (pushEnabled(env)) {
       await step("push", async () => {
         const pushes = buildWatchPushes(coin, log.recorded, nowMs);

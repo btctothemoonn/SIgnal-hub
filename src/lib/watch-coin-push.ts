@@ -6,18 +6,25 @@ export const WATCH_PUSH_RULES = {
   /** Events older than this (first-run backfill, catch-up after an outage) are recorded but never pushed. */
   freshMs: 60 * 60_000,
   ttlMs: 6 * 60 * 60_000,
-  ruleVersion: "watch-coin-push-v1",
+  ruleVersion: "watch-coin-push-v2",
 } as const;
 
 export type WatchEvent = { atMs: number; kind: string; key: string; detail: Record<string, unknown> };
 
 /** Kinds that push, in display order, with priority 1 for the ones that can mean sell pressure now. */
 export const PUSH_KINDS: Record<string, { priority: 0 | 1; label: string }> = {
+  lockup_claim: { priority: 1, label: "以太坊锁仓被领取" },
+  lockup_changed: { priority: 1, label: "锁仓合约参数被修改" },
+  vesting_release: { priority: 1, label: "锁仓份额跨链转入 BSC" },
   project_deposit: { priority: 1, label: "项目方往交易所转币" },
   project_out: { priority: 1, label: "项目方地址转出" },
   holder_deposit: { priority: 1, label: "前十大户充值交易所" },
+  reserve_jump: { priority: 1, label: "交易所储备快速增加" },
+  listing: { priority: 1, label: "新交易所上线" },
+  oi_squeeze: { priority: 1, label: "OI 急升价格不跌（逼空风险）" },
   big_deposit: { priority: 0, label: "大额充值交易所" },
-  vesting_release: { priority: 0, label: "解锁已释放" },
+  premium_spike: { priority: 0, label: "韩元溢价拉升" },
+  funding_negative: { priority: 0, label: "资金费率转负（空头付费）" },
   unlock_reminder: { priority: 0, label: "解锁临近" },
 };
 
@@ -40,9 +47,25 @@ function line(coin: WatchCoinConfig, event: WatchEvent) {
     case "big_deposit":
       return `${String(d.fromLabel ?? "")} → ${String(d.toLabel ?? "")}：${compact(num(d.amount))} 枚 ${usd(d.usd)}`.trim();
     case "vesting_release":
-      return `解锁合约转出 ${compact(num(d.amount))} 枚 ${usd(d.usd)}，剩余锁定 ${compact(num(d.balance))}`;
+      return `跨链合约放出 ${compact(num(d.amount))} 枚 ${usd(d.usd)} 到 BSC，以太坊侧还剩 ${compact(num(d.balance))}`;
+    case "lockup_claim":
+      return `${String(d.label)}锁仓${d.viaClaim ? "被领取" : "被管理员提走（非正常领取）"} ${compact(num(d.amount))} 枚 ${usd(d.usd)}，剩余可领 ${compact(num(d.available))}`;
+    case "lockup_changed":
+      return `${String(d.label)}锁仓参数变化：开始时间 ${shanghai.format(num(d.startBefore))} → ${shanghai.format(num(d.startAfter))}，锁定 ${compact(num(d.lockedBefore))} → ${compact(num(d.lockedAfter))}`;
+    case "reserve_jump": {
+      const top = Array.isArray(d.top) ? (d.top as { label: string; amount: number }[]).map(t => `${t.label} +${compact(t.amount)}`).join("、") : "";
+      return `24 小时增加 ${compact(num(d.amount))} 枚（+${num(d.pct).toFixed(1)}%）${usd(d.usd)}，现存 ${compact(num(d.total))}${top ? `；${top}` : ""}`;
+    }
+    case "listing":
+      return `${String(d.venue)} 出现 ${String(d.market)}${d.status ? `（${String(d.status)}）` : ""}`;
+    case "oi_squeeze":
+      return `${num(d.hours)} 小时内合约持仓（张数）+${num(d.oiChange).toFixed(0)}%，价格 ${num(d.priceChange) >= 0 ? "+" : ""}${num(d.priceChange).toFixed(1)}%`;
+    case "premium_spike":
+      return `Bithumb 溢价 ${num(d.premium).toFixed(1)}%${typeof d.earlier === "number" ? `（1 小时前 ${d.earlier.toFixed(1)}%）` : ""}`;
+    case "funding_negative":
+      return `资金费率 ${(100 * num(d.funding)).toFixed(3)}%，空头每期付费`;
     case "unlock_reminder":
-      return `${shanghai.format(num(d.unlockAt))}（北京时间）解锁 ${compact(num(d.amount))} 枚 ${usd(d.usd)}，占真实流通约 ${num(d.pctOfFloat).toFixed(1)}%`;
+      return `${shanghai.format(num(d.unlockAt))}（北京时间）解锁 ${compact(num(d.amount))} 枚 ${usd(d.usd)}（累积到以太坊锁仓，项目方领取后才流出），占真实流通约 ${num(d.pctOfFloat).toFixed(1)}%`;
     default:
       return `${coin.symbol} ${event.kind}`;
   }
