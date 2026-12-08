@@ -327,7 +327,7 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           <div className={`mt-2 rounded-lg px-3 py-2 text-[12px] ${unlocks.check.status === "match" ? "bg-success-soft text-success" : unlocks.check.status === "mismatch" ? "bg-danger-soft text-danger" : "bg-workspace-surface-raised text-muted"}`}>
             {unlocks.check.status === "match" ? "链上核对一致：各锁仓的「已领取＋可领」等于时间表到今天应解锁的数量。"
               : unlocks.check.status === "mismatch" ? `链上核对不一致：锁仓合约与时间表相差 ${compact(unlocks.check.gap)} 枚，可能有人改了参数或提前提走，时间表需要更新。`
-                : safes.length ? "这些是多签 Safe，没有领取记录可以和时间表核对：时间表到期不代表币会流出，Safe 转出 ≥ " + compact(coin.thresholds.bridgeInTokens) + " 枚才推送。"
+                : safes.length ? "这些是多签 Safe，没有领取记录可以和时间表核对：时间表到期不代表币会流出，Safe 转出 ≥ " + compact(coin.thresholds.vaultOutTokens) + " 枚就推送。"
                   : "等待以太坊锁仓数据"}
           </div>
           <details className="mt-2 text-[12px]">
@@ -539,7 +539,7 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           <p className="mt-2 text-[11.5px] leading-relaxed text-muted" data-watch-push-rules>
             推送（开启「重要通知」的设备）：项目方地址或 Safe 转出 ≥ {usd(coin.thresholds.largeUsd)}（充值交易所时标明），前十大户充值交易所 ≥ {usd(coin.thresholds.holderDepositUsd)}，
             任意单笔充值 ≥ {usd(coin.thresholds.bigDepositUsd)}，解锁前 {Math.round(coin.thresholds.unlockReminderMs / 3_600_000)} 小时提醒；
-            {safes.length ? <>项目 Safe 转出 ≥ {compact(coin.thresholds.bridgeInTokens)} 枚、</> : <>以太坊锁仓被领取或参数被改、≥ {compact(coin.thresholds.bridgeInTokens)} 枚跨链转入 BSC、</>}交易所储备  24 小时增加 ≥ {compact(coin.thresholds.reserveJumpTokens)} 枚且 ≥ {coin.thresholds.reserveJumpPct}%；
+            {safes.length ? <>项目 Safe 转出 ≥ {compact(coin.thresholds.vaultOutTokens)} 枚、</> : <>以太坊锁仓被领取或参数被改、≥ {compact(coin.thresholds.bridgeInTokens)} 枚跨链转入 BSC、</>}交易所储备  24 小时增加 ≥ {compact(coin.thresholds.reserveJumpTokens)} 枚且 ≥ {coin.thresholds.reserveJumpPct}%；
             空头风险：资金费率 ≤ {(coin.shortRisk.fundingRate * 100).toFixed(2)}%、{coin.shortRisk.oiWindowMs / 3_600_000} 小时内合约持仓 +{coin.shortRisk.oiRisePct}% 且价格不跌、韩元溢价 ≥ {coin.shortRisk.premiumPct}% 或 1 小时内拉升 {coin.shortRisk.premiumJumpPts} 个点；
             {coin.listings.upbit ? "Upbit 或 " : ""}Binance 现货出现 {coin.symbol}（{data.listings.value ? `目前：${coin.listings.upbit ? `Upbit ${data.listings.value.upbit.length ? data.listings.value.upbit.join("、") : "未上"}，` : ""}Binance 现货 ${data.listings.value.binanceSpot ?? "未上"}` : "检查中"}）。同一轮同类合并成一条。
           </p>

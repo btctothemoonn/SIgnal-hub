@@ -611,7 +611,7 @@ function recordLockupEvents(log: EventLog, previous: LockupState[] | null, curre
     const amount = before.balance - now.balance;
     if (now.kind === "safe") {
       // Nothing enforces a schedule on a Safe: every outflow is a decision by the signers.
-      if (amount >= log.coin.thresholds.bridgeInTokens) {
+      if (amount >= log.coin.thresholds.vaultOutTokens) {
         record(log, {
           atMs: nowMs, kind: "vault_out", key: `${now.key}:${Math.round(now.balance)}`,
           detail: { label: now.label, amount, usd: price === null ? null : amount * price, balance: now.balance },

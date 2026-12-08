@@ -510,14 +510,15 @@ console.log("ok - watch coin: unlocks, flows, worker cycle and page wiring");
   assert.equal(one.lockups, 8);
   assert.equal(pieStore.listTransfers("BTW", 0, 0).length, 0, "coins never share rows");
   safeBalances[pie.ethereum.lockups[1].address] -= 5_000_000;
-  safeBalances[pie.ethereum.lockups[2].address] -= 500_000; // below the push threshold
+  safeBalances[pie.ethereum.lockups[2].address] -= 49_000; // below the 50k push threshold
+  safeBalances[pie.ethereum.lockups[3].address] -= 50_000; // at the threshold
   await run(now + 300_000);
   const outs = pieStore.listEvents("PIEVERSE", 0).filter(e => e.kind === "vault_out");
-  assert.equal(outs.length, 1);
-  assert.equal(outs[0].detail.amount, 5_000_000);
-  const vaultPush = piePushes.find(p => p.title === "PIEVERSE：项目 Safe 转出");
+  assert.deepEqual(outs.map(e => e.detail.amount).sort((a, b) => a - b), [50_000, 5_000_000]);
+  const vaultPush = piePushes.find(p => p.title.startsWith("PIEVERSE：项目 Safe 转出 ×2"));
   assert.ok(vaultPush);
   assert.match(vaultPush.body, /项目 Safe B（初始 1\.5 亿）转出 500 万 枚 \$1500 万，还剩 9500 万/);
+  assert.match(vaultPush.body, /项目 Safe D（初始 1 亿）转出 5\.0 万 枚/);
   assert.ok(!pieStore.listEvents("PIEVERSE", 0).some(e => e.kind === "lockup_claim" || e.kind === "lockup_changed"));
   const pieView = getWatchCoinData({ ...process.env, WATCH_COINS: "BTW,PIEVERSE", WATCH_COIN_DB: ":memory:" }, now + 300_000, "PIEVERSE");
   assert.equal(pieView.coin.symbol, "PIEVERSE");

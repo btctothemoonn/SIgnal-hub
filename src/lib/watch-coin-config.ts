@@ -94,6 +94,8 @@ export type WatchCoinConfig = {
     unlockReminderMs: number;
     /** Push: tokens bridged in (claimed lockups reaching BSC); smaller ones are bridge tests. */
     bridgeInTokens: number;
+    /** Push: a project Safe (lockup kind "safe") sending at least this much; only its signers can move it, so keep it low. */
+    vaultOutTokens: number;
     /** Push: exchange reserves up at least this much in 24 h (both conditions). */
     reserveJumpTokens: number;
     reserveJumpPct: number;
@@ -229,7 +231,7 @@ const BTW: WatchCoinConfig = {
     { address: "0x28e2ea090877bf75740558f6bfb36a5ffee9e9df", label: "Uniswap V4", role: "dex", basis: "GoPlus" },
   ],
   thresholds: { largeUsd: 100_000, storeUsd: 20_000, holderDepositUsd: 500_000, bigDepositUsd: 1_000_000, unlockReminderMs: 24 * 3_600_000,
-    bridgeInTokens: 1_000_000, reserveJumpTokens: 20_000_000, reserveJumpPct: 10 },
+    bridgeInTokens: 1_000_000, vaultOutTokens: 1_000_000, reserveJumpTokens: 20_000_000, reserveJumpPct: 10 },
   ethereum: {
     rpc: ["https://ethereum-rpc.publicnode.com"],
     explorer: "https://etherscan.io",
@@ -339,7 +341,7 @@ const PIEVERSE: WatchCoinConfig = {
     { address: "0x5f983a39df8bfa0763cbf3fa4321edc4f7c4b18b", label: "Uniswap V3 池 0.3%", role: "dex", basis: "GoPlus" },
   ],
   thresholds: { largeUsd: 100_000, storeUsd: 20_000, holderDepositUsd: 500_000, bigDepositUsd: 1_000_000, unlockReminderMs: 24 * 3_600_000,
-    bridgeInTokens: 1_000_000, reserveJumpTokens: 3_000_000, reserveJumpPct: 10 },
+    bridgeInTokens: 1_000_000, vaultOutTokens: 50_000, reserveJumpTokens: 3_000_000, reserveJumpPct: 10 },
   ethereum: {
     rpc: ["https://ethereum-rpc.publicnode.com"],
     explorer: "https://etherscan.io",
@@ -370,7 +372,7 @@ const PIEVERSE: WatchCoinConfig = {
       { label: "主要交易地", value: "Binance 永续、Upbit/Bithumb 韩元、Bybit、Gate；BSC 链上 PancakeSwap 每天上千万美元" },
     ],
     findings: [
-      { tone: "risk", title: "解锁不受合约约束", body: "未流通的币不在锁仓合约里，而是在以太坊上 8 个 2/3 多签 Safe 里，签名人就是部署地址和另外两个地址。时间表只是公告，项目方随时可以转出；反过来，到期了不转也不会流入市场。本页每 5 分钟读一次这些 Safe 的余额，转出 ≥100 万枚就推送。" },
+      { tone: "risk", title: "解锁不受合约约束", body: "未流通的币不在锁仓合约里，而是在以太坊上 8 个 2/3 多签 Safe 里，签名人就是部署地址和另外两个地址。时间表只是公告，项目方随时可以转出；反过来，到期了不转也不会流入市场。本页每 5 分钟读一次这些 Safe 的余额，转出 ≥5 万枚就推送。" },
       { tone: "risk", title: "11-14 内部份额已到期", body: "团队、顾问和投资方的 12 个月锁定期 2026-11-14 结束，之后按月线性释放；Tokenomist 显示下一次 12-14 解锁 3,619 万枚，约占已解锁量的 9.8%。到目前为止这几个大 Safe 一枚都没转出。" },
       { tone: "neutral", title: "数据口径不一", body: "Tokenomist 同一页给出流通 2.75 亿、已解锁 3.68 亿；链上 Safe 之外约 3.07 亿。逐月数量项目没有公布，本页按 3,619 万枚/月估算。" },
       { tone: "risk", title: "合约可增发", body: "代币带铸造权限（跨链桥用），owner 是 2/3 Safe。两边总供应合计应始终等于 10 亿，若超出就是增发。" },
