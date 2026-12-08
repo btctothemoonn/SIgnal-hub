@@ -4,7 +4,8 @@
 // portfolio card. Read-only: nothing here places or changes an order. The trail % edit only changes the
 // exit line Signal Hub watches and pushes for.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useRef, useState } from "react";
+import { useHoldingRefresh } from "./use-holding-refresh";
 import { FreshnessBadge, useNow } from "@/components/market-context";
 import type { BinanceFuturesPosition, BinanceHoldingSnapshot } from "@/lib/binance-holdings";
 import { formatUsdtPrice } from "@/lib/holding-display";
@@ -33,40 +34,36 @@ type RiskResponse = { success: boolean; risk?: HoldingRiskData; error?: string }
 const STATS_LATE_MS = 2 * 60 * 60_000;
 const STATS_STALE_MS = 6 * 60 * 60_000;
 
-/** Loads with the Binance tab and again whenever the positions snapshot refreshes (`refreshKey`). */
-export function useHoldingRisk(enabled: boolean, refreshKey: string | null = null) {
+export function useHoldingRisk(enabled: boolean) {
   const [risk, setRisk] = useState<HoldingRiskData | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const savedVersion = useRef(0);
+  const load = useCallback(async (signal: AbortSignal) => {
+    const version = savedVersion.current;
     try {
       const response = await fetch("/api/holdings/risk", { cache: "no-store", signal });
       const payload = (await response.json()) as RiskResponse;
+      if (signal.aborted || version !== savedVersion.current) return;
       if (!payload.success || !payload.risk) throw new Error(payload.error || "持仓风控暂时不可用");
       setRisk(payload.risk);
       setError(null);
     } catch (loadError) {
-      if (signal?.aborted) return;
+      if (signal.aborted || version !== savedVersion.current) return;
       setError(loadError instanceof Error ? loadError.message : "持仓风控暂时不可用");
     }
   }, []);
-  useEffect(() => {
-    if (!enabled) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => void load(controller.signal), 0);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [enabled, load, refreshKey]);
+  const reload = useHoldingRefresh(enabled, load);
   const saveTrail = useCallback(async (symbol: string, side: "LONG" | "SHORT", trailPct: number | null) => {
     const response = await fetch("/api/holdings/risk", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbol, side, trailPct }),
     });
     const payload = (await response.json()) as RiskResponse;
     if (!payload.success || !payload.risk) throw new Error(payload.error || "保存失败");
+    savedVersion.current++;
     setRisk(payload.risk);
+    setError(null);
   }, []);
-  return { risk, error, reload: load, saveTrail };
+  return { risk, error, reload, saveTrail };
 }
 
 /** Futures equity the risk percentages are measured against. */

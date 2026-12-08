@@ -36,7 +36,7 @@ export function HoldingMonitorPanel() {
     let disposed = false;
     let controller: AbortController | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const isVisible = () => document.visibilityState !== "hidden";
+    const isVisible = () => document.visibilityState === "visible";
     async function refresh() {
       if (disposed || !isVisible() || controller) return;
       const request = new AbortController();
@@ -54,19 +54,24 @@ export function HoldingMonitorPanel() {
           setError(null);
         }
       } catch (cause) {
-        if (!disposed && isVisible()) {
+        if (!disposed && controller === request && isVisible()) {
           setError(request.signal.aborted ? "持仓监控读取超时" : cause instanceof Error ? cause.message : "持仓监控读取失败");
         }
       } finally {
         clearTimeout(timeout);
-        controller = null;
-        if (!disposed && isVisible()) timer = setTimeout(refresh, 60_000);
+        if (controller === request) {
+          controller = null;
+          if (!disposed && isVisible()) timer = setTimeout(refresh, 30_000);
+        }
       }
     }
     function onVisibility() {
       clearTimeout(timer);
-      if (document.visibilityState === "hidden") controller?.abort();
-      else void refresh();
+      if (isVisible()) void refresh();
+      else {
+        controller?.abort();
+        controller = null;
+      }
     }
     document.addEventListener("visibilitychange", onVisibility);
     void refresh();

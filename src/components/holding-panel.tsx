@@ -2,12 +2,11 @@
 
 import {
   useCallback,
-  useEffect,
-  useRef,
   useState,
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useHoldingRefresh, type HoldingRefreshMode } from "./use-holding-refresh";
 import {
   analyzeFuturesPositions,
 } from "@/lib/holding-analytics";
@@ -1323,45 +1322,45 @@ export function HoldingPanel() {
   const [apiSecret, setApiSecret] = useState("");
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
   const [trackedSnapshot, setTrackedSnapshot] =
     useState<TrackedHoldingSnapshot | null>(null);
   const [trackedState, setTrackedState] = useState<LoadState>("idle");
   const [trackedError, setTrackedError] = useState<string | null>(null);
-  const trackedAbortRef = useRef<AbortController | null>(null);
-  const holdingRisk = useHoldingRisk(activeHoldingView === "binance", snapshot?.updatedAt ?? null);
+  const holdingRisk = useHoldingRisk(activeHoldingView === "binance");
 
-  const load = useCallback(async ({ force = false }: { force?: boolean } = {}) => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setState((current) => (current === "ready" ? "refreshing" : "loading"));
-    setError(null);
+  const { reload: reloadRisk } = holdingRisk;
+
+  const load = useCallback(async (signal: AbortSignal, mode: HoldingRefreshMode) => {
+    if (mode !== "automatic") {
+      setState((current) => (current === "ready" ? "refreshing" : "loading"));
+      setError(null);
+    }
 
     try {
       const response = await fetch(
-        `/api/holdings/binance${force ? "?refresh=1" : ""}`,
-        {
-        cache: "no-store",
-        signal: controller.signal,
-        },
+        `/api/holdings/binance${mode === "manual" ? "?refresh=1" : ""}`,
+        { cache: "no-store", signal },
       );
       const payload = (await response.json()) as BinanceHoldingResponse;
+      if (signal.aborted) return;
       if (!payload.success) {
         throw new Error(payload.error || "持仓数据刷新失败。");
       }
       setSnapshot(payload.snapshot);
       setEquityHistory(payload.equityHistory ?? []);
       writeBrowserCachedSnapshot(payload.snapshot);
+      setError(null);
       setState("ready");
+      if (mode === "manual") void reloadRisk();
     } catch (loadError) {
-      if (controller.signal.aborted) return;
+      if (signal.aborted) return;
       setError(
         loadError instanceof Error ? loadError.message : "持仓数据刷新失败。",
       );
       setState("error");
     }
-  }, []);
+  }, [reloadRisk]);
+  const refreshBinance = useHoldingRefresh(activeHoldingView === "binance", load);
 
   const saveApiCredentials = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
@@ -1385,7 +1384,7 @@ export function HoldingPanel() {
         setApiSecret("");
         clearBrowserCachedSnapshot();
         setApiDialogOpen(false);
-        await load({ force: true });
+        await refreshBinance();
       } catch (saveErrorValue) {
         setSaveError(
           saveErrorValue instanceof Error
@@ -1396,35 +1395,34 @@ export function HoldingPanel() {
         setSaveState("idle");
       }
     },
-    [apiKey, apiSecret, load],
+    [apiKey, apiSecret, refreshBinance],
   );
 
   const loadTracked = useCallback(
-    async ({ force = false }: { force?: boolean } = {}) => {
-      trackedAbortRef.current?.abort();
-      const controller = new AbortController();
-      trackedAbortRef.current = controller;
-      setTrackedState((current) =>
-        current === "ready" ? "refreshing" : "loading",
-      );
-      setTrackedError(null);
+    async (signal: AbortSignal, mode: HoldingRefreshMode) => {
+      if (mode !== "automatic") {
+        setTrackedState((current) => (current === "ready" ? "refreshing" : "loading"));
+        setTrackedError(null);
+      }
 
       try {
         const response = await fetch(
-          `/api/holdings/tracked?profile=alex${force ? "&refresh=1" : ""}`,
+          `/api/holdings/tracked?profile=alex${mode === "manual" ? "&refresh=1" : ""}`,
           {
             cache: "no-store",
-            signal: controller.signal,
+            signal,
           },
         );
         const payload = (await response.json()) as TrackedHoldingResponse;
+        if (signal.aborted) return;
         if (!payload.success) {
           throw new Error(payload.error || "跟踪账户数据刷新失败。");
         }
         setTrackedSnapshot(payload.snapshot);
+        setTrackedError(null);
         setTrackedState("ready");
       } catch (loadError) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         setTrackedError(
           loadError instanceof Error
             ? loadError.message
@@ -1436,23 +1434,7 @@ export function HoldingPanel() {
     [],
   );
 
-  useEffect(() => {
-    if (activeHoldingView !== "binance") return;
-    const timer = window.setTimeout(() => void load(), 0);
-    return () => {
-      window.clearTimeout(timer);
-      abortRef.current?.abort();
-    };
-  }, [activeHoldingView, load]);
-
-  useEffect(() => {
-    if (activeHoldingView !== "tracked-accounts") return;
-    const timer = window.setTimeout(() => void loadTracked(), 0);
-    return () => {
-      window.clearTimeout(timer);
-      trackedAbortRef.current?.abort();
-    };
-  }, [activeHoldingView, loadTracked]);
+  const refreshTracked = useHoldingRefresh(activeHoldingView === "tracked-accounts", loadTracked);
 
   const isBusy = state === "loading" || state === "refreshing";
   const hasWarnings = Boolean(snapshot?.warnings.length);
@@ -1541,7 +1523,7 @@ export function HoldingPanel() {
             snapshot={trackedSnapshot}
             error={trackedError}
             isBusy={trackedState === "loading" || trackedState === "refreshing"}
-            onRefresh={() => void loadTracked({ force: true })}
+            onRefresh={() => void refreshTracked()}
           />
         </div>
       ) : null}
@@ -1562,7 +1544,7 @@ export function HoldingPanel() {
             Binance 持仓状况
           </h2>
           <p className="hidden mt-1 text-sm font-semibold text-muted sm:block">
-            实时跟踪 Binance 现货与合约表现，数据每 60 秒更新一次
+            实时跟踪 Binance 现货与合约表现，页面可见时每 30 秒刷新一次
           </p>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-muted sm:mt-2 sm:text-xs">
             <span>现货 + {accountModeLabel}</span>
@@ -1592,7 +1574,7 @@ export function HoldingPanel() {
           </button>
           <button
             type="button"
-            onClick={() => void load({ force: true })}
+            onClick={() => void refreshBinance()}
             disabled={isBusy}
             className="inline-flex h-8 items-center justify-center gap-2 rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60 sm:h-9"
           >

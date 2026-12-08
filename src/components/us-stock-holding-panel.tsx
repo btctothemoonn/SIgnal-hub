@@ -3,11 +3,10 @@
 import {
   type ReactNode,
   useCallback,
-  useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
+import { useHoldingRefresh, type HoldingRefreshMode } from "./use-holding-refresh";
 import { writeBrowserStorage } from "@/lib/browser-storage-store";
 import {
   analyzeUsStockHoldings,
@@ -33,6 +32,12 @@ type TigerHoldingResponse =
   | { success: false; error: string; upstreamStatus?: number };
 
 type LoadState = "idle" | "loading" | "refreshing" | "ready" | "error";
+
+const TIGER_HOLDING_URL = {
+  initial: "/api/holdings/tiger",
+  automatic: "/api/holdings/tiger?cacheOnly=1",
+  manual: "/api/holdings/tiger?refresh=1",
+} as const;
 
 const TIGER_HOLDING_STORAGE_KEY = "signal-hub.tiger-holding-snapshot.v1";
 const TIGER_EQUITY_HISTORY_STORAGE_KEY = "signal-hub.tiger-equity-history.v1";
@@ -516,24 +521,23 @@ export function USStockHoldingPanel() {
     readStoredTigerSnapshot() ? "ready" : "idle",
   );
   const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
 
-  const loadTiger = useCallback(async ({ force = false }: { force?: boolean } = {}) => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setState((current) => (current === "ready" ? "refreshing" : "loading"));
-    setError(null);
+  const loadTiger = useCallback(async (signal: AbortSignal, mode: HoldingRefreshMode) => {
+    if (mode !== "automatic") {
+      setState((current) => (current === "ready" ? "refreshing" : "loading"));
+      setError(null);
+    }
 
     try {
       const response = await fetch(
-        `/api/holdings/tiger${force ? "?refresh=1" : ""}`,
+        TIGER_HOLDING_URL[mode],
         {
           cache: "no-store",
-          signal: controller.signal,
+          signal,
         },
       );
       const payload = (await response.json()) as TigerHoldingResponse;
+      if (signal.aborted) return;
       if (!payload.success) {
         throw new Error(payload.error || "Tiger 持仓数据刷新失败。");
       }
@@ -542,9 +546,10 @@ export function USStockHoldingPanel() {
       setSnapshot(payload.snapshot);
       setEquityHistory(history);
       writeStoredTigerData(payload.snapshot, history);
+      setError(null);
       setState("ready");
     } catch (loadError) {
-      if (controller.signal.aborted) return;
+      if (signal.aborted) return;
       setError(
         loadError instanceof Error
           ? loadError.message
@@ -554,13 +559,7 @@ export function USStockHoldingPanel() {
     }
   }, []);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => void loadTiger(), 0);
-    return () => {
-      window.clearTimeout(timer);
-      abortRef.current?.abort();
-    };
-  }, [loadTiger]);
+  const refreshTiger = useHoldingRefresh(true, loadTiger);
 
   const analysis = analyzeUsStockHoldings(snapshot.positions, snapshot);
   const isTiger = isTigerSnapshot(snapshot);
@@ -593,7 +592,7 @@ export function USStockHoldingPanel() {
             持仓状况
           </h2>
           <p className="mt-2 text-sm font-medium text-muted">
-            实时跟踪您的持仓表现，数据每 60 秒更新一次
+            实时跟踪您的持仓表现，页面可见时每 30 秒刷新一次
           </p>
           <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted">
             <span>{snapshot.accountLabel}</span>
@@ -615,7 +614,7 @@ export function USStockHoldingPanel() {
         <div className="flex shrink-0 items-center gap-3">
           <button
             type="button"
-            onClick={() => void loadTiger({ force: true })}
+            onClick={() => void refreshTiger()}
             disabled={isBusy}
             className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-line/70 bg-panel text-foreground shadow-sm transition-colors hover:bg-panel-strong disabled:cursor-not-allowed disabled:opacity-60"
             aria-label="刷新 Tiger 持仓"

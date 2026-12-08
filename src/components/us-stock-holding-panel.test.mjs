@@ -59,7 +59,7 @@ assert.doesNotMatch(positionBriefPnlSource, /truncate|overflow-hidden|whitespace
 assert.match(positionBriefPnlSource, /\[overflow-wrap:anywhere\]/);
 assert.match(source, /持仓状况/);
 assert.match(source, /最后更新/);
-assert.match(source, /数据每 60 秒更新一次/);
+assert.match(source, /页面可见时每 30 秒刷新一次/);
 assert.match(source, /function PositionLogo/);
 assert.match(source, /xl:grid-cols-2/);
 assert.doesNotMatch(source, /<OptionRiskStrip/);
@@ -68,7 +68,8 @@ assert.doesNotMatch(source, /主题暴露/);
 assert.doesNotMatch(source, /<PositionTreemap/);
 assert.doesNotMatch(source, /<HoldingDetailTable/);
 assert.doesNotMatch(source, /rounded-2xl|rounded-3xl/);
-assert.match(source, /window\.setTimeout\(\(\) => void loadTiger\(\), 0\)/);
-assert.doesNotMatch(source, /useEffect\(\(\) => \{\s*void loadTiger\(\)/);
+assert.match(source, /useHoldingRefresh\(true, loadTiger\)/);
+assert.match(source, /cacheOnly=1/);
+assert.match(source, /refresh=1/);
 
 console.log("ok - us stock holding panel tiger contract");

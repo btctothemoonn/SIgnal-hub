@@ -22,7 +22,7 @@ try {
   writeFileSync(contextRuntime, ts.transpileModule(readFileSync(join(directory, "market-context.tsx"), "utf8"), { compilerOptions, fileName: "market-context.tsx" })
     .outputText.replace('"@/lib/market-calendar"', `"${lib("market-calendar")}"`).replace('"@/lib/market-temperature"', `"${lib("market-temperature")}"`).replace('"@/lib/calendar-display"', `"${lib("calendar-display")}"`), "utf8");
   writeFileSync(temporary, ts.transpileModule(source, { compilerOptions, fileName: "holding-risk.tsx" })
-    .outputText.replace('"@/lib/holding-risk"', `"${lib("holding-risk")}"`).replace('"@/lib/holding-display"', `"${lib("holding-display")}"`)
+    .outputText.replace('"./use-holding-refresh"', '"./use-holding-refresh.ts"').replace('"@/lib/holding-risk"', `"${lib("holding-risk")}"`).replace('"@/lib/holding-display"', `"${lib("holding-display")}"`)
     .replace('"@/components/market-context"', `"${pathToFileURL(contextRuntime).href}"`), "utf8");
   const { PortfolioRiskCard, PositionRiskLine, buildRiskRows } = await import(`${pathToFileURL(temporary).href}?run=${Date.now()}`);
 

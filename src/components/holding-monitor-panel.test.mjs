@@ -11,6 +11,8 @@ const originals = { fetch: globalThis.fetch, document: globalThis.document, setT
 let renderer;
 let calls = 0;
 let fail = false;
+let defer = false;
+let finish;
 let visibility;
 let signal;
 const timers = new Map();
@@ -29,6 +31,7 @@ try {
     assert.equal(url, "/api/holdings/monitor");
     assert.equal(options.cache, "no-store");
     signal = options.signal;
+    if (defer) await new Promise(resolve => { finish = resolve; });
     if (fail) throw new Error("offline");
     return Response.json({ success: true, snapshot });
   };
@@ -40,7 +43,7 @@ try {
   assert.equal(renderer.root.findAllByType("ol")[0].findAllByType("li").length, 30);
   assert.match(text(), /record-39/);
   assert.doesNotMatch(text(), /record-9"/);
-  assert.equal([...timers.values()][0].ms, 60_000);
+assert.equal([...timers.values()][0].ms, 30_000);
   document.visibilityState = "hidden";
   await act(async () => visibility());
   assert.equal(timers.size, 0);
@@ -66,6 +69,21 @@ try {
   assert.equal(calls, 3);
   assert.match(text(), /等待监控数据/);
   assert.equal(signal.aborted, false);
+  defer = true;
+  document.visibilityState = "visible";
+  await act(async () => visibility());
+  const old = signal;
+  const finishOld = finish;
+  document.visibilityState = "hidden";
+  visibility();
+  assert.equal(old.aborted, true);
+  document.visibilityState = "visible";
+  await act(async () => visibility());
+  assert.equal(calls, 5, "a quick return starts a new read while the aborted fetch is settling");
+  const finishNew = finish;
+  await act(async () => finishOld());
+  await act(async () => finishNew());
+  assert.deepEqual([...timers.values()].map(timer => timer.ms), [30_000]);
 } finally {
   if (renderer) await act(async () => renderer.unmount());
   Object.assign(globalThis, originals);

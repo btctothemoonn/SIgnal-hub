@@ -8,6 +8,7 @@ import {
   getCachedTigerHoldingData,
   invalidateCachedTigerHoldingData,
   readPersistedTigerEquityHistory,
+  readPersistedTigerHoldingData,
 } from "@/lib/tiger-holdings-cache";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +18,11 @@ export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
     const force = url.searchParams.get("refresh") === "1";
-    const data = await getCachedTigerHoldingData({ force });
+    const cacheOnly = !force && url.searchParams.get("cacheOnly") === "1";
+    const data = cacheOnly ? await readPersistedTigerHoldingData() : await getCachedTigerHoldingData({ force });
+    if (!data) {
+      return NextResponse.json({ success: false, error: "尚无老虎持仓快照，等候后台同步或手动刷新。" }, { status: 503 });
+    }
     const equityHistory = await readPersistedTigerEquityHistory();
     return NextResponse.json({
       success: true,

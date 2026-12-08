@@ -20,7 +20,12 @@ const temporaryStubsPath = join(
 );
 const temporaryStubsImport = `./holding-panel.runtime-stubs-${process.pid}.mjs`;
 
-const originalWindow = globalThis.window;
+const originals = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch };
+const listeners = new Set();
+const intervals = new Map();
+const timeouts = new Map();
+const requests = [];
+let timerId = 0;
 let renderer;
 let cachedSnapshot = null;
 
@@ -83,9 +88,8 @@ export function summarizeFuturesExposure() {
 
 export function writeBrowserStorage() {}
 
-export function useHoldingRisk() {
-  return { risk: null, error: null, reload() {}, async saveTrail() {} };
-}
+const risk = { risk: null, error: null, reload() {}, async saveTrail() {} };
+export function useHoldingRisk() { return risk; }
 
 export function buildRiskRows() {
   return [];
@@ -111,7 +115,7 @@ export function PortfolioRiskCard() {
       },
       fileName: componentPath,
     })
-    .outputText.replaceAll(
+    .outputText.replace('"./use-holding-refresh"', '"./use-holding-refresh.ts"').replaceAll(
       /from "@\/[^"]+";/g,
       `from "${temporaryStubsImport}";`,
     );
@@ -125,12 +129,26 @@ export function PortfolioRiskCard() {
       setItem() {},
       removeItem() {},
     },
-    setTimeout() {
-      return 1;
-    },
-    clearTimeout() {},
+    setTimeout(fn, ms) { timeouts.set(++timerId, { fn, ms }); return timerId; },
+    clearTimeout(id) { timeouts.delete(id); },
+    setInterval(fn, ms) { intervals.set(++timerId, { fn, ms }); return timerId; },
+    clearInterval(id) { intervals.delete(id); },
   };
 
+  globalThis.document = {
+    visibilityState: "visible",
+    addEventListener(_, fn) { listeners.add(fn); },
+    removeEventListener(_, fn) { listeners.delete(fn); },
+  };
+  globalThis.fetch = (url, { signal }) => new Promise(resolve => requests.push({ url, signal, resolve }));
+  const tick = async () => {
+    assert.deepEqual([...intervals.values()].map(t => t.ms), [30_000]);
+    await act(async () => [...intervals.values()][0].fn());
+  };
+  const visibility = async state => {
+    document.visibilityState = state;
+    await act(async () => listeners.forEach(fn => fn()));
+  };
   const { HoldingPanel } = await import(
     `${pathToFileURL(temporaryComponentPath).href}?run=${Date.now()}`
   );
@@ -240,6 +258,43 @@ export function PortfolioRiskCard() {
   await act(async () => renderer.root.findByProps({ id: "holding-tab-binance" }).props.onClick());
   assert.equal(renderer.root.findAllByProps({ "data-holding-monitor-stub": true }).length, 1);
 
+  // Exercise slow reads, foreground catch-up and switching tabs with live requests.
+  assert.deepEqual([...timeouts.values()].map(t => t.ms), [0]);
+  const [initialId, initial] = [...timeouts.entries()][0];
+  timeouts.delete(initialId);
+  await act(async () => { initial.fn(); });
+  assert.equal(requests.length, 1);
+  const firstRead = requests.shift();
+  assert.equal(firstRead.url, "/api/holdings/binance");
+  await act(async () => firstRead.resolve(Response.json({ success: true, snapshot: JSON.parse(cachedSnapshot) })));
+  await tick();
+  assert.deepEqual(requests.map(r => r.url), ["/api/holdings/binance"]);
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.equal(renderer.root.findAllByProps({ "data-position-peak-drawdown": true }).length, 1);
+  const refresh = renderer.root.findAllByType("button").find(b => renderedText(b) === "刷新");
+  assert.equal(refresh.props.disabled, false, "a silent refresh keeps manual refresh available");
+  await act(async () => { refresh.props.onClick(); });
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(requests[1].url, "/api/holdings/binance?refresh=1");
+  await visibility("hidden");
+  assert.equal(intervals.size, 0);
+  assert.equal(requests[1].signal.aborted, true);
+  await visibility("visible");
+  assert.equal(requests[2].url, "/api/holdings/binance");
+  await act(async () => renderer.root.findByProps({ id: "holding-tab-tracked-accounts" }).props.onClick());
+  assert.equal(requests[2].signal.aborted, true);
+  await tick();
+  assert.equal(requests[3].url, "/api/holdings/tracked?profile=alex");
+  const trackedRefresh = renderer.root.findAllByType("button").find(b => renderedText(b).includes("刷新") && !b.props.role);
+  await act(async () => { trackedRefresh.props.onClick(); });
+  assert.equal(requests[4].url, "/api/holdings/tracked?profile=alex&refresh=1");
+  assert.equal(requests[3].signal.aborted, true);
+  await act(async () => renderer.unmount());
+  renderer = undefined;
+  assert.equal(requests[4].signal.aborted, true);
+  assert.equal(timeouts.size + intervals.size + listeners.size, 0);
+
   console.log("ok - holding panel defaults to Binance and keeps tabs interactive");
 } finally {
   if (renderer) {
@@ -247,7 +302,7 @@ export function PortfolioRiskCard() {
       renderer.unmount();
     });
   }
-  globalThis.window = originalWindow;
+  Object.assign(globalThis, originals);
   rmSync(temporaryComponentPath, { force: true });
   rmSync(temporaryStubsPath, { force: true });
 }
