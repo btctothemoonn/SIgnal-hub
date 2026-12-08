@@ -529,9 +529,11 @@ async function runBalances(input: { coin: WatchCoinConfig; store: WatchCoinStore
   return vesting;
 }
 
+const GOPLUS_CHAIN: Record<WatchCoinConfig["chain"]["id"], number> = { bsc: 56 };
+
 async function refreshHolders(coin: WatchCoinConfig, fetchImpl: FetchLike): Promise<HoldersSnapshot> {
   type GoPlus = { code: number; result?: Record<string, Record<string, unknown>> };
-  const body = await getJson<GoPlus>(fetchImpl, `https://api.gopluslabs.io/api/v1/token_security/56?contract_addresses=${coin.contract}`);
+  const body = await getJson<GoPlus>(fetchImpl, `https://api.gopluslabs.io/api/v1/token_security/${GOPLUS_CHAIN[coin.chain.id]}?contract_addresses=${coin.contract}`);
   const row = body.result?.[coin.contract] ?? Object.values(body.result ?? {})[0];
   if (!row) throw new Error(`goplus code ${body.code}`);
   const holders = (Array.isArray(row.holders) ? row.holders : []) as Record<string, unknown>[];
@@ -571,7 +573,9 @@ function due(row: { okAt: number | null; triedAt: number; error: string | null }
 
 // --- Ethereum lockups: what is claimable, what was claimed, and whether anyone changed the parameters.
 export type LockupState = {
-  key: string; label: string; tranche: string; address: string;
+  key: string; label: string; tranche: string | null; address: string;
+  /** "safe": a plain multisig; only `balance` is read and the lockup fields stay 0. Older snapshots lack it (lockup). */
+  kind?: "lockup" | "safe";
   locked: number; withdrawn: number; available: number; balance: number; startTime: number;
 };
 const LOCKUP_CALLS = { locked: "0x6ab28bc8", withdrawn: "0x830de4b1", available: "0x7bb476f5", startTime: "0x78e97925" } as const;
@@ -580,7 +584,12 @@ const units = (value: string, decimals: number) => Number(BigInt(value) / BigInt
 async function refreshLockups(coin: WatchCoinConfig, rpc: Rpc): Promise<LockupState[]> {
   const eth = coin.ethereum!;
   const call = (to: string, data: string) => rpc<string>("eth_call", [{ to, data }, "latest"]);
+  const balanceCall = (address: string) => call(eth.token, `0x70a08231${address.replace(/^0x/, "").padStart(64, "0")}`);
   return Promise.all(eth.lockups.map(async lockup => {
+    if (lockup.kind === "safe") {
+      const balance = units(await balanceCall(lockup.address), coin.decimals);
+      return { ...lockup, kind: "safe" as const, locked: 0, withdrawn: 0, available: 0, balance, startTime: 0 };
+    }
     const [locked, withdrawn, available, startTime, balance] = await Promise.all([
       call(lockup.address, LOCKUP_CALLS.locked), call(lockup.address, LOCKUP_CALLS.withdrawn),
       call(lockup.address, LOCKUP_CALLS.available), call(lockup.address, LOCKUP_CALLS.startTime),
@@ -600,6 +609,16 @@ function recordLockupEvents(log: EventLog, previous: LockupState[] | null, curre
     const before = previous.find(p => p.key === now.key);
     if (!before) continue;
     const amount = before.balance - now.balance;
+    if (now.kind === "safe") {
+      // Nothing enforces a schedule on a Safe: every outflow is a decision by the signers.
+      if (amount >= log.coin.thresholds.bridgeInTokens) {
+        record(log, {
+          atMs: nowMs, kind: "vault_out", key: `${now.key}:${Math.round(now.balance)}`,
+          detail: { label: now.label, amount, usd: price === null ? null : amount * price, balance: now.balance },
+        });
+      }
+      continue;
+    }
     if (amount >= log.coin.thresholds.bridgeInTokens) {
       // A claim raises withdrawnAmount by the same amount; anything else left through the admin's emergencyWithdraw.
       const viaClaim = now.withdrawn - before.withdrawn >= amount - 1;

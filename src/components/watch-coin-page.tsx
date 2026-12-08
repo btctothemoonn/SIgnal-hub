@@ -154,6 +154,8 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
   }, [initialData.coin.symbol]);
 
   const { coin, market, bithumb, supply, unlocks, flows, holders, tvl } = data;
+  const safes = data.lockups.value?.filter(l => l.kind === "safe") ?? [];
+  const contractLockups = data.lockups.value?.filter(l => l.kind !== "safe") ?? [];
   const m = market.value;
   const b = bithumb.value;
   const dd = coin.diligence;
@@ -287,12 +289,28 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           <div className="mt-2 grid grid-cols-3 gap-2">
             {unlocks.window.map(w => <Stat key={w.days} label={`未来 ${w.days} 天`} value={compact(w.amount)} sub="枚" />)}
           </div>
-          {data.lockups.value ? (
+          {safes.length ? (
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full text-left text-[12.5px]" data-watch-safes>
+                <thead className="text-[11px] text-muted"><tr><th className="py-1">{coin.wording.locked}</th><th className="text-right">余额</th></tr></thead>
+                <tbody>
+                  {safes.map(l => (
+                    <tr key={l.key} className="border-t border-workspace-line-strong">
+                      <td className="py-1.5"><a href={`${data.lockups.explorer}/address/${l.address}`} target="_blank" rel="noreferrer" className="font-semibold text-foreground hover:underline">{l.label}</a></td>
+                      <td className="text-right font-mono tabular-nums">{compact(l.balance)}</td>
+                    </tr>
+                  ))}
+                  <tr className="border-t border-workspace-line-strong font-semibold"><td className="py-1.5">合计</td><td className="text-right font-mono tabular-nums">{compact(safes.reduce((sum, l) => sum + l.balance, 0))}</td></tr>
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+          {contractLockups.length ? (
             <div className="mt-2 overflow-x-auto">
               <table className="w-full min-w-[520px] text-left text-[12.5px]" data-watch-lockups>
                 <thead className="text-[11px] text-muted"><tr><th className="py-1">以太坊锁仓</th><th className="text-right">每月</th><th className="text-right">已领取</th><th className="text-right">可领未领</th><th className="text-right">仍锁定</th></tr></thead>
                 <tbody>
-                  {data.lockups.value.map(l => (
+                  {contractLockups.map(l => (
                     <tr key={l.key} className="border-t border-workspace-line-strong">
                       <td className="py-1.5"><a href={`${data.lockups.explorer}/address/${l.address}`} target="_blank" rel="noreferrer" className="font-semibold text-foreground hover:underline">{l.label}</a>
                         <span className="ml-1 text-[11px] text-muted">{l.firstMonth} 起 {l.count} 期</span></td>
@@ -309,7 +327,8 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           <div className={`mt-2 rounded-lg px-3 py-2 text-[12px] ${unlocks.check.status === "match" ? "bg-success-soft text-success" : unlocks.check.status === "mismatch" ? "bg-danger-soft text-danger" : "bg-workspace-surface-raised text-muted"}`}>
             {unlocks.check.status === "match" ? "链上核对一致：各锁仓的「已领取＋可领」等于时间表到今天应解锁的数量。"
               : unlocks.check.status === "mismatch" ? `链上核对不一致：锁仓合约与时间表相差 ${compact(unlocks.check.gap)} 枚，可能有人改了参数或提前提走，时间表需要更新。`
-                : "等待以太坊锁仓数据"}
+                : safes.length ? "这些是多签 Safe，没有领取记录可以和时间表核对：时间表到期不代表币会流出，Safe 转出 ≥ " + compact(coin.thresholds.bridgeInTokens) + " 枚才推送。"
+                  : "等待以太坊锁仓数据"}
           </div>
           <details className="mt-2 text-[12px]">
             <summary className="cursor-pointer font-semibold text-foreground">时间表（接下来 18 次 · 已发生 {unlocks.past.length} 次）</summary>
@@ -338,7 +357,7 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
             <>
               <div className="flex h-4 w-full overflow-hidden rounded-full" aria-label="供应分布">
                 {([
-                  [supply.vestingBalance, "bg-muted/60", "以太坊锁仓"],
+                  [supply.vestingBalance, "bg-muted/60", coin.wording.locked],
                   [supply.treasuryBalance, "bg-info", "Safe 多签"],
                   [supply.projectBalance, "bg-warning", "项目方已解锁未卖"],
                   [supply.float, "bg-success", "真实流通"],
@@ -347,13 +366,13 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
                 ) : null)}
               </div>
               <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <Stat label="以太坊锁仓" value={pct((100 * supply.vestingBalance) / coin.totalSupply, 1, false)} sub={`${compact(supply.vestingBalance)} 枚（含可领未领）`} />
+                <Stat label={coin.wording.locked} value={pct((100 * supply.vestingBalance) / coin.totalSupply, 1, false)} sub={`${compact(supply.vestingBalance)} 枚${coin.vestingContract ? "（含可领未领）" : ""}`} />
                 <Stat label="Safe 多签" value={supply.treasuryBalance === null ? "—" : pct((100 * supply.treasuryBalance) / coin.totalSupply, 1, false)} sub={`${compact(supply.treasuryBalance)} 枚`} />
                 <Stat label="项目方已解锁未卖" value={supply.projectBalance === null ? "—" : pct((100 * supply.projectBalance) / coin.totalSupply, 1, false)} sub={`${compact(supply.projectBalance)} 枚`} />
                 <Stat label="真实流通" value={supply.float === null ? "—" : pct((100 * supply.float) / coin.totalSupply, 1, false)} sub={<>{compact(supply.float)} 枚 · 市值 {usd(supply.floatCap)}</>} valueClass="text-success" />
               </div>
               <p className="mt-2 text-[11.5px] text-muted">
-                BSC 流通 = 总量 − 跨链合约 {short(coin.vestingContract)} 锁着的以太坊份额 = {compact(supply.circulating)} 枚；真实流通再扣掉项目方和 Safe 多签。
+                {coin.wording.supplyNote} = {compact(supply.circulating)} 枚；真实流通再扣掉项目方和 Safe 多签。
                 {tvl.value ? <> TVL {usd(tvl.value.tvl)}。</> : null}
               </p>
             </>
@@ -520,9 +539,9 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           <p className="mt-2 text-[11.5px] leading-relaxed text-muted" data-watch-push-rules>
             推送（开启「重要通知」的设备）：项目方地址或 Safe 转出 ≥ {usd(coin.thresholds.largeUsd)}（充值交易所时标明），前十大户充值交易所 ≥ {usd(coin.thresholds.holderDepositUsd)}，
             任意单笔充值 ≥ {usd(coin.thresholds.bigDepositUsd)}，解锁前 {Math.round(coin.thresholds.unlockReminderMs / 3_600_000)} 小时提醒；
-            以太坊锁仓被领取或参数被改、≥ {compact(coin.thresholds.bridgeInTokens)} 枚跨链转入 BSC、交易所储备 24 小时增加 ≥ {compact(coin.thresholds.reserveJumpTokens)} 枚且 ≥ {coin.thresholds.reserveJumpPct}%；
+            {safes.length ? <>项目 Safe 转出 ≥ {compact(coin.thresholds.bridgeInTokens)} 枚、</> : <>以太坊锁仓被领取或参数被改、≥ {compact(coin.thresholds.bridgeInTokens)} 枚跨链转入 BSC、</>}交易所储备  24 小时增加 ≥ {compact(coin.thresholds.reserveJumpTokens)} 枚且 ≥ {coin.thresholds.reserveJumpPct}%；
             空头风险：资金费率 ≤ {(coin.shortRisk.fundingRate * 100).toFixed(2)}%、{coin.shortRisk.oiWindowMs / 3_600_000} 小时内合约持仓 +{coin.shortRisk.oiRisePct}% 且价格不跌、韩元溢价 ≥ {coin.shortRisk.premiumPct}% 或 1 小时内拉升 {coin.shortRisk.premiumJumpPts} 个点；
-            Upbit 或 Binance 现货出现 {coin.symbol}（{data.listings.value ? `目前：Upbit ${data.listings.value.upbit.length ? data.listings.value.upbit.join("、") : "未上"}，Binance 现货 ${data.listings.value.binanceSpot ?? "未上"}` : "检查中"}）。同一轮同类合并成一条。
+            {coin.listings.upbit ? "Upbit 或 " : ""}Binance 现货出现 {coin.symbol}（{data.listings.value ? `目前：${coin.listings.upbit ? `Upbit ${data.listings.value.upbit.length ? data.listings.value.upbit.join("、") : "未上"}，` : ""}Binance 现货 ${data.listings.value.binanceSpot ?? "未上"}` : "检查中"}）。同一轮同类合并成一条。
           </p>
         </Section>
       </div>

@@ -31,8 +31,12 @@ export type VestingTranche = {
 
 export type Allocation = { label: string; pct: number; vesting: string };
 
-/** A lockup contract (on Ethereum for BTW) holding one tranche: monthly accrual that the project must claim. */
-export type Lockup = { key: string; tranche: string; label: string; address: string };
+/**
+ * Supply held off the market on Ethereum. "lockup": a vesting contract (BTW) with monthly accrual the project must
+ * claim (claimed / claimable / parameters are read). "safe": a plain multisig (PIEVERSE) where nothing enforces the
+ * schedule; only its balance is read, and any outflow is pushed.
+ */
+export type Lockup = { key: string; tranche: string | null; label: string; address: string; kind?: "lockup" | "safe" };
 
 export type WatchCoinConfig = {
   symbol: string;
@@ -67,7 +71,9 @@ export type WatchCoinConfig = {
    * The contract holding the supply that is not on this chain (for BTW the LayerZero adapter: the locked tranches live
    * on Ethereum). Its balance drop means tokens were bridged in, i.e. claimed and brought to BSC.
    */
-  vestingContract: string;
+  vestingContract: string | null;
+  /** How the page and pushes describe the locked supply (it differs per coin: a lockup contract, or project Safes). */
+  wording: { locked: string; supplyNote: string; unlockNote: string };
   /** Where the lockups actually are; read every cycle (claimable, claimed, parameter changes). */
   ethereum: { rpc: string[]; explorer: string; token: string; lockups: Lockup[] } | null;
   /** Venues whose listing would move the price; checked every 15 minutes, pushed once when one appears. */
@@ -101,6 +107,35 @@ export type WatchCoinConfig = {
     sources: { label: string; url: string }[];
   };
 };
+
+/** Exchange hot wallets on BSC (the same wallets serve every token). */
+const EXCHANGES: KnownAddress[] = [
+    { address: "0x0d0707963952f2fba59dd06f2b425ace40b492fe", label: "Gate", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x1ab4973a48dc892cd9971ece8e01dcc7688f8f23", label: "Bitget", role: "exchange", basis: "BscScan 标签（Bitget 6）；2026-12-07 核对：nonce 1,300 万" },
+    { address: "0x4982085c9e2f89f2ecb8131eca71afad896e89cb", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x0211f3cedbef3143223d3acf0e589747933e8527", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x2e8f79ad740de90dc5f5a9f0d8d9661a60725e64", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x8c128dba2cb66399341aa877315be1054be75da8", label: "BitMart", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x328130164d0f2b9d7a52edc73b3632e713ff0ec6", label: "BitMart", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x53f78a071d04224b8e254e243fffc6d9f2f3fa23", label: "KuCoin", role: "exchange", basis: "BscScan 标签" },
+    { address: "0xefdca55e4bce6c1d535cb2d0687b5567eef2ae83", label: "HTX", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x8894e0a0c962cb723c1976a4421c95949be2d4e3", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0xf977814e90da44bfa03b6295a0616a897441acec", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0xe2fc31f816a9b94326492132018c3aecc4a93ae1", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x3c783c21a0383057d128bae431894a5c19f9cf06", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0xdccf3b77da55107280bd850ea519df3705d1a75a", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0xeb2d2f1b8c558a40207669291fda468e50c8a0bb", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x161ba15a5f335c9f06bb5bbb0a9ce14076fbb645", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x515b72ed8a97f42c568d6a143232775018f133c8", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0xa180fe01b906a1be37be6c534a3300785b20d947", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0x73f5ebe90f27b46ea12e5795d16c4b408b19cc6f", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    { address: "0xf89d7b9c864f589bbf53a82105107622b35eaa40", label: "Bybit", role: "exchange", basis: "Etherscan 标签（Bybit Hot Wallet，BSC 同地址）；2026-12-08 核对：BSC nonce 2,100 万" },
+];
+
+/** DEX contracts shared by every BSC token: swaps through them count as DEX buys and sells. */
+const SHARED_DEX: KnownAddress[] = [
+  { address: "0x238a358808379702088667322f80ac48bad5e6c4", label: "PancakeSwap Infinity Vault", role: "dex", basis: "PancakeSwap 文档；2026-12-08 核对：PIEVERSE 每天约 9 万笔经过" },
+];
 
 const BTW: WatchCoinConfig = {
   symbol: "BTW",
@@ -176,30 +211,18 @@ const BTW: WatchCoinConfig = {
     },
   ],
   vestingContract: "0x76d77531258b4dddfa4087e97a6c89bc0f0f1e50",
+  wording: {
+    locked: "以太坊锁仓",
+    supplyNote: "BSC 流通 = 总量 − 跨链合约 0x76d7…1e50 锁着的以太坊份额",
+    unlockNote: "累积到以太坊锁仓，项目方领取后才流出",
+  },
   addresses: [
     { address: "0x76d77531258b4dddfa4087e97a6c89bc0f0f1e50", label: "LayerZero 跨链合约", role: "vesting", basis: "链上已确认：OFT Adapter，对端是以太坊 0x3a63…d25d；锁着的就是以太坊上 4 份锁仓的币" },
     { address: "0x7d455713a6e14967fa145c7f5204122aebfd9256", label: "项目方 · 解锁接收", role: "project", basis: "链上已确认：部署地址转入 95 亿枚后分发；领取的解锁份额跨链回 BSC 都进这里" },
     { address: "0xcd3e5e5ca176af4958ee33e346cc5ee93eca73d7", label: "Safe 多签（约 12%）", role: "treasury", basis: "链上已确认：2026-04 和 07 由项目地址转入约 12.8 亿枚，份额与合作方 12% 吻合" },
     { address: "0x8dafd691ef82f90b23fddb10a67d782f04073bd3", label: "部署地址", role: "project", basis: "链上已确认：铸造时收到全部 100 亿枚" },
-    { address: "0x0d0707963952f2fba59dd06f2b425ace40b492fe", label: "Gate", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x1ab4973a48dc892cd9971ece8e01dcc7688f8f23", label: "Bitget", role: "exchange", basis: "BscScan 标签（Bitget 6）；2026-12-07 核对：nonce 1,300 万，BTW 进出 318 笔" },
-    { address: "0x4982085c9e2f89f2ecb8131eca71afad896e89cb", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x0211f3cedbef3143223d3acf0e589747933e8527", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x2e8f79ad740de90dc5f5a9f0d8d9661a60725e64", label: "MEXC", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x8c128dba2cb66399341aa877315be1054be75da8", label: "BitMart", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x328130164d0f2b9d7a52edc73b3632e713ff0ec6", label: "BitMart", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x53f78a071d04224b8e254e243fffc6d9f2f3fa23", label: "KuCoin", role: "exchange", basis: "BscScan 标签" },
-    { address: "0xefdca55e4bce6c1d535cb2d0687b5567eef2ae83", label: "HTX", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x8894e0a0c962cb723c1976a4421c95949be2d4e3", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0xf977814e90da44bfa03b6295a0616a897441acec", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0xe2fc31f816a9b94326492132018c3aecc4a93ae1", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x3c783c21a0383057d128bae431894a5c19f9cf06", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0xdccf3b77da55107280bd850ea519df3705d1a75a", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0xeb2d2f1b8c558a40207669291fda468e50c8a0bb", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x161ba15a5f335c9f06bb5bbb0a9ce14076fbb645", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x515b72ed8a97f42c568d6a143232775018f133c8", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0xa180fe01b906a1be37be6c534a3300785b20d947", label: "Binance", role: "exchange", basis: "BscScan 标签" },
-    { address: "0x73f5ebe90f27b46ea12e5795d16c4b408b19cc6f", label: "Binance", role: "exchange", basis: "BscScan 标签" },
+    ...EXCHANGES,
+    ...SHARED_DEX,
     { address: "0xf7b5a9b7ef764606f900c9c1db39afc682049bc4", label: "Uniswap V3 池 0.3%", role: "dex", basis: "GoPlus" },
     { address: "0x94a177b18c83123e6b6202191dcdd092e5638fcb", label: "Uniswap V3 池 1%", role: "dex", basis: "GoPlus" },
     { address: "0xbf93f4589ad734b78dd9044c3cdb42c714111429", label: "PancakeSwap V3 池", role: "dex", basis: "GoPlus" },
@@ -259,7 +282,115 @@ const BTW: WatchCoinConfig = {
   },
 };
 
-export const WATCH_COINS: Record<string, WatchCoinConfig> = { BTW };
+// PIEVERSE: token on Ethereum and BSC at the same address, burn-and-mint bridge (the two supplies add up to exactly 1B).
+// Trading and most holders are on BSC (Binance Alpha, PancakeSwap: ~110k transfers a day vs ~450 on Ethereum), so BSC is
+// the monitored chain. The unreleased supply sits in 2-of-3 Safes on Ethereum (same three signers as the token owner);
+// no contract enforces the schedule, so the Safes' balances are read every cycle and any outflow is pushed.
+const PIEVERSE: WatchCoinConfig = {
+  symbol: "PIEVERSE",
+  name: "Pieverse",
+  perp: "PIEVERSEUSDT",
+  chain: { id: "bsc", name: "BNB Smart Chain", explorer: "https://bscscan.com", rpc: ["https://bsc-rpc.publicnode.com"], deployBlock: 66_196_536 },
+  // ~110k BSC transfers a day: 30 days is already ~3.4M transfers for the hourly flows; key addresses go back to deployment.
+  historyDays: 30,
+  // PIEVERSE/USDT 1% (the deepest V3 pool; the 0.3% one holds only a few thousand dollars and drifts). token0 = PIEVERSE.
+  pricePool: { address: "0xbd90dc39ca2cb77556c6e9f77c3d72c0b34ef748", baseIsToken0: true, baseDecimals: 18, quoteDecimals: 18 },
+  contract: "0x0e63b9c287e32a05e6b9ab8ee8df88a2760225a9",
+  decimals: 18,
+  totalSupply: 1_000_000_000,
+  tgeAt: "2025-11-14T08:00:00Z",
+  bithumb: "PIEVERSE_KRW",
+  defillama: null,
+  allocations: [
+    { label: "社区增长", pct: 27.6, vesting: "TGE 释放 14.5%，其余 36 个月线性（第三方数据）" },
+    { label: "生态与市场", pct: 27.4, vesting: "未公布细节" },
+    { label: "团队与顾问", pct: 20, vesting: "锁 12 个月，之后线性" },
+    { label: "投资方", pct: 15, vesting: "锁 12 个月，之后线性" },
+    { label: "基金会储备", pct: 10, vesting: "未公布细节" },
+  ],
+  // Only the next release is public (Tokenomist: 2026-12-14, 36.19M, all five buckets). Later months repeat that amount
+  // until the 632.4M not yet unlocked (1B − 367.6M) is used up, which lands in 2028 as Tokenomist says. An estimate:
+  // replace with the real per-month table when it is published.
+  tranches: [
+    {
+      key: "all",
+      label: "五类合计",
+      firstMonth: "2026-12",
+      count: 18,
+      total: 632_400_000,
+      amount: 36_190_000,
+      day: 14,
+      basis: "Tokenomist：下一次 2026-12-14 解锁 3,619 万枚（五类合计），已解锁 3.676 亿；之后按同额估算到 2028 年。项目没有公布逐月数量，Safe 里的币也不受合约约束",
+    },
+  ],
+  vestingContract: null,
+  wording: {
+    locked: "以太坊项目 Safe",
+    supplyNote: "流通 = 总量 − 以太坊上 8 个项目 Safe（2/3 多签，签名人与代币 owner 相同）的余额",
+    unlockNote: "按时间表到期，但币在项目 Safe 里，转出才会流入市场",
+  },
+  addresses: [
+    { address: "0x0000000000000000000000000000000000000000", label: "跨链桥（BSC 铸造/销毁）", role: "vesting", basis: "链上已确认：两条链供应合计正好 10 亿，跨链时一边销毁一边铸造；BSC 上从零地址铸造就是从以太坊转入" },
+    { address: "0x7a37945bf6c4a3a9454c4c808080ba6063304590", label: "部署地址", role: "project", basis: "GoPlus：合约创建者；也是以太坊各项目 Safe 的签名人之一，Safe 里的币都由它转入" },
+    { address: "0xd18d0d81b640ec77dada51ea2178659e835caaa5", label: "代币 owner（BSC Safe）", role: "treasury", basis: "链上已确认：BSC 代币 owner，2/3 Safe" },
+    ...EXCHANGES,
+    ...SHARED_DEX,
+    { address: "0xbd90dc39ca2cb77556c6e9f77c3d72c0b34ef748", label: "Uniswap V3 池 1%", role: "dex", basis: "GoPlus" },
+    { address: "0x5f983a39df8bfa0763cbf3fa4321edc4f7c4b18b", label: "Uniswap V3 池 0.3%", role: "dex", basis: "GoPlus" },
+  ],
+  thresholds: { largeUsd: 100_000, storeUsd: 20_000, holderDepositUsd: 500_000, bigDepositUsd: 1_000_000, unlockReminderMs: 24 * 3_600_000,
+    bridgeInTokens: 1_000_000, reserveJumpTokens: 3_000_000, reserveJumpPct: 10 },
+  ethereum: {
+    rpc: ["https://ethereum-rpc.publicnode.com"],
+    explorer: "https://etherscan.io",
+    token: "0x0e63b9c287e32a05e6b9ab8ee8df88a2760225a9",
+    lockups: [
+      { key: "safe-a", tranche: null, label: "项目 Safe A（初始 1.66 亿）", address: "0x82a4db55e5e2c9820e925a63f539a5d7c8bdb441", kind: "safe" },
+      { key: "safe-b", tranche: null, label: "项目 Safe B（初始 1.5 亿）", address: "0xdef63ceee6ce11b75576b460c012136d8fd89ef4", kind: "safe" },
+      { key: "safe-c", tranche: null, label: "项目 Safe C（初始 1.5 亿）", address: "0xa8bcbb04fdc56929d88b63ee842fc0c9da8d84dd", kind: "safe" },
+      { key: "safe-d", tranche: null, label: "项目 Safe D（初始 1 亿）", address: "0x0df019931e0c7a6e884a46c8e9852a56a864990e", kind: "safe" },
+      { key: "safe-e", tranche: null, label: "项目 Safe E（初始 5,000 万）", address: "0x3d4f0c1a5416ad1271679e91bc67a0fe5fb3c1d4", kind: "safe" },
+      { key: "safe-f", tranche: null, label: "项目 Safe F（初始 5,500 万）", address: "0xef1f67b2828b77f479e86f8e5e28873646f4dff0", kind: "safe" },
+      { key: "safe-g", tranche: null, label: "项目 Safe G（初始 2,750 万）", address: "0x053e49efc31c693ecc2ba26bc1817dd9e3cafab8", kind: "safe" },
+      { key: "safe-h", tranche: null, label: "项目 Safe H（初始 2,000 万）", address: "0xf9b15a93ef0de78f4a2670650d1990b5edf44f65", kind: "safe" },
+    ],
+  },
+  listings: { upbit: null, binanceSpot: "PIEVERSEUSDT" },
+  shortRisk: { fundingRate: -0.001, oiRisePct: 20, oiWindowMs: 4 * 3_600_000, priceFlatPct: -1, premiumPct: 5, premiumJumpPts: 3 },
+  diligence: {
+    asOf: "2026-12-08",
+    overview: [
+      "Pieverse 做 Web3 个人 AI 代理（Pip）和链上支付合规（x402b），代币在 BNB Chain 和以太坊同地址发行，2025-11-14 TGE，Binance Alpha 首发，Binance 永续同日上线。",
+      "韩国两家都有：Upbit 韩元成交最大（约 4,000 万美元/天），Bithumb 也上了（充提走以太坊）。另有 Bybit、Gate、Kraken 等现货。",
+    ],
+    facts: [
+      { label: "合约", value: "已开源 · 非代理 · 无买卖税；可增发（跨链桥铸造用）、有隐藏 owner 标记（GoPlus）" },
+      { label: "总量", value: "10 亿枚：以太坊约 9.09 亿、BSC 约 0.91 亿（跨链销毁再铸造，两边合计正好 10 亿）" },
+      { label: "未流通", value: "以太坊 8 个项目 Safe 合计约 6.9 亿枚，自 2025-10 转入后只有一个 Safe 动过（5 次各转出 500 万）" },
+      { label: "主要交易地", value: "Binance 永续、Upbit/Bithumb 韩元、Bybit、Gate；BSC 链上 PancakeSwap 每天上千万美元" },
+    ],
+    findings: [
+      { tone: "risk", title: "解锁不受合约约束", body: "未流通的币不在锁仓合约里，而是在以太坊上 8 个 2/3 多签 Safe 里，签名人就是部署地址和另外两个地址。时间表只是公告，项目方随时可以转出；反过来，到期了不转也不会流入市场。本页每 5 分钟读一次这些 Safe 的余额，转出 ≥100 万枚就推送。" },
+      { tone: "risk", title: "11-14 内部份额已到期", body: "团队、顾问和投资方的 12 个月锁定期 2026-11-14 结束，之后按月线性释放；Tokenomist 显示下一次 12-14 解锁 3,619 万枚，约占已解锁量的 9.8%。到目前为止这几个大 Safe 一枚都没转出。" },
+      { tone: "neutral", title: "数据口径不一", body: "Tokenomist 同一页给出流通 2.75 亿、已解锁 3.68 亿；链上 Safe 之外约 3.07 亿。逐月数量项目没有公布，本页按 3,619 万枚/月估算。" },
+      { tone: "risk", title: "合约可增发", body: "代币带铸造权限（跨链桥用），owner 是 2/3 Safe。两边总供应合计应始终等于 10 亿，若超出就是增发。" },
+    ],
+    catalysts: [
+      { date: "2025-11-14", text: "TGE，Binance Alpha 首发，Binance 永续上线" },
+      { date: "2026-11-14", text: "团队、顾问、投资方 12 个月锁定期结束" },
+      { date: "2026-12-14", text: "下一次解锁 3,619 万枚（Tokenomist）" },
+    ],
+    sources: [
+      { label: "GoPlus 合约安全（BSC）", url: "https://gopluslabs.io/token-security/56/0x0e63b9c287e32a05e6b9ab8ee8df88a2760225a9" },
+      { label: "Tokenomist · Pieverse", url: "https://tokenomist.ai/pieverse" },
+      { label: "Coinranking：内部份额 11-14 解锁", url: "https://coinranking.com/news/pieverse-insider-token-lockup-ends-november-14-starting-linear" },
+      { label: "Mobee：代币分配", url: "https://mobee.com/en/mobee-academy/blog/pieverse-token" },
+      { label: "BscScan · PIEVERSE", url: "https://bscscan.com/token/0x0e63b9c287e32a05e6b9ab8ee8df88a2760225a9" },
+      { label: "Etherscan · PIEVERSE", url: "https://etherscan.io/token/0x0e63b9c287e32a05e6b9ab8ee8df88a2760225a9" },
+    ],
+  },
+};
+export const WATCH_COINS: Record<string, WatchCoinConfig> = { BTW, PIEVERSE };
 
 /** One coin: `symbol` when given and known, else WATCH_COIN, else the first watched coin. */
 export function getWatchCoin(env: EnvLike = process.env, symbol?: string | null): WatchCoinConfig {

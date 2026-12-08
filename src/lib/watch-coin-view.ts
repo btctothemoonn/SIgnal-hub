@@ -44,8 +44,8 @@ export type WatchCoinView = {
   generatedAt: number;
   /** All watched coins, for the switcher. */
   coins: { symbol: string; name: string }[];
-  coin: Pick<WatchCoinConfig, "symbol" | "name" | "perp" | "contract" | "totalSupply" | "tgeAt" | "allocations" | "diligence" | "thresholds" | "shortRisk"> & {
-    chainName: string; explorer: string; vestingContract: string;
+  coin: Pick<WatchCoinConfig, "symbol" | "name" | "perp" | "contract" | "totalSupply" | "tgeAt" | "allocations" | "diligence" | "thresholds" | "shortRisk" | "listings"> & {
+    chainName: string; explorer: string; vestingContract: string | null; wording: WatchCoinConfig["wording"];
   };
   market: Fresh<MarketSnapshot>;
   bithumb: Fresh<BithumbSnapshot>;
@@ -134,7 +134,11 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now(), symbol?:
       }
       return sum;
     };
-    const vestingBalance = store.balanceChange(key, coin.vestingContract, nowMs - DAY_MS).balance;
+    // Locked supply: the bridge contract holding the Ethereum side (BTW), or the project Safes on Ethereum (PIEVERSE).
+    const lockupSnapshot = store.readSnapshot<LockupState[]>(key, "lockups")?.value ?? null;
+    const vestingBalance = coin.vestingContract
+      ? store.balanceChange(key, coin.vestingContract, nowMs - DAY_MS).balance
+      : lockupSnapshot ? lockupSnapshot.reduce((sum, l) => sum + l.balance, 0) : null;
     const projectBalance = balanceOfRole("project");
     const treasuryBalance = balanceOfRole("treasury");
     const circulating = vestingBalance === null ? null : coin.totalSupply - vestingBalance;
@@ -182,7 +186,9 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now(), symbol?:
       const vested = tranche ? dates.filter(d => d <= nowMs).length * tranche.amount : 0;
       return { ...l, vestedBySchedule: Math.min(vested, tranche?.total ?? vested), monthly: tranche?.amount ?? 0, firstMonth: tranche?.firstMonth ?? "", count: tranche?.count ?? 0 };
     }) ?? null;
-    const lockupGap = lockupViews ? lockupViews.reduce((sum, l) => sum + (l.withdrawn + l.available - l.vestedBySchedule), 0) : null;
+    // Only real lockup contracts can be checked against the schedule; Safes have no claim accounting.
+    const contractLockups = lockupViews?.filter(l => l.kind !== "safe") ?? [];
+    const lockupGap = contractLockups.length ? contractLockups.reduce((sum, l) => sum + (l.withdrawn + l.available - l.vestedBySchedule), 0) : null;
     const reserveNow = store.reservesAt(key, nowMs);
     const reserveBefore = store.reservesAt(key, nowMs - DAY_MS);
     const exchangeTotals = new Map<string, { amount: number; change: number | null }>();
@@ -207,8 +213,8 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now(), symbol?:
       coins: watched.map(c => ({ symbol: c.symbol, name: c.name })),
       coin: {
         symbol: coin.symbol, name: coin.name, perp: coin.perp, contract: coin.contract, totalSupply: coin.totalSupply, tgeAt: coin.tgeAt,
-        allocations: coin.allocations, diligence: coin.diligence, thresholds: coin.thresholds, shortRisk: coin.shortRisk,
-        chainName: coin.chain.name, explorer: coin.chain.explorer, vestingContract: coin.vestingContract,
+        allocations: coin.allocations, diligence: coin.diligence, thresholds: coin.thresholds, shortRisk: coin.shortRisk, listings: coin.listings,
+        chainName: coin.chain.name, explorer: coin.chain.explorer, vestingContract: coin.vestingContract, wording: coin.wording,
       },
       market, bithumb, tvl,
       holders: { ...holdersRow, rows: holders },

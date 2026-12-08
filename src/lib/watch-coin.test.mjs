@@ -33,7 +33,9 @@ assert.equal(getWatchCoin({}, "nope").symbol, "BTW");
 }
 for (const entry of Object.values(WATCH_COINS)) {
   for (const a of entry.addresses) assert.equal(a.address, a.address.toLowerCase(), `${a.label} address must be lower case`);
-  assert.equal(entry.vestingContract, entry.vestingContract.toLowerCase());
+  if (entry.vestingContract) assert.equal(entry.vestingContract, entry.vestingContract.toLowerCase());
+  for (const l of entry.ethereum?.lockups ?? []) assert.equal(l.address, l.address.toLowerCase(), `${l.label} address must be lower case`);
+  assert.equal(new Set(entry.addresses.map(a => a.address)).size, entry.addresses.length, `${entry.symbol}: no duplicate addresses`);
   assert.ok(Math.abs(entry.allocations.reduce((s, a) => s + a.pct, 0) - 100) < 0.01, "allocations add up to 100%");
 }
 
@@ -473,3 +475,51 @@ assert.match(page, /\/api\/watch-coin/);
 assert.doesNotMatch(read("./watch-coin-view.ts"), /fetch\(/, "the web process never calls outside APIs");
 
 console.log("ok - watch coin: unlocks, flows, worker cycle and page wiring");
+
+// PIEVERSE: the unreleased supply sits in plain Safes on Ethereum. Only balances are read, an outflow pushes,
+// and circulating supply is total minus what the Safes hold.
+{
+  const pie = WATCH_COINS.PIEVERSE;
+  assert.equal(getWatchCoin({ WATCH_COINS: "BTW,PIEVERSE" }, "pieverse").symbol, "PIEVERSE");
+  const schedule = summarizeUnlocks(pie, Date.parse("2026-12-08T00:00:00Z"));
+  assert.equal(schedule.next.atMs, Date.parse("2026-12-14T08:00:00Z"));
+  assert.equal(schedule.next.amount, 36_190_000);
+  assert.ok(Math.abs(schedule.upcoming.reduce((s, e) => s + e.amount, 0) - 632_400_000) < 1, "the estimate releases exactly what is not yet unlocked");
+  assert.equal(new Date(schedule.upcoming.at(-1).atMs).toISOString().slice(0, 7), "2028-05");
+  assert.equal(pie.ethereum.lockups.length, 8);
+  assert.ok(pie.ethereum.lockups.every(l => l.kind === "safe" && l.tranche === null));
+
+  const safeBalances = Object.fromEntries(pie.ethereum.lockups.map(l => [l.address, 100_000_000]));
+  const pieFetch = (url, init) => {
+    const json = body => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    if (url.includes("ethereum-rpc")) {
+      const { params } = JSON.parse(init.body);
+      const { to, data } = params[0];
+      assert.equal(to, pie.ethereum.token, "Safes: only balanceOf on the token, no lockup calls");
+      return json({ result: wei(safeBalances[`0x${data.slice(-40)}`]) });
+    }
+    if (url.includes("bithumb.com/public/ticker/PIEVERSE_KRW")) return json({ status: "0000", data: { closing_price: "5550", prev_closing_price: "5485", acc_trade_value_24H: "8000000000" } });
+    if (url.includes("gopluslabs")) return json({ code: 1, result: { [pie.contract]: { holder_count: "348580", holders: [], dex: [] } } });
+    return fakeFetch(url, init);
+  };
+  const pieStore = openWatchCoinStore(":memory:");
+  const piePushes = [];
+  const run = at => runWatchCoinCycle({ env: { WATCH_COINS: "BTW,PIEVERSE" }, coin: "PIEVERSE", nowMs: at, store: pieStore, fetchImpl: pieFetch, pushSink: e => piePushes.push(...e) });
+  const one = await run(now);
+  assert.deepEqual(one.errors, []);
+  assert.equal(one.lockups, 8);
+  assert.equal(pieStore.listTransfers("BTW", 0, 0).length, 0, "coins never share rows");
+  safeBalances[pie.ethereum.lockups[1].address] -= 5_000_000;
+  safeBalances[pie.ethereum.lockups[2].address] -= 500_000; // below the push threshold
+  await run(now + 300_000);
+  const outs = pieStore.listEvents("PIEVERSE", 0).filter(e => e.kind === "vault_out");
+  assert.equal(outs.length, 1);
+  assert.equal(outs[0].detail.amount, 5_000_000);
+  const vaultPush = piePushes.find(p => p.title === "PIEVERSE：项目 Safe 转出");
+  assert.ok(vaultPush);
+  assert.match(vaultPush.body, /项目 Safe B（初始 1\.5 亿）转出 500 万 枚 \$1500 万，还剩 9500 万/);
+  assert.ok(!pieStore.listEvents("PIEVERSE", 0).some(e => e.kind === "lockup_claim" || e.kind === "lockup_changed"));
+  const pieView = getWatchCoinData({ ...process.env, WATCH_COINS: "BTW,PIEVERSE", WATCH_COIN_DB: ":memory:" }, now + 300_000, "PIEVERSE");
+  assert.equal(pieView.coin.symbol, "PIEVERSE");
+  assert.deepEqual(pieView.coins.map(c => c.symbol), ["BTW", "PIEVERSE"]);
+}

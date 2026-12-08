@@ -14,6 +14,7 @@ export type WatchEvent = { atMs: number; kind: string; key: string; detail: Reco
 /** Kinds that push, in display order, with priority 1 for the ones that can mean sell pressure now. */
 export const PUSH_KINDS: Record<string, { priority: 0 | 1; label: string }> = {
   lockup_claim: { priority: 1, label: "以太坊锁仓被领取" },
+  vault_out: { priority: 1, label: "项目 Safe 转出" },
   lockup_changed: { priority: 1, label: "锁仓合约参数被修改" },
   vesting_release: { priority: 1, label: "锁仓份额跨链转入 BSC" },
   project_deposit: { priority: 1, label: "项目方往交易所转币" },
@@ -50,6 +51,8 @@ function line(coin: WatchCoinConfig, event: WatchEvent) {
       return `跨链合约放出 ${compact(num(d.amount))} 枚 ${usd(d.usd)} 到 BSC，以太坊侧还剩 ${compact(num(d.balance))}`;
     case "lockup_claim":
       return `${String(d.label)}锁仓${d.viaClaim ? "被领取" : "被管理员提走（非正常领取）"} ${compact(num(d.amount))} 枚 ${usd(d.usd)}，剩余可领 ${compact(num(d.available))}`;
+    case "vault_out":
+      return `${String(d.label)}转出 ${compact(num(d.amount))} 枚 ${usd(d.usd)}，还剩 ${compact(num(d.balance))}`;
     case "lockup_changed":
       return `${String(d.label)}锁仓参数变化：开始时间 ${shanghai.format(num(d.startBefore))} → ${shanghai.format(num(d.startAfter))}，锁定 ${compact(num(d.lockedBefore))} → ${compact(num(d.lockedAfter))}`;
     case "reserve_jump": {
@@ -65,7 +68,7 @@ function line(coin: WatchCoinConfig, event: WatchEvent) {
     case "funding_negative":
       return `资金费率 ${(100 * num(d.funding)).toFixed(3)}%，空头每期付费`;
     case "unlock_reminder":
-      return `${shanghai.format(num(d.unlockAt))}（北京时间）解锁 ${compact(num(d.amount))} 枚 ${usd(d.usd)}（累积到以太坊锁仓，项目方领取后才流出），占真实流通约 ${num(d.pctOfFloat).toFixed(1)}%`;
+      return `${shanghai.format(num(d.unlockAt))}（北京时间）解锁 ${compact(num(d.amount))} 枚 ${usd(d.usd)}（${coin.wording.unlockNote}），占真实流通约 ${num(d.pctOfFloat).toFixed(1)}%`;
     default:
       return `${coin.symbol} ${event.kind}`;
   }
