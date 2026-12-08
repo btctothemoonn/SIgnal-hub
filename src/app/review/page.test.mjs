@@ -26,6 +26,15 @@ for (const label of ["交易信号", "观察信号", "最近信号", "上线以�
 assert.match(card, /\/api\/scorecard/);
 // Watched signals with a simulated-trade backtest show the trade table before their first live trade.
 assert.match(card, /group\.mode === "trade" \|\| bt\?\.trades !== undefined/);
+// 2026-12 layout: no KPI strip; trade cards fold details; 主升 always visible; others and the entry list start collapsed.
+assert.doesNotMatch(card, /KpiStrip|KpiTile/);
+for (const label of ["展开详细数据与规则", "主升", "其余", "最近信号明细", "含迟到", "不亮灯", "口径说明", "每页", "进行中", "已结算", "迟到"]) {
+  assert.match(card, new RegExp(label));
+}
+assert.match(card, /group\.key === "run"/);
+assert.match(card, /aria-expanded/);
+assert.match(card, /ENTRY_PAGE = 20/);
+assert.match(card, /role="progressbar"/);
 
 // Board KPI tiles show the backtest next to the live record and link here.
 for (const board of ["market-runner-board.tsx", "market-equity-board.tsx"]) {

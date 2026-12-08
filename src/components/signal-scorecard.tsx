@@ -1,9 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { RefreshCw } from "lucide-react";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { KpiStrip, KpiTile } from "@/components/kpi-tile";
 import { FreshnessBadge, useNow } from "@/components/market-context";
 import type { ScorecardEntryView, ScorecardGroup, ScorecardHorizon, ScorecardStatus } from "@/lib/signal-ledger";
 import type { ScorecardData } from "@/lib/signal-scorecard-view";
@@ -13,7 +12,7 @@ const REFRESH_MS = 5 * 60_000;
 // Settled a few minutes after each hour; two missed hours turn the badge yellow, six red.
 const SCORECARD_LATE_MS = 2 * 60 * 60_000;
 const SCORECARD_STALE_MS = 6 * 60 * 60_000;
-const ENTRY_PREVIEW = 20;
+const ENTRY_PAGE = 20;
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
@@ -99,46 +98,177 @@ function HorizonTable({ rows, group }: { rows: ScorecardHorizon[]; group: Scorec
   );
 }
 
-function GroupCard({ group, min }: { group: ScorecardGroup; min: number }) {
+function TradeTable({ group }: { group: ScorecardGroup }) {
   const t = group.trade, bt = group.backtest;
-  const counts = group.counts;
+  return (
+    <table className="w-full text-xs tabular-nums">
+      <thead>
+        <tr className="text-left text-muted">
+          <th className="py-1 font-medium">模拟交易</th>
+          <th className="py-1 text-right font-medium">实盘</th>
+          <th className="py-1 text-right font-medium">回测</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-line">
+        <tr><td className="py-1.5 text-foreground">已平仓笔数</td><td className="py-1.5 text-right font-semibold">{t?.n ?? 0}</td><td className="py-1.5 text-right text-muted">{bt?.trades ?? "—"}</td></tr>
+        <tr><td className="py-1.5 text-foreground">胜率</td><td className="py-1.5 text-right font-semibold">{winRate(group)}</td><td className="py-1.5 text-right text-muted">{btWinRate(group)}</td></tr>
+        <tr><td className="py-1.5 text-foreground">平均每笔（未扣费）</td><td className={`py-1.5 text-right font-semibold ${tone(t?.meanGrossPct)}`}>{pct(t?.meanGrossPct, 2)}</td><td className="py-1.5 text-right text-muted">{pct(bt?.meanPct, 1)}</td></tr>
+        <tr><td className="py-1.5 text-foreground">平均每笔（扣手续费和资金费）</td><td className={`py-1.5 text-right font-semibold ${tone(t?.meanNetPct)}`}>{pct(t?.meanNetPct, 2)}{t && t.netN < t.n ? <span className="ml-1 font-normal text-muted">n={t.netN}</span> : null}</td><td className="py-1.5 text-right text-muted">—</td></tr>
+        <tr><td className="py-1.5 text-foreground">盈亏比</td><td className="py-1.5 text-right font-semibold">{profitFactor(group)}</td><td className="py-1.5 text-right text-muted">{ratio(bt?.profitFactor)}</td></tr>
+        <tr><td className="py-1.5 text-foreground">持有时间（中位数）</td><td className="py-1.5 text-right font-semibold">{hours(t?.medianHoldHours)}</td><td className="py-1.5 text-right text-muted">—</td></tr>
+      </tbody>
+    </table>
+  );
+}
+
+const winRate = (group: ScorecardGroup) => (group.trade ? `${group.trade.winRatePct.toFixed(0)}%` : "—");
+const btWinRate = (group: ScorecardGroup) => (group.backtest?.winRatePct === undefined ? "—" : `${group.backtest.winRatePct}%`);
+const profitFactor = (group: ScorecardGroup) => {
+  const t = group.trade;
+  return t ? (t.profitFactor === null ? (t.n ? "无亏损" : "—") : ratio(t.profitFactor)) : "—";
+};
+// Observe groups without trades: the first "all" horizon carries the hit rate and mean move.
+const firstHorizon = (group: ScorecardGroup) => group.horizons.find(row => row.subset === "all" && row.n > 0) ?? group.horizons.find(row => row.subset === "all");
+
+function GroupDetail({ group }: { group: ScorecardGroup }) {
+  const bt = group.backtest, counts = group.counts;
   const compareRows = group.horizons.filter(row => row.subset === "compare");
   return (
-    <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
-      <header className="flex flex-wrap items-center gap-2">
-        <h3 className="text-sm font-bold text-foreground">{group.label}</h3>
-        <Chip>{group.market === "crypto" ? "加密" : "美股"}</Chip>
-        <Chip>{group.direction === "long" ? "做多方向" : "做空方向"}</Chip>
-        <span className="ml-auto"><StatusBadge status={group.status} n={t?.n ?? 0} min={min} /></span>
-      </header>
+    <div className="grid min-w-0 gap-3 pt-2">
       {/* Watched signals with a simulated-trade backtest (主升, 启动观察, 庄撤退 · 中) show it before their first live trade too. */}
-      {t || group.mode === "trade" || bt?.trades !== undefined ? (
-        <table className="mt-3 w-full text-xs tabular-nums">
-          <thead>
-            <tr className="text-left text-muted">
-              <th className="py-1 font-medium">模拟交易</th>
-              <th className="py-1 text-right font-medium">实盘</th>
-              <th className="py-1 text-right font-medium">回测</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            <tr><td className="py-1.5 text-foreground">已平仓笔数</td><td className="py-1.5 text-right font-semibold">{t?.n ?? 0}</td><td className="py-1.5 text-right text-muted">{bt?.trades ?? "—"}</td></tr>
-            <tr><td className="py-1.5 text-foreground">胜率</td><td className="py-1.5 text-right font-semibold">{t ? `${t.winRatePct.toFixed(0)}%` : "—"}</td><td className="py-1.5 text-right text-muted">{bt?.winRatePct === undefined ? "—" : `${bt.winRatePct}%`}</td></tr>
-            <tr><td className="py-1.5 text-foreground">平均每笔（未扣费）</td><td className={`py-1.5 text-right font-semibold ${tone(t?.meanGrossPct)}`}>{pct(t?.meanGrossPct, 2)}</td><td className="py-1.5 text-right text-muted">{pct(bt?.meanPct, 1)}</td></tr>
-            <tr><td className="py-1.5 text-foreground">平均每笔（扣手续费和资金费）</td><td className={`py-1.5 text-right font-semibold ${tone(t?.meanNetPct)}`}>{pct(t?.meanNetPct, 2)}{t && t.netN < t.n ? <span className="ml-1 font-normal text-muted">n={t.netN}</span> : null}</td><td className="py-1.5 text-right text-muted">—</td></tr>
-            <tr><td className="py-1.5 text-foreground">盈亏比</td><td className="py-1.5 text-right font-semibold">{t ? (t.profitFactor === null ? (t.n ? "无亏损" : "—") : ratio(t.profitFactor)) : "—"}</td><td className="py-1.5 text-right text-muted">{ratio(bt?.profitFactor)}</td></tr>
-            <tr><td className="py-1.5 text-foreground">持有时间（中位数）</td><td className="py-1.5 text-right font-semibold">{hours(t?.medianHoldHours)}</td><td className="py-1.5 text-right text-muted">—</td></tr>
-          </tbody>
-        </table>
-      ) : null}
-      <div className="mt-3">
-        <HorizonTable rows={group.mode === "trade" ? group.horizons.filter(row => row.subset === "all") : [...group.horizons.filter(row => row.subset === "all"), ...compareRows]} group={group} />
-      </div>
-      <footer className="mt-3 space-y-1 text-[11px] leading-relaxed text-muted">
+      {group.trade || group.mode === "trade" || bt?.trades !== undefined ? <TradeTable group={group} /> : null}
+      <HorizonTable rows={group.mode === "trade" ? group.horizons.filter(row => row.subset === "all") : [...group.horizons.filter(row => row.subset === "all"), ...compareRows]} group={group} />
+      <div className="space-y-1 text-[11px] leading-relaxed text-muted">
         <p>共 {counts.total} 条 · 进行中 {counts.open} · 已结算 {counts.settled}{counts.late ? ` · 迟到 ${counts.late} 条（不计入统计）` : ""}</p>
         <p>{group.rule}{bt ? `。回测 ${bt.period}：${bt.note}` : ""}</p>
-      </footer>
+      </div>
+    </div>
+  );
+}
+
+function Disclosure({ label, openLabel = "收起", children, className = "" }: { label: string; openLabel?: string; children: ReactNode; className?: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className={className}>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
+        className="inline-flex items-center gap-1 rounded-md text-xs font-medium text-muted hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+        <ChevronDown aria-hidden className={`size-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
+        {open ? openLabel : label}
+      </button>
+      {open ? children : null}
+    </div>
+  );
+}
+
+function Header({ group, min }: { group: ScorecardGroup; min: number }) {
+  return (
+    <header className="flex flex-wrap items-center gap-2">
+      <h3 className="text-sm font-bold text-foreground">{group.label}</h3>
+      <Chip>{group.market === "crypto" ? "加密" : "美股"}</Chip>
+      <Chip>{group.direction === "long" ? "做多" : "做空"}</Chip>
+      <span className="ml-auto"><StatusBadge status={group.status} n={group.trade?.n ?? 0} min={min} /></span>
+    </header>
+  );
+}
+
+function Versus({ label, live, backtest }: { label: string; live: string; backtest: string }) {
+  return (
+    <div className="min-w-0 rounded-lg bg-workspace-surface-raised px-3 py-2">
+      <p className="text-[11px] text-muted">{label}</p>
+      <p className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 tabular-nums">
+        <b className="text-xl font-bold text-foreground">{live}</b>
+        <span className="text-xs text-muted">实盘 · 回测 {backtest}</span>
+      </p>
+    </div>
+  );
+}
+
+function TradeCard({ group, min }: { group: ScorecardGroup; min: number }) {
+  const n = group.trade?.n ?? 0;
+  const progress = Math.min(100, (n / min) * 100);
+  return (
+    <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
+      <Header group={group} min={min} />
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        <Versus label="胜率" live={winRate(group)} backtest={btWinRate(group)} />
+        <Versus label="盈亏比" live={profitFactor(group)} backtest={ratio(group.backtest?.profitFactor)} />
+      </div>
+      <div className="mt-3">
+        <div className="flex items-baseline justify-between text-[11px] text-muted">
+          <span>样本进度（满 {min} 笔亮灯）</span><span className="tabular-nums text-foreground">{n}/{min} 笔</span>
+        </div>
+        <div role="progressbar" aria-label={`${group.label} 样本进度`} aria-valuemin={0} aria-valuemax={min} aria-valuenow={Math.min(n, min)}
+          className="mt-1 h-1.5 overflow-hidden rounded-full bg-workspace-surface-raised">
+          <div className={`h-full rounded-full ${n >= min ? STATUS[group.status].dot : "bg-accent"}`} style={{ width: `${progress}%` }} />
+        </div>
+      </div>
+      <p className="mt-2 text-[11px] text-muted tabular-nums">
+        均益（净）<b className={tone(group.trade?.meanNetPct)}>{pct(group.trade?.meanNetPct, 2)}</b> · 进行中 {group.counts.open}
+      </p>
+      <Disclosure label="展开详细数据与规则" className="mt-2"><GroupDetail group={group} /></Disclosure>
     </article>
+  );
+}
+
+function observeSummary(group: ScorecardGroup) {
+  if (group.trade) return { win: winRate(group), mean: pct(group.trade.meanGrossPct, 2), meanValue: group.trade.meanGrossPct };
+  const row = firstHorizon(group);
+  return { win: row?.hitPct === null || row?.hitPct === undefined ? "—" : `${Math.round(row.hitPct)}%`, mean: pct(row?.meanPct, 2), meanValue: row?.meanPct };
+}
+
+function RunCard({ group, min }: { group: ScorecardGroup; min: number }) {
+  const sum = observeSummary(group);
+  return (
+    <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
+      <Header group={group} min={min} />
+      <dl className="mt-2 grid grid-cols-3 gap-2 text-xs tabular-nums">
+        <div><dt className="text-[11px] text-muted">已结算 / 进行中</dt><dd className="font-semibold text-foreground">{group.counts.settled} / {group.counts.open}</dd></div>
+        <div><dt className="text-[11px] text-muted">胜率</dt><dd className="font-semibold text-foreground">{sum.win}</dd></div>
+        <div><dt className="text-[11px] text-muted">均益</dt><dd className={`font-semibold ${tone(sum.meanValue)}`}>{sum.mean}</dd></div>
+      </dl>
+      <Disclosure label="展开窗口表与规则" className="mt-2"><GroupDetail group={group} /></Disclosure>
+    </article>
+  );
+}
+
+function ObserveRow({ group }: { group: ScorecardGroup }) {
+  const [open, setOpen] = useState(false);
+  const sum = observeSummary(group);
+  return (
+    <li className="py-2">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-0.5 text-xs tabular-nums sm:grid-cols-[minmax(0,1.4fr)_4rem_6rem_8rem_4.5rem]">
+        <b className="truncate text-foreground">{group.label}</b>
+        <span className="hidden text-muted sm:block">{group.market === "crypto" ? "加密" : "美股"}</span>
+        <span className="text-muted sm:text-foreground"><span className="sm:hidden">结算/进行 </span>{group.counts.settled} / {group.counts.open}</span>
+        <span><span className="text-foreground">{sum.win}</span><span className="px-1 text-muted">/</span><span className={tone(sum.meanValue)}>{sum.mean}</span></span>
+        <button type="button" aria-expanded={open} aria-label={`${group.label} 详情`} onClick={() => setOpen(value => !value)}
+          className="justify-self-end rounded-md text-xs font-medium text-muted hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+          详情 <span aria-hidden className={`inline-block transition-transform ${open ? "rotate-90" : ""}`}>▸</span>
+        </button>
+      </div>
+      {open ? <GroupDetail group={group} /> : null}
+    </li>
+  );
+}
+
+function ObserveTable({ groups }: { groups: ScorecardGroup[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="min-w-0 rounded-xl bg-workspace-surface p-4">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
+        className="flex w-full items-center justify-between gap-2 text-left text-xs font-semibold text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+        <span>其余 {groups.length} 类观察信号 <span className="font-normal text-muted">{groups.map(group => group.label.replace(/^美股 · /, "")).join("、")}</span></span>
+        <ChevronDown aria-hidden className={`size-4 shrink-0 text-muted transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open ? (
+        <>
+          <div className="mt-3 hidden grid-cols-[minmax(0,1.4fr)_4rem_6rem_8rem_4.5rem] gap-x-3 border-b border-line pb-1 text-[11px] text-muted sm:grid">
+            <span>信号</span><span>市场</span><span>已结算/进行中</span><span>胜率 / 均益</span><span className="text-right">详情</span>
+          </div>
+          <ul className="divide-y divide-line">{groups.map(group => <ObserveRow key={group.key} group={group} />)}</ul>
+        </>
+      ) : null}
+    </div>
   );
 }
 
@@ -160,9 +290,12 @@ function EntryResult({ entry }: { entry: ScorecardEntryView }) {
 }
 
 function EntryList({ entries }: { entries: ScorecardEntryView[] }) {
-  const [all, setAll] = useState(false);
-  if (!entries.length) return <p className="py-8 text-center text-xs text-muted">还没有记录到信号</p>;
-  const shown = all ? entries : entries.slice(0, ENTRY_PREVIEW);
+  const [page, setPage] = useState(0);
+  const pages = Math.max(1, Math.ceil(entries.length / ENTRY_PAGE));
+  const current = Math.min(page, pages - 1);
+  if (!entries.length) return <p className="py-8 text-center text-xs text-muted">没有符合条件的信号</p>;
+  const shown = entries.slice(current * ENTRY_PAGE, (current + 1) * ENTRY_PAGE);
+  const pager = "rounded-lg border border-line bg-workspace-surface px-3 py-1.5 text-xs font-medium text-muted hover:text-foreground disabled:opacity-40";
   return (
     <>
     <ol className="divide-y divide-line">
@@ -179,18 +312,67 @@ function EntryList({ entries }: { entries: ScorecardEntryView[] }) {
         </li>
       ))}
     </ol>
-    {entries.length > ENTRY_PREVIEW ? <button type="button" aria-expanded={all} onClick={() => setAll(value => !value)}
-      className="mt-2 w-full rounded-lg border border-line bg-workspace-surface px-3 py-2 text-xs font-medium text-muted hover:text-foreground">
-      {all ? "收起" : `显示全部 ${entries.length} 条`}
-    </button> : null}
+    {pages > 1 ? (
+      <nav aria-label="信号分页" className="mt-2 flex items-center justify-between gap-2 text-xs text-muted">
+        <button type="button" className={pager} disabled={current === 0} onClick={() => setPage(current - 1)}>上一页</button>
+        <span className="tabular-nums">第 {current + 1} / {pages} 页 · 每页 {ENTRY_PAGE} 条</span>
+        <button type="button" className={pager} disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>下一页</button>
+      </nav>
+    ) : null}
     </>
+  );
+}
+
+type Market = "all" | "crypto" | "equities";
+type EntryStatus = "all" | "open" | "settled" | "late";
+
+function RecentSignals({ entries }: { entries: ScorecardEntryView[] }) {
+  const [open, setOpen] = useState(false);
+  const [market, setMarket] = useState<Market>("all");
+  const [kind, setKind] = useState("all");
+  const [status, setStatus] = useState<EntryStatus>("all");
+  const late = entries.filter(entry => entry.late).length;
+  const kinds = [...new Set(entries.map(kindLabel))];
+  const filtered = entries.filter(entry => (market === "all" || entry.market === market)
+    && (kind === "all" || kindLabel(entry) === kind)
+    && (status === "all" || (status === "late" ? entry.late : !entry.late && entry.status === status)));
+  const select = "min-w-0 rounded-lg border border-line bg-workspace-surface px-2 py-1.5 text-xs text-foreground";
+  return (
+    <section aria-label="最近信号" className="min-w-0 rounded-xl bg-workspace-surface p-4">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
+        className="flex w-full items-center justify-between gap-2 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+        <span className="text-sm font-bold text-foreground">最近信号明细 <span className="ml-1 text-xs font-normal text-muted">共 {entries.length} 条（含迟到 {late} 条）· 北京时间</span></span>
+        <ChevronDown aria-hidden className={`size-4 shrink-0 text-muted transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open ? (
+        <div className="mt-3 grid min-w-0 gap-2">
+          <div className="grid grid-cols-3 gap-2 sm:flex sm:flex-wrap">
+            <label className="grid gap-0.5 text-[11px] text-muted">市场
+              <select className={select} value={market} onChange={event => { setMarket(event.target.value as Market); }}>
+                <option value="all">全部</option><option value="crypto">妖币雷达</option><option value="equities">美股</option>
+              </select>
+            </label>
+            <label className="grid gap-0.5 text-[11px] text-muted">种类
+              <select className={select} value={kind} onChange={event => setKind(event.target.value)}>
+                <option value="all">全部</option>{kinds.map(label => <option key={label} value={label}>{label}</option>)}
+              </select>
+            </label>
+            <label className="grid gap-0.5 text-[11px] text-muted">状态
+              <select className={select} value={status} onChange={event => setStatus(event.target.value as EntryStatus)}>
+                <option value="all">全部</option><option value="open">进行中</option><option value="settled">已结算</option><option value="late">迟到</option>
+              </select>
+            </label>
+          </div>
+          <EntryList key={`${market}:${kind}:${status}`} entries={filtered} />
+        </div>
+      ) : null}
+    </section>
   );
 }
 
 export function SignalScorecard({ initialData }: { initialData: ScorecardData }) {
   const [data, setData] = useState(initialData);
   const [range, setRange] = useState<"all" | "recent">("all");
-  const [market, setMarket] = useState<"all" | "crypto" | "equities">("all");
   const [refreshing, setRefreshing] = useState(false);
   const nowMs = useNow(30_000, Date.parse(initialData.generatedAt));
 
@@ -213,52 +395,38 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
 
   const snap = data.snapshot;
   const min = snap?.minTrades ?? 20;
-  const groups = (snap?.groups[range] ?? []).filter(group => market === "all" || group.market === market);
+  const groups = snap?.groups[range] ?? [];
   const tradeGroups = groups.filter(group => group.mode === "trade");
   const observeGroups = groups.filter(group => group.mode !== "trade");
-  const lights = (snap?.groups.all ?? []).filter(group => group.status !== "observe");
-  const count = (status: ScorecardStatus) => lights.filter(group => group.status === status).length;
-  const entries = (snap?.entries ?? []).filter(entry => market === "all" || entry.market === market);
-  const sum = (key: "open" | "settled") => groups.reduce((total, group) => total + group.counts[key], 0);
+  const runGroup = observeGroups.find(group => group.key === "run");
+  const otherObserve = observeGroups.filter(group => group !== runGroup);
+  const sum = (key: "total" | "open" | "settled") => groups.reduce((total, group) => total + group.counts[key], 0);
 
-  const pill = (active: boolean) => `rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${active ? "bg-workspace-surface-raised text-foreground" : "text-muted hover:text-foreground"}`;
+  const pill = (active: boolean) => `rounded-full px-3 py-1 text-xs font-semibold transition-colors ${active ? "bg-workspace-surface-raised text-foreground" : "text-muted hover:text-foreground"}`;
+  const methodology = `「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点，手续费按双边 ${snap?.feePct ?? 0.1}% 计。系统晚于 2 小时（美股 3 小时）才看到的信号标为「迟到」，只展示不计入统计。至少 ${min} 笔后才亮状态灯：盈亏比低于 1 为「可能失效」，胜率明显低于回测（约 95% 置信）为「偏弱」。`;
 
   return (
-    <div className="grid min-w-0 gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
-          <span>统计起点 {dateFormatter.format(data.startedAt)}（上线后开始累计，不回填历史）</span>
+    <div className="grid min-w-0 gap-4">
+      <header className="grid min-w-0 gap-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="mr-auto text-base font-bold text-foreground">信号还有没有用</h2>
+          <div role="group" aria-label="统计区间" className="inline-flex gap-1 rounded-full border border-workspace-line-strong bg-workspace-surface p-0.5">
+            <button type="button" aria-pressed={range === "all"} onClick={() => setRange("all")} className={pill(range === "all")}>上线以来</button>
+            <button type="button" aria-pressed={range === "recent"} onClick={() => setRange("recent")} className={pill(range === "recent")}>近 30 天</button>
+          </div>
+          <button type="button" onClick={() => void refresh()} disabled={refreshing} aria-label="刷新记分卡"
+            className="inline-flex items-center gap-1.5 rounded-full border border-line bg-workspace-surface px-3 py-1 text-xs font-semibold text-foreground hover:border-accent disabled:opacity-60">
+            <RefreshCw aria-hidden className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            {refreshing ? "刷新中" : "刷新"}
+          </button>
+        </div>
+        <p className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-muted">
+          <span>统计起点 {dateFormatter.format(data.startedAt)}</span>
           <span>· <FreshnessBadge label="结算" atMs={snap ? Date.parse(snap.computedAt) : null} nowMs={nowMs} warnMs={SCORECARD_LATE_MS}
-            staleMs={SCORECARD_STALE_MS} empty="等待第一次结算" />{snap ? " · 每小时结算" : null}</span>
-          <span>· 手续费按双边 {snap?.feePct ?? 0.1}% 计</span>
+            staleMs={SCORECARD_STALE_MS} empty="等待第一次结算" /></span>
+          <span>· 共 {sum("total")} 条（进行中 {sum("open")} / 已结算 {sum("settled")}）</span>
         </p>
-        <button type="button" onClick={() => void refresh()} disabled={refreshing} aria-label="刷新记分卡"
-          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-workspace-surface px-3 py-1.5 text-xs font-semibold text-foreground hover:border-accent disabled:opacity-60">
-          <RefreshCw aria-hidden className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
-          {refreshing ? "刷新中" : "刷新"}
-        </button>
-      </div>
-
-      <KpiStrip label="记分卡概览">
-        <KpiTile label="已记录信号" value={snap?.total ?? 0} hint="上线以来，含迟到" />
-        <KpiTile label="进行中" value={sum("open")} hint="等待离场或周期到期" />
-        <KpiTile label="已结算" value={sum("settled")} hint={range === "all" ? "上线以来" : "近 30 天触发"} />
-        <KpiTile label="交易信号状态" value={<><span className="text-success">{count("ok")}</span><span className="px-1 text-muted">/</span><span className="text-warning">{count("weak")}</span><span className="px-1 text-muted">/</span><span className="text-danger">{count("failing")}</span></>}
-          hint={`正常 / 偏弱 / 可能失效 · ${count("insufficient")} 个样本不足`} />
-        <KpiTile label="判定门槛" value={`${min} 笔`} hint="不到这个数只显示，不下结论" />
-      </KpiStrip>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <div role="group" aria-label="统计区间" className="inline-flex gap-1 rounded-full border border-workspace-line-strong bg-workspace-surface p-1">
-          <button type="button" aria-pressed={range === "all"} onClick={() => setRange("all")} className={pill(range === "all")}>上线以来</button>
-          <button type="button" aria-pressed={range === "recent"} onClick={() => setRange("recent")} className={pill(range === "recent")}>近 30 天</button>
-        </div>
-        <div role="group" aria-label="市场" className="inline-flex gap-1 rounded-full border border-workspace-line-strong bg-workspace-surface p-1">
-          {([["all", "全部"], ["crypto", "妖币雷达"], ["equities", "美股"]] as const).map(([key, label]) => (
-            <button key={key} type="button" aria-pressed={market === key} onClick={() => setMarket(key)} className={pill(market === key)}>{label}</button>
-          ))}
-        </div>
-      </div>
+      </header>
 
       {!snap || snap.total === 0 ? (
         <p className="rounded-xl bg-workspace-surface px-4 py-6 text-center text-sm text-muted">
@@ -268,31 +436,24 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
       ) : null}
 
       {tradeGroups.length ? (
-        <section aria-label="交易信号" className="grid min-w-0 gap-3">
-          <h2 className="text-sm font-bold text-foreground">交易信号 <span className="ml-1 text-xs font-normal text-muted">按回测的离场规则模拟每一笔，和回测同口径对比</span></h2>
-          <div className="grid min-w-0 items-start gap-3 lg:grid-cols-2">{tradeGroups.map(group => <GroupCard key={group.key} group={group} min={min} />)}</div>
+        <section aria-label="交易信号" className="grid min-w-0 gap-2">
+          <h2 className="text-sm font-bold text-foreground">交易信号 <span className="ml-1 text-xs font-normal text-muted">按回测离场规则模拟，和回测同口径对比</span></h2>
+          <div className="grid min-w-0 items-start gap-3 lg:grid-cols-2">{tradeGroups.map(group => <TradeCard key={group.key} group={group} min={min} />)}</div>
         </section>
       ) : null}
 
       {observeGroups.length ? (
-        <section aria-label="观察信号" className="grid min-w-0 gap-3">
-          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">回测里没有可交易的优势：照样记录和结算，不亮状态灯、不发失效提醒</span></h2>
-          <div className="grid min-w-0 items-start gap-3 lg:grid-cols-2">{observeGroups.map(group => <GroupCard key={group.key} group={group} min={min} />)}</div>
+        <section aria-label="观察信号" className="grid min-w-0 gap-2">
+          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">回测里没有可交易优势：照样记录和结算，不亮灯、不发失效提醒</span></h2>
+          {runGroup ? <RunCard group={runGroup} min={min} /> : null}
+          {otherObserve.length ? <ObserveTable groups={otherObserve} /> : null}
         </section>
       ) : null}
 
-      <section aria-label="最近信号" className="min-w-0 rounded-xl bg-workspace-surface p-4">
-        <header className="mb-1 flex items-baseline justify-between gap-2">
-          <h2 className="text-sm font-bold text-foreground">最近信号</h2>
-          <span className="text-xs text-muted">最近 {snap?.entries.length ?? 0} 条 · 北京时间</span>
-        </header>
-        <EntryList entries={entries} />
-      </section>
+      <RecentSignals entries={snap?.entries ?? []} />
 
-      <p className="text-[11px] leading-relaxed text-muted">
-        「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点。系统晚于 2 小时（美股 3 小时）才看到的信号标为「迟到」，只展示不计入统计。
-        至少 {min} 笔后才亮状态灯：盈亏比低于 1 为「可能失效」，胜率明显低于回测（约 95% 置信）为「偏弱」。
-      </p>
+      <p className="hidden text-[11px] leading-relaxed text-muted sm:block">{methodology}</p>
+      <Disclosure label="口径说明" className="sm:hidden"><p className="mt-1 text-[11px] leading-relaxed text-muted">{methodology}</p></Disclosure>
     </div>
   );
 }
