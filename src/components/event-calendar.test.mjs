@@ -75,6 +75,20 @@ try {
   assert.match(text(rows[1]), /≈05:00AVGO、ADBE财报盘后 05:00–05:30 · AVGO：NVDA AI 芯片同业、SOXL 成分股/);
   const nvda = grid.find(node => node.props["data-calendar-day"] === "2026-12-16" && typeof node.type === "string");
   assert.equal(nvda.find(node => node.props["data-calendar-event"] === "earnings" && typeof node.type === "string").props["data-mine"], "held");
+  // Compact sizing: empty weeks shrink further, and empty weekend columns narrow.
+  const emptyWeekDay = grid.find(node => node.props["data-calendar-day"] === "2026-12-21" && typeof node.type === "string");
+  assert.match(dec10.props.className, /\bmin-h-12\b/);
+  assert.match(emptyWeekDay.props.className, /\bmin-h-7\b/);
+  assert.doesNotMatch(dec10.props.className, /\bmin-h-24\b/);
+  const gridHeader = grid.children[0];
+  assert.match(gridHeader.props.className, /0\.45fr/);
+  // Weekend event restores equal 7-column grid.
+  const weekendSection = await render(React.createElement(EventCalendarStrip, {
+    calendar: { ...calendar, events: [...events, { id: "sun", kind: "macro", source: "forexfactory", atMs: Date.parse("2026-12-13T12:00:00Z"), title: "周末测试" }] },
+    nowMs: now, market: "equities", holdings,
+  }));
+  assert.match(weekendSection.findByProps({ "data-calendar-grid": true }).children[0].props.className, /\bgrid-cols-7\b/);
+  section = await render(React.createElement(EventCalendarStrip, { calendar, nowMs: now, market: "equities", holdings }));
   // Phone timeline: a 「现在」 line on today.
   const timeline = section.findByProps({ "data-calendar-timeline": true });
   assert.match(text(timeline.findByProps({ "data-now-line": true })), /现在 14:27/);

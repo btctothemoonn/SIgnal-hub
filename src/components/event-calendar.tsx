@@ -62,14 +62,14 @@ function ItemRow({ item, nowMs, compact }: { item: CalendarItem; nowMs: number; 
   const past = item.untilMs < nowMs;
   return (
     <div data-calendar-event={item.kind} data-mine={item.mine ?? undefined}
-      className={`min-w-0 rounded-md px-1.5 py-1 text-[12px] leading-snug ${KIND_STYLE[item.kind]} ${mineStyle(item)} ${past ? "opacity-50" : ""}`}>
-      <div className="flex min-w-0 items-baseline gap-1.5">
-        <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-80">{item.time}</span>
-        <span className="min-w-0 font-bold">
+      className={`min-w-0 ${compact ? "rounded px-1 py-0.5 text-[11px] leading-tight" : "rounded-md px-1.5 py-1 text-[12px] leading-snug"} ${KIND_STYLE[item.kind]} ${mineStyle(item)} ${past ? "opacity-50" : ""}`}>
+      <div className={`flex min-w-0 items-baseline ${compact ? "gap-1" : "gap-1.5"}`}>
+        <span className={`shrink-0 font-mono tabular-nums opacity-80 ${compact ? "text-[10px]" : "text-[11px]"}`}>{item.time}</span>
+        <span className={`min-w-0 font-bold ${compact ? "truncate" : ""}`}>
           {item.kind === "earnings" ? <><Tickers tickers={item.tickers} /><span className="ml-1 font-normal text-muted">财报</span></> : item.title}
         </span>
       </div>
-      {sub ? <span className={`block text-[10.5px] text-muted ${compact ? "truncate" : ""}`} title={sub}>{sub}</span> : null}
+      {sub ? <span className={`block text-muted ${compact ? "truncate text-[9.5px] leading-tight" : "text-[10.5px]"}`} title={sub}>{sub}</span> : null}
     </div>
   );
 }
@@ -80,7 +80,7 @@ function HoldingsStrip({ holdings, items, nowMs }: { holdings: EquityHoldings; i
   const ahead = upcomingItems(items, nowMs);
   const macro = ahead.filter(item => item.kind !== "earnings" && item.atMs - nowMs <= 7 * DAY_MS).slice(0, 3);
   return (
-    <div data-holdings-strip className="mb-3 grid grid-cols-1 gap-2 min-[480px]:grid-cols-2 sm:flex sm:flex-wrap">
+    <div data-holdings-strip className="mb-2 grid grid-cols-1 gap-1.5 min-[480px]:grid-cols-2 sm:flex sm:flex-wrap">
       {[...byTicker].map(([ticker, held]) => {
         const own = ahead.filter(item => item.tickers.some(t => t.ticker === ticker && t.held.length));
         const related = ahead.flatMap(item => item.tickers.filter(t => t.relations.some(r => r.held === ticker))
@@ -115,20 +115,20 @@ function NextUp({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: numbe
   const next = nextUp(items, nowMs);
   if (!next.length) return null;
   return (
-    <ol aria-label="接下来" className="mb-3 grid grid-cols-2 gap-2 lg:grid-cols-4">
+    <ol aria-label="接下来" className="mb-2 grid grid-cols-2 gap-1.5 lg:grid-cols-4">
       {next.map(item => {
         const { date, weekday } = dayLabel(item.day);
         const soon = item.atMs - nowMs <= DAY_MS;
         return (
           <li key={item.id} data-next-up={item.kind}
-            className={`min-w-0 rounded-lg border px-2.5 py-2 ${item.mine === "held" ? "border-warning bg-warning-soft" : item.kind === "fomc" ? "border-transparent bg-danger-soft" : item.kind === "macro" ? "border-transparent bg-info-soft" : "border-line"}`}>
-            <div className="text-[11px] text-muted">{weekday} {date}{item.range ? " · 约" : ""}</div>
-            <div className="font-mono text-lg font-extrabold leading-tight tabular-nums text-foreground">{item.range && item.kind === "earnings" && item.session === "盘前" ? item.range : item.time.replace("≈", "")}</div>
-            <div className="truncate text-[12.5px] font-bold text-foreground">
+            className={`min-w-0 rounded-lg border px-2 py-1.5 ${item.mine === "held" ? "border-warning bg-warning-soft" : item.kind === "fomc" ? "border-transparent bg-danger-soft" : item.kind === "macro" ? "border-transparent bg-info-soft" : "border-line"}`}>
+            <div className="text-[10.5px] text-muted">{weekday} {date}{item.range ? " · 约" : ""}</div>
+            <div className="font-mono text-base font-extrabold leading-tight tabular-nums text-foreground">{item.range && item.kind === "earnings" && item.session === "盘前" ? item.range : item.time.replace("≈", "")}</div>
+            <div className="truncate text-[12px] font-bold text-foreground">
               {item.kind === "earnings" ? <><Tickers tickers={item.tickers} /> 财报</> : item.title}
             </div>
-            <div className="truncate text-[11px] text-muted" title={itemSub(item) ?? undefined}>{itemSub(item)}</div>
-            <div className={`text-[11px] font-bold ${soon ? "text-warning" : "text-muted"}`}>{countdown(item.atMs - nowMs)}</div>
+            <div className="truncate text-[10.5px] text-muted" title={itemSub(item) ?? undefined}>{itemSub(item)}</div>
+            <div className={`text-[10.5px] font-bold ${soon ? "text-warning" : "text-muted"}`}>{countdown(item.atMs - nowMs)}</div>
           </li>
         );
       })}
@@ -141,28 +141,34 @@ function MonthGrid({ items, nowMs, untilMs }: { items: readonly CalendarItem[]; 
   const byDay = new Map<string, CalendarItem[]>();
   for (const item of items) byDay.set(item.day, [...(byDay.get(item.day) ?? []), item]);
   const lastDay = dayKey(untilMs);
+  const weeks = calendarWeeks(nowMs, untilMs);
+  const weekendHasEvents = weeks.some(week => week.slice(5).some(key => (byDay.get(key)?.length ?? 0) > 0));
+  const gridCols = weekendHasEvents ? "grid-cols-7" : "grid-cols-[repeat(5,minmax(0,1fr))_repeat(2,minmax(0,0.45fr))]";
   return (
     <div data-calendar-grid className="hidden overflow-hidden rounded-lg border border-line lg:block">
-      <div className="grid grid-cols-7 border-b border-line bg-workspace-surface-raised text-[11px] font-bold text-muted">
-        {["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map(day => <div key={day} className="px-2 py-1">{day}</div>)}
+      <div className={`grid ${gridCols} border-b border-line bg-workspace-surface-raised text-[10px] font-bold text-muted`}>
+        {["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map(day => <div key={day} className="px-1.5 py-0.5">{day}</div>)}
       </div>
-      {calendarWeeks(nowMs, untilMs).map(week => (
-        <div key={week[0]} className="grid grid-cols-7 border-b border-line last:border-b-0">
-          {week.map(key => {
-            const past = key < today, isToday = key === today, beyond = key > lastDay;
-            const dayItems = byDay.get(key) ?? [];
-            return (
-              <div key={key} data-calendar-day={key} data-today={isToday || undefined}
-                className={`min-h-24 min-w-0 border-r border-line p-1.5 last:border-r-0 ${isToday ? "bg-accent-soft/40 shadow-[inset_0_0_0_2px_var(--color-accent)]" : ""} ${past || beyond ? "opacity-45" : ""}`}>
-                <div className={`flex justify-between text-[11px] font-bold ${isToday ? "text-accent" : "text-muted"}`}>
-                  <span>{dayLabel(key).date}</span>{isToday ? <span>今天</span> : null}
+      {weeks.map(week => {
+        const hasEvents = week.some(key => (byDay.get(key)?.length ?? 0) > 0);
+        return (
+          <div key={week[0]} className={`grid ${gridCols} border-b border-line last:border-b-0`}>
+            {week.map(key => {
+              const past = key < today, isToday = key === today, beyond = key > lastDay;
+              const dayItems = byDay.get(key) ?? [];
+              return (
+                <div key={key} data-calendar-day={key} data-today={isToday || undefined}
+                  className={`${hasEvents ? "min-h-12" : "min-h-7"} min-w-0 border-r border-line p-1 last:border-r-0 ${isToday ? "bg-accent-soft/40 shadow-[inset_0_0_0_1.5px_var(--color-accent)]" : ""} ${past || beyond ? "opacity-45" : ""}`}>
+                  <div className={`flex justify-between text-[10px] font-bold leading-none ${isToday ? "text-accent" : "text-muted"}`}>
+                    <span>{dayLabel(key).date}</span>{isToday ? <span>今天</span> : null}
+                  </div>
+                  {dayItems.length ? <div className="mt-0.5 grid gap-0.5">{dayItems.map(item => <ItemRow key={item.id} item={item} nowMs={nowMs} compact />)}</div> : null}
                 </div>
-                <div className="mt-1 grid gap-1">{dayItems.map(item => <ItemRow key={item.id} item={item} nowMs={nowMs} compact />)}</div>
-              </div>
-            );
-          })}
-        </div>
-      ))}
+              );
+            })}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -219,8 +225,8 @@ export function EventCalendarStrip({ calendar, nowMs, market, holdings }: {
   const holdingsAt = holdings ? Math.max(Date.parse(holdings.contractsAt ?? "") || 0, Date.parse(holdings.stocksAt ?? "") || 0) || null : null;
   const anyAhead = upcomingItems(items, nowMs).length > 0;
   return (
-    <section aria-label="事件日历" data-event-calendar className="min-w-0 rounded-xl bg-workspace-surface p-3">
-      <header className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+    <section aria-label="事件日历" data-event-calendar className="min-w-0 rounded-xl bg-workspace-surface p-2.5">
+      <header className="mb-1.5 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <h2 className="text-sm font-bold text-foreground">事件日历 <span className="text-xs font-normal text-muted">{CALENDAR_ZONE_LABEL}（新加坡时间）· 未来 {aheadMs / DAY_MS} 天</span></h2>
         <span className="flex flex-wrap gap-x-3 text-[11px] text-muted">
           {calendar.sources.map(source => {
@@ -237,7 +243,7 @@ export function EventCalendarStrip({ calendar, nowMs, market, holdings }: {
         <MonthGrid items={items} nowMs={nowMs} untilMs={nowMs + aheadMs} />
         <Timeline items={items} nowMs={nowMs} />
       </> : <p className="py-3 text-center text-xs text-muted">未来 {aheadMs / DAY_MS} 天没有已公布的重要事件</p>}
-      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted">
+      <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10.5px] text-muted">
         <span><i className="mr-1 inline-block size-2 rounded-sm bg-danger" />美联储</span>
         <span><i className="mr-1 inline-block size-2 rounded-sm bg-info" />经济数据</span>
         {market === "equities" ? <>
@@ -246,7 +252,7 @@ export function EventCalendarStrip({ calendar, nowMs, market, holdings }: {
           <span>≈ 为估计时间：财报只知道盘前/盘后，按惯例时段换算</span>
         </> : null}
       </div>
-      <p className="mt-1 text-[11px] text-muted">
+      <p className="mt-0.5 text-[10px] leading-snug text-muted">
         时间均为 {CALENDAR_ZONE_LABEL}。FOMC 来自美联储官网；CPI、非农等美国重要数据来自 Forex Factory 周历，只含本周（每周日更新下周）
         {market === "equities" ? "；财报日期来自 Finnhub，只列本页合约对应的公司；持仓来自合约持仓监控和老虎账户，关联关系为手工维护的映射表" : ""}。
       </p>
