@@ -216,13 +216,22 @@ function observeSummary(group: ScorecardGroup) {
   return { win: row?.hitPct === null || row?.hitPct === undefined ? "—" : `${Math.round(row.hitPct)}%`, mean: pct(row?.meanPct, 2), meanValue: row?.meanPct };
 }
 
+// Watched groups with simulated trades count closed trades, not horizon settlement (which waits for the last window).
+// Open trades = counted (non-late) signals minus closed trades, the same population the win rate uses.
+function progressCell(group: ScorecardGroup) {
+  const t = group.trade;
+  if (!t) return { label: "已结算 / 进行中", short: "结算/进行", done: group.counts.settled, open: group.counts.open };
+  return { label: "模拟交易 已平仓 / 进行中", short: "模拟 平仓/进行", done: t.n, open: Math.max(0, group.counts.total - group.counts.late - t.n) };
+}
+
 function RunCard({ group, min }: { group: ScorecardGroup; min: number }) {
   const sum = observeSummary(group);
+  const cell = progressCell(group);
   return (
     <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <Header group={group} min={min} />
       <dl className="mt-2 grid grid-cols-3 gap-2 text-xs tabular-nums">
-        <div><dt className="text-[11px] text-muted">已结算 / 进行中</dt><dd className="font-semibold text-foreground">{group.counts.settled} / {group.counts.open}</dd></div>
+        <div><dt className="text-[11px] text-muted">{cell.label}</dt><dd className="font-semibold text-foreground">{cell.done} / {cell.open}</dd></div>
         <div><dt className="text-[11px] text-muted">胜率</dt><dd className="font-semibold text-foreground">{sum.win}</dd></div>
         <div><dt className="text-[11px] text-muted">均益</dt><dd className={`font-semibold ${tone(sum.meanValue)}`}>{sum.mean}</dd></div>
       </dl>
@@ -234,12 +243,13 @@ function RunCard({ group, min }: { group: ScorecardGroup; min: number }) {
 function ObserveRow({ group }: { group: ScorecardGroup }) {
   const [open, setOpen] = useState(false);
   const sum = observeSummary(group);
+  const cell = progressCell(group);
   return (
     <li className="py-2">
       <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-0.5 text-xs tabular-nums sm:grid-cols-[minmax(0,1.4fr)_4rem_6rem_8rem_4.5rem]">
         <b className="truncate text-foreground">{group.label}</b>
         <span className="hidden text-muted sm:block">{group.market === "crypto" ? "加密" : "美股"}</span>
-        <span className="text-muted sm:text-foreground"><span className="sm:hidden">结算/进行 </span>{group.counts.settled} / {group.counts.open}</span>
+        <span className="text-muted sm:text-foreground"><span className="sm:hidden">{cell.short} </span>{cell.done} / {cell.open}{group.trade ? <span className="hidden text-muted sm:inline"> 笔</span> : null}</span>
         <span><span className="text-foreground">{sum.win}</span><span className="px-1 text-muted">/</span><span className={tone(sum.meanValue)}>{sum.mean}</span></span>
         <button type="button" aria-expanded={open} aria-label={`${group.label} 详情`} onClick={() => setOpen(value => !value)}
           className="justify-self-end rounded-md text-xs font-medium text-muted hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
@@ -263,7 +273,7 @@ function ObserveTable({ groups }: { groups: ScorecardGroup[] }) {
       {open ? (
         <>
           <div className="mt-3 hidden grid-cols-[minmax(0,1.4fr)_4rem_6rem_8rem_4.5rem] gap-x-3 border-b border-line pb-1 text-[11px] text-muted sm:grid">
-            <span>信号</span><span>市场</span><span>已结算/进行中</span><span>胜率 / 均益</span><span className="text-right">详情</span>
+            <span>信号</span><span>市场</span><span>已结算/进行中<span className="block text-[10px]">有模拟交易的按平仓笔数</span></span><span>胜率 / 均益</span><span className="text-right">详情</span>
           </div>
           <ul className="divide-y divide-line">{groups.map(group => <ObserveRow key={group.key} group={group} />)}</ul>
         </>

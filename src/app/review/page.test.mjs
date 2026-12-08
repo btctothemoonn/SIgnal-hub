@@ -35,6 +35,9 @@ assert.match(card, /group\.key === "run"/);
 assert.match(card, /aria-expanded/);
 assert.match(card, /ENTRY_PAGE = 20/);
 assert.match(card, /role="progressbar"/);
+// Watched groups with simulated trades show closed trades, not horizon settlement, next to their win rate.
+assert.match(card, /模拟交易 已平仓 \/ 进行中/);
+assert.match(card, /group\.counts\.total - group\.counts\.late - t\.n/);
 
 // Board KPI tiles show the backtest next to the live record and link here.
 for (const board of ["market-runner-board.tsx", "market-equity-board.tsx"]) {
