@@ -8,17 +8,23 @@
 看板不再覆盖 Binance 全部美股合约，只看 **AI 产业链名单 ∪ 持仓**。名单集中在 `src/lib/equity-watchlist.ts`，按分类分组，每个代码带中文名。
 
 - **依据**：2026-12-08 对 212 个 EQUITY 合约的分类调研，用户逐项拍板。保留报告中 AI 相关的 107 个、边缘里的加密股/航天/量子/查不出含义的 28 个，以及 INTC、STX、WDC、INTW（INTC 杠杆，归到 INTC，已加入 `LEVERAGED`）、ANT（Anthropic）。移除报告中非 AI 的 69 个（市值前 20 的除外），以及 SONY、TTWO、MP、USAR、RUM、EIDO。
-- **市值前 20**：`US_TOP20_BY_MARKET_CAP`，2026-12-04 公开排名，不计 SpaceX、Anthropic 等未上市公司。AAPL、NVDA、MSFT、GOOGL、AMZN、TSLA、META、AVGO、LLY、BRK.B、WMT、JPM、V、ORCL、MA、XOM、MU、AMD、JNJ、NFLX，Binance 有合约的全部保留；MA 没有合约。建议每季度复核。
-- **结果**：EQUITY 合约保留 145 个，移除 67 个；名单里另有 STX（暂无合约）。
+- **市值前 20**：`US_TOP20_BY_MARKET_CAP`，数据源 [AnalystHero 2026-12-04 收盘排名](https://analysthero.com/history/2026-12-04)，取国家为 USA 的前 20 名（该源把 SpaceX 列为上市公司，照算）：AAPL、GOOGL、NVDA、MSFT、AMZN、SPCX、TSLA、META、AVGO、LLY、BRK.B、WMT、JPM、MU、V、AMD、XOM、JNJ、MA、ABBV。Binance 有 EQUITY 合约的全部保留，MA 没有合约。COST 排第 21，ORCL、NFLX 不在前 20（ORCL 本身在 AI 名单）。建议每季度复核。
+- **结果**：212 个 EQUITY 合约保留 145、移除 67。移除数 = 报告「非 AI 拟移除」69 − 其中因市值前 20 保留的 8 个（LLY、BRKB、WMT、JPM、V、XOM、JNJ、ABBV）+ 边缘里主人决定移除的 6 个（SONY、TTWO、MP、USAR、RUM、EIDO）。保留数 = AI 107 + 边缘 30（含 INTW、ANT）+ 市值前 20 非 AI 8。名单里另有 STX（暂无合约），配置共 146 个代码。
 - **持仓一律保留**：`holding-monitor.sqlite` 的合约持仓（杠杆品种连同正股）和老虎快照的股票/期权标的，不在名单里也照样采集和展示，分类记为「其他」。
-- **作用范围**：signals worker 的小时 K 线采集、快照、财报日历的公司范围、看板和实时异动流都只用名单 ∪ 持仓。被移除的合约不再采集，`market_equity_hourly` 里的旧数据不删，90 天后随常规清理过期。
-- **亚洲 AI 合约 · 24h**（`ASIA_AI_WATCHLIST`）：SKHYNIX、SAMSUNG、SAMSUNGEM、HANMI、CXMT、GIGADEV、MEDIATEK、ASE、FOXCONN、ZHONGJI、ANTHROPIC、OPENAI、MOONSHOT、ZHIPU、MINIMAX，以及 CSOPSKHYNIX2L、CSOPSAMSUNG2L（归到海力士、三星）。它们是韩/台/港/A 股和盘前类型，24 小时交易，不套盘外异动、开盘跳空和 23/5 时段规则，也不算破位/强势（没有日 K 采集），只在看板单独一块展示现价、24h 涨跌和 24h 成交额，持仓置顶。数据来自现有的行情表 `market_alert_tickers`，不新增采集。
+- **作用范围**：分钟级 REST 扫描（`market-alerts-binance.ts` 给美股板补扫的合约：名单 ∪ 持仓 ∪ 亚洲 AI 合约，`equityBoardScanned`）、signals worker 的小时 K 线采集、快照、财报日历的公司范围、看板和实时异动流都只用名单 ∪ 持仓。被移除的合约不再采集，`market_equity_hourly` 里的旧数据不删，90 天后随常规清理过期。
+- **亚洲 AI 合约 · 24h**（`ASIA_AI_WATCHLIST`）：SKHYNIX、SAMSUNG、SAMSUNGEM、HANMI、CXMT、GIGADEV、MEDIATEK、ASE、FOXCONN、ZHONGJI、ANTHROPIC、OPENAI、MOONSHOT、ZHIPU、MINIMAX，以及 CSOPSKHYNIX2L、CSOPSAMSUNG2L（归到海力士、三星）。它们是韩/台/港/A 股和盘前类型，24 小时交易，不套盘外异动、开盘跳空和 23/5 时段规则，也不算破位/强势（没有日 K 采集），只在看板单独一块展示现价、24h 涨跌和 24h 成交额，持仓置顶。数据来自现有的行情表 `market_alert_tickers`，由分钟扫描写入（名单内亚洲合约排名再低也写报价）。持有亚洲杠杆品种（CSOP 2x）时，按 `ASIA_LEVERAGED` 归到正股，正股行置顶并标持仓。
+
+**报价写入**：WS 进程每 30 秒只写这段时间收到过 ticker 的代码，时间戳用各自收到的时间；`market_alert_tickers` 的写入只接受不早于已有记录的时间，旧报价不会覆盖新报价。
 
 ## 分类涨跌（2026-12-08）
 
 看板顶部的「分类涨跌」每类一格：分类名、个数、涨跌幅、上涨/下跌家数、领涨和领跌代码。点某一类，下面的盘外异动、跳空、破位、强势榜、亚洲 24h 合约和实时异动流都只显示这一类；每个代码下方也标出中文名和分类。全部在前端计算。
 
-- **美股口径**：现价相对**上一常规收盘**的涨跌，按上一常规交易时段成交额加权（都没有成交额时取简单平均）；没有实时报价的不计入。杠杆品种已归到正股，不重复计算。
+- **美股口径**：现价相对**上一常规收盘**的涨跌。夜盘、盘前和盘中用前一交易日的收盘，盘后、暂停和周末/休市用当天（最近一个已收盘交易日）的收盘。快照还没算到这个交易日（缺这天收盘，或收盘后整点重算之前）的代码不参与，不拿更早的收盘凑数。
+- **权重**：上一常规时段的成交额，只取完整落在常规时段里的整点 K 线（纽约 10:00 到收盘，快照字段 `regularVolume`）。09:00–10:00 那根 1h K 线混着盘前最后半小时，无法拆开，所以不计入；都没有成交额时取简单平均。没有实时报价的不计入，杠杆品种已归到正股，不重复计算。
+- **领涨/领跌**：只有上涨的代码能当领涨、下跌的才当领跌，单边行情只显示一边。
+- **实时异动流**：服务器发来 24 小时内全部波次（最多 500 条），页面先按分类筛选再取前 40 条，摘要的波数和预警条数也按筛选后的结果计算。
+- **亚洲行**：没有报价的亚洲合约也有分类格子，保证每一行都能单独筛出来。
 - **亚洲口径**：Binance 的 **24h** 涨跌，简单平均，单独写在格子里「亚洲 24h」，不和美股混算。
 - 分类：AI 芯片、代工设备、存储 HBM/DRAM、NAND/SSD、硬盘、网络光模块、服务器电力散热、云厂商、自建算力大客户、AI 软件、ETF、市值前 20 非 AI、加密股、航天、量子、其他。
 

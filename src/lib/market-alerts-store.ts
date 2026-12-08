@@ -660,6 +660,8 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
       pct_24h=excluded.pct_24h,
       quote_volume=excluded.quote_volume,
       updated_at=excluded.updated_at
+    -- Never let an older quote (an earlier REST scan, a stale cache) overwrite a newer one.
+    WHERE excluded.updated_at >= market_alert_tickers.updated_at
   `);
   const marketValuationUpdate = db.prepare(`
     UPDATE market_alert_tickers

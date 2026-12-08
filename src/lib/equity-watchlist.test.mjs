@@ -13,8 +13,8 @@ assert.equal(new Set(all).size, all.length, "no duplicates");
 assert.equal(US_WATCH_SYMBOLS.size, 146);
 
 // The owner's calls: kept and removed names.
-for (const t of ["INTC", "STX", "WDC", "INTW", "ANT", "MSTR", "SPCX", "IONQ", "WEN", "LLY", "BRKB", "JPM", "V", "WMT"]) assert.ok(US_WATCH_SYMBOLS.has(`${t}USDT`), t);
-for (const t of ["SONY", "TTWO", "MP", "USAR", "RUM", "EIDO", "SPY", "COST", "UVXY", "GME", "MA"]) assert.ok(!US_WATCH_SYMBOLS.has(`${t}USDT`), t);
+for (const t of ["INTC", "STX", "WDC", "INTW", "ANT", "MSTR", "SPCX", "IONQ", "WEN", "LLY", "BRKB", "JPM", "V", "WMT", "XOM", "JNJ", "ABBV"]) assert.ok(US_WATCH_SYMBOLS.has(`${t}USDT`), t);
+for (const t of ["SONY", "TTWO", "MP", "USAR", "RUM", "EIDO", "SPY", "COST", "NFLX", "UVXY", "GME", "MA"]) assert.ok(!US_WATCH_SYMBOLS.has(`${t}USDT`), t);
 // The top 20 by market cap are all kept, except those with no Binance contract.
 for (const t of US_TOP20_BY_MARKET_CAP.tickers) assert.equal(US_WATCH_SYMBOLS.has(`${t}USDT`), !US_TOP20_BY_MARKET_CAP.noContract.includes(t), t);
 

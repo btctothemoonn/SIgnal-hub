@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import { createTriggerRecorder } from "./market-trigger-snapshots.ts";
-import { createSignalLedgerRepo, type LedgerHourBar } from "./signal-ledger.ts";
+import { SCORECARD_PUSH_KEYS, createSignalLedgerRepo, type LedgerHourBar } from "./signal-ledger.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
@@ -769,6 +769,8 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       // A scorecard push still goes out only while that signal's light is red.
       if (event.source === "signals" && event.stage === "scorecard_status" && event.episodeId.startsWith("scorecard:")) {
         const key = event.episodeId.split(":")[1];
+        // A US equity push queued before 2026-12-08 is dropped: those groups are no longer scored.
+        if (!SCORECARD_PUSH_KEYS.has(key)) return false;
         return Date.parse(event.expiresAt) > nowMs && ledger.readScorecard()?.groups.all.find(group => group.key === key)?.status === "failing";
       }
       if (event.source !== "signals" || event.stage !== "pullback_entry" || !event.episodeId.startsWith("signals:")) return false;

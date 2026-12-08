@@ -40,7 +40,7 @@ export const US_WATCHLIST: Record<WatchCategory, readonly Entry[]> = {
     ["NVD", "英伟达 反向 2x"], ["AMDL", "AMD 2x"], ["DAMD", "AMD 反向"], ["MVLL", "Marvell 2x"], ["IGV", "软件 ETF"], ["ARTY", "AI ETF"],
     ["AGPU", "GPU 主题"], ["EWY", "韩国 ETF"], ["KORU", "韩国 3x"], ["EWT", "台湾 ETF"], ["QQQ", "纳指 100"], ["TQQQ", "纳指 3x"], ["SQQQ", "纳指 反向 3x"]],
   "市值前 20 非 AI": [["LLY", "礼来"], ["BRKB", "伯克希尔 B"], ["WMT", "沃尔玛"], ["JPM", "摩根大通"], ["V", "Visa"], ["XOM", "埃克森美孚"],
-    ["JNJ", "强生"], ["NFLX", "奈飞"]],
+    ["JNJ", "强生"], ["ABBV", "艾伯维"]],
   "加密股": [["MSTR", "Strategy 比特币财库"], ["MSTU", "MSTR 2x"], ["COIN", "Coinbase"], ["MARA", "MARA 矿企"], ["BMNR", "ETH 财库"],
     ["CRCL", "Circle"], ["HOOD", "Robinhood"]],
   "航天": [["SPCX", "SpaceX 相关"], ["ASTS", "AST 卫星通信"], ["RKLB", "Rocket Lab"]],
@@ -50,13 +50,16 @@ export const US_WATCHLIST: Record<WatchCategory, readonly Entry[]> = {
 };
 
 /**
- * US top 20 by market cap (snapshot 2026-12-04, public rankings; private SpaceX and Anthropic not counted).
- * All are kept when Binance lists a contract. MA has none. Review once a quarter.
+ * US top 20 by market cap at the close of 2026-12-04, from AnalystHero's daily ranking
+ * (https://analysthero.com/history/2026-12-04, USA rows in rank order; SpaceX counts, as the source lists it).
+ * All are kept when Binance lists an EQUITY contract; MA has none. The eight not otherwise on the AI list
+ * (LLY, BRKB, WMT, JPM, V, XOM, JNJ, ABBV) sit in 「市值前 20 非 AI」. COST is 21st. Review once a quarter.
  */
 export const US_TOP20_BY_MARKET_CAP = {
   asOf: "2026-12-04",
-  tickers: ["AAPL", "NVDA", "MSFT", "GOOGL", "AMZN", "TSLA", "META", "AVGO", "LLY", "BRKB",
-    "WMT", "JPM", "V", "ORCL", "MA", "XOM", "MU", "AMD", "JNJ", "NFLX"],
+  source: "https://analysthero.com/history/2026-12-04",
+  tickers: ["AAPL", "GOOGL", "NVDA", "MSFT", "AMZN", "SPCX", "TSLA", "META", "AVGO", "LLY",
+    "BRKB", "WMT", "JPM", "MU", "V", "AMD", "XOM", "JNJ", "MA", "ABBV"],
   noContract: ["MA"],
 } as const;
 
@@ -100,4 +103,13 @@ export function usWatchSymbols(boardSymbols: Iterable<string>, held: ReadonlySet
 /** The Asian 24h block's symbols: listed non-US stock contracts on the list, plus any held ones. */
 export function asiaWatchSymbols(asiaSymbols: Iterable<string>, held: ReadonlySet<string>) {
   return [...asiaSymbols].filter(symbol => ASIA_WATCH_SYMBOLS.has(symbol) || held.has(symbol));
+}
+
+/**
+ * Whether the minute scan adds a stock contract for the board: a US (EQUITY) name on the list, an Asian AI
+ * contract (any other stock type), or any held stock contract.
+ */
+export function equityBoardScanned(symbol: string, underlyingType: string | undefined, held: ReadonlySet<string>) {
+  if (held.has(symbol)) return true;
+  return underlyingType === "EQUITY" ? US_WATCH_SYMBOLS.has(symbol) : ASIA_WATCH_SYMBOLS.has(symbol);
 }

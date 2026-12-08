@@ -664,6 +664,27 @@ export function boardScorecard(snapshot: ScorecardSnapshot | null, keys: readonl
   return out;
 }
 
+/**
+ * A stored snapshot without US equities. Snapshots written before 2026-12-08 still carry equity groups and
+ * entries until the worker rebuilds them; every reader (page, API, header, push revalidation) goes through this.
+ */
+export function cryptoScorecard(snapshot: ScorecardSnapshot | null): ScorecardSnapshot | null {
+  if (!snapshot) return null;
+  const crypto = (groups: ScorecardGroup[]) => groups.filter(group => group.market === "crypto");
+  const all = crypto(snapshot.groups.all);
+  if (all.length === snapshot.groups.all.length && snapshot.entries.every(entry => entry.market === "crypto")) return snapshot;
+  return {
+    ...snapshot,
+    // Each row belongs to exactly one group, so the crypto groups' totals are the crypto row count.
+    total: all.reduce((sum, group) => sum + group.counts.total, 0),
+    groups: { all, recent: crypto(snapshot.groups.recent) },
+    entries: snapshot.entries.filter(entry => entry.market === "crypto"),
+  };
+}
+
+/** Group keys that may still raise a failing push (US equities left on 2026-12-08). */
+export const SCORECARD_PUSH_KEYS: ReadonlySet<string> = new Set(SCORECARD_GROUPS.filter(group => group.mode === "trade").map(group => group.key));
+
 export const SCORECARD_PUSH_REPEAT_MS = 7 * DAY_MS;
 const SCORECARD_PUSH_TTL_MS = 24 * HOUR_MS;
 
@@ -677,7 +698,7 @@ export function scorecardStatusPushes(previous: ScorecardSnapshot | null, next: 
   const before = new Map(previous.groups.all.map(group => [group.key, group.status]));
   const out: Array<{ key: string; event: PushEvent }> = [];
   for (const group of next.groups.all) {
-    if (group.status !== "failing" || before.get(group.key) === "failing" || !group.trade) continue;
+    if (group.status !== "failing" || before.get(group.key) === "failing" || !group.trade || !SCORECARD_PUSH_KEYS.has(group.key)) continue;
     const last = lastPushedAt(group.key);
     if (last !== null && nowMs - last < SCORECARD_PUSH_REPEAT_MS) continue;
     const t = group.trade, bt = group.backtest;
@@ -824,7 +845,7 @@ export function createSignalLedgerRepo(db: DatabaseSync, recordTrigger?: Trigger
     },
     readScorecard(): ScorecardSnapshot | null {
       const row = db.prepare("SELECT json FROM signal_scorecard_snapshot WHERE id=1").get() as Row | undefined;
-      return row ? parseJson<ScorecardSnapshot | null>(row.json, null) : null;
+      return cryptoScorecard(row ? parseJson<ScorecardSnapshot | null>(row.json, null) : null);
     },
   };
 }

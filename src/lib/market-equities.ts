@@ -62,6 +62,12 @@ export type EquitySymbolState = {
   /** Price 30 minutes after today's open, while today's session is running. */
   liveOpen30: number | null;
   sessionVolume: number;
+  /**
+   * Regular-hours volume from whole bars inside the session (10:00 NY to the close). The 09:00 bar also holds
+   * the last pre-market half hour, which `sessionVolume` keeps for the volume floors; category weights use this.
+   * Missing in snapshots written before 2026-12-08.
+   */
+  regularVolume?: number;
   /** Quote volume since the last close, through the latest hourly bar. */
   offVolume: number;
   spark: number[];
@@ -80,13 +86,18 @@ const round = (value: number) => Number(value.toPrecision(6));
 function sessionsFor(bars: readonly EquityBar[], fromMs: number, toMs: number) {
   const byOpen = new Map(bars.map(bar => [bar.hourMs, bar]));
   const at = (t: number) => byOpen.get(t - HOUR_MS)?.close;
-  const out: { key: string; close: number; open30: number | undefined; volume: number; closeMs: number }[] = [];
+  const out: { key: string; close: number; open30: number | undefined; volume: number; regular: number; closeMs: number }[] = [];
   for (const session of usSessionsBetween(fromMs, toMs)) {
     const close = at(session.close);
     if (close === undefined) continue;
     let volume = 0;
-    for (let t = session.open - M30; t < session.close; t += HOUR_MS) volume += byOpen.get(t)?.quoteVolume ?? 0;
-    out.push({ key: session.key, close, open30: at(session.open + M30), volume, closeMs: session.close });
+    let regular = 0;
+    for (let t = session.open - M30; t < session.close; t += HOUR_MS) {
+      const v = byOpen.get(t)?.quoteVolume ?? 0;
+      volume += v;
+      if (t >= session.open) regular += v;
+    }
+    out.push({ key: session.key, close, open30: at(session.open + M30), volume, regular, closeMs: session.close });
   }
   return out;
 }
@@ -105,7 +116,7 @@ export function classifyEquity(symbol: string, bars: readonly EquityBar[], nowMs
     ? bars.find(bar => bar.hourMs === running.open + M30 - HOUR_MS)?.close ?? null : null;
   const state: EquitySymbolState = {
     symbol, lastSession: last.key, lastClose: last.close, prevClose: closes[n - 1] ?? null,
-    open30: last.open30 ?? null, liveOpen30, sessionVolume: Math.round(last.volume), offVolume: Math.round(offVolume),
+    open30: last.open30 ?? null, liveOpen30, sessionVolume: Math.round(last.volume), regularVolume: Math.round(last.regular), offVolume: Math.round(offVolume),
     spark: closes.slice(-R.sparkSessions).map(round),
   };
   if (NO_SIGNAL.has(symbol) || symbol in LEVERAGED) return state;

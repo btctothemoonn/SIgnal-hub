@@ -37,3 +37,10 @@ test("relations from the hand-kept map, never for a name held directly", () => {
   const withMu = [...held, ...contractHoldings([{ symbol: "MUUSDT", side: "LONG" }], new Set(["MUUSDT"]))];
   assert.deepEqual(holdingRelations("MU", withMu), [], "held directly: shown as a holding, not a relation");
 });
+
+test("an Asian leveraged contract counts as its stock (CSOPSKHYNIX2L → SKHYNIX), 2026-12-08", () => {
+  const held = contractHoldings([{ symbol: "CSOPSKHYNIX2LUSDT", side: "LONG" }], new Set(["CSOPSKHYNIX2LUSDT", "SKHYNIXUSDT"]));
+  assert.deepEqual(held.map(h => [h.ticker, h.name, h.instrument, h.multiple]), [["SKHYNIX", "SK海力士", "CSOPSKHYNIX2LUSDT", 2]]);
+  assert.equal(holdingsFor("SKHYNIXUSDT", held).length, 1, "the folded SKHYNIX row is marked and pinned");
+  assert.equal(holdingLabel(held[0]), "CSOPSKHYNIX2L 2x 多");
+});

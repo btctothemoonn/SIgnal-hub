@@ -1,3 +1,5 @@
+import { readHeldEquitySymbols } from "./equity-holdings-reader.ts";
+import { equityBoardScanned } from "./equity-watchlist.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { readHoldingMonitoredSymbols } from "./holding-monitor-store.ts";
@@ -915,8 +917,13 @@ export async function runVolatilityRestScan(input: {
       trackedSymbols,
     );
     const included = new Set(rankedAndTracked.map(market => market.symbol));
-    const additionalEquities = allMarkets.filter(market => !included.has(market.symbol) &&
-      market.meta.underlyingType === "EQUITY" && isActiveUsdtPerpetual(market.meta));
+    // Stock contracts for the US board: its AI watchlist, the Asian AI 24h contracts and any held stock
+    // contract (src/lib/equity-watchlist.ts). Other stock perpetuals are not scanned.
+    const typeOf = (market: { meta: JsonRecord }) => String(market.meta.underlyingType ?? "");
+    const stockMarkets = allMarkets.filter(market => typeOf(market) !== "" && typeOf(market) !== "COIN");
+    const heldStocks = readHeldEquitySymbols(new Set(stockMarkets.map(market => market.symbol)));
+    const additionalEquities = stockMarkets.filter(market => !included.has(market.symbol) && isActiveUsdtPerpetual(market.meta) &&
+      equityBoardScanned(market.symbol, typeOf(market), heldStocks));
     // All equity quotes are already in ticker/24hr. Only liquid additions need K-line requests.
     store.upsertMarketTickers(tickerInputs([...rankedAndTracked, ...additionalEquities], scanIso));
     const liquidEquities = additionalEquities.filter(market => market.quoteVolume >= config.minQuoteVolumeUsd);
@@ -1598,6 +1605,7 @@ export async function startVolatilityWebSocketWorker(input: {
       const socket = input.createWebSocket?.(url) ?? new WebSocket(url);
       let lastHeartbeatAt = 0;
       let lastTickerPersistAt = Date.now();
+      const tickerReceivedAt = new Map<string, number>();
       let receivedFirstMessage = false;
       let transportEnded = false;
       let cacheReady = false;
@@ -1699,14 +1707,17 @@ export async function startVolatilityWebSocketWorker(input: {
             item.market.pct24h = numberValue(payload.P);
             item.market.quoteVolume = numberValue(payload.q);
             const tickerNowMs = Date.now();
+            // Only symbols that got a ticker since the last write, each stamped with when it arrived: an
+            // unrelated update must not re-stamp (or roll back) another symbol's quote.
+            tickerReceivedAt.set(symbol, tickerNowMs);
             if (tickerNowMs - lastTickerPersistAt >= 30_000) {
               lastTickerPersistAt = tickerNowMs;
-              store.upsertMarketTickers(
-                tickerInputs(
-                  [...cache.values()].map((cachedItem) => cachedItem.market),
-                  new Date(tickerNowMs).toISOString(),
-                ),
-              );
+              const fresh = [...tickerReceivedAt].flatMap(([dirty, at]) => {
+                const market = cache.get(dirty)?.market;
+                return market ? tickerInputs([market], new Date(at).toISOString()) : [];
+              });
+              tickerReceivedAt.clear();
+              store.upsertMarketTickers(fresh);
             }
             return;
           }

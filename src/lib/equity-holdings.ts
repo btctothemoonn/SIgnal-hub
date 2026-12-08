@@ -1,6 +1,7 @@
 // The user's stock exposure for the US equities board: Binance stock perpetuals (from the holding monitor,
 // refreshed every few minutes) and Tiger stocks and options (from the Tiger worker's snapshot). Pure and
 // browser-safe; equity-holdings-reader.ts does the file and database reads.
+import { ASIA_LEVERAGED } from "./equity-watchlist.ts";
 import { LEVERAGED } from "./market-equities.ts";
 
 export type HoldingSide = "LONG" | "SHORT";
@@ -65,7 +66,8 @@ const tickerOf = (symbol: string) => {
 /** Stock contracts held, with leveraged products folded into what they track. */
 export function contractHoldings(positions: ReadonlyArray<{ symbol: string; side: HoldingSide }>, stockSymbols: ReadonlySet<string>): EquityHolding[] {
   return positions.filter(p => stockSymbols.has(p.symbol)).map(p => {
-    const lev = LEVERAGED[p.symbol];
+    // US and Asian leveraged products (CSOPSKHYNIX2L → SKHYNIX) count as the stock they track.
+    const lev = LEVERAGED[p.symbol] ?? ASIA_LEVERAGED[p.symbol];
     const ticker = tickerOf(lev ? lev.base : p.symbol);
     return {
       ticker, name: FOREIGN_NAMES[ticker] ?? ticker, side: p.side, source: "contract" as const,

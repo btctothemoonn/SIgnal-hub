@@ -96,3 +96,22 @@ try {
 }
 
 console.log("ok - stale market tickers are hidden after 30 minutes and deleted after 7 days");
+
+// An older quote never overwrites a newer one (a stale cache or slower scan writing late), 2026-12-08.
+{
+  const orderDir = mkdtempSync(join(tmpdir(), "ticker-order-"));
+  const ordered = openMarketAlertsStore(join(orderDir, "alerts.sqlite"));
+  try {
+    const t0 = Date.parse("2026-12-08T18:00:00.000Z");
+    ordered.upsertMarketTickers([{ symbol: "NVDAUSDT", price: 110, pct24h: 10, quoteVolume: 1, updatedAt: iso(t0 + 1_000) }]);
+    ordered.upsertMarketTickers([{ symbol: "NVDAUSDT", price: 100, pct24h: 0, quoteVolume: 1, updatedAt: iso(t0) }]);
+    const row = ordered.getMarketTickers().find(t => t.symbol === "NVDAUSDT");
+    assert.deepEqual([row.price, row.updatedAt], [110, iso(t0 + 1_000)], "the older 100 is ignored");
+    ordered.upsertMarketTickers([{ symbol: "NVDAUSDT", price: 112, pct24h: 12, quoteVolume: 1, updatedAt: iso(t0 + 2_000) }]);
+    assert.equal(ordered.getMarketTickers().find(t => t.symbol === "NVDAUSDT").price, 112);
+  } finally {
+    ordered.close();
+    rmSync(orderDir, { recursive: true, force: true });
+  }
+  console.log("ok - ticker upserts keep the newest quote");
+}

@@ -329,7 +329,12 @@ try {
   try {
     const contracts = [
       ["SNDK", "EQUITY", "TRADIFI_PERPETUAL", 5_000],
-      ["THIN", "EQUITY", "TRADIFI_PERPETUAL", 4_999],
+      ["MU", "EQUITY", "TRADIFI_PERPETUAL", 4_999],
+      // Not on the AI watchlist: neither scanned nor quoted, however liquid (2026-12-08).
+      ["SONY", "EQUITY", "TRADIFI_PERPETUAL", 6_000],
+      // Asian AI contracts on the list: quoted every scan even far below Top N.
+      ["ASE", "TW_EQUITY", "TRADIFI_PERPETUAL", 4_000],
+      ["ZHIPU", "PREMARKET", "TRADIFI_PERPETUAL", 4_000],
       ["XPT", "COMMODITY", "TRADIFI_PERPETUAL", 6_000],
       ["HK", "HK_EQUITY", "TRADIFI_PERPETUAL", 6_000],
       ["DATED", "EQUITY", "CURRENT_QUARTER", 6_000],
@@ -373,7 +378,8 @@ try {
     ], "a liquid equity below Top N is scanned once per rotation");
     assert.equal(requests.filter(([symbol]) => symbol === "BTCUSDT").length, 4);
     assert.deepEqual(new Set(requests.map(([symbol]) => symbol)), new Set(["BTCUSDT", "SNDKUSDT"]));
-    assert.deepEqual(equityStore.getMarketTickers().map(row => row.symbol).sort(), ["BTCUSDT", "SNDKUSDT", "THINUSDT"]);
+    assert.deepEqual(equityStore.getMarketTickers().map(row => row.symbol).sort(), ["ASEUSDT", "BTCUSDT", "MUUSDT", "SNDKUSDT", "ZHIPUUSDT"]);
+    assert.ok(!requests.some(([symbol]) => symbol === "SONYUSDT"), "an unlisted equity is not scanned");
     assert.deepEqual(equityStore.getMarketAlertsSnapshot({ now: new Date(TEST_NOW_MS).toISOString() }).marketRanking, []);
     requests.length = 0;
     quotes[0].quoteVolume = 4_999;

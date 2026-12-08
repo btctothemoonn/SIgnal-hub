@@ -13,7 +13,8 @@ import type { CalendarEvent } from "@/lib/market-calendar";
 import { getMarketAlertWorkerView } from "@/lib/market-alerts-health";
 import { EQUITY_BACKTEST, EQUITY_RULES } from "@/lib/market-equities";
 import type { MarketEquityBoardData } from "@/lib/market-equities-view";
-import { WATCH_CATEGORIES, watchInfo, type WatchCategory } from "@/lib/equity-watchlist";
+import { categoryStats, type CategoryStat } from "@/lib/equity-categories";
+import { watchInfo, type WatchCategory } from "@/lib/equity-watchlist";
 import { usMarketState, type UsMarketPhase } from "@/lib/us-market-calendar";
 
 type Leveraged = { symbol: string; multiple: number }[];
@@ -22,12 +23,12 @@ type GapRow = MarketEquityBoardData["gaps"][number];
 type BreakdownRow = MarketEquityBoardData["breakdowns"][number];
 type StrongRow = MarketEquityBoardData["strong"][number];
 type AsiaRow = MarketEquityBoardData["asia"][number];
-type Mover = MarketEquityBoardData["movers"][number];
 
 const HOUR_MS = 3_600_000;
 const REFRESH_MIN_GAP_MS = 15_000;
 const OFF_HOURS_LIMIT = 12;
 const GAP_LIMIT = 8;
+const FLOW_LIMIT = 40;
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Singapore" });
 // The newest quote is normally under 30 s old and the board reloads each minute; the session snapshot is
@@ -266,34 +267,6 @@ function FlowRow({ wave }: { wave: AlertWave }) {
   );
 }
 
-type CategoryStat = {
-  category: WatchCategory; n: number; up: number; down: number; changePct: number | null;
-  leader: Mover | null; laggard: Mover | null; asiaPct: number | null;
-};
-
-/**
- * Per-category move of the listed US names against their last regular close, weighted by the last session's
- * volume (a plain mean when no volume is known). Asian 24h contracts are averaged apart, on their 24h change.
- */
-function categoryStats(movers: readonly Mover[], asia: readonly AsiaRow[]): CategoryStat[] {
-  return WATCH_CATEGORIES.flatMap(category => {
-    const rows = movers.filter(m => watchInfo(m.symbol).category === category);
-    const asiaRows = asia.filter(a => watchInfo(a.symbol).category === category && a.pct24h !== null);
-    if (!rows.length && !asiaRows.length) return [];
-    const live = rows.filter(m => m.changePct !== null).sort((a, b) => b.changePct! - a.changePct!);
-    const weight = live.reduce((sum, m) => sum + m.sessionVolume, 0);
-    const changePct = !live.length ? null : weight > 0
-      ? live.reduce((sum, m) => sum + m.changePct! * m.sessionVolume, 0) / weight
-      : live.reduce((sum, m) => sum + m.changePct!, 0) / live.length;
-    return [{
-      category, n: rows.length + asiaRows.length, changePct,
-      up: live.filter(m => m.changePct! > 0).length, down: live.filter(m => m.changePct! < 0).length,
-      leader: live[0] ?? null, laggard: live.length > 1 ? live.at(-1)! : null,
-      asiaPct: asiaRows.length ? asiaRows.reduce((sum, a) => sum + a.pct24h!, 0) / asiaRows.length : null,
-    }];
-  });
-}
-
 function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; active: WatchCategory | null; onPick: (c: WatchCategory | null) => void }) {
   return (
     <section aria-label="分类涨跌" className="min-w-0 rounded-xl bg-workspace-surface p-4">
@@ -318,9 +291,10 @@ function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; ac
                   <span className="text-success">↑{stat.up}</span> <span className="text-danger">↓{stat.down}</span>
                   {stat.asiaPct !== null ? <> · 亚洲 24h <span className={tone(stat.asiaPct)}>{pct(stat.asiaPct)}</span></> : null}
                 </span>
-                {stat.leader ? <span className="block truncate text-[10.5px] text-muted">
-                  领涨 {base(stat.leader.symbol)} <span className={tone(stat.leader.changePct)}>{pct(stat.leader.changePct)}</span>
-                  {stat.laggard ? <> · 领跌 {base(stat.laggard.symbol)} <span className={tone(stat.laggard.changePct)}>{pct(stat.laggard.changePct)}</span></> : null}
+                {stat.leader || stat.laggard ? <span className="block truncate text-[10.5px] text-muted">
+                  {stat.leader ? <>领涨 {base(stat.leader.symbol)} <span className={tone(stat.leader.changePct)}>{pct(stat.leader.changePct)}</span></> : null}
+                  {stat.leader && stat.laggard ? " · " : null}
+                  {stat.laggard ? <>领跌 {base(stat.laggard.symbol)} <span className={tone(stat.laggard.changePct)}>{pct(stat.laggard.changePct)}</span></> : null}
                 </span> : null}
               </button>
             </li>
@@ -426,8 +400,13 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const inCategory = <T extends { symbol: string }>(rows: readonly T[]) => (category ? rows.filter(row => watchInfo(row.symbol).category === category) : [...rows]);
   const view = {
     offHours: inCategory(data.offHours), gaps: inCategory(data.gaps), breakdowns: inCategory(data.breakdowns),
-    strong: inCategory(data.strong), waves: inCategory(data.flow.waves), asia: heldFirst(inCategory(data.asia ?? []), holdings),
+    strong: inCategory(data.strong), allWaves: inCategory(data.flow.waves), asia: heldFirst(inCategory(data.asia ?? []), holdings),
   };
+  // Filter first, then cut: the server sends every wave of the last 24 hours (capped), so a quiet category
+  // is not hidden behind 40 waves of another one.
+  const waves = view.allWaves.slice(0, FLOW_LIMIT);
+  const flowTotal = category ? view.allWaves.length : data.flow.total;
+  const flowAlerts = category ? view.allWaves.reduce((sum, wave) => sum + wave.count, 0) : data.flow.alerts;
   const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs, holdings }), [data.context, nowMs, holdings]);
   const offHoursRows = heldFirst(view.offHours, holdings), gapRows = heldFirst(view.gaps, holdings);
   const offHours = (
@@ -509,10 +488,10 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
             <details className="group rounded-xl bg-workspace-surface p-4">
               <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
                 <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
-                <span className="text-xs text-muted">24h {data.flow.total} 波 · 原始 {data.flow.alerts} 条预警</span>
+                <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
               </summary>
               <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌预警，同一波升级合并为一条；杠杆 ETF 的预警算到对应正股上。只含监控名单、持仓和亚洲 AI 合约{category ? `，当前只看「${category}」` : ""}。</p>
-              {view.waves.length ? <ol className="mt-1 divide-y divide-line">{view.waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
+              {waves.length ? <ol className="mt-1 divide-y divide-line">{waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
                 : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
             </details>
           </section>

@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { ASIA_LEVERAGED } from "./equity-watchlist.ts";
 import { LEVERAGED } from "./market-equities.ts";
 import { contractHoldings, stockHoldings, type EquityHoldings, type HoldingSide } from "./equity-holdings.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
@@ -60,7 +61,8 @@ export function readHeldEquitySymbols(stockSymbols: ReadonlySet<string>, env: No
   for (const p of readMonitorPositions(env).positions) {
     if (!stockSymbols.has(p.symbol)) continue;
     held.add(p.symbol);
-    if (LEVERAGED[p.symbol]) held.add(LEVERAGED[p.symbol].base);
+    const lev = LEVERAGED[p.symbol] ?? ASIA_LEVERAGED[p.symbol];
+    if (lev) held.add(lev.base);
   }
   for (const h of stockHoldings(readTigerPositions().positions)) {
     held.add(`${h.ticker}USDT`);

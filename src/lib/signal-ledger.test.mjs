@@ -4,6 +4,8 @@ import {
   LEDGER_RULES,
   SCORECARD_DEFINITIONS,
   SCORECARD_GROUPS,
+  SCORECARD_PUSH_KEYS,
+  cryptoScorecard,
   boardScorecard,
   buildScorecardSnapshot,
   createSignalLedgerRepo,
@@ -257,6 +259,19 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   const mixed = buildScorecardSnapshot([oldGap, ...runRows(1, 4)], T, START);
   assert.deepEqual([mixed.total, mixed.entries.map(e => e.kind), mixed.groups.all.some(g => g.market === "equities")], [1, ["runner_run"], false]);
 
+  // A snapshot written before 2026-12-08 still holds equity groups and rows: every read drops them and recounts.
+  const eqGroup = { ...find(summarizeLedger([]), "exitStrong"), key: "breakdown", market: "equities", label: "美股 · 大涨后破位", status: "failing", counts: { total: 21, open: 0, settled: 21, late: 0 } };
+  const legacy = buildScorecardSnapshot([...runRows(1, 4)], T, START);
+  const eqEntry = { ...legacy.entries[0], id: "eq", kind: "equity_breakdown", market: "equities" };
+  const old = { ...legacy, total: 22, groups: { all: [...legacy.groups.all, eqGroup], recent: [...legacy.groups.recent, eqGroup] }, entries: [eqEntry, ...legacy.entries] };
+  const cleaned = cryptoScorecard(old);
+  assert.deepEqual([cleaned.total, cleaned.groups.all.some(g => g.market !== "crypto"), cleaned.groups.recent.some(g => g.market !== "crypto"), cleaned.entries.map(e => e.market)],
+    [1, false, false, ["crypto"]]);
+  assert.equal(cryptoScorecard(legacy), legacy, "a crypto-only snapshot passes through");
+  assert.deepEqual([...SCORECARD_PUSH_KEYS], ["exitStrong"]);
+  // A red equity light in either snapshot never makes a push.
+  assert.deepEqual(scorecardStatusPushes({ ...old, groups: { all: [...legacy.groups.all, { ...eqGroup, status: "ok" }], recent: [] } }, old, T, () => null), []);
+
   const snapshot = buildScorecardSnapshot([...runRows(2, 4)], T, START);
   assert.equal(snapshot.entries.length, 2);
   assert.equal(snapshot.entries[0].horizons["24h"], 4);
@@ -374,6 +389,13 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.equal(signals.ledger.lastStatusPushAt("exitStrong"), T + H);
   assert.deepEqual(signals.readAfter(0, 10).map(row => row.event.id), [push.event.id]);
   assert.equal(signals.revalidate(push.event, T + 2 * H), true);
+  // An equity push queued before 2026-12-08 is dropped at delivery even while the old snapshot is red.
+  const equityPush = { ...push.event, id: "scorecard:breakdown:failing:1", episodeId: `scorecard:breakdown:${T + H}`, title: "记分卡：美股 · 大涨后破位 可能失效" };
+  const redEquity = { ...failing, groups: { all: [...failing.groups.all, { ...failing.groups.all[0], key: "breakdown", market: "equities", status: "failing" }], recent: [] } };
+  signals.ledger.writeScorecard(redEquity);
+  assert.equal(signals.revalidate(equityPush, T + 2 * H), false);
+  assert.equal(signals.revalidate(push.event, T + 2 * H), true, "the crypto push still goes out");
+  assert.ok(signals.ledger.readScorecard().groups.all.every(g => g.market === "crypto"));
   signals.ledger.writeScorecard(healthy);
   assert.equal(signals.revalidate(push.event, T + 2 * H), false, "recovered before delivery: dropped");
   signals.close();

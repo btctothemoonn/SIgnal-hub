@@ -1,4 +1,5 @@
 import { readEquityHoldings, readHeldEquitySymbols } from "./equity-holdings-reader.ts";
+import { equityMovers } from "./equity-categories.ts";
 import { ASIA_LEVERAGED, asiaWatchSymbols, usWatchSymbols } from "./equity-watchlist.ts";
 import { buildAlertFlow, type FlowAlert } from "./market-alert-flow.ts";
 import { MARKET_TICKER_FRESH_MS } from "./market-alerts-core.ts";
@@ -8,7 +9,8 @@ import { readMarketContext } from "./market-context-view.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
 
 const DAY_MS = 24 * 60 * 60_000;
-const FLOW_LIMIT = 40;
+// The page shows 40 waves after its category filter, so it gets them all (capped) and filters before cutting.
+const FLOW_SEND_LIMIT = 500;
 
 // The US equities board: the hourly session snapshot with live quotes, plus minute alerts folded into waves.
 export function getMarketEquityBoardData(nowMs = Date.now()) {
@@ -52,11 +54,11 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
     lastSession: snapshot?.lastSession ?? null,
     ...board,
     quoteAt: Math.max(0, ...tickers.filter(ticker => shown.has(ticker.symbol)).map(ticker => Date.parse(ticker.updatedAt) || 0)),
-    flow: { total: waves.length, alerts: flowEvents.length, waves: waves.slice(0, FLOW_LIMIT) },
+    flow: { total: waves.length, alerts: flowEvents.length, waves: waves.slice(0, FLOW_SEND_LIMIT) },
     health,
     latestUpdatedAt,
     // Every listed US name against its last regular close, for the category overview.
-    movers: equityMovers(states, quotes),
+    movers: equityMovers(states, quotes, lists.market.lastClosed.key),
     // Asian AI contracts: 24h markets, quotes only (no NYSE session rules). Leveraged ones fold into their stock.
     asia: asiaRows(asiaSymbols, fresh),
     // Macro calendar plus earnings of the board's names.
@@ -67,15 +69,6 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
 }
 
 type Ticker = { symbol: string; price: number; pct24h: number; quoteVolume: number; updatedAt: string };
-
-function equityMovers(states: ReadonlyArray<{ symbol: string; lastClose: number; sessionVolume: number }>, quotes: ReadonlyMap<string, { price: number }>) {
-  return states.flatMap(s => {
-    if (s.symbol in LEVERAGED) return [];
-    const price = quotes.get(s.symbol)?.price;
-    const live = price !== undefined && Number.isFinite(price) && price > 0 ? price : null;
-    return [{ symbol: s.symbol, price: live ?? s.lastClose, changePct: live === null ? null : 100 * (live / s.lastClose - 1), sessionVolume: s.sessionVolume }];
-  });
-}
 
 function asiaRows(symbols: ReadonlySet<string>, tickers: readonly Ticker[]) {
   const bySymbol = new Map(tickers.filter(t => symbols.has(t.symbol)).map(t => [t.symbol, t]));
