@@ -13,6 +13,7 @@ const {
   runVolatilityRestScan,
   selectFuturesUniverse,
   startVolatilityWebSocketWorker,
+  acceptTickerFrame,
 } = await import("./market-alerts-binance.ts");
 const { MarketAlertDeliveryError } = await import("./market-alerts-delivery.ts");
 const { openMarketAlertsStore } = await import("./market-alerts-store.ts");
@@ -1196,3 +1197,31 @@ try {
 }
 
 console.log("ok - Binance market alert workers and fixtures");
+
+// Ticker frames out of order for one symbol (2026-12-08): an older frame never rolls the quote back.
+{
+  const seen = new Map();
+  assert.equal(acceptTickerFrame(seen, "NVDAUSDT", 2_000, 5_000), 2_000);
+  assert.equal(acceptTickerFrame(seen, "NVDAUSDT", 1_000, 6_000), null, "older event time: dropped");
+  assert.equal(acceptTickerFrame(seen, "BTCUSDT", 1_000, 6_000), 1_000, "per symbol");
+  assert.equal(acceptTickerFrame(seen, "NVDAUSDT", undefined, 7_000), 7_000, "no E: receive time");
+
+  const dir = mkdtempSync(join(tmpdir(), "market-alerts-ws-order-"));
+  const store = openMarketAlertsStore(join(dir, "alerts.sqlite"));
+  try {
+    const e1 = Date.now() + 60_000;
+    await startVolatilityWebSocketWorker({
+      client: websocketClient(), store, config: { wsTopN: 1, wsRankRefreshMs: 10 },
+      createWebSocket: () => new FakeWebSocket([
+        JSON.stringify({ stream: "btcusdt@ticker", data: { s: "BTCUSDT", E: e1, c: "120", P: "20", q: "7000" } }),
+        JSON.stringify({ stream: "btcusdt@ticker", data: { s: "BTCUSDT", E: e1 - 20_000, c: "90", P: "-10", q: "7000" } }),
+      ]),
+    });
+    const row = store.getMarketTickers().find(t => t.symbol === "BTCUSDT");
+    assert.deepEqual([row.price, row.updatedAt], [120, new Date(e1).toISOString()], "the 20 s older 90 frame is ignored");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  console.log("ok - out-of-order ticker frames never roll a quote back");
+}

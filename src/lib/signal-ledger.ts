@@ -641,14 +641,19 @@ export function buildScorecardSnapshot(input: readonly LedgerEntry[], nowMs: num
   return {
     computedAt: new Date(nowMs).toISOString(), definitions: SCORECARD_DEFINITIONS, startedAt, feePct: LEDGER_RULES.feePct, minTrades: LEDGER_RULES.minTrades, total: rows.length,
     groups: { all: summarizeLedger(sorted), recent: summarizeLedger(sorted, nowMs - SCORECARD_WINDOW_MS) },
-    entries: sorted.slice(0, SCORECARD_RECENT_LIMIT).map(row => ({
-      id: row.id, kind: row.kind, market: row.market, symbol: row.symbol, direction: row.direction, variant: row.variant,
-      signalAt: row.signalAt, seenAt: row.seenAt, entryAt: row.entryAt, entryPrice: row.entryPrice, seenPrice: row.seenPrice,
-      late: row.late, status: row.status, trade: row.outcome?.trade ?? null, open: row.outcome?.open ?? null,
-      horizons: Object.fromEntries(Object.entries(row.outcome?.horizons ?? {}).map(([key, move]) => [key, move.pct])),
-      incomplete: Boolean(row.outcome?.incomplete),
-    })),
+    entries: recentEntries(sorted),
   };
+}
+
+/** The newest ledger rows as the page lists them (rows sorted newest first). */
+function recentEntries(sorted: readonly LedgerEntry[]): ScorecardEntryView[] {
+  return sorted.slice(0, SCORECARD_RECENT_LIMIT).map(row => ({
+    id: row.id, kind: row.kind, market: row.market, symbol: row.symbol, direction: row.direction, variant: row.variant,
+    signalAt: row.signalAt, seenAt: row.seenAt, entryAt: row.entryAt, entryPrice: row.entryPrice, seenPrice: row.seenPrice,
+    late: row.late, status: row.status, trade: row.outcome?.trade ?? null, open: row.outcome?.open ?? null,
+    horizons: Object.fromEntries(Object.entries(row.outcome?.horizons ?? {}).map(([key, move]) => [key, move.pct])),
+    incomplete: Boolean(row.outcome?.incomplete),
+  }));
 }
 
 /** The three trade groups the boards show next to their backtest numbers. */
@@ -668,7 +673,7 @@ export function boardScorecard(snapshot: ScorecardSnapshot | null, keys: readonl
  * A stored snapshot without US equities. Snapshots written before 2026-12-08 still carry equity groups and
  * entries until the worker rebuilds them; every reader (page, API, header, push revalidation) goes through this.
  */
-export function cryptoScorecard(snapshot: ScorecardSnapshot | null): ScorecardSnapshot | null {
+export function cryptoScorecard(snapshot: ScorecardSnapshot | null, cryptoRows?: () => readonly LedgerEntry[]): ScorecardSnapshot | null {
   if (!snapshot) return null;
   const crypto = (groups: ScorecardGroup[]) => groups.filter(group => group.market === "crypto");
   const all = crypto(snapshot.groups.all);
@@ -678,7 +683,10 @@ export function cryptoScorecard(snapshot: ScorecardSnapshot | null): ScorecardSn
     // Each row belongs to exactly one group, so the crypto groups' totals are the crypto row count.
     total: all.reduce((sum, group) => sum + group.counts.total, 0),
     groups: { all, recent: crypto(snapshot.groups.recent) },
-    entries: snapshot.entries.filter(entry => entry.market === "crypto"),
+    // The old list was cut at 150 before US rows were dropped; refill it from the ledger so no crypto row goes missing.
+    entries: cryptoRows
+      ? recentEntries([...cryptoRows()].sort((a, b) => b.signalAt - a.signalAt || a.id.localeCompare(b.id)))
+      : snapshot.entries.filter(entry => entry.market === "crypto"),
   };
 }
 
@@ -845,7 +853,8 @@ export function createSignalLedgerRepo(db: DatabaseSync, recordTrigger?: Trigger
     },
     readScorecard(): ScorecardSnapshot | null {
       const row = db.prepare("SELECT json FROM signal_scorecard_snapshot WHERE id=1").get() as Row | undefined;
-      return cryptoScorecard(row ? parseJson<ScorecardSnapshot | null>(row.json, null) : null);
+      return cryptoScorecard(row ? parseJson<ScorecardSnapshot | null>(row.json, null) : null,
+        () => (db.prepare("SELECT * FROM signal_ledger WHERE market='crypto' ORDER BY signal_at DESC LIMIT ?").all(SCORECARD_RECENT_LIMIT) as Row[]).map(rowToEntry));
     },
   };
 }

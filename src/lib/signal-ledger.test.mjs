@@ -278,6 +278,27 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.deepEqual(boardScorecard(snapshot, ["run"]), { run: { n: 2, winRatePct: 100, profitFactor: null, status: "observe" } });
 }
 
+// ---- transition: an old snapshot cut at 150 entries with US rows refills its crypto entries from the ledger
+{
+  const db = new DatabaseSync(":memory:");
+  const repo = createSignalLedgerRepo(db);
+  const rows = [
+    ...Array.from({ length: 81 }, (_, i) => ledgerRow({ id: `c${i}`, symbol: "RUNUSDT", kind: "runner_run", direction: "long", signalAt: T - i * H, entryAt: T - i * H })),
+    ...Array.from({ length: 88 }, (_, i) => ledgerRow({ id: `e${i}`, symbol: "NVDAUSDT", market: "equities", kind: "equity_gap", variant: "up", direction: "long", signalAt: T + i, entryAt: T + i })),
+  ];
+  repo.setStartedAt(0);
+  assert.equal(repo.record(rows, T), 169);
+  const fresh = buildScorecardSnapshot(rows, T, START);
+  assert.equal(fresh.entries.length, 81);
+  // The pre-2026-12-08 snapshot: 150 newest entries, 88 of them US, so only 62 crypto.
+  const eqView = fresh.entries[0];
+  const legacyEntries = [...rows.filter(r => r.market === "equities").map(r => ({ ...eqView, id: r.id, kind: r.kind, market: "equities" })), ...fresh.entries.slice(0, 62)];
+  const eqGroup = { ...fresh.groups.all[0], key: "gapUp", market: "equities" };
+  repo.writeScorecard({ ...fresh, total: 169, entries: legacyEntries, groups: { all: [...fresh.groups.all, eqGroup], recent: fresh.groups.recent } });
+  const read = repo.readScorecard();
+  assert.deepEqual([read.entries.length, read.entries.every(e => e.market === "crypto"), read.entries[0].id, read.entries.at(-1).id], [81, true, "c0", "c80"]);
+}
+
 // ---- storage
 {
   const db = new DatabaseSync(":memory:");

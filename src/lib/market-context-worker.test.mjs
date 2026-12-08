@@ -121,6 +121,25 @@ assert.ok(equities.calendar.events.some(event => event.id === "earn:NVDA:2026-12
 assert.ok(equities.calendar.events.some(event => event.id === "fomc:2026-12-09"));
 assert.ok(!equities.calendar.events.some(event => event.id === "fomc:2026-01-28"), "older than two weeks");
 
+// A changed board (holdings or watchlist) refetches earnings on the next cycle, not after the 6-hour cadence;
+// the view drops earnings of names no longer on the board right away (2026-12-08).
+{
+  const t = earningsLater + 60_000;
+  fail = new Set();
+  await runMarketContext({ signals, client, nowMs: t, env, coinSymbols: signals.readCoinSymbols(), fetchImpl });
+  requests.length = 0;
+  await runMarketContext({ signals, client, nowMs: t + 5 * 60_000, env, coinSymbols: signals.readCoinSymbols(), fetchImpl });
+  assert.equal(requests.filter(r => r.url.includes("finnhub")).length, 0, "same board: no refetch");
+  const classes = Object.entries(signals.readSymbolClasses()).map(([symbol, underlyingType]) => ({ symbol, underlyingType, activeUsdtPerpetual: true }));
+  signals.replaceSymbolClasses([...classes, { symbol: "AMDUSDT", underlyingType: "EQUITY", activeUsdtPerpetual: true }], t);
+  await runMarketContext({ signals, client, nowMs: t + 10 * 60_000, env, coinSymbols: signals.readCoinSymbols(), fetchImpl });
+  assert.equal(requests.filter(r => r.url.includes("finnhub")).length, 2, "board changed: refetched at once");
+  assert.ok(signals.readContext(CONTEXT_KEYS.calendar("finnhub")).value.contracts.includes("AMDUSDT"));
+  const sold = readMarketContext(signals, "equities", now, new Set(["AMDUSDT"]));
+  assert.ok(!sold.calendar.events.some(event => event.kind === "earnings" && event.symbol === "NVDAUSDT"), "earnings of a name off the board are hidden");
+  assert.ok(sold.calendar.events.some(event => event.kind !== "earnings"), "macro events stay");
+}
+
 // The signals cycle only refreshes context when the worker asks for it.
 const cycleStore = openMarketSignalsStore(":memory:");
 const emptyClient = { async getKlinesSince() { return []; }, async getHourlyOpenInterest() { return []; }, async getPremiumIndex() { return []; }, async getTickers24h() { return []; }, async getExchangeInfo() { return { symbols: [] }; } };

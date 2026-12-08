@@ -594,6 +594,18 @@ export function buildVolatilityInputFromKlines(input: {
   };
 }
 
+/**
+ * Event time of a ticker frame to accept, or null for a frame older than the last one accepted for the symbol.
+ * Frames without a usable E fall back to the receive time.
+ */
+export function acceptTickerFrame(lastEventAt: Map<string, number>, symbol: string, eventMs: number | null | undefined, receivedMs: number) {
+  const at = typeof eventMs === "number" && Number.isFinite(eventMs) && eventMs > 0 ? eventMs : receivedMs;
+  const last = lastEventAt.get(symbol);
+  if (last !== undefined && at < last) return null;
+  lastEventAt.set(symbol, at);
+  return at;
+}
+
 function tickerInputs(markets: SelectedMarket[], updatedAt: string) {
   return markets.map((market) => ({
     symbol: market.symbol,
@@ -1604,8 +1616,10 @@ export async function startVolatilityWebSocketWorker(input: {
       await new Promise<void>((resolve, reject) => {
       const socket = input.createWebSocket?.(url) ?? new WebSocket(url);
       let lastHeartbeatAt = 0;
-      let lastTickerPersistAt = Date.now();
+      // The first ticker is written at once, then at most every 30 seconds.
+      let lastTickerPersistAt = 0;
       const tickerReceivedAt = new Map<string, number>();
+      const tickerEventAt = new Map<string, number>();
       let receivedFirstMessage = false;
       let transportEnded = false;
       let cacheReady = false;
@@ -1697,6 +1711,10 @@ export async function startVolatilityWebSocketWorker(input: {
           const item = cache.get(symbol);
           if (!item) return;
           if (stream.endsWith("@ticker")) {
+            // Frames can arrive out of order: keep only one newer (by the exchange's event time E) than the
+            // last accepted for this symbol, and stamp the quote with that time, not with when it arrived.
+            const eventMs = acceptTickerFrame(tickerEventAt, symbol, numberValue(payload.E), Date.now());
+            if (eventMs === null) return;
             item.ticker = {
               symbol,
               lastPrice: payload.c,
@@ -1707,9 +1725,9 @@ export async function startVolatilityWebSocketWorker(input: {
             item.market.pct24h = numberValue(payload.P);
             item.market.quoteVolume = numberValue(payload.q);
             const tickerNowMs = Date.now();
-            // Only symbols that got a ticker since the last write, each stamped with when it arrived: an
+            // Only symbols that got a ticker since the last write, each stamped with its own event time: an
             // unrelated update must not re-stamp (or roll back) another symbol's quote.
-            tickerReceivedAt.set(symbol, tickerNowMs);
+            tickerReceivedAt.set(symbol, eventMs);
             if (tickerNowMs - lastTickerPersistAt >= 30_000) {
               lastTickerPersistAt = tickerNowMs;
               const fresh = [...tickerReceivedAt].flatMap(([dirty, at]) => {

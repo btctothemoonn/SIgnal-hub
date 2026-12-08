@@ -272,7 +272,7 @@ function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; ac
     <section aria-label="分类涨跌" className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <header className="mb-2 flex flex-wrap items-baseline gap-x-2">
         <h2 className="text-base font-bold text-foreground">分类涨跌</h2>
-        <span className="text-xs text-muted">美股相对上一常规收盘（按上一交易时段成交额加权）· 亚洲合约另计 24h · 点分类筛选下面各板块</span>
+        <span className="text-xs text-muted">美股相对最近一个常规收盘（按其常规时段成交额加权，09:00–10:00 那根 K 线按时间折半）· 亚洲合约另计 24h · 点分类筛选下面各板块</span>
         {active ? <button type="button" onClick={() => onPick(null)} className="ml-auto rounded-full border border-line px-2.5 py-0.5 text-xs font-semibold text-foreground hover:border-accent">显示全部</button> : null}
       </header>
       <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">

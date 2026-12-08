@@ -63,9 +63,10 @@ export type EquitySymbolState = {
   liveOpen30: number | null;
   sessionVolume: number;
   /**
-   * Regular-hours volume from whole bars inside the session (10:00 NY to the close). The 09:00 bar also holds
-   * the last pre-market half hour, which `sessionVolume` keeps for the volume floors; category weights use this.
-   * Missing in snapshots written before 2026-12-08.
+   * Regular-hours volume for the category weights: the bars from 10:00 NY to the close, plus half of the 09:00
+   * bar. That 1h bar holds 09:00–09:30 pre-market and 09:30–10:00 regular trading and cannot be split, so it is
+   * prorated by time. `sessionVolume` (the whole 09:00 bar on) still drives the volume floors. Missing in
+   * snapshots written before 2026-12-08.
    */
   regularVolume?: number;
   /** Quote volume since the last close, through the latest hourly bar. */
@@ -96,6 +97,7 @@ function sessionsFor(bars: readonly EquityBar[], fromMs: number, toMs: number) {
       const v = byOpen.get(t)?.quoteVolume ?? 0;
       volume += v;
       if (t >= session.open) regular += v;
+      else if (t + HOUR_MS > session.open) regular += v * (t + HOUR_MS - session.open) / HOUR_MS;
     }
     out.push({ key: session.key, close, open30: at(session.open + M30), volume, regular, closeMs: session.close });
   }
@@ -180,7 +182,10 @@ export function equityBoardLists(snapshot: EquitySnapshot | null, quotes: Readon
   };
 
   // Off-hours: the live price against the last regular close, while the market is not in session.
+  // The reference is the most recent regular close: a snapshot that has not caught up with it yet (the hour
+  // right after the close, or a missing close) is skipped rather than compared with an older session.
   const offHours = market.phase === "open" ? [] : shown.flatMap(s => {
+    if (s.lastSession !== market.lastClosed.key) return [];
     const price = live(s);
     if (price === null || s.sessionVolume < R.minSessionVolume) return [];
     const movePct = 100 * (price / s.lastClose - 1);

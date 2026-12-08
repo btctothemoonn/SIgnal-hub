@@ -118,7 +118,7 @@ async function fetchSource(source: CalendarSource, input: {
     return parseForexFactoryWeek(await response.json());
   }
   const key = getProviderApiKeys(env, ["STOCKS_FINNHUB_API_KEYS", "STOCKS_FINNHUB_API_KEY", "FINNHUB_API_KEYS", "FINNHUB_API_KEY"])[0];
-  const contracts = earningsContracts(usWatchSymbols(signals.readBoardSymbols("equities"), readHeldEquitySymbols(signals.readStockSymbols(), env as NodeJS.ProcessEnv)), LEVERAGED);
+  const contracts = finnhubContracts(signals, env);
   if (!key || !contracts.size) return null;
   // Two one-week windows keep each response small in a busy earnings season.
   const events: CalendarEvent[] = [];
@@ -134,19 +134,28 @@ async function fetchSource(source: CalendarSource, input: {
   return events;
 }
 
+/** The earnings universe: the US board (watchlist ∪ holdings), leveraged products folded into their stock. */
+function finnhubContracts(signals: MarketSignalsStore, env: EnvLike) {
+  return earningsContracts(usWatchSymbols(signals.readBoardSymbols("equities"), readHeldEquitySymbols(signals.readStockSymbols(), env as NodeJS.ProcessEnv)), LEVERAGED);
+}
+const contractsKey = (contracts: ReadonlyMap<string, string>) => [...contracts.values()].sort().join(",");
+
 async function refreshCalendar(input: {
   signals: MarketSignalsStore; env: EnvLike; fetchImpl: FetchLike; nowMs: number; result: MarketContextResult;
 }) {
   const { signals, nowMs, result } = input;
   for (const source of CALENDAR_SOURCES) {
     const key = CONTEXT_KEYS.calendar(source);
-    const row = signals.readContext<{ events: CalendarEvent[] }>(key);
-    if (!due(row, CALENDAR_RULES.sources[source].refreshMs, nowMs)) continue;
+    const row = signals.readContext<{ events: CalendarEvent[]; contracts?: string }>(key);
+    // A holdings change (or a watchlist edit) refetches earnings on the next cycle instead of after 6 hours.
+    const contracts = source === "finnhub" ? contractsKey(finnhubContracts(signals, input.env)) : undefined;
+    const changed = contracts !== undefined && row?.value?.contracts !== contracts;
+    if (!changed && !due(row, CALENDAR_RULES.sources[source].refreshMs, nowMs)) continue;
     try {
       const fresh = await fetchSource(source, input);
       if (fresh === null) continue;
       const events = mergeSourceEvents(row?.value?.events ?? [], fresh, nowMs);
-      signals.writeContext(key, { events }, nowMs);
+      signals.writeContext(key, contracts === undefined ? { events } : { events, contracts }, nowMs);
       result.calendar[source] = fresh.length;
     } catch (error) {
       result.errors.push(`calendar ${source}: ${message(error)}`);

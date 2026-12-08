@@ -15,12 +15,15 @@ export type MarketContextView = {
   };
 };
 
-export function readMarketContext(signals: MarketSignalsStore, market: "crypto" | "equities", nowMs: number): MarketContextView {
+/** `earningsSymbols`: the board's contracts; earnings of anything else (a name sold since the last fetch) are dropped. */
+export function readMarketContext(signals: MarketSignalsStore, market: "crypto" | "equities", nowMs: number,
+  earningsSymbols?: ReadonlySet<string>): MarketContextView {
   const sources = CALENDAR_SOURCES.filter(source => market === "equities" || source !== "finnhub");
   const rows = sources.map(source => ({ source, row: signals.readContext<{ events: CalendarEvent[] }>(CONTEXT_KEYS.calendar(source)) }));
   const aheadMs = (market === "equities" ? CALENDAR_RULES.earningsAheadDays : 7) * DAY_MS;
   const events = boardEvents(rows.flatMap(({ row }) => row?.value?.events ?? []))
-    .filter(event => event.atMs >= nowMs - CALENDAR_RULES.keepPastMs && event.atMs <= nowMs + aheadMs);
+    .filter(event => event.atMs >= nowMs - CALENDAR_RULES.keepPastMs && event.atMs <= nowMs + aheadMs)
+    .filter(event => !earningsSymbols || event.kind !== "earnings" || !event.symbol || earningsSymbols.has(event.symbol));
   const temperature = market === "crypto" ? signals.readContext<MarketTemperature>(CONTEXT_KEYS.temperature) : null;
   return {
     temperature: temperature ? { value: temperature.value, okAt: temperature.okAt, error: temperature.error } : null,

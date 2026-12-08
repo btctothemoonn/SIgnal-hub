@@ -9,8 +9,8 @@ import { readMarketContext } from "./market-context-view.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
 
 const DAY_MS = 24 * 60 * 60_000;
-// The page shows 40 waves after its category filter, so it gets them all (capped) and filters before cutting.
-const FLOW_SEND_LIMIT = 500;
+// The page shows 40 waves after its category filter, so it gets every wave of the 24 hours (already only the
+// watchlist, holdings and Asian AI contracts) and filters before cutting.
 
 // The US equities board: the hourly session snapshot with live quotes, plus minute alerts folded into waves.
 export function getMarketEquityBoardData(nowMs = Date.now()) {
@@ -23,7 +23,7 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
     const held = readHeldEquitySymbols(stockSymbols);
     boardSymbols = new Set(usWatchSymbols(signals.readBoardSymbols("equities"), held));
     asiaSymbols = new Set(asiaWatchSymbols(signals.readAsiaStockSymbols(), held));
-    context = readMarketContext(signals, "equities", nowMs);
+    context = readMarketContext(signals, "equities", nowMs, boardSymbols);
   } finally {
     signals.close();
   }
@@ -54,7 +54,7 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
     lastSession: snapshot?.lastSession ?? null,
     ...board,
     quoteAt: Math.max(0, ...tickers.filter(ticker => shown.has(ticker.symbol)).map(ticker => Date.parse(ticker.updatedAt) || 0)),
-    flow: { total: waves.length, alerts: flowEvents.length, waves: waves.slice(0, FLOW_SEND_LIMIT) },
+    flow: { total: waves.length, alerts: flowEvents.length, waves },
     health,
     latestUpdatedAt,
     // Every listed US name against its last regular close, for the category overview.

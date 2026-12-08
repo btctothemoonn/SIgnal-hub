@@ -23,6 +23,8 @@ assert.match(read("../api/market-equities/route.ts"), /getMarketEquityBoardData/
 // 2026-12-08: AI watchlist only, category overview filtering every list, Asian contracts as a 24h block.
 for (const label of ["分类涨跌", "亚洲 AI 合约 · 24h", "显示全部", "领涨", "领跌", "24h 成交额"]) assert.match(equities, new RegExp(label));
 assert.match(equities, /inCategory\(data\.flow\.waves\)/);
+// No server cap before the category filter: a quiet category must not fall behind 500+ waves of another.
+assert.doesNotMatch(read("../../lib/market-equities-view.ts"), /waves\.slice\(/);
 assert.match(read("../../lib/market-equities-view.ts"), /usWatchSymbols\(signals\.readBoardSymbols\("equities"\), held\)/);
 
 // Crypto shows the run lifecycle board.
@@ -48,7 +50,7 @@ assert.match(runners, /只作观察，不是买点/);
 for (const name of ["MarketTemperatureStrip", "EventCalendarStrip", "MacroEventTag", "FreshnessBadge"]) assert.match(runners, new RegExp(name));
 for (const name of ["EventCalendarStrip", "EarningsTag", "FreshnessBadge"]) assert.match(equities, new RegExp(name));
 assert.match(read("../../lib/market-runners-view.ts"), /readMarketContext\(signals, "crypto", nowMs\)/);
-assert.match(read("../../lib/market-equities-view.ts"), /readMarketContext\(signals, "equities", nowMs\)/);
+assert.match(read("../../lib/market-equities-view.ts"), /readMarketContext\(signals, "equities", nowMs, boardSymbols\)/);
 assert.match(readFileSync(new URL("../../../scripts/market-opportunity-worker.mjs", import.meta.url), "utf8"), /runMarketSignalsCycle\(\{ context: \{\} \}\)/,
   "the worker turns on the temperature and calendar refresh");
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { categoryStats, equityMovers } from "./equity-categories.ts";
-import { classifyEquity } from "./market-equities.ts";
+import { classifyEquity, equityBoardLists } from "./market-equities.ts";
 import { usMarketState, usSessionOn, usTradingDay } from "./us-market-calendar.ts";
 
 const H = 3_600_000;
@@ -36,7 +36,23 @@ assert.equal(equityMovers([{ symbol: "ARMUSDT", lastSession: thu.key, lastClose:
   // Sessions need a close bar keyed one hour before the close.
   const st = classifyEquity("NVDAUSDT", bars, fri.close + 2 * H);
   assert.equal(st.lastSession, fri.key);
-  assert.equal(st.sessionVolume - st.regularVolume, 9_000_000, "the 09:00 bar stays out of the weight");
+  // The 09:00 bar (09:00–09:30 pre-market + 09:30–10:00 regular) is prorated by time: half of it counts.
+  assert.equal(st.sessionVolume - st.regularVolume, 4_500_000, "half the 09:00 bar is regular trading");
+}
+// The reviewer's case: 9M traded at 09:35 lands in the 09:00 bar; it now weighs in (prorated) instead of 0.
+{
+  const bars = (symbol, opening) => [thu, fri].flatMap(s => {
+    const out = [];
+    for (let t = s.open - 30 * 60_000; t < s.close; t += H) out.push({ hourMs: t, close: 100, quoteVolume: t < s.open ? opening : 1_000_000 / 6 });
+    return out;
+  });
+  const nvda = classifyEquity("NVDAUSDT", bars("NVDAUSDT", 9_000_000), fri.close + 2 * H);
+  const amd = classifyEquity("AMDUSDT", bars("AMDUSDT", 0), fri.close + 2 * H);
+  const [chips] = categoryStats([
+    { symbol: "NVDAUSDT", price: 1, changePct: 10, sessionVolume: nvda.regularVolume },
+    { symbol: "AMDUSDT", price: 1, changePct: -10, sessionVolume: amd.regularVolume },
+  ], []);
+  assert.ok(chips.changePct > 6 && chips.changePct < 8.2, `prorated weight, was ~0%: ${chips.changePct}`);
 }
 
 // Category tiles: weighted change, counts, a one-sided market shows only its side, Asian rows without quotes still filterable.
@@ -50,6 +66,20 @@ const mover = (symbol, changePct, sessionVolume) => ({ symbol, price: 1, changeP
   assert.deepEqual([up.leader?.symbol, up.laggard], ["MUUSDT", null]);
   const ai = categoryStats([], [{ symbol: "ZHIPUUSDT", pct24h: null }]);
   assert.deepEqual(ai.map(s => [s.category, s.n, s.asiaPct]), [["AI 软件", 1, null]], "an unquoted Asian row keeps its tile");
+}
+
+// 盘外异动 after Friday's close, before the snapshot has Friday: no false +20% against Thursday; once it has
+// Friday's close (120) a price of 120 is 0%, not listed.
+{
+  const s = (lastSession, lastClose) => ({ symbol: "NVDAUSDT", lastSession, lastClose, prevClose: 90, open30: null, liveOpen30: null,
+    sessionVolume: 5_000_000, offVolume: 2_000_000, spark: [] });
+  const q = new Map([["NVDAUSDT", { price: 120, updatedAt: "" }]]);
+  const at = fri.close + H;
+  assert.deepEqual(equityBoardLists({ hourMs: 0, computedAt: "", lastSession: thu.key, symbols: [s(thu.key, 100)] }, q, at).offHours, []);
+  assert.deepEqual(equityBoardLists({ hourMs: 0, computedAt: "", lastSession: fri.key, symbols: [s(fri.key, 120)] }, q, at).offHours, []);
+  const sat = Date.parse("2026-12-12T18:00:00Z");
+  const moved = equityBoardLists({ hourMs: 0, computedAt: "", lastSession: fri.key, symbols: [s(fri.key, 100)] }, q, sat).offHours;
+  assert.equal(Math.round(moved[0].movePct), 20, "a real weekend move against Friday's close still shows");
 }
 
 console.log("ok - equity categories and reference closes");
