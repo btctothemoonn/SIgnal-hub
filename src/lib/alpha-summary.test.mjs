@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  buildAlphaSummaryPrompt,
   getAlphaSummaryDbPath,
   getAlphaSummaryBaseUrl,
   getAlphaSummaryModel,
@@ -10,7 +9,6 @@ import {
   getAlphaSummaryRefreshIntervalMs,
   isDeepSeekBaseUrl,
   isMiniMaxBaseUrl,
-  isStockSummaryRelevantItem,
   normalizeAlphaSummaryAudience,
   parseAlphaSummaryContent,
   shouldReuseCachedAlphaSummary,
@@ -29,7 +27,8 @@ for (const [scope, interval] of [["12h", 8_400_000], ["today", 8_400_000], ["3d"
 }
 assert.equal(getAlphaSummaryRefreshIntervalMs({ AI_SUMMARY_REFRESH_INTERVAL_MS: "9000000" }), 9_000_000);
 
-assert.equal(normalizeAlphaSummaryAudience("stocks"), "stocks");
+// The STOCKS audience was retired with the /stocks page (2026-12-08); old values fall back.
+assert.equal(normalizeAlphaSummaryAudience("stocks"), "signals");
 assert.equal(normalizeAlphaSummaryAudience("bad"), "signals");
 assert.equal(isMiniMaxBaseUrl("https://api.minimax.io/v1"), true);
 assert.equal(isMiniMaxBaseUrl("https://api.minimaxi.com/v1"), true);
@@ -74,12 +73,7 @@ assert.deepEqual(
     },
   ],
 );
-assert.match(getAlphaSummaryDbPath({}, "signals"), /signal-summary\.sqlite$/);
-assert.match(getAlphaSummaryDbPath({}, "stocks"), /stocks-summary\.sqlite$/);
-assert.notEqual(
-  getAlphaSummaryDbPath({}, "signals"),
-  getAlphaSummaryDbPath({}, "stocks"),
-);
+assert.match(getAlphaSummaryDbPath({}), /signal-summary\.sqlite$/);
 const repairedSummary = parseAlphaSummaryContent(`{
   "headline": "summary",
   "stocks": [{
@@ -161,13 +155,6 @@ assert.equal(
   true,
 );
 
-const stocksPeriod = getAlphaSummaryPeriod({
-  now,
-  audience: "stocks",
-});
-assert.equal(stocksPeriod.audience, "stocks");
-assert.ok(stocksPeriod.key.startsWith("stocks:"), stocksPeriod.key);
-
 const rollingWindowNow = new Date("2026-05-07T06:34:56.000Z");
 const rolling12hPeriod = getAlphaSummaryPeriod({
   now: rollingWindowNow,
@@ -191,90 +178,4 @@ assert.equal(
 );
 assert.equal(rolling24hPeriod.endAt, rollingWindowNow.toISOString());
 
-assert.equal(
-  isStockSummaryRelevantItem({
-    id: "x:1",
-    source: "X",
-    author: "@analyst",
-    createdAt: now.toISOString(),
-    text: "NVDA Blackwell demand and Microsoft capex are both moving higher.",
-    translation: null,
-    link: "",
-  }),
-  true,
-);
-
-assert.equal(
-  isStockSummaryRelevantItem({
-    id: "x:2",
-    source: "X",
-    author: "@crypto",
-    createdAt: now.toISOString(),
-    text: "A new token campaign started; BTC and ETH liquidity improved.",
-    translation: null,
-    link: "",
-  }),
-  false,
-);
-
-assert.equal(
-  isStockSummaryRelevantItem({
-    id: "x:ordinary",
-    source: "X",
-    author: "@macro",
-    createdAt: now.toISOString(),
-    text: "CPI and FOMC risk are driving QQQ, SPY, SMH and premarket breadth.",
-    translation: null,
-    link: "",
-  }),
-  true,
-);
-
-assert.equal(
-  isStockSummaryRelevantItem({
-    id: "x:cashtag",
-    source: "X",
-    author: "@earnings",
-    createdAt: now.toISOString(),
-    text: "$AAPL earnings guidance lifted after hours, with suppliers in focus.",
-    translation: null,
-    link: "",
-  }),
-  true,
-);
-
-assert.equal(
-  isStockSummaryRelevantItem({
-    id: "x:crypto-cashtag",
-    source: "X",
-    author: "@crypto",
-    createdAt: now.toISOString(),
-    text: "$BTC and $ETH perp funding improved after a crypto campaign.",
-    translation: null,
-    link: "",
-  }),
-  false,
-);
-
-const prompt = buildAlphaSummaryPrompt({
-  period: stocksPeriod,
-  items: [
-    {
-      id: "x:3",
-      source: "X",
-      author: "@analyst",
-      createdAt: now.toISOString(),
-      text: "$AMD earnings and AI GPU guidance are the focus.",
-      translation: null,
-      link: "",
-    },
-  ],
-});
-assert.match(prompt, /STOCKS/);
-assert.match(prompt, /美股/);
-assert.match(prompt, /观察池/);
-assert.match(prompt, /普通消息/);
-assert.match(prompt, /NVDA/);
-assert.match(prompt, /忽略币圈|忽略加密/);
-
-console.log("ok - alpha summary stocks audience");
+console.log("ok - alpha summary");

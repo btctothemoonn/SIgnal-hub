@@ -110,7 +110,7 @@ export function decideHynixPremiumPush(input: {
     priority: 0,
     title: `海力士溢价 ${premiumPct.toFixed(1)}%`,
     body: `已达到 ${thresholdPct}% 提醒线。数据时间 ${input.observedAt}。`,
-    target: "/stocks",
+    target: "/",
     occurredAt: input.observedAt,
     expiresAt: new Date(input.nowMs + HYNIX_PREMIUM_PUSH_TTL_MS).toISOString(),
     sourcePublishedAt: input.observedAt,

@@ -16,10 +16,6 @@ const appShell = await readFile("src/components/app-shell.tsx", "utf8");
 const appLayout = await readFile("src/app/layout.tsx", "utf8");
 const settingsPage = await readFile("src/app/settings/page.tsx", "utf8");
 const themeToggle = await readFile("src/components/theme-toggle.tsx", "utf8");
-const stocksPerformanceChart = await readFile(
-  "src/components/stocks-performance-chart.tsx",
-  "utf8",
-);
 const stocksHynixPremiumCurve = await readFile(
   "src/components/stocks-hynix-premium-curve.tsx",
   "utf8",
@@ -140,12 +136,7 @@ await test("theme defaults to dark workspace mode until user opts out", () => {
 });
 
 await test("page headings avoid mockup-like terminal typography", async () => {
-  const alphaResearch = await readFile(
-    "src/components/alpha-research-page.tsx",
-    "utf8",
-  );
   const holdingPanel = await readFile("src/components/holding-panel.tsx", "utf8");
-  assert.doesNotMatch(alphaResearch, /font-mono text-2xl font-black/);
   assert.doesNotMatch(holdingPanel, /font-mono text-lg font-black/);
   assert.doesNotMatch(settingsPage, /font-mono text-2xl font-black/);
 });
@@ -164,14 +155,6 @@ await test("settings page uses the full-site redesigned surface width", () => {
     /rounded-lg border border-line\/70 bg-panel-strong/,
   );
   assert.doesNotMatch(settingsPage, /rounded-2xl|rounded-3xl/);
-});
-
-await test("stocks performance chart uses the light product surface", () => {
-  assert.match(stocksPerformanceChart, /data-stocks-performance-chart/);
-  assert.match(stocksPerformanceChart, /bg-panel-strong/);
-  assert.match(stocksPerformanceChart, /fill="var\(--workspace-surface\)"/);
-  assert.match(stocksPerformanceChart, /stroke="var\(--line\)"/);
-  assert.doesNotMatch(stocksPerformanceChart, /bg-\[#10141f\]|fill="#10141f"|text-slate-300|border-white\/10/);
 });
 
 await test("hynix premium chart uses the dark product chart theme", () => {

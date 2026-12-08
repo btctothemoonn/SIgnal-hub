@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAlphaSummaryDbPath } from "./alpha-summary.ts";
-import { stocksPerformanceDbPath } from "./stocks-performance-data.ts";
 import { getTelegramPipelineConfig } from "./telegram-pipeline-config.ts";
 import { getXPipelineConfig } from "./x-pipeline-config.ts";
 
@@ -22,16 +21,8 @@ assert.equal(
   join(runtimeRoot, "x-pipeline.sqlite"),
 );
 assert.equal(
-  getAlphaSummaryDbPath(vercelEnv, "signals"),
+  getAlphaSummaryDbPath(vercelEnv),
   join(runtimeRoot, "signal-summary.sqlite"),
-);
-assert.equal(
-  getAlphaSummaryDbPath(vercelEnv, "stocks"),
-  join(runtimeRoot, "stocks-summary.sqlite"),
-);
-assert.equal(
-  stocksPerformanceDbPath(vercelEnv),
-  join(runtimeRoot, "stocks-data.sqlite"),
 );
 
 assert.match(

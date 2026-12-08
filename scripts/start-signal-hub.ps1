@@ -239,15 +239,11 @@ try {
       Write-Host "signal-hub-daily-brief disabled (DAILY_BRIEF_ENABLED=false)"
     }
 
-    $stocksCachePrewarmEnabled = Get-ProjectEnvValue "STOCKS_CACHE_PREWARM_ENABLED"
-    if (-not $stocksCachePrewarmEnabled -or (Test-EnvEnabled $stocksCachePrewarmEnabled)) {
-      Start-ManagedNodeProcess `
-        -Name "signal-hub-stocks-cache" `
-        -Arguments @("--experimental-strip-types", "--experimental-transform-types", "scripts\stocks-cache-worker.mjs") `
-        -RestartExisting
-    } else {
-      Write-Host "signal-hub-stocks-cache disabled (STOCKS_CACHE_PREWARM_ENABLED=false)"
-    }
+    # Hynix premium push worker (kept under its old stocks-cache name).
+    Start-ManagedNodeProcess `
+      -Name "signal-hub-stocks-cache" `
+      -Arguments @("--experimental-strip-types", "--experimental-transform-types", "scripts\stocks-cache-worker.mjs") `
+      -RestartExisting
 
     $marketAlertsEnabled = Get-ProjectEnvValue "MARKET_ALERTS_ENABLED"
     if (-not $marketAlertsEnabled -or (Test-EnvEnabled $marketAlertsEnabled)) {

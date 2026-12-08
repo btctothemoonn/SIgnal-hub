@@ -19,6 +19,16 @@ const nextConfig: NextConfig = {
   // Freeze the same version into the browser bundle and the version API.
   // Reading the first API reply as a baseline would miss an already-stale tab.
   env: { NEXT_PUBLIC_SIGNAL_HUB_VERSION: releaseVersion() },
+  // The STOCKS research page was retired on 2026-12-08; US stocks live on the equities board.
+  // Config redirects run before the auth proxy and the streaming root loading boundary,
+  // so old bookmarks and pushes get a real HTTP redirect.
+  async redirects() {
+    return ["/stocks", "/alpha"].map((source) => ({
+      source,
+      destination: "/alerts/equities",
+      permanent: false,
+    }));
+  },
   experimental: {
     cpus: 1,
     parallelServerBuildTraces: false,

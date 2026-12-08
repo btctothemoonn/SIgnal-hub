@@ -179,7 +179,7 @@ test("Legacy summaries keep their headline and honestly disclose missing target 
   const value = snapshot();
   delete value.summary.stocks;
   delete value.summary.crypto;
-  for (const audience of ["signals", "stocks"]) {
+  for (const audience of ["signals"]) {
     const html = markup(value, audience);
     assert.match(html, /市场观点集中在算力与加密资产/);
     assert.match(html, /旧版总结正在更新标的分类/);
@@ -222,7 +222,7 @@ test("Signal unknown successful generation time is labelled honestly", () => {
   assert.match(html, /本次尝试[：:]\s*2026\/10\/02 09:20/);
 });
 
-for (const audience of ["signals", "stocks"]) {
+for (const audience of ["signals"]) {
   test(`${audience} presents a single summary followed by target-grouped stock and crypto opinions`, () => {
     const html = markup(snapshot(), audience);
     assert.equal((html.match(/市场观点集中在算力与加密资产/g) ?? []).length, 1);

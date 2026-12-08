@@ -21,12 +21,10 @@ import { getWebPushConfig } from "./web-push-config.ts";
 import type { WorkerHealth } from "./web-push-store.ts";
 import { getAlphaSummaryPeriod, getAlphaSummaryRefreshIntervalMs } from "./alpha-summary.ts";
 import { getAlphaSummaryPrewarmIntervalMs } from "./alpha-summary-prewarm.ts";
-import { getStocksPrewarmIntervalMs } from "./stocks-prewarm.ts";
 import { ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
 
 type EnvLike = Record<string, string | undefined>;
-type StocksSnapshotKind = "market" | "financial" | "catalysts";
-type AlphaSummaryAudience = "signals" | "stocks";
+type AlphaSummaryAudience = "signals";
 
 export type SystemHealthStatus = "ok" | "unknown" | "warning" | "error";
 
@@ -53,37 +51,9 @@ export type SystemdServiceState = {
   detail?: string;
 };
 
-type CacheableStocksSnapshot = {
-  generatedAt: string;
-  source: "live" | "mock";
-  provider: string;
-  errors: string[];
-};
-
-const STOCKS_CACHE_CONFIG: Record<
-  StocksSnapshotKind,
-  { pathEnv: string; defaultFile: string }
-> = {
-  market: {
-    pathEnv: "STOCKS_MARKET_CACHE_PATH",
-    defaultFile: "stocks-market-snapshot.json",
-  },
-  financial: {
-    pathEnv: "STOCKS_FINANCIAL_CACHE_PATH",
-    defaultFile: "stocks-financial-snapshot.json",
-  },
-  catalysts: {
-    pathEnv: "STOCKS_CATALYST_CACHE_PATH",
-    defaultFile: "stocks-catalysts-snapshot.json",
-  },
-};
-
 const DEFAULT_STALE_MS = {
   telegram: 15 * 60 * 1000,
   x: 15 * 60 * 1000,
-  stocksMarket: 15 * 60 * 1000,
-  stocksFinancial: 8 * 60 * 60 * 1000,
-  stocksCatalysts: 45 * 60 * 1000,
   summary: 2 * 60 * 60 * 1000,
   tiger: 5 * 60 * 1000,
   marketAlerts: 3 * 60 * 1000,
@@ -137,60 +107,6 @@ export function buildSystemHealthSnapshot({
     "ok",
   );
   return { generatedAt, status, items };
-}
-
-export function summarizeCachedStocksSnapshot({
-  id,
-  label,
-  kind,
-  snapshot,
-  now = new Date(),
-  staleMs,
-}: {
-  id: string;
-  label: string;
-  kind: StocksSnapshotKind;
-  snapshot: CacheableStocksSnapshot | null;
-  now?: Date;
-  staleMs: number;
-}): SystemHealthItem {
-  if (!snapshot) {
-    return {
-      id,
-      label,
-      status: "warning",
-      detail: `${kind} cache missing`,
-      updatedAt: null,
-      stale: true,
-      meta: { kind },
-    };
-  }
-
-  const errors = Array.isArray(snapshot.errors) ? snapshot.errors.filter(Boolean) : [];
-  const stale = isStale(snapshot.generatedAt, now, staleMs);
-  const status: SystemHealthStatus =
-    snapshot.source !== "live" || errors.length > 0 || stale ? "warning" : "ok";
-  const parts = [
-    `${snapshot.provider}/${snapshot.source}`,
-    ageLabel(snapshot.generatedAt, now),
-    stale ? "stale" : "",
-    errors.length > 0 ? `${errors.length} errors` : "",
-  ].filter(Boolean);
-
-  return {
-    id,
-    label,
-    status,
-    detail: parts.join(" · "),
-    updatedAt: snapshot.generatedAt,
-    stale,
-    meta: {
-      kind,
-      provider: snapshot.provider,
-      source: snapshot.source,
-      errorCount: errors.length,
-    },
-  };
 }
 
 export function summarizeServiceState(state: SystemdServiceState): SystemHealthItem {
@@ -432,45 +348,6 @@ async function ownedReaderHealthItem(env: EnvLike, now: Date) {
   }
 }
 
-export function stocksHealthStaleMs(kind: StocksSnapshotKind, env: EnvLike) {
-  const baseline = kind === "market" ? DEFAULT_STALE_MS.stocksMarket
-    : kind === "financial" ? DEFAULT_STALE_MS.stocksFinancial : DEFAULT_STALE_MS.stocksCatalysts;
-  return Math.max(baseline, getStocksPrewarmIntervalMs(kind, env) * 1.25);
-}
-
-async function stocksHealthItems(env: EnvLike, now: Date) {
-  const market = readStocksCacheSnapshot("market", env);
-  const financial = readStocksCacheSnapshot("financial", env);
-  const catalysts = readStocksCacheSnapshot("catalysts", env);
-
-  return [
-    summarizeCachedStocksSnapshot({
-      id: "stocks-market",
-      label: "Stocks 行情",
-      kind: "market",
-      snapshot: market,
-      now,
-      staleMs: stocksHealthStaleMs("market", env),
-    }),
-    summarizeCachedStocksSnapshot({
-      id: "stocks-financial",
-      label: "Stocks 财报",
-      kind: "financial",
-      snapshot: financial,
-      now,
-      staleMs: stocksHealthStaleMs("financial", env),
-    }),
-    summarizeCachedStocksSnapshot({
-      id: "stocks-catalysts",
-      label: "Stocks 新闻/研报",
-      kind: "catalysts",
-      snapshot: catalysts,
-      now,
-      staleMs: stocksHealthStaleMs("catalysts", env),
-    }),
-  ];
-}
-
 function currentSummaryRows(dbPath: string, keys: string[]) {
   if (!existsSync(dbPath)) return [];
   let db: DatabaseSync | null = null;
@@ -499,13 +376,7 @@ function numberValue(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function alphaSummaryDbPath(env: EnvLike, audience: AlphaSummaryAudience) {
-  if (audience === "stocks") {
-    return (
-      env.STOCKS_SUMMARY_DB?.trim() ||
-      getRuntimeDataPath(env, "stocks-summary.sqlite")
-    );
-  }
+function alphaSummaryDbPath(env: EnvLike) {
   return (
     env.SIGNAL_SUMMARY_DB?.trim() ||
     env.ALPHA_SUMMARY_DB?.trim() ||
@@ -528,7 +399,7 @@ export function summaryHealthItem({
   const periods = scopes.map((scope) => getAlphaSummaryPeriod({ scope, audience, now, env }));
   let rows: Record<string, unknown>[];
   try {
-    rows = currentSummaryRows(alphaSummaryDbPath(env, audience), periods.map((period) => period.key));
+    rows = currentSummaryRows(alphaSummaryDbPath(env), periods.map((period) => period.key));
   } catch (error) {
     return healthErrorItem(`summary-${audience}`, label, error);
   }
@@ -571,33 +442,6 @@ function readJsonFile(path: string): unknown | null {
   } catch {
     return null;
   }
-}
-
-function stocksCachePath(kind: StocksSnapshotKind, env: EnvLike) {
-  const config = STOCKS_CACHE_CONFIG[kind];
-  return env[config.pathEnv]?.trim() || getRuntimeDataPath(env, config.defaultFile);
-}
-
-function readStocksCacheSnapshot(
-  kind: StocksSnapshotKind,
-  env: EnvLike,
-): CacheableStocksSnapshot | null {
-  const parsed = readJsonFile(stocksCachePath(kind, env));
-  const record = recordValue(parsed);
-  const generatedAt = stringValue(record.generatedAt);
-  const source = stringValue(record.source);
-  const provider = stringValue(record.provider);
-  if (!generatedAt || !provider || (source !== "live" && source !== "mock")) {
-    return null;
-  }
-  return {
-    generatedAt,
-    source,
-    provider,
-    errors: Array.isArray(record.errors)
-      ? record.errors.filter((item): item is string => typeof item === "string")
-      : [],
-  };
 }
 
 function recordValue(value: unknown) {
@@ -677,7 +521,6 @@ export async function getSystemHealthSnapshot({
   now?: Date;
   serviceStates?: SystemdServiceState[];
 } = {}): Promise<SystemHealthSnapshot> {
-  const stocksItems = await stocksHealthItems(env, now);
   const ownedReader = await ownedReaderHealthItem(env, now);
   let marketAlertItems: SystemHealthItem[];
   try {
@@ -712,9 +555,7 @@ export async function getSystemHealthSnapshot({
     telegramHealthItem(now),
     xHealthItem(now),
     ...(ownedReader ? [ownedReader] : []),
-    ...stocksItems,
     summaryHealthItem({ audience: "signals", label: "AI 总结(信号)", env, now }),
-    summaryHealthItem({ audience: "stocks", label: "AI 总结(Stocks)", env, now }),
     tigerHealthItem(env, now),
     ...marketAlertItems,
     webPushHealthItem(env, now),

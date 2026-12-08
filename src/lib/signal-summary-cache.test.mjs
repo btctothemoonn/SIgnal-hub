@@ -164,19 +164,6 @@ try {
   assert.equal(legacyFailure.generatedAt, null, "legacy failed-attempt timestamps cannot establish a successful generation time");
   assert.ok(legacyFailure.lastAttemptAt);
 
-  // A format migration must not bypass the Stocks audience's existing error-cache policy.
-  const stockPeriod = getAlphaSummaryPeriod({ now, audience: "stocks" });
-  const stockLegacyDb = new DatabaseSync(legacyPath);
-  stockLegacyDb.prepare("update alpha_summary_cache set period_key = ?, period_json = ?, generated_at = ?").run(
-    stockPeriod.key, JSON.stringify(stockPeriod), now.toISOString(),
-  );
-  stockLegacyDb.close();
-  const callsBeforeStockFallback = calls;
-  const stockFallback = await getOrCreateAlphaSummary({ now, audience: "stocks", env: { ...env, STOCKS_SUMMARY_DB: legacyPath } });
-  assert.equal(stockFallback.status, "error", "a retained Stocks error still observes its existing cache interval during migration");
-  assert.equal(stockFallback.summary.headline, "Legacy retained content");
-  assert.equal(stockFallback.summary.stocks, undefined);
-  assert.equal(calls, callsBeforeStockFallback, "a legacy Stocks error must not trigger a provider request before its cache interval expires");
   console.log("ok - signal summary keeps successful evidence and honest cache freshness on failure");
 } finally {
   globalThis.fetch = originalFetch;
