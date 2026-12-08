@@ -16,6 +16,7 @@ import {
   summarizeLedger,
   withFunding,
 } from "./signal-ledger.ts";
+import { observeSummary, progressCell } from "./scorecard-format.ts";
 import { createTriggerRecorder } from "./market-trigger-snapshots.ts";
 import { openMarketSignalsStore } from "./market-signals.ts";
 import { runMarketSignalsCycle } from "./market-signals-worker.ts";
@@ -221,6 +222,27 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.equal(find(summarizeLedger([...runRows(7, 10), ...runRows(13, -3)]), "run").horizons.find(h => h.key === "24h").hitPct, 35);
   assert.equal(find(summarizeLedger(runRows(3, 2)), "watch").status, "observe");
   assert.equal(find(summarizeLedger(rows(3, 2, { variant: "medium" })), "exitMedium").trade.n, 3, "medium exits are simulated too");
+  // Review page: a watched simulated group with no closed trade shows no win rate (no fallback to the horizon hit rate),
+  // and a late signal is not counted as running.
+  const openRun = (id, over = {}) => ledgerRow({ id, kind: "runner_run", symbol: `${id}USDT`, direction: "long",
+    outcome: { horizons: { "4h": { pct: 5 } }, trade: null, open: { markPct: 5, exitLine: 80 }, lastBarAt: T }, ...over });
+  const noClose = find(summarizeLedger([openRun("A"), openRun("B", { late: true })]), "run");
+  assert.equal(noClose.trade, null);
+  assert.equal(observeSummary(noClose).win, "—");
+  assert.equal(observeSummary(noClose).mean, "—");
+  assert.deepEqual([progressCell(noClose).done, progressCell(noClose).open], ["0", "1"]);
+  // A signal ended for missing data (settled + incomplete, no trade) is neither closed nor running.
+  const ended = ledgerRow({ id: "E", kind: "runner_run", symbol: "EUSDT", direction: "long", status: "settled",
+    outcome: { horizons: {}, trade: null, open: null, incomplete: true, lastBarAt: T } });
+  const closedAndEnded = find(summarizeLedger([...runRows(1, 4), ended]), "run");
+  assert.deepEqual([progressCell(closedAndEnded).label, progressCell(closedAndEnded).done, progressCell(closedAndEnded).open], ["模拟交易 已平仓 / 进行中", "1", "0"]);
+  assert.equal(observeSummary(closedAndEnded).win, "100%");
+  // A closed trade whose horizons are still open stays out of the running count.
+  assert.equal(find(summarizeLedger(runRows(1, 4).map(row => ({ ...row, status: "open" }))), "run").counts.tradeOpen, 0);
+  // Groups without simulated trades keep horizon settled / open and the horizon hit rate.
+  const gap = { trade: null, backtest: null, counts: { total: 2, open: 1, settled: 1, late: 0 },
+    horizons: [{ key: "day", label: "d", subset: "all", n: 1, meanPct: 2, medianPct: 2, hitPct: 100 }] };
+  assert.deepEqual([progressCell(gap).label, progressCell(gap).done, progressCell(gap).open, observeSummary(gap).win], ["已结算 / 进行中", "1", "1", "100%"]);
   // Observe groups never get a status light; the compare subset only takes large gaps.
   const gaps = [
     ledgerRow({ id: "g1", kind: "equity_gap", variant: "down", direction: "short", detail: { gapPct: -9 }, outcome: { horizons: { day: { pct: 1 }, next: { pct: -3 } }, trade: null, lastBarAt: T } }),

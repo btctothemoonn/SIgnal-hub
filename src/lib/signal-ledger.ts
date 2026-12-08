@@ -481,7 +481,11 @@ export type ScorecardTradeStats = {
 
 export type ScorecardGroup = {
   key: string; market: LedgerMarket; label: string; direction: LedgerDirection; mode: "trade" | "observe"; rule: string;
-  counts: { total: number; open: number; settled: number; late: number };
+  counts: {
+    total: number; open: number; settled: number; late: number;
+    /** Simulated-trade kinds only: on-time signals whose trade is still running (not closed, not ended for missing data). */
+    tradeOpen?: number;
+  };
   trade: ScorecardTradeStats | null;
   horizons: ScorecardHorizon[];
   backtest: ScorecardBacktest | null;
@@ -614,6 +618,7 @@ export function summarizeLedger(rows: readonly LedgerEntry[], sinceMs = -Infinit
       counts: {
         total: members.length, open: members.filter(row => row.status === "open").length,
         settled: members.filter(row => row.status === "settled").length, late: members.filter(row => row.late).length,
+        ...(SIMULATED_KINDS.has(def.kind) ? { tradeOpen: onTime.filter(row => row.status === "open" && !row.outcome?.trade).length } : {}),
       },
       trade, horizons: horizonRows(def, onTime), backtest: def.backtest, status: statusFor(def, trade),
       compareLabel: def.compare?.label,
