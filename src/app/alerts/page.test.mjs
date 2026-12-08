@@ -17,7 +17,7 @@ assert.match(source, /MarketEquityBoard/);
 assert.match(source, /getMarketEquityBoardData/);
 const equities = read("../../components/market-equity-board.tsx");
 assert.match(equities, /\/api\/market-equities/);
-for (const label of ["休市异动", "开盘跳空", "大涨后破位", "强势榜", "实时异动流", "距开盘", "刷新行情"]) assert.match(equities, new RegExp(label));
+for (const label of ["盘外异动", "开盘跳空", "大涨后破位", "强势榜", "实时异动流", "常规开盘", "刷新行情"]) assert.match(equities, new RegExp(label));
 assert.match(equities, /EQUITY_BACKTEST/, "shows the replay results next to the live lists");
 assert.match(read("../api/market-equities/route.ts"), /getMarketEquityBoardData/);
 

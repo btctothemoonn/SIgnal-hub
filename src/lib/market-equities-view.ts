@@ -1,3 +1,4 @@
+import { readEquityHoldings } from "./equity-holdings-reader.ts";
 import { buildAlertFlow, type FlowAlert } from "./market-alert-flow.ts";
 import { MARKET_TICKER_FRESH_MS } from "./market-alerts-core.ts";
 import { getMarketAlertsStore } from "./market-alerts-store.ts";
@@ -12,12 +13,13 @@ const FLOW_LIMIT = 40;
 // The US equities board: the hourly session snapshot with live quotes, plus minute alerts folded into waves.
 export function getMarketEquityBoardData(nowMs = Date.now()) {
   const signals = openMarketSignalsStore(marketSignalsDbPath());
-  let snapshot, boardSymbols, scorecard, context;
+  let snapshot, boardSymbols, scorecard, context, stockSymbols;
   try {
     snapshot = signals.readEquitySnapshot();
     boardSymbols = new Set(signals.readBoardSymbols("equities"));
     scorecard = boardScorecard(signals.ledger.readScorecard(), ["breakdown"]);
     context = readMarketContext(signals, "equities", nowMs);
+    stockSymbols = signals.readStockSymbols();
   } finally {
     signals.close();
   }
@@ -51,6 +53,8 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
     scorecard,
     // Macro calendar plus earnings of the board's names.
     context,
+    // Stock contracts and Tiger positions, for the calendar and the 「持仓」 marks.
+    holdings: readEquityHoldings(stockSymbols),
   };
 }
 

@@ -1,0 +1,255 @@
+"use client";
+
+import { FreshnessBadge } from "@/components/market-context";
+import {
+  CALENDAR_ZONE_LABEL, calendarItems, calendarWeeks, countdown, dayKey, dayLabel, formatTime, nextUp, upcomingItems,
+  type CalendarItem, type CalendarTicker,
+} from "@/lib/calendar-display";
+import { holdingLabel, type EquityHolding, type EquityHoldings } from "@/lib/equity-holdings";
+import { CALENDAR_RULES } from "@/lib/market-calendar";
+import type { MarketContextView } from "@/lib/market-context-view";
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+/** The holding monitor scans every few minutes; Tiger's worker about hourly. */
+const HOLDINGS_LATE_MS = 30 * 60_000;
+const HOLDINGS_STALE_MS = 6 * HOUR_MS;
+
+const KIND_STYLE: Record<CalendarItem["kind"], string> = {
+  fomc: "bg-danger-soft text-danger",
+  macro: "bg-info-soft text-info",
+  earnings: "bg-workspace-surface-raised text-foreground",
+};
+
+function mineStyle(item: CalendarItem) {
+  if (item.mine === "held") return "bg-warning-soft shadow-[inset_3px_0_0_var(--color-warning)]";
+  if (item.mine === "related") return "shadow-[inset_3px_0_0_color-mix(in_oklab,var(--color-warning)_55%,transparent)]";
+  return "";
+}
+
+/** 「AVGO：SOXL 成分股」 for the line under an earnings row. */
+function relationText(tickers: readonly CalendarTicker[]) {
+  return tickers.flatMap(t => [
+    ...(t.held.length ? [`${t.ticker} 持仓 ${t.held.map(holdingLabel).join("、")}`] : []),
+    ...(t.relations.length ? [`${t.ticker}：${t.relations.map(r => `${r.heldName} ${r.reason}`).join("、")}`] : []),
+  ]).join(" · ");
+}
+
+function Tickers({ tickers }: { tickers: readonly CalendarTicker[] }) {
+  return (
+    <>
+      {tickers.map((t, index) => (
+        <span key={t.ticker}>
+          {index ? <span className="font-normal text-muted">、</span> : null}
+          <span data-ticker-mine={t.held.length ? "held" : t.relations.length ? "related" : undefined}
+            className={t.held.length ? "font-extrabold text-warning" : t.relations.length ? "font-bold text-warning" : "font-bold"}>{t.ticker}</span>
+        </span>
+      ))}
+    </>
+  );
+}
+
+function itemSub(item: CalendarItem) {
+  if (item.kind !== "earnings") return item.detail;
+  const when = item.range ? `${item.session} ${item.range}` : item.session;
+  const mine = relationText(item.tickers);
+  return [when, mine].filter(Boolean).join(" · ");
+}
+
+/** One release as a compact row (grid cell and timeline). */
+function ItemRow({ item, nowMs, compact }: { item: CalendarItem; nowMs: number; compact?: boolean }) {
+  const sub = itemSub(item);
+  const past = item.untilMs < nowMs;
+  return (
+    <div data-calendar-event={item.kind} data-mine={item.mine ?? undefined}
+      className={`min-w-0 rounded-md px-1.5 py-1 text-[12px] leading-snug ${KIND_STYLE[item.kind]} ${mineStyle(item)} ${past ? "opacity-50" : ""}`}>
+      <div className="flex min-w-0 items-baseline gap-1.5">
+        <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-80">{item.time}</span>
+        <span className="min-w-0 font-bold">
+          {item.kind === "earnings" ? <><Tickers tickers={item.tickers} /><span className="ml-1 font-normal text-muted">财报</span></> : item.title}
+        </span>
+      </div>
+      {sub ? <span className={`block text-[10.5px] text-muted ${compact ? "truncate" : ""}`} title={sub}>{sub}</span> : null}
+    </div>
+  );
+}
+
+function HoldingsStrip({ holdings, items, nowMs }: { holdings: EquityHoldings; items: readonly CalendarItem[]; nowMs: number }) {
+  const byTicker = new Map<string, EquityHolding[]>();
+  for (const h of holdings.positions) byTicker.set(h.ticker, [...(byTicker.get(h.ticker) ?? []), h]);
+  const ahead = upcomingItems(items, nowMs);
+  const macro = ahead.filter(item => item.kind !== "earnings" && item.atMs - nowMs <= 7 * DAY_MS).slice(0, 3);
+  return (
+    <div data-holdings-strip className="mb-3 grid grid-cols-1 gap-2 min-[480px]:grid-cols-2 sm:flex sm:flex-wrap">
+      {[...byTicker].map(([ticker, held]) => {
+        const own = ahead.filter(item => item.tickers.some(t => t.ticker === ticker && t.held.length));
+        const related = ahead.flatMap(item => item.tickers.filter(t => t.relations.some(r => r.held === ticker))
+          .map(t => ({ item, ticker: t.ticker, reason: t.relations.find(r => r.held === ticker)!.reason })));
+        return (
+          <div key={ticker} data-holding={ticker} className="min-w-0 rounded-lg border-[1.5px] sm:min-w-52 border-warning bg-warning-soft px-2.5 py-1.5 sm:shrink">
+            <div className="flex flex-wrap items-baseline gap-x-1.5">
+              <b className="text-[13.5px] text-foreground">{held[0].name}</b>
+              {held.map(h => (
+                <span key={h.instrument} className={`rounded-full px-1.5 text-[10.5px] font-bold ${h.side === "LONG" ? "bg-success-soft text-success" : "bg-danger-soft text-danger"}`}>{holdingLabel(h)}</span>
+              ))}
+            </div>
+            <div className="mt-0.5 text-[11px] text-muted">
+              {own.length ? <>财报 <b className="text-warning">{own.map(item => `${dayLabel(item.day).date} ${item.time}`).join("、")}</b></>
+                : related.length ? <>{related.slice(0, 2).map(r => <span key={r.ticker + r.item.id} className="mr-1.5">{r.reason} <b className="text-warning">{r.ticker} {dayLabel(r.item.day).date} {r.item.time}</b></span>)}</>
+                  : "14 天内没有相关财报"}
+            </div>
+          </div>
+        );
+      })}
+      {macro.length ? (
+        <div className="min-w-0 rounded-lg border border-line px-2.5 py-1.5 text-[11px] text-muted sm:min-w-44">
+          <b className="text-[12px] text-foreground">影响全部持仓</b>
+          <div className="mt-0.5">{macro.map(item => `${item.title} ${dayLabel(item.day).date} ${item.time}`).join(" · ")}</div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function NextUp({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: number }) {
+  const next = nextUp(items, nowMs);
+  if (!next.length) return null;
+  return (
+    <ol aria-label="接下来" className="mb-3 grid grid-cols-2 gap-2 lg:grid-cols-4">
+      {next.map(item => {
+        const { date, weekday } = dayLabel(item.day);
+        const soon = item.atMs - nowMs <= DAY_MS;
+        return (
+          <li key={item.id} data-next-up={item.kind}
+            className={`min-w-0 rounded-lg border px-2.5 py-2 ${item.mine === "held" ? "border-warning bg-warning-soft" : item.kind === "fomc" ? "border-transparent bg-danger-soft" : item.kind === "macro" ? "border-transparent bg-info-soft" : "border-line"}`}>
+            <div className="text-[11px] text-muted">{weekday} {date}{item.range ? " · 约" : ""}</div>
+            <div className="font-mono text-lg font-extrabold leading-tight tabular-nums text-foreground">{item.range && item.kind === "earnings" && item.session === "盘前" ? item.range : item.time.replace("≈", "")}</div>
+            <div className="truncate text-[12.5px] font-bold text-foreground">
+              {item.kind === "earnings" ? <><Tickers tickers={item.tickers} /> 财报</> : item.title}
+            </div>
+            <div className="truncate text-[11px] text-muted" title={itemSub(item) ?? undefined}>{itemSub(item)}</div>
+            <div className={`text-[11px] font-bold ${soon ? "text-warning" : "text-muted"}`}>{countdown(item.atMs - nowMs)}</div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function MonthGrid({ items, nowMs, untilMs }: { items: readonly CalendarItem[]; nowMs: number; untilMs: number }) {
+  const today = dayKey(nowMs);
+  const byDay = new Map<string, CalendarItem[]>();
+  for (const item of items) byDay.set(item.day, [...(byDay.get(item.day) ?? []), item]);
+  const lastDay = dayKey(untilMs);
+  return (
+    <div data-calendar-grid className="hidden overflow-hidden rounded-lg border border-line lg:block">
+      <div className="grid grid-cols-7 border-b border-line bg-workspace-surface-raised text-[11px] font-bold text-muted">
+        {["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map(day => <div key={day} className="px-2 py-1">{day}</div>)}
+      </div>
+      {calendarWeeks(nowMs, untilMs).map(week => (
+        <div key={week[0]} className="grid grid-cols-7 border-b border-line last:border-b-0">
+          {week.map(key => {
+            const past = key < today, isToday = key === today, beyond = key > lastDay;
+            const dayItems = byDay.get(key) ?? [];
+            return (
+              <div key={key} data-calendar-day={key} data-today={isToday || undefined}
+                className={`min-h-24 min-w-0 border-r border-line p-1.5 last:border-r-0 ${isToday ? "bg-accent-soft/40 shadow-[inset_0_0_0_2px_var(--color-accent)]" : ""} ${past || beyond ? "opacity-45" : ""}`}>
+                <div className={`flex justify-between text-[11px] font-bold ${isToday ? "text-accent" : "text-muted"}`}>
+                  <span>{dayLabel(key).date}</span>{isToday ? <span>今天</span> : null}
+                </div>
+                <div className="mt-1 grid gap-1">{dayItems.map(item => <ItemRow key={item.id} item={item} nowMs={nowMs} compact />)}</div>
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Timeline({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: number }) {
+  const today = dayKey(nowMs);
+  const days = new Map<string, CalendarItem[]>([[today, []]]);
+  for (const item of upcomingItems(items, nowMs)) days.set(item.day, [...(days.get(item.day) ?? []), item]);
+  return (
+    <ol data-calendar-timeline className="relative ml-12 border-l-2 border-line pl-3 lg:hidden">
+      {[...days].sort(([a], [b]) => a.localeCompare(b)).map(([key, dayItems]) => {
+        const { date, weekday } = dayLabel(key);
+        const row = (item: CalendarItem) => (
+          <li key={item.id} className="relative my-1.5">
+            <span className="absolute -left-[4.1rem] top-1 w-11 text-right font-mono text-[11px] tabular-nums text-muted">{item.time}</span>
+            <span aria-hidden className={`absolute -left-[1.1rem] top-1.5 size-2 rounded-full ${item.mine ? "bg-warning" : item.kind === "fomc" ? "bg-danger" : item.kind === "macro" ? "bg-info" : "bg-muted"}`} />
+            <ItemRow item={item} nowMs={nowMs} />
+          </li>
+        );
+        const nowLine = (
+          <li key="now" data-now-line className="relative my-2 -ml-4 border-t-2 border-dashed border-accent">
+            <span className="absolute -top-2.5 right-0 bg-workspace-surface px-1 text-[10px] font-extrabold text-accent">现在 {formatTime(nowMs)}</span>
+          </li>
+        );
+        return (
+          <li key={key}>
+            <div className={`-ml-[4.6rem] mt-2 text-[11px] font-extrabold ${key === today ? "text-accent" : "text-muted"}`}>{key === today ? "今天 " : ""}{date} {weekday}</div>
+            <ol>
+              {key !== today ? dayItems.map(row) : (() => {
+                const cut = dayItems.findIndex(item => item.atMs > nowMs);
+                const at = cut === -1 ? dayItems.length : cut;
+                return [...dayItems.slice(0, at).map(row), nowLine, ...dayItems.slice(at).map(row)];
+              })()}
+            </ol>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/**
+ * Upcoming releases in UTC+8: a two-to-three-week calendar on wide screens, a timeline on phones, a
+ * countdown row for the next few, and (equities) the user's stock holdings with their earnings.
+ */
+export function EventCalendarStrip({ calendar, nowMs, market, holdings }: {
+  calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities"; holdings?: EquityHoldings | null;
+}) {
+  const aheadMs = (market === "equities" ? CALENDAR_RULES.earningsAheadDays : 7) * DAY_MS;
+  const events = calendar.events.filter(event => event.atMs >= nowMs - 7 * DAY_MS && event.atMs <= nowMs + aheadMs &&
+    (market === "equities" || event.kind !== "earnings"));
+  const positions = market === "equities" ? holdings?.positions ?? [] : [];
+  const items = calendarItems(events, positions);
+  const holdingsAt = holdings ? Math.max(Date.parse(holdings.contractsAt ?? "") || 0, Date.parse(holdings.stocksAt ?? "") || 0) || null : null;
+  const anyAhead = upcomingItems(items, nowMs).length > 0;
+  return (
+    <section aria-label="事件日历" data-event-calendar className="min-w-0 rounded-xl bg-workspace-surface p-3">
+      <header className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h2 className="text-sm font-bold text-foreground">事件日历 <span className="text-xs font-normal text-muted">{CALENDAR_ZONE_LABEL}（新加坡时间）· 未来 {aheadMs / DAY_MS} 天</span></h2>
+        <span className="flex flex-wrap gap-x-3 text-[11px] text-muted">
+          {calendar.sources.map(source => {
+            const rules = CALENDAR_RULES.sources[source.source];
+            return <FreshnessBadge key={source.source} label={rules.label} atMs={source.okAt} nowMs={nowMs}
+              warnMs={rules.warnMs} staleMs={rules.staleMs} failed={Boolean(source.error)} />;
+          })}
+          {market === "equities" && holdings ? <FreshnessBadge label="持仓" atMs={holdingsAt} nowMs={nowMs} warnMs={HOLDINGS_LATE_MS} staleMs={HOLDINGS_STALE_MS} empty="未读到" /> : null}
+        </span>
+      </header>
+      {positions.length ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} /> : null}
+      {anyAhead ? <>
+        <NextUp items={items} nowMs={nowMs} />
+        <MonthGrid items={items} nowMs={nowMs} untilMs={nowMs + aheadMs} />
+        <Timeline items={items} nowMs={nowMs} />
+      </> : <p className="py-3 text-center text-xs text-muted">未来 {aheadMs / DAY_MS} 天没有已公布的重要事件</p>}
+      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted">
+        <span><i className="mr-1 inline-block size-2 rounded-sm bg-danger" />美联储</span>
+        <span><i className="mr-1 inline-block size-2 rounded-sm bg-info" />经济数据</span>
+        {market === "equities" ? <>
+          <span><i className="mr-1 inline-block size-2 rounded-sm bg-muted" />财报</span>
+          <span><i className="mr-1 inline-block size-2 rounded-sm bg-warning" />和你的持仓相关</span>
+          <span>≈ 为估计时间：财报只知道盘前/盘后，按惯例时段换算</span>
+        </> : null}
+      </div>
+      <p className="mt-1 text-[11px] text-muted">
+        时间均为 {CALENDAR_ZONE_LABEL}。FOMC 来自美联储官网；CPI、非农等美国重要数据来自 Forex Factory 周历，只含本周（每周日更新下周）
+        {market === "equities" ? "；财报日期来自 Finnhub，只列本页合约对应的公司；持仓来自合约持仓监控和老虎账户，关联关系为手工维护的映射表" : ""}。
+      </p>
+    </section>
+  );
+}

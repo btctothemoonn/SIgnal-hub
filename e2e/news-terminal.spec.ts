@@ -214,7 +214,7 @@ test("a sharp crypto crash and a separate equity board open the chosen Binance m
   await expect(page.getByRole("link", { name: "美股与 ETF" })).toHaveAttribute("aria-current", "page");
   // The equities board leads with off-hours moves while the US market is closed and with today's gaps in session.
   const phase = usMarketState(Date.now()).phase;
-  const lead = page.getByRole("region", { name: phase === "open" ? "今日开盘跳空" : "休市异动", exact: true });
+  const lead = page.getByRole("region", { name: phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
   const aaoi = lead.getByRole("link", { name: "查看 AAOI 实时行情" });
   await expect(aaoi).toHaveAttribute("href", "/news?symbol=AAOIUSDT");
   await expect(page.locator("#equity-DOGEUSDT, #equity-XAUUSDT")).toHaveCount(0);

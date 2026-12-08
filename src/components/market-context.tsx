@@ -1,8 +1,10 @@
 "use client";
 
-// Shared freshness badge, the market temperature strip and the event calendar for the alert boards.
+// Shared freshness badge, the market temperature strip and the event tags for the alert boards
+// (the calendar itself is event-calendar.tsx).
 import { useEffect, useState, type ReactNode } from "react";
-import { CALENDAR_RULES, earningsFor, macroEventsNear, newYorkDate, type CalendarEvent, type CalendarSource } from "@/lib/market-calendar";
+import { earningsWhen } from "@/lib/calendar-display";
+import { earningsFor, macroEventsNear, type CalendarEvent, type CalendarSource } from "@/lib/market-calendar";
 import type { MarketContextView } from "@/lib/market-context-view";
 import { REGIME_RESEARCH, TEMPERATURE_RULES } from "@/lib/market-temperature";
 
@@ -14,7 +16,6 @@ const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute
 const dayTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai",
 });
-const dayFormatter = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", weekday: "short", timeZone: "Asia/Shanghai" });
 const shanghaiDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" });
 
 export function ageText(ms: number) {
@@ -138,100 +139,6 @@ export function MarketTemperatureStrip({ temperature, nowMs }: { temperature: Ma
   );
 }
 
-// Earnings are dated in New York (盘后 on the 8th is early on the 9th in Beijing).
-function usDay(atMs: number) {
-  const [, month, day] = newYorkDate(atMs).split("-");
-  return `美东 ${Number(month)}/${Number(day)}`;
-}
-
-function eventTime(event: CalendarEvent) {
-  if (event.kind !== "earnings") return timeFormatter.format(event.atMs);
-  const timing = event.timing === "bmo" ? "盘前" : event.timing === "amc" ? "盘后" : event.timing === "dmh" ? "盘中" : "时间未定";
-  return `${usDay(event.atMs)} ${timing}`;
-}
-
-/** Earnings of a day grouped by session label, in time order (no Map.groupBy: older iOS Safari lacks it). */
-function groupEarnings(events: readonly CalendarEvent[]) {
-  const groups = new Map<string, CalendarEvent[]>();
-  for (const event of events) {
-    if (event.kind !== "earnings") continue;
-    const when = eventTime(event);
-    groups.set(when, [...(groups.get(when) ?? []), event]);
-  }
-  return [...groups];
-}
-
-function eventDetail(event: CalendarEvent) {
-  const head = event.rows?.find(row => row.forecast || row.previous);
-  // The numbers first: on a narrow column the English title is what gets cut off.
-  if (head) return `预期 ${head.forecast ?? "—"} · 前值 ${head.previous ?? "—"} · ${head.title}`;
-  return event.detail ?? null;
-}
-
-/**
- * Upcoming releases, grouped by day (Beijing time). Crypto shows macro only; equities adds board earnings.
- */
-export function EventCalendarStrip({ calendar, nowMs, market }: { calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities" }) {
-  const aheadMs = (market === "equities" ? CALENDAR_RULES.earningsAheadDays : 7) * DAY_MS;
-  const upcoming = calendar.events.filter(event => event.atMs >= nowMs - 2 * HOUR_MS && event.atMs <= nowMs + aheadMs &&
-    (market === "equities" || event.kind !== "earnings"));
-  const days = new Map<string, CalendarEvent[]>();
-  for (const event of upcoming) {
-    const key = shanghaiDate.format(event.atMs);
-    days.set(key, [...(days.get(key) ?? []), event]);
-  }
-  const shown = [...days].slice(0, 7);
-  return (
-    <section aria-label="事件日历" data-event-calendar className="min-w-0 rounded-xl bg-workspace-surface p-3">
-      <header className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <h2 className="text-sm font-bold text-foreground">事件日历 <span className="text-xs font-normal text-muted">北京时间 · 未来 {aheadMs / DAY_MS} 天</span></h2>
-        <span className="flex flex-wrap gap-x-3 text-[11px] text-muted">
-          {calendar.sources.map(source => {
-            const rules = CALENDAR_RULES.sources[source.source];
-            return <FreshnessBadge key={source.source} label={rules.label} atMs={source.okAt} nowMs={nowMs}
-              warnMs={rules.warnMs} staleMs={rules.staleMs} failed={Boolean(source.error)} />;
-          })}
-        </span>
-      </header>
-      {shown.length ? (
-        <ol className="grid gap-x-4 gap-y-2 sm:grid-cols-2 xl:grid-cols-3">
-          {shown.map(([key, events]) => (
-            <li key={key} className="min-w-0">
-              <div className="text-[11px] font-semibold text-muted">{dayFormatter.format(events[0].atMs)}</div>
-              <ul className="mt-0.5 grid min-w-0 grid-cols-1 gap-1">
-                {events.filter(event => event.kind !== "earnings").map(event => {
-                  const soon = event.atMs > nowMs && event.atMs - nowMs <= DAY_MS;
-                  const detail = eventDetail(event);
-                  return (
-                    <li key={event.id} data-calendar-event={event.kind} className="min-w-0 text-[12.5px] leading-snug">
-                      <span className="mr-1.5 font-mono text-[11px] tabular-nums text-muted">{eventTime(event)}</span>
-                      <b className={soon ? "text-warning" : "text-foreground"}>{event.title}</b>
-                      {soon ? <span className="ml-1 text-[11px] text-warning">24 小时内</span> : null}
-                      {detail ? <span className="block truncate text-[11px] text-muted" title={detail}>{detail}</span> : null}
-                    </li>
-                  );
-                })}
-                {/* Earnings of one session in one line: 美东 12/9 盘后 ADBE、AVGO. */}
-                {groupEarnings(events).map(([when, group]) => (
-                  <li key={when} data-calendar-event="earnings" className="min-w-0 text-[12.5px] leading-snug">
-                    <span className="mr-1.5 font-mono text-[11px] tabular-nums text-muted">{when}</span>
-                    <span className="text-muted">财报 </span>
-                    <b className="text-foreground">{group.map(event => event.title.replace(/ 财报$/, "")).join("、")}</b>
-                  </li>
-                ))}
-              </ul>
-            </li>
-          ))}
-        </ol>
-      ) : <p className="py-3 text-center text-xs text-muted">未来 {aheadMs / DAY_MS} 天没有已公布的重要事件</p>}
-      <p className="mt-2 text-[11px] text-muted">
-        FOMC 来自美联储官网；CPI、非农等美国重要数据来自 Forex Factory 周历，只含本周（每周日更新下周）
-        {market === "equities" ? "；财报日期来自 Finnhub，只列本页合约对应的公司" : ""}。
-      </p>
-    </section>
-  );
-}
-
 /** "CPI 前后触发": a macro release within 12 hours of the signal. */
 export function MacroEventTag({ events, atMs }: { events: readonly CalendarEvent[]; atMs: number }) {
   const near = macroEventsNear(events, atMs);
@@ -252,7 +159,7 @@ export function EarningsTag({ events, symbol, nowMs }: { events: readonly Calend
   return (
     <span data-event-tag="earnings" title={past ? "刚发布财报，跳空和波动可能来自财报" : "财报前后波动和跳空会放大"}
       className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${soon ? "bg-warning-soft text-warning" : "bg-info-soft text-info"}`}>
-      {past ? `${usDay(event.atMs)} 已发财报` : `财报 ${eventTime(event)}`}
+      {past ? `${earningsWhen(event).date} 已发财报` : `财报 ${earningsWhen(event).date} ${earningsWhen(event).time}`}
     </span>
   );
 }

@@ -1,5 +1,8 @@
 // NYSE regular sessions in UTC: 09:30-16:00 America/New_York, with US daylight saving time,
 // exchange holidays and 13:00 early closes. Holidays are listed per year; extend the table each year.
+// Since Sunday 2026-12-06 Nasdaq and NYSE Arca trade 23/5: a night session 21:00-04:00 New York belongs
+// to the next trading day, then pre-market 04:00-09:30, regular 09:30-16:00, post-market to 20:00
+// (17:00 after a 13:00 early close) and a one-hour pause before the next night session.
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -57,38 +60,73 @@ export function usSessionsBetween(fromMs: number, toMs: number): UsSession[] {
   return out;
 }
 
-export type UsMarketPhase = "open" | "pre" | "post" | "overnight" | "closed";
+/** First night session: Sunday 2026-12-06 21:00 New York (EST). Earlier nights had no trading. */
+export const US_NIGHT_SESSION_START_MS = Date.UTC(2026, 11, 7, 2);
+
+export type UsTradingDay = UsSession & {
+  /** 21:00 New York the evening before; null before 23/5 trading started. */
+  nightStart: number | null;
+  /** 04:00 New York. */
+  preStart: number;
+  /** 20:00 New York, or 17:00 after an early close. */
+  postEnd: number;
+};
+
+/** The extended trading day around a regular session. */
+export function usTradingDay(session: UsSession): UsTradingDay {
+  // DST switches at 02:00 on a Sunday, so no session's evening-before to open spans a switch.
+  const nightStart = session.open - 12.5 * HOUR_MS;
+  return {
+    ...session,
+    nightStart: nightStart >= US_NIGHT_SESSION_START_MS ? nightStart : null,
+    preStart: session.open - 5.5 * HOUR_MS,
+    postEnd: session.close + 4 * HOUR_MS,
+  };
+}
+
+export type UsMarketPhase = "night" | "pre" | "open" | "post" | "pause" | "closed";
 
 /**
- * Where the US market is at `nowMs`: in a regular session, pre-market (04:00-09:30 New York),
- * post-market (16:00-20:00), overnight between two sessions, or closed for a weekend or holiday.
+ * Where the US market is at `nowMs` under 23/5 trading: the night session, pre-market, the regular
+ * session, post-market, the nightly one-hour pause, or closed (weekend, holiday, or before 23/5 a night).
+ * `day` is the trading day running now or coming next; `phaseEnd` is when the current phase ends.
  */
 export function usMarketState(nowMs: number) {
-  let last: UsSession | null = null;
-  for (let day = Math.floor(nowMs / DAY_MS) * DAY_MS; !last; day -= DAY_MS) {
+  let current: UsSession | null = null;
+  for (let day = Math.floor(nowMs / DAY_MS) * DAY_MS - DAY_MS; !current; day += DAY_MS) {
     const session = usSessionOn(day);
-    if (session && session.open <= nowMs) last = session;
+    if (session && usTradingDay(session).postEnd > nowMs) current = session;
   }
-  let next: UsSession | null = null;
-  for (let day = Math.floor(nowMs / DAY_MS) * DAY_MS; !next; day += DAY_MS) {
-    const session = usSessionOn(day);
-    if (session && session.open > nowMs) next = session;
-  }
-  const inSession = nowMs < last.close;
+  const day = usTradingDay(current!);
+  const previous = previousSession(current!);
+  const start = day.nightStart ?? day.preStart;
   let phase: UsMarketPhase;
-  if (inSession) phase = "open";
-  else if (nowMs < last.close + 4 * HOUR_MS) phase = "post";
-  else if (next.open - nowMs <= 5.5 * HOUR_MS) phase = "pre";
-  // A gap longer than a normal night spans a weekend or a holiday.
-  else phase = next.open - last.close > 24 * HOUR_MS ? "closed" : "overnight";
+  let phaseEnd: number;
+  if (nowMs >= day.close) [phase, phaseEnd] = ["post", day.postEnd];
+  else if (nowMs >= day.open) [phase, phaseEnd] = ["open", day.close];
+  else if (nowMs >= day.preStart) [phase, phaseEnd] = ["pre", day.open];
+  else if (nowMs >= start) [phase, phaseEnd] = ["night", day.preStart];
+  // Between two trading days: the nightly pause (one hour) or a weekend / holiday / pre-23/5 night.
+  else [phase, phaseEnd] = [start - usTradingDay(previous).postEnd <= 1.5 * HOUR_MS ? "pause" : "closed", start];
+  const inSession = phase === "open";
   return {
     phase,
-    /** The running session, if any. */
-    session: inSession ? last : null,
-    /** The most recent session that has closed. */
-    lastClosed: inSession ? previousSession(last) : last,
-    next,
+    phaseEnd,
+    day,
+    /** The running regular session, if any. */
+    session: inSession ? current : null,
+    /** The most recent regular session that has closed. */
+    lastClosed: nowMs >= day.close ? current! : previous,
+    /** The next regular session to open. */
+    next: nowMs < day.open ? current! : nextSession(current!),
   };
+}
+
+function nextSession(session: UsSession) {
+  for (let day = Math.floor(session.open / DAY_MS) * DAY_MS + DAY_MS; ; day += DAY_MS) {
+    const found = usSessionOn(day);
+    if (found) return found;
+  }
 }
 
 function previousSession(session: UsSession) {

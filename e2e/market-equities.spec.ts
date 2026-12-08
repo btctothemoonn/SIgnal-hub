@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openMarketAlertsStore } from "../src/lib/market-alerts-store";
 import { marketSignalsDbPath, openMarketSignalsStore } from "../src/lib/market-signals";
 import { usMarketState } from "../src/lib/us-market-calendar";
@@ -15,7 +16,22 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   const last = market.lastClosed.key;
   try {
     const symbols = ["MRVLUSDT", "MVLLUSDT", "OKLOUSDT", "BEUSDT", "THINUSDT"];
-    signals.replaceSymbolClasses(symbols.map(symbol => ({ symbol, underlyingType: "EQUITY", activeUsdtPerpetual: true })), now);
+    signals.replaceSymbolClasses([
+      ...symbols.map(symbol => ({ symbol, underlyingType: "EQUITY", activeUsdtPerpetual: true })),
+      { symbol: "SKHYNIXUSDT", underlyingType: "KR_EQUITY", activeUsdtPerpetual: true },
+      { symbol: "BTCUSDT", underlyingType: "COIN", activeUsdtPerpetual: true },
+    ], now);
+    // Holdings: a 2x MRVL contract (folds into MRVL), a Korean stock contract, and a coin that is left out.
+    const monitor = new DatabaseSync(join(runtime, "holding-monitor.sqlite"));
+    monitor.exec("CREATE TABLE IF NOT EXISTS holding_monitor_state(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL)");
+    monitor.prepare("INSERT OR REPLACE INTO holding_monitor_state VALUES(1,?)").run(JSON.stringify({
+      updatedAt: new Date(now).toISOString(),
+      positions: [
+        { symbol: "MVLLUSDT", side: "LONG", missing: 0 }, { symbol: "SKHYNIXUSDT", side: "LONG", missing: 0 },
+        { symbol: "BTCUSDT", side: "SHORT", missing: 0 },
+      ],
+    }));
+    monitor.close();
     const state = (symbol: string, lastClose: number, extra = {}) => ({
       symbol, lastSession: last, lastClose, prevClose: lastClose, open30: lastClose, liveOpen30: null,
       sessionVolume: 5_000_000, offVolume: 3_000_000, spark: [lastClose * 0.9, lastClose * 0.95, lastClose], ...extra,
@@ -47,17 +63,28 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   await expect(page).toHaveURL(/\/alerts\/equities$/);
 
   const clock = page.getByRole("status", { name: "美股时段" });
-  await expect(clock).toContainText(market.phase === "open" ? "距收盘" : "距开盘");
+  await expect(clock).toContainText(market.phase === "open" ? "距收盘" : "常规开盘");
+  await expect(clock).toContainText("UTC+8");
+  await expect(clock.locator("[data-segment]")).toHaveCount(4);
+
+  // Holdings: strip in the calendar and a tag on the folded MRVL row; the coin position is not shown.
+  const calendar = page.getByRole("region", { name: "事件日历", exact: true });
+  await expect(calendar).toContainText("UTC+8");
+  await expect(calendar.locator("[data-holding]")).toHaveCount(2);
+  await expect(calendar.locator('[data-holding="MRVL"]')).toContainText("MVLL 2x 多");
+  await expect(calendar.locator('[data-holding="SKHYNIX"]')).toContainText("SK海力士");
+  await expect(calendar).not.toContainText("BTC");
   if (market.phase === "open") {
     // In session, today's gap leads with the live price against the last close until the open+30m bar arrives.
     const gaps = page.getByRole("region", { name: "今日开盘跳空", exact: true });
     await expect(gaps.locator("#equity-gap-MRVLUSDT")).toContainText("-8.0%");
-    await expect(page.getByRole("region", { name: "休市异动" })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "盘外异动" })).toHaveCount(0);
   } else {
-    const off = page.getByRole("region", { name: "休市异动", exact: true });
+    const off = page.getByRole("region", { name: "盘外异动", exact: true });
     const mrvl = off.locator("#equity-MRVLUSDT");
     await expect(mrvl).toContainText("-8.0%");
     await expect(mrvl).toContainText("MVLL 2x");
+    await expect(mrvl.locator("[data-holding-tag]")).toContainText("持仓 MVLL 2x 多");
     await expect(mrvl.getByRole("img", { name: /MRVL 近 3 个交易日收盘价，现价 92/ })).toBeVisible();
     await expect(off.locator("#equity-MVLLUSDT, #equity-THINUSDT")).toHaveCount(0);
     await expect(page.getByRole("region", { name: "上一交易日开盘跳空", exact: true }).locator("#equity-gap-MRVLUSDT")).toContainText("+9.0%");

@@ -17,8 +17,8 @@ let renderer;
 try {
   writeFileSync(temporary, ts.transpileModule(readFileSync(join(directory, "market-context.tsx"), "utf8"), {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 }, fileName: "market-context.tsx",
-  }).outputText.replace('"@/lib/market-calendar"', `"${lib("market-calendar")}"`).replace('"@/lib/market-temperature"', `"${lib("market-temperature")}"`), "utf8");
-  const { EarningsTag, EventCalendarStrip, FreshnessBadge, MacroEventTag, MarketTemperatureStrip, freshnessLevel } = await import(`${pathToFileURL(temporary).href}?run=${Date.now()}`);
+  }).outputText.replace('"@/lib/market-calendar"', `"${lib("market-calendar")}"`).replace('"@/lib/calendar-display"', `"${lib("calendar-display")}"`).replace('"@/lib/market-temperature"', `"${lib("market-temperature")}"`), "utf8");
+  const { EarningsTag, FreshnessBadge, MacroEventTag, MarketTemperatureStrip, freshnessLevel } = await import(`${pathToFileURL(temporary).href}?run=${Date.now()}`);
 
   const now = Date.parse("2026-12-03T12:00:00Z"); // 20:00 Beijing
   assert.equal(freshnessLevel(now - 60_000, now, 120_000, 600_000), "fresh");
@@ -65,7 +65,7 @@ try {
   root = await render(React.createElement(MarketTemperatureStrip, { temperature: null, nowMs: now }));
   assert.match(text(root.findByProps({ "data-market-temperature": true })), /尚未计算/);
 
-  // Calendar: macro for crypto; equities adds the board's earnings. Releases within 24 hours are flagged.
+  // Event tags (the calendar itself is tested in event-calendar.test.mjs).
   const events = [
     { id: "nfp", kind: "macro", source: "forexfactory", atMs: Date.parse("2026-12-04T13:30:00Z"), title: "非农就业",
       rows: [{ title: "Non-Farm Employment Change", forecast: "92K", previous: "165K" }] },
@@ -74,30 +74,6 @@ try {
     { id: "earn-amd", kind: "earnings", source: "finnhub", atMs: Date.parse("2026-12-08T21:05:00Z"), title: "AMD 财报", symbol: "AMDUSDT", timing: "amc" },
     { id: "old", kind: "macro", source: "forexfactory", atMs: now - 3 * D, title: "CPI" },
   ];
-  const calendar = { events, sources: [
-    { source: "fed", okAt: now - H, error: null, events: 1 },
-    { source: "forexfactory", okAt: now - 30 * H, error: "HTTP 503", events: 2 },
-  ] };
-  root = await render(React.createElement(EventCalendarStrip, { calendar, nowMs: now, market: "crypto" }));
-  let section = root.findByProps({ "data-event-calendar": true });
-  assert.deepEqual(section.findAll(node => node.props["data-calendar-event"] !== undefined).map(node => node.props["data-calendar-event"]), ["macro", "fomc"]);
-  const calendarText = text(section);
-  assert.match(calendarText, /21:30非农就业预期 92K/, "Beijing time; 25.5 hours ahead is not flagged yet");
-  root = await render(React.createElement(EventCalendarStrip, { calendar, nowMs: now + 4 * H, market: "crypto" }));
-  assert.match(text(root.findByProps({ "data-event-calendar": true })), /21:30非农就业24 小时内/, "flagged within a day");
-  root = await render(React.createElement(EventCalendarStrip, { calendar, nowMs: now, market: "crypto" }));
-  section = root.findByProps({ "data-event-calendar": true });
-  assert.match(calendarText, /预期 92K · 前值 165K/);
-  assert.match(calendarText, /点阵图/);
-  assert.doesNotMatch(calendarText, /NVDA/, "no earnings on the crypto board; the past CPI is not listed (checked above)");
-  assert.deepEqual(section.findAll(node => node.props["data-freshness"] !== undefined).map(node => node.props["data-freshness"]), ["fresh", "stale"]);
-  assert.match(calendarText, /刷新失败/);
-  root = await render(React.createElement(EventCalendarStrip, { calendar, nowMs: now, market: "equities" }));
-  section = root.findByProps({ "data-event-calendar": true });
-  assert.match(text(section), /美东 12\/8 盘后财报 NVDA、AMD/, "one line per session, with the US date, under the Beijing day it lands on");
-  assert.match(text(section), /未来 14 天/);
-  root = await render(React.createElement(EventCalendarStrip, { calendar: { events: [], sources: [] }, nowMs: now, market: "crypto" }));
-  assert.match(text(root.findByProps({ "data-event-calendar": true })), /没有已公布的重要事件/);
 
   // Tags on the cards.
   root = await render(React.createElement("div", null,
@@ -107,9 +83,10 @@ try {
     React.createElement(EarningsTag, { events, symbol: "NVDAUSDT", nowMs: Date.parse("2026-12-09T12:00:00Z") }),
     React.createElement(EarningsTag, { events, symbol: "TSLAUSDT", nowMs: now })));
   const tags = root.findAll(node => node.props["data-event-tag"] !== undefined);
-  assert.deepEqual(tags.map(tag => text(tag)), ["非农就业 前后触发", "财报 美东 12/8 盘后", "美东 12/8 已发财报"]);
+  // NVDA reports after the 12/8 New York close: about 05:00 on 12/9 in UTC+8.
+  assert.deepEqual(tags.map(tag => text(tag)), ["非农就业 前后触发", "财报 12/9 ≈05:00", "12/9 已发财报"]);
   assert.match(tags[1].props.className, /warning/, "earnings within three days");
-  console.log("ok - freshness badges, temperature strip, calendar and event tags render");
+  console.log("ok - freshness badges, temperature strip and event tags render");
 } finally {
   if (renderer) await act(async () => renderer.unmount());
   rmSync(temporary, { force: true });

@@ -75,7 +75,7 @@ test("the board lists off-hours moves, the last gap, breakdowns and strong names
   const lists = equityBoardLists(snapshot, new Map([
     ["MRVLUSDT", quote(92)], ["MVLLUSDT", quote(42)], ["CBRSUSDT", quote(127)], ["OKLOUSDT", quote(114)], ["THINUSDT", quote(80)],
   ]), NOW);
-  assert.equal(lists.market.phase, "overnight");
+  assert.equal(lists.market.phase, "closed", "before 23/5 trading began (2026-12-06) a weeknight had no session");
   // MRVL -8% with its 2x product folded in; MVLL itself and the illiquid THIN are not listed.
   assert.deepEqual(lists.offHours.map(row => [row.symbol, Math.round(row.movePct), row.leveraged.map(l => l.symbol)]), [["MRVLUSDT", -8, ["MVLLUSDT"]]]);
   assert.equal(lists.offHours[0].thin, true, "450k traded since the close is under the 1M thin line");

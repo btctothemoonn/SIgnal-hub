@@ -20,7 +20,7 @@ try {
   const compilerOptions = { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 };
   // The freshness badge comes from the shared market-context component.
   writeFileSync(contextRuntime, ts.transpileModule(readFileSync(join(directory, "market-context.tsx"), "utf8"), { compilerOptions, fileName: "market-context.tsx" })
-    .outputText.replace('"@/lib/market-calendar"', `"${lib("market-calendar")}"`).replace('"@/lib/market-temperature"', `"${lib("market-temperature")}"`), "utf8");
+    .outputText.replace('"@/lib/market-calendar"', `"${lib("market-calendar")}"`).replace('"@/lib/market-temperature"', `"${lib("market-temperature")}"`).replace('"@/lib/calendar-display"', `"${lib("calendar-display")}"`), "utf8");
   writeFileSync(temporary, ts.transpileModule(source, { compilerOptions, fileName: "holding-risk.tsx" })
     .outputText.replace('"@/lib/holding-risk"', `"${lib("holding-risk")}"`).replace('"@/lib/holding-display"', `"${lib("holding-display")}"`)
     .replace('"@/components/market-context"', `"${pathToFileURL(contextRuntime).href}"`), "utf8");

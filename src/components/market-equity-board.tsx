@@ -4,13 +4,17 @@ import Link from "next/link";
 import { RefreshCw } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { KpiStrip, KpiTile } from "@/components/kpi-tile";
-import { EarningsTag, EventCalendarStrip, FreshnessBadge } from "@/components/market-context";
+import { EventCalendarStrip } from "@/components/event-calendar";
+import { EarningsTag, FreshnessBadge } from "@/components/market-context";
 import type { AlertWave } from "@/lib/market-alert-flow";
+import { CALENDAR_ZONE_LABEL, dayKey, formatTime } from "@/lib/calendar-display";
+import { holdingLabel, holdingsFor, type EquityHolding } from "@/lib/equity-holdings";
 import type { CalendarEvent } from "@/lib/market-calendar";
 import { getMarketAlertWorkerView } from "@/lib/market-alerts-health";
 import { EQUITY_BACKTEST, EQUITY_RULES } from "@/lib/market-equities";
 import type { MarketEquityBoardData } from "@/lib/market-equities-view";
 import { liveHint, liveWinRate } from "@/lib/scorecard-format";
+import { usMarketState, type UsMarketPhase } from "@/lib/us-market-calendar";
 
 type Leveraged = { symbol: string; multiple: number }[];
 type Row = MarketEquityBoardData["offHours"][number];
@@ -23,7 +27,7 @@ const REFRESH_MIN_GAP_MS = 15_000;
 const OFF_HOURS_LIMIT = 12;
 const GAP_LIMIT = 8;
 
-const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
+const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Singapore" });
 // The newest quote is normally under 30 s old and the board reloads each minute; the session snapshot is
 // recomputed a few minutes after each hour.
 const QUOTES_LATE_MS = 3 * 60_000;
@@ -31,10 +35,69 @@ const QUOTES_STALE_MS = 10 * 60_000;
 const SNAPSHOT_LATE_MS = 75 * 60_000;
 const SNAPSHOT_STALE_MS = 3 * HOUR_MS;
 
-// Earnings of the board's names, for the tag next to each symbol.
-const CalendarContext = createContext<{ events: readonly CalendarEvent[]; nowMs: number }>({ events: [], nowMs: 0 });
+// Earnings of the board's names and the user's holdings, for the tags next to each symbol.
+const CalendarContext = createContext<{ events: readonly CalendarEvent[]; nowMs: number; holdings: readonly EquityHolding[] }>({ events: [], nowMs: 0, holdings: [] });
 
-const PHASE_LABEL = { open: "美股盘中", pre: "美股盘前", post: "美股盘后", overnight: "美股夜间休市", closed: "美股休市（周末或假日）" } as const;
+/** Rows of held names first (they stay in their own order), so a holding is never hidden behind 「更多」. */
+function heldFirst<T extends { symbol: string }>(rows: readonly T[], holdings: readonly EquityHolding[]) {
+  if (!holdings.length) return [...rows];
+  const held = rows.filter(row => holdingsFor(row.symbol, holdings).length);
+  return [...held, ...rows.filter(row => !held.includes(row))];
+}
+
+/** The 23/5 trading day as night, pre-market, regular and post-market segments, with a marker at now. */
+function SessionBar({ nowMs }: { nowMs: number }) {
+  const market = usMarketState(nowMs);
+  const { day } = market;
+  const start = day.nightStart ?? day.preStart;
+  const span = day.postEnd - start;
+  const segments = ([["night", day.nightStart, day.preStart], ["pre", day.preStart, day.open], ["open", day.open, day.close], ["post", day.close, day.postEnd]] as const)
+    .flatMap(([kind, from, to]) => (from === null ? [] : [{ kind, from, to }]));
+  const marker = Math.max(0, Math.min(1, (nowMs - start) / span));
+  const running = market.phase !== "pause" && market.phase !== "closed";
+  const tone = market.phase === "open" ? "text-success" : running ? "text-warning" : "text-muted";
+  return (
+    <div role="status" aria-label="美股时段" data-phase={market.phase} className="rounded-xl bg-workspace-surface px-4 py-2.5 text-sm">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <b className={tone}>{PHASE_LABEL[market.phase]}</b>
+        <span className="text-xs text-muted">
+          交易日 {day.key.slice(5)}{day.early ? "（提前收盘）" : ""} · 上一常规收盘 {dayKey(market.lastClosed.close).slice(5)} {formatTime(market.lastClosed.close)} · 时间为 {CALENDAR_ZONE_LABEL}
+        </span>
+        <span className="ml-auto flex flex-wrap gap-x-3 text-xs">
+          <span>距{PHASE_NEXT[market.phase]} <b className="text-sm">{duration(market.phaseEnd - nowMs)}</b> <span className="font-mono text-muted">{formatTime(market.phaseEnd)}</span></span>
+          {market.phase !== "open" && market.phase !== "pre" ? <span className="text-muted">距常规开盘 {duration(market.next.open - nowMs)} <span className="font-mono">{formatTime(market.next.open)}</span></span> : null}
+        </span>
+      </div>
+      <div className="relative mt-2">
+        <div className="flex h-2.5 overflow-hidden rounded-full bg-workspace-surface-raised">
+          {segments.map(segment => (
+            <span key={segment.kind} data-segment={segment.kind} title={`${SEGMENT_LABEL[segment.kind]} ${formatTime(segment.from)}–${formatTime(segment.to)}`}
+              className={`${SEGMENT_STYLE[segment.kind]} ${market.phase === segment.kind ? "" : "opacity-60"} border-r border-workspace-surface last:border-r-0`}
+              style={{ width: `${(100 * (segment.to - segment.from)) / span}%` }} />
+          ))}
+        </div>
+        {running ? <span aria-hidden className="absolute -top-1 h-4.5 w-0.5 rounded bg-foreground" style={{ left: `calc(${(100 * marker).toFixed(2)}% - 1px)` }} /> : null}
+        <div className="relative mt-1 h-4 text-[10.5px] text-muted">
+          {segments.map(segment => (
+            <span key={segment.kind} className="absolute whitespace-nowrap" style={{ left: `${(100 * (segment.from - start)) / span}%` }}>
+              <span className="font-bold">{SEGMENT_LABEL[segment.kind]}</span> <span className="font-mono">{formatTime(segment.from)}</span>
+            </span>
+          ))}
+          <span className="absolute right-0 hidden font-mono sm:inline">{formatTime(day.postEnd)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const PHASE_LABEL: Record<UsMarketPhase, string> = {
+  night: "美股夜盘", pre: "美股盘前", open: "美股常规交易", post: "美股盘后", pause: "美股每晚暂停", closed: "美股休市（周末或假日）",
+};
+const PHASE_NEXT: Record<UsMarketPhase, string> = {
+  night: "盘前", pre: "常规开盘", open: "收盘", post: "暂停", pause: "夜盘", closed: "夜盘",
+};
+const SEGMENT_STYLE = { night: "bg-info/45", pre: "bg-warning/40", open: "bg-success/70", post: "bg-warning/40" } as const;
+const SEGMENT_LABEL = { night: "夜盘", pre: "盘前", open: "常规", post: "盘后" } as const;
 
 function base(symbol: string) {
   return symbol.replace(/USDT$/, "");
@@ -69,9 +132,13 @@ function duration(ms: number) {
 }
 
 function SymbolCell({ symbol, leveraged }: { symbol: string; leveraged: Leveraged }) {
-  const { events, nowMs } = useContext(CalendarContext);
+  const { events, nowMs, holdings } = useContext(CalendarContext);
+  const held = holdingsFor(symbol, holdings);
   return (
     <span className="min-w-0">
+      {held.length ? <span data-holding-tag className="mb-0.5 flex flex-wrap gap-1">{held.map(h => (
+        <span key={h.instrument} className="rounded-full bg-warning px-1.5 text-[10.5px] font-extrabold text-background">持仓 {holdingLabel(h)}</span>
+      ))}</span> : null}
       <Link href={`/news?symbol=${encodeURIComponent(symbol)}`} prefetch={false} aria-label={`查看 ${base(symbol)} 实时行情`}
         className="block truncate font-extrabold text-foreground hover:text-accent hover:underline">{base(symbol)}</Link>
       {leveraged.length ? <span className="block truncate text-[10.5px] font-bold text-info">
@@ -269,18 +336,17 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const open = market.phase === "open";
   const workers = [data.health.volatilityWs, data.health.volatilityRest];
   const online = workers.filter(worker => getMarketAlertWorkerView(worker, nowMs).online).length;
-  const sinceClose = nowMs - market.lastClosed.close, closedSpan = market.next.open - market.lastClosed.close;
-  const progress = open && market.session
-    ? (nowMs - market.session.open) / (market.session.close - market.session.open) : sinceClose / closedSpan;
   const R = EQUITY_RULES, B = EQUITY_BACKTEST;
-  const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs }), [data.context, nowMs]);
+  const holdings = useMemo(() => data.holdings?.positions ?? [], [data.holdings]);
+  const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs, holdings }), [data.context, nowMs, holdings]);
+  const offHoursRows = heldFirst(data.offHours, holdings), gapRows = heldFirst(data.gaps, holdings);
   const offHours = (
-    <Section label="休市异动" dot="bg-warning" count={`${data.offHours.length} 个 · 按幅度排序`}
-      rule={`币安美股合约在美股休市时也在交易。这里列出相对上一个收盘价涨跌 ${R.offHoursMovePct}% 以上的标的，财报和新闻常在这时先反映出来。`}
-      empty="休市以来没有涨跌超过 3% 的标的"
-      note={<>回测（{B.period}）：休市时段跌 ≥5% 的个股，当天交易时段平均再跌 <b className="text-foreground">{-B.offHours.downSessionPct}%</b>，次日再跌 <b className="text-foreground">{-B.offHours.downNextPct}%</b>；涨 ≥5% 的当天平均 +{B.offHours.upSessionPct}%，次日平均回落 <b className="text-foreground">{-B.offHours.upNextPct}%</b>。休市时每小时成交额只有交易时段的约 1/4，休市成交额低于 100 万美元时价格可能失真。</>}>
+    <Section label="盘外异动" dot="bg-warning" count={`${data.offHours.length} 个 · 按幅度排序${holdings.length ? "，持仓在前" : ""}`}
+      rule={`常规交易时段（UTC+8 夏令时 21:30–04:00、冬令时 22:30–05:00）以外——盘后、夜盘、盘前和周末——相对上一个常规收盘价涨跌 ${R.offHoursMovePct}% 以上的标的，财报和新闻常在这时先反映出来。`}
+      empty="常规收盘以来没有涨跌超过 3% 的标的"
+      note={<>回测（{B.period}）：常规时段外跌 ≥5% 的个股，当天常规时段平均再跌 <b className="text-foreground">{-B.offHours.downSessionPct}%</b>，次日再跌 <b className="text-foreground">{-B.offHours.downNextPct}%</b>；涨 ≥5% 的当天平均 +{B.offHours.upSessionPct}%，次日平均回落 <b className="text-foreground">{-B.offHours.upNextPct}%</b>。常规时段外每小时成交额只有常规时段的约 1/4，盘外成交额低于 100 万美元时价格可能失真。</>}>
       {data.offHours.length ? <>
-        <ul>{(allOffHours ? data.offHours : data.offHours.slice(0, OFF_HOURS_LIMIT)).map(row => <OffHoursRow key={row.symbol} row={row} />)}</ul>
+        <ul>{(allOffHours ? offHoursRows : offHoursRows.slice(0, OFF_HOURS_LIMIT)).map(row => <OffHoursRow key={row.symbol} row={row} />)}</ul>
         <MoreButton total={data.offHours.length} limit={OFF_HOURS_LIMIT} open={allOffHours} onToggle={() => setAllOffHours(value => !value)} />
       </> : null}
     </Section>
@@ -292,7 +358,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
       empty={open ? "今天没有跳空超过 4% 的标的" : "上一交易日没有跳空超过 4% 的标的"}
       note={<>回测：大幅高开（≥8%）当天倾向延续（平均 +{B.gap.upRestPct}%），次日倾向回落；大幅低开当天小反弹，<b className="text-foreground">次日平均再跌 {-B.gap.downNextPct}%</b>。</>}>
       {data.gaps.length ? <>
-        <GapList rows={allGaps ? data.gaps : data.gaps.slice(0, GAP_LIMIT)} live={open} />
+        <GapList rows={allGaps ? gapRows : gapRows.slice(0, GAP_LIMIT)} live={open} />
         <MoreButton total={data.gaps.length} limit={GAP_LIMIT} open={allGaps} onToggle={() => setAllGaps(value => !value)} />
       </> : null}
     </Section>
@@ -316,22 +382,13 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </button>
       </div>
 
-      <div role="status" aria-label="美股时段" className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-workspace-surface px-4 py-2.5 text-sm">
-        <b className={open ? "text-success" : "text-warning"}>{PHASE_LABEL[market.phase]}</b>
-        <span className="text-xs text-muted">{open && market.session ? `今日 ${market.session.key.slice(5)} 开盘（北京时间 ${timeFormatter.format(market.session.open)}）`
-          : `上一交易日 ${market.lastClosed.key.slice(5)} 收盘（北京时间 ${timeFormatter.format(market.lastClosed.close)}）`}</span>
-        <span aria-hidden className="relative h-1.5 min-w-32 flex-1 rounded-full bg-workspace-surface-raised">
-          <span className={`absolute inset-y-0 left-0 rounded-full ${open ? "bg-success" : "bg-warning"}`} style={{ width: `${Math.max(3, Math.min(100, 100 * progress)).toFixed(0)}%` }} />
-        </span>
-        <span>{open && market.session ? <>距收盘 <b>{duration(market.session.close - nowMs)}</b></>
-          : <>距开盘 <b>{duration(market.next.open - nowMs)}</b> <small className="text-xs text-muted">（北京时间 {timeFormatter.format(market.next.open)}）</small></>}</span>
-      </div>
+      <SessionBar nowMs={nowMs} />
 
-      {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" /> : null}
+      {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} /> : null}
 
       <KpiStrip label="美股异动概览">
-        <KpiTile label={open ? "今日跳空" : "休市异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一收盘 ±${R.offHoursMovePct}% 以上`} />
-        <KpiTile label={open ? "休市异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "盘中不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
+        <KpiTile label={open ? "今日跳空" : "盘外异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一常规收盘 ±${R.offHoursMovePct}% 以上`} />
+        <KpiTile label={open ? "盘外异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "常规时段不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
         <KpiTile label="大涨后破位" value={data.breakdowns.length} valueClassName="text-danger" hint={`涨 ≥${R.pumpPct}% 后回撤 ≥${R.breakdownPct}% 破位`} />
         <KpiTile label="强势榜" value={data.strong.length} hint={`5 个交易日 ≥+${R.strongGainPct}%，仅观察`} />
         <KpiTile label="破位 · 胜率 回测/实盘" href="/review" value={<>{B.breakdown.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.breakdown)}</>}
@@ -345,13 +402,13 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
             rule={`${R.pumpSessions} 个交易日涨 ≥${R.pumpPct}%，收盘距高点回撤 ≥${R.breakdownPct}% 并跌破前 3 日收盘。触发时回撤 ≥${R.strongBreakdownPct}% 标「强」。`}
             empty="当前没有大涨后破位的标的"
             note={<>回测：{B.breakdown.winRatePct}% 继续下跌，平均 <b className="text-foreground">+{B.breakdown.meanPct}%</b>（做空方向，盈亏比 {B.breakdown.profitFactor}）；回撤 ≥{R.strongBreakdownPct}% 的盈亏比 <b className="text-foreground">{B.breakdown.strongProfitFactor}</b>。样本 {B.breakdown.trades} 笔，仅 8 个月数据。</>}>
-            {data.breakdowns.length ? <ul className="grid gap-3">{data.breakdowns.map(row => <BreakdownCard key={row.symbol} row={row} />)}</ul> : null}
+            {data.breakdowns.length ? <ul className="grid gap-3">{heldFirst(data.breakdowns, holdings).map(row => <BreakdownCard key={row.symbol} row={row} />)}</ul> : null}
           </Section>
           {open ? null : gaps}
           <Section label="强势榜" dot="bg-accent" count={`${data.strong.length} 个 · 只作观察`}
             rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
             note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
-            {data.strong.length ? <StrongList rows={data.strong} /> : null}
+            {data.strong.length ? <StrongList rows={heldFirst(data.strong, holdings)} /> : null}
           </Section>
           <section aria-label="实时异动流" className="min-w-0">
             <details className="group rounded-xl bg-workspace-surface p-4">
