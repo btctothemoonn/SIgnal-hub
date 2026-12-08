@@ -17,7 +17,7 @@ assert.equal(decision.state.latched, false);
 decision = decideHynixPremiumPush({ state: decision.state, enabled: true, thresholdPct: 50, premiumPct: 50, observedAt: fresh, nowMs });
 assert.equal(decision.reason, "crossed");
 assert.equal(decision.event?.source, "hynix");
-assert.equal(decision.event?.target, "/stocks");
+assert.equal(decision.event?.target, "/");
 assert.equal(decision.event?.sourcePublishedAt, fresh);
 assert.equal(decision.state.latched, true);
 const firstId = decision.event?.id;
@@ -110,7 +110,7 @@ try {
     owner: "hynix-deliver",
   });
   assert.equal(result.hynixSent, 1);
-  assert.equal(sent[0].target, "/stocks");
+  assert.equal(sent[0].target, "/");
   assert.equal(sent[0].sourcePublishedAt, observedAt);
 } finally {
   freshStore.close();

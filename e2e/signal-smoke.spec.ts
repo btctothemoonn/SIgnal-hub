@@ -6,7 +6,7 @@ test("private APIs reject anonymous requests", async ({ request }) => {
   }
 });
 
-for (const path of ["/", "/holding", "/alerts", "/stocks", "/intel"]) {
+for (const path of ["/", "/holding", "/alerts", "/alerts/equities", "/intel"]) {
   test(`login and render ${path} without browser exceptions`, async ({ page }) => {
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));

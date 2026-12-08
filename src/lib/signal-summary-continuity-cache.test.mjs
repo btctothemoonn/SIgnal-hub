@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { getAlphaSummaryPeriod, getOrCreateAlphaSummary } from "./alpha-summary.ts";
+import { getOrCreateAlphaSummary } from "./alpha-summary.ts";
 import { openTelegramPipelineDb, upsertTelegramPipelineChannel, upsertTelegramPipelineMessage } from "./telegram-pipeline-store.ts";
 import { openXPipelineDb } from "./x-pipeline-store.ts";
 
@@ -113,7 +113,6 @@ try {
   assert.equal(calls, priorCalls + 1);
   assert.equal(refreshed.summary.events[0].tracking.id, id);
   assert.equal(refreshed.summary.events[0].tracking.state, "continuing");
-  assert.equal(getAlphaSummaryPeriod({ now: nextNow, audience: "stocks" }).signalContentVersion, undefined);
 
   // New display fields invalidate only reuse, not evidence or continuity baselines.
   const legacySummary = { ...refreshed.summary, authors: [], consensus: [], risks: [], watchlist: [] };

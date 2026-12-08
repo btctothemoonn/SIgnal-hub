@@ -4,7 +4,6 @@ import { readFileSync } from "node:fs";
 const routes = [
   ["./loading.tsx", "signals"],
   ["./holding/loading.tsx", "holding"],
-  ["./stocks/loading.tsx", "stocks"],
 ];
 
 for (const [path, activeNav] of routes) {

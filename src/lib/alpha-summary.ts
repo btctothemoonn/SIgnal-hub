@@ -9,29 +9,9 @@ import {
   runWithAiProviderFallback,
   type AiProviderConfig,
 } from "./ai-provider-fallback.ts";
-import {
-  ALPHA_RESEARCH_STOCKS,
-  ALPHA_RESEARCH_STOCK_UNIVERSE,
-} from "./alpha-research-pool.ts";
-import { mergeStocksCatalystSnapshot } from "./stocks-catalyst-data.ts";
-import {
-  mergeStocksFinancialSnapshot,
-} from "./stocks-financial-data.ts";
-import {
-  mergeStocksMarketSnapshot,
-} from "./stocks-market-data.ts";
-import {
-  getCachedStocksCatalystSnapshot,
-  getCachedStocksFinancialSnapshot,
-  getCachedStocksMarketSnapshot,
-} from "./stocks-prewarm.ts";
-import { getTelegramPipelineConfig } from "./telegram-pipeline-config.ts";
-import { cleanTranslationText } from "./translate.ts";
-import { getXPipelineConfig } from "./x-pipeline-config.ts";
-import { getTelegramXSourceChannelKeys, isTelegramXSourceChannel } from "./telegram-x-source-channels.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 import { collectSignalSummaryInput } from "./signal-summary-input.ts";
-import { withSummaryAuthorNames, xSummaryAuthorName } from "./summary-author-names.ts";
+import { withSummaryAuthorNames } from "./summary-author-names.ts";
 import {
   bindSignalSummaryEvidence,
   buildSignalSummaryPrompt,
@@ -49,7 +29,7 @@ type EnvLike = Record<string, string | undefined>;
 type DbRow = Record<string, unknown>;
 
 export const ALPHA_SUMMARY_SCOPES = ["12h", "today", "3d", "7d"] as const;
-export const ALPHA_SUMMARY_AUDIENCES = ["signals", "stocks"] as const;
+export const ALPHA_SUMMARY_AUDIENCES = ["signals"] as const;
 
 export type AlphaSummaryScope = (typeof ALPHA_SUMMARY_SCOPES)[number];
 export type AlphaSummaryAudience = (typeof ALPHA_SUMMARY_AUDIENCES)[number];
@@ -178,7 +158,6 @@ const MAX_TEXT_CHARS_BY_SCOPE: Record<AlphaSummaryScope, number> = {
   "3d": 360,
   "7d": 320,
 };
-const MAX_TEXT_CHARS = 900;
 
 const ALPHA_SUMMARY_SCOPE_SET = new Set<string>(ALPHA_SUMMARY_SCOPES);
 const ALPHA_SUMMARY_AUDIENCE_SET = new Set<string>(ALPHA_SUMMARY_AUDIENCES);
@@ -427,215 +406,6 @@ export function bindAlphaSummaryOpinionSources(
   };
 }
 
-function clampText(text: string, maxChars = MAX_TEXT_CHARS) {
-  const normalized = text.replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ").trim();
-  return normalized.length > maxChars
-    ? `${normalized.slice(0, maxChars).trim()}...`
-    : normalized;
-}
-
-function nullableClampedText(value: unknown, maxChars: number): string | null {
-  if (typeof value !== "string" || value.length === 0) return null;
-  return clampText(value, maxChars);
-}
-
-function nullableClampedTranslation(value: unknown, maxChars: number): string | null {
-  if (typeof value !== "string" || value.length === 0) return null;
-  return nullableClampedText(cleanTranslationText(value), maxChars);
-}
-
-function escapeRegExp(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-const STOCK_COMPANY_TERMS = Array.from(
-  new Set(
-    ALPHA_RESEARCH_STOCKS.flatMap((stock) => [
-      stock.companyName,
-      stock.companyNameZh,
-      ...stock.businessTags,
-    ])
-      .map((term) => term.trim().toLowerCase())
-      .filter((term) => term.length >= 3),
-  ),
-);
-
-const STOCK_CONTEXT_TERMS = [
-  "美股",
-  "股票",
-  "财报",
-  "盘前",
-  "盘后",
-  "纳斯达克",
-  "标普",
-  "道指",
-  "半导体",
-  "光通信",
-  "数据中心",
-  "云计算",
-  "算力",
-  "earnings",
-  "stock market",
-  "shares",
-  "nasdaq",
-  "nyse",
-  "s&p 500",
-  "spx",
-  "qqq",
-  "semiconductor",
-  "data center",
-  "datacenter",
-  "ai server",
-  "gpu",
-  "blackwell",
-  "hbm",
-  "cowos",
-];
-
-const STOCK_ORDINARY_MESSAGE_TERMS = [
-  "premarket",
-  "after hours",
-  "guidance",
-  "price target",
-  "upgrade",
-  "downgrade",
-  "buy rating",
-  "sell rating",
-  "fed",
-  "fomc",
-  "cpi",
-  "ppi",
-  "pce",
-  "payrolls",
-  "nfp",
-  "jobless claims",
-  "treasury yields",
-  "10y yield",
-  "rates",
-  "rate cut",
-  "dollar index",
-  "vix",
-  "spy",
-  "qqq",
-  "iwm",
-  "dia",
-  "smh",
-  "soxx",
-  "xlk",
-  "xlf",
-  "xle",
-  "xlv",
-  "arkk",
-  "magnificent seven",
-  "mag 7",
-  "small caps",
-  "large caps",
-  "growth stocks",
-  "value stocks",
-  "美联储",
-  "降息",
-  "加息",
-  "利率",
-  "通胀",
-  "非农",
-  "初请",
-  "收益率",
-  "美元指数",
-  "恐慌指数",
-  "盘前异动",
-  "盘后异动",
-  "上调评级",
-  "下调评级",
-  "目标价",
-];
-
-const CRYPTO_CONTEXT_TERMS = [
-  "binance",
-  "bitcoin",
-  "ethereum",
-  "crypto",
-  "token",
-  "airdrop",
-  "defi",
-  "onchain",
-  "perp",
-  "perps",
-  "btc",
-  "eth",
-  "sol",
-  "bnb",
-  "币安",
-  "加密",
-  "链上",
-  "代币",
-  "空投",
-  "合约",
-];
-
-const CRYPTO_CASHTAGS = new Set([
-  "BTC",
-  "ETH",
-  "SOL",
-  "BNB",
-  "XRP",
-  "DOGE",
-  "ADA",
-  "AVAX",
-  "TON",
-  "TRX",
-  "LINK",
-  "UNI",
-  "AAVE",
-  "SUI",
-  "ENA",
-  "PEPE",
-]);
-
-const COMMON_WORD_TICKERS = new Set(["FN", "NOW"]);
-
-function hasStockTicker(text: string) {
-  const upper = text.toUpperCase();
-  return ALPHA_RESEARCH_STOCK_UNIVERSE.some((ticker) => {
-    if (upper.includes(`$${ticker}`)) return true;
-    if (COMMON_WORD_TICKERS.has(ticker)) return false;
-    return new RegExp(`(^|[^A-Z0-9])${escapeRegExp(ticker)}([^A-Z0-9]|$)`).test(
-      upper,
-    );
-  });
-}
-
-function hasAnyTerm(text: string, terms: string[]) {
-  const lower = text.toLowerCase();
-  return terms.some((term) => lower.includes(term.toLowerCase()));
-}
-
-function hasNonCryptoCashtag(text: string) {
-  for (const match of text.matchAll(/\$([A-Z]{1,6})(?=$|[^A-Z0-9])/g)) {
-    const ticker = match[1];
-    if (!CRYPTO_CASHTAGS.has(ticker)) return true;
-  }
-  return false;
-}
-
-export function isStockSummaryRelevantItem(item: AlphaSummarySourceItem) {
-  const text = [item.author, item.text, item.translation ?? ""].join("\n");
-  if (hasStockTicker(text)) return true;
-  if (hasAnyTerm(text, STOCK_COMPANY_TERMS)) return true;
-
-  const hasOrdinaryStockContext = hasAnyTerm(
-    text,
-    STOCK_ORDINARY_MESSAGE_TERMS,
-  );
-  const hasStockContext =
-    hasAnyTerm(text, STOCK_CONTEXT_TERMS) ||
-    hasOrdinaryStockContext ||
-    hasNonCryptoCashtag(text);
-  if (!hasStockContext) return false;
-
-  const hasCryptoContext = hasAnyTerm(text, CRYPTO_CONTEXT_TERMS);
-  return !hasCryptoContext || hasOrdinaryStockContext || hasNonCryptoCashtag(text);
-}
-
 function positiveInt(raw: string | undefined, fallback: number) {
   const parsed = Number(raw?.trim());
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
@@ -811,16 +581,7 @@ function getPreferredAlphaSummaryProvider(env: EnvLike = process.env) {
   return getAvailableAiProviders(providers)[0] ?? providers[0] ?? null;
 }
 
-export function getAlphaSummaryDbPath(
-  env: EnvLike = process.env,
-  audience: AlphaSummaryAudience = "signals",
-) {
-  if (audience === "stocks") {
-    return (
-      env.STOCKS_SUMMARY_DB?.trim() ||
-      getRuntimeDataPath(env, "stocks-summary.sqlite")
-    );
-  }
+export function getAlphaSummaryDbPath(env: EnvLike = process.env) {
   return (
     env.SIGNAL_SUMMARY_DB?.trim() ||
     env.ALPHA_SUMMARY_DB?.trim() ||
@@ -898,7 +659,7 @@ function periodKeyForAudience(
   audience: AlphaSummaryAudience,
   periodKey: string,
 ) {
-  return audience === "stocks" ? `stocks:${periodKey}` : periodKey;
+  return periodKey;
 }
 
 export function getAlphaSummaryPeriod({
@@ -1141,231 +902,17 @@ function writeCachedSummary(
   );
 }
 
-function sourceReadLimitForScope(scope: AlphaSummaryScope) {
-  return getAlphaSummaryInputBudget(scope).sourceReadLimit;
-}
-
-function maxItemsForAiScope(scope: AlphaSummaryScope) {
-  return getAlphaSummaryInputBudget(scope).maxItems;
-}
-
-function maxTextCharsForScope(scope: AlphaSummaryScope) {
-  return getAlphaSummaryInputBudget(scope).maxTextChars;
-}
-
-function readTelegramItems(period: AlphaSummaryPeriod): AlphaSummarySourceItem[] {
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(getTelegramPipelineConfig().dbPath);
-    const keys = getTelegramXSourceChannelKeys();
-    const maxTextChars = maxTextCharsForScope(period.scope);
-    return (db.prepare(`
-      select *
-      from telegram_messages
-      where created_at >= ? and created_at < ?
-      order by created_at desc, message_id desc
-      limit ?
-    `).all(period.startAt, period.endAt, sourceReadLimitForScope(period.scope)) as DbRow[])
-      .filter((row) =>
-        !isTelegramXSourceChannel(
-          {
-            ref: row.channel_ref,
-            username: row.channel_username,
-            channelId: row.channel_id,
-            title: row.channel_title,
-          },
-          keys,
-        ),
-      )
-      .map((row) => {
-        const translation = parseJsonObject(row.translation_json);
-        return {
-          id: `telegram:${stringValue(row.channel_id)}:${String(row.message_id || "")}`,
-          source: "Telegram" as const,
-          author: stringValue(row.channel_title) || stringValue(row.channel_username),
-          createdAt: stringValue(row.created_at),
-          text: clampText(stringValue(row.text), maxTextChars),
-          translation: nullableClampedTranslation(translation?.text, maxTextChars),
-          link: stringValue(row.message_url),
-        };
-      });
-  } catch {
-    return [];
-  } finally {
-    db?.close();
-  }
-}
-
-function readXItems(period: AlphaSummaryPeriod): AlphaSummarySourceItem[] {
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(getXPipelineConfig().dbPath);
-    const startMs = Date.parse(period.startAt);
-    const endMs = Date.parse(period.endAt);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return [];
-    const maxTextChars = maxTextCharsForScope(period.scope);
-
-    return (db.prepare(`
-      select f.*, a.name as account_name
-      from x_feed f
-      inner join x_accounts a on a.username_key = f.account_username_key
-      where a.enabled = 1
-    `).all() as DbRow[])
-      .filter((row) => {
-        const createdAtMs = timeValue(row.created_at);
-        return createdAtMs >= startMs && createdAtMs < endMs;
-      })
-      .sort(
-        (left, right) =>
-          timeValue(right.created_at) - timeValue(left.created_at) ||
-          timeValue(right.updated_at) - timeValue(left.updated_at),
-      )
-      .slice(0, sourceReadLimitForScope(period.scope))
-      .map((row) => {
-        const translation = parseJsonObject(row.translation_json);
-        return {
-          id: `x:${stringValue(row.id)}`,
-          source: "X" as const,
-          author: xSummaryAuthorName(stringValue(row.username), row.display_name, row.account_name),
-          authorUsername: stringValue(row.username),
-          createdAt: stringValue(row.created_at),
-          text: clampText(stringValue(row.text), maxTextChars),
-          translation: nullableClampedTranslation(translation?.text, maxTextChars),
-          link: stringValue(row.tweet_url),
-        };
-      });
-  } catch {
-    return [];
-  } finally {
-    db?.close();
-  }
-}
-
-function filterItemsForAudience(
-  items: AlphaSummarySourceItem[],
-  audience: AlphaSummaryAudience,
-) {
-  if (audience !== "stocks") return items;
-  return items.filter(isStockSummaryRelevantItem);
-}
-
-function signedPercent(value: number) {
-  const prefix = value > 0 ? "+" : "";
-  return `${prefix}${value.toFixed(1)}%`;
-}
-
-async function readStocksExternalSummaryItems(
-  period: AlphaSummaryPeriod,
-  env: EnvLike,
-): Promise<AlphaSummarySourceItem[]> {
-  if (period.audience !== "stocks") return [];
-  const [marketSnapshot, financialSnapshot, catalystSnapshot] =
-    await Promise.all([
-      getCachedStocksMarketSnapshot({ stocks: ALPHA_RESEARCH_STOCKS, env }),
-      getCachedStocksFinancialSnapshot({ stocks: ALPHA_RESEARCH_STOCKS, env }),
-      getCachedStocksCatalystSnapshot({ stocks: ALPHA_RESEARCH_STOCKS, env }),
-    ]);
-  const withMarket = mergeStocksMarketSnapshot(
-    ALPHA_RESEARCH_STOCKS,
-    marketSnapshot,
-  );
-  const withFinancials = mergeStocksFinancialSnapshot(
-    withMarket,
-    financialSnapshot,
-  );
-  const stocks = mergeStocksCatalystSnapshot(withFinancials, catalystSnapshot);
-  const maxTextChars = maxTextCharsForScope(period.scope);
-  const createdAt = new Date(
-    Math.max(
-      Date.parse(marketSnapshot.generatedAt) || 0,
-      Date.parse(financialSnapshot.generatedAt) || 0,
-      Date.parse(catalystSnapshot.generatedAt) || 0,
-    ),
-  ).toISOString();
-
-  return stocks.map((stock) => {
-    const catalysts = stock.catalysts
-      .slice(0, 2)
-      .map(
-        (catalyst) =>
-          `${catalyst.sourceRole ?? "source"}:${catalyst.source ?? "n/a"} ${catalyst.title} - ${catalyst.summary}`,
-      )
-      .join("\n");
-    const text = [
-      `${stock.ticker} ${stock.companyNameZh} / ${stock.companyName}`,
-      `market source=${marketSnapshot.provider}/${marketSnapshot.source}; last=${stock.market.lastPrice}; day=${signedPercent(stock.market.dayChangePct)}; prepost=${signedPercent(stock.market.prePostChangePct)}; sevenDay=${signedPercent(stock.market.sevenDayChangePct)}; session=${stock.market.marketSession}`,
-      `financial source=${financialSnapshot.provider}/${financialSnapshot.source}; revenue=${stock.financialSnapshot.revenue}; revenueYoY=${stock.financialSnapshot.revenueYoY}; eps=${stock.financialSnapshot.eps}; grossMargin=${stock.financialSnapshot.grossMargin}; fcf=${stock.financialSnapshot.freeCashFlow}; nextEarnings=${stock.financialSnapshot.nextEarningsDate}; guidance=${stock.financialSnapshot.guidance}`,
-      `catalyst source=${catalystSnapshot.provider}/${catalystSnapshot.source}`,
-      catalysts ? `catalysts:\n${catalysts}` : "catalysts: no live catalyst",
-    ].join("\n");
-    return {
-      id: `stocks:${stock.ticker}`,
-      source: "Stocks" as const,
-      author: `STOCKS ${stock.ticker}`,
-      createdAt,
-      text: clampText(text, maxTextChars),
-      translation: null,
-      link: "",
-    };
-  });
-}
-
 async function collectAlphaSummaryItems(
   period: AlphaSummaryPeriod,
   env: EnvLike,
 ) {
-  if (period.audience === "signals") {
-    return collectSignalSummaryInput(period, env);
-  }
-  const telegram = filterItemsForAudience(
-    readTelegramItems(period),
-    period.audience,
-  );
-  const x = filterItemsForAudience(readXItems(period), period.audience);
-  const stocks = await readStocksExternalSummaryItems(period, env);
-  return {
-    coverage: undefined as AlphaSummaryCoverage | undefined,
-    items: [...stocks, ...telegram, ...x]
-      .sort(
-        (left, right) =>
-          (left.source === "Stocks" ? -1 : 0) -
-            (right.source === "Stocks" ? -1 : 0) ||
-          new Date(right.createdAt).getTime() -
-          new Date(left.createdAt).getTime(),
-      )
-      .slice(0, maxItemsForAiScope(period.scope)),
-    sourceCounts: {
-      telegram: telegram.length,
-      x: x.length,
-      stocks: stocks.length,
-    },
-  };
+  return collectSignalSummaryInput(period, env);
 }
 
 function inputHashForItems(items: AlphaSummarySourceItem[]) {
   return createHash("sha256")
     .update(JSON.stringify(items.map((item) => [item.id, item.createdAt, item.text, item.translation])))
     .digest("hex");
-}
-
-function alphaSummaryScopeInstruction(scope: AlphaSummaryScope) {
-  if (scope === "today") {
-    return "24 小时视角：优先提炼最近 24 小时内已经形成共振的主题，并指出仍需要等待确认的变量。";
-  }
-  if (scope === "3d") {
-    return "三日视角：优先识别连续多次出现的叙事、资金流和事件链，不要逐条复述短消息。";
-  }
-  if (scope === "7d") {
-    return "七日视角：优先输出周度趋势、叙事迁移和风险累积，弱化单条快讯噪音。";
-  }
-  return "短线视角：优先提炼最近半日可交易、可验证、需要马上盯住的 Alpha。";
-}
-
-function stockResearchUniverseText() {
-  return ALPHA_RESEARCH_STOCKS.map((stock) => {
-    const tags = stock.businessTags.slice(0, 3).join("/");
-    return `${stock.ticker} ${stock.companyNameZh} / ${stock.companyName} (${tags})`;
-  }).join("; ");
 }
 
 export function buildAlphaSummaryPrompt({
@@ -1379,59 +926,7 @@ export function buildAlphaSummaryPrompt({
   previousEvents?: readonly SignalSummaryEvent[];
   previousGeneratedAt?: string | null;
 }) {
-  if (period.audience === "signals") {
-    return buildSignalSummaryPrompt({ period, items, previousEvents, previousGeneratedAt });
-  }
-  const sourceText = items
-    .map((item, index) => {
-      const translation = item.translation ? `\n中文翻译: ${item.translation}` : "";
-      return [
-        `[${index + 1}] ${item.source} ${item.author} ${item.createdAt}`,
-        `id: ${item.id}`,
-        ...(item.authorUsername ? [`来源账号（仅用于区分同名博主）: ${item.authorUsername}`] : []),
-        `链接: ${item.link || "n/a"}`,
-        `内容: ${item.text}${translation}`,
-      ].join("\n");
-    })
-    .join("\n\n");
-
-  if (period.audience === "stocks") {
-    return `
-你是一个中文 STOCKS 美股观察池投研助手。请基于下面 ${period.label} (${period.timeZone}) 的外部行情、财报、新闻催化数据，以及 Telegram/X 补充信号，输出美股观察池投研总结。
-
-观察池:
-${stockResearchUniverseText()}
-
-要求:
-- 这是 STOCKS 美股观察池专用投研总结；Stocks 外部数据优先，Telegram/X 只作为补充信号。美股普通消息也要一起总结，包括美股、ADR、美股行业链、财报、评级、盘前盘后、机构观点、宏观对美股的影响。
-- 重点覆盖观察池股票和产业链：半导体、光通信、云/SaaS/软件、数据中心基础设施、数据存储，以及相关 AI 算力链公司。
-- 普通消息如果只影响大盘、行业或美股风险偏好，纳入 headline 总结；不要强行映射到观察池 ticker。
-- 忽略币圈、链上、代币、空投、DeFi、合约等内容；除非消息明确直接影响美股上市公司，否则不要纳入。crypto 返回空数组。
-- ${alphaSummaryScopeInstruction(period.scope)}
-- 只返回 JSON，不要 Markdown。
-- headline: 用一段简短中文概括本周期最核心的美股投研观点。
-- stocks: 按股票名称或代码分组，同一标的只出现一次；每个标的只有 target 和 opinions。
-- opinions: 每条只包含 author、view 和 sourceIds。author 是实际发表该看法的博主或来源，view 只写与该标的相关的看法；X 使用消息 author 提供的推特显示名称，不使用账号 ID 或链接中的 @username，Telegram 使用频道名。
-- sourceIds: 逐字填写支持这条看法的消息 id（上方每条消息的 id 行），最新的放最前，1–4 条；不要创造 id，也不要把 id 写进 view。
-- 同一博主对同一标的的多条消息合并；一个博主涉及多个标的时分别归类，保留不同博主的分歧。
-- 依据来源账号或链接判断是否同一博主；显示名称相同的不同账号分别保留观点。
-- 外部行情、财报和新闻只归属于其实际来源，不要假称为博主观点；保留引用对象和语境，不把转发或引用自动当成作者认可。
-- 不额外输出共识、风险、观察清单、作者简介或消息数量等模块；没有标的观点时 stocks 为 []。
-- 不要编造消息中不存在的事实或博主观点；如果证据不足，明确写“证据不足”。
-
-JSON 结构:
-{
-  "headline": "一段总结",
-  "stocks": [{ "target": "股票名称或代码", "opinions": [{ "author": "推特显示名称或频道名", "view": "看法", "sourceIds": ["消息 id"] }] }],
-  "crypto": []
-}
-
-消息:
-${sourceText}
-`.trim();
-  }
-
-  throw new Error("Unsupported summary audience");
+  return buildSignalSummaryPrompt({ period, items, previousEvents, previousGeneratedAt });
 }
 
 function repairCommonAiJsonIssues(content: string) {
@@ -1657,7 +1152,7 @@ async function getOrCreateAlphaSummaryInternal({
   });
   const providers = getAlphaSummaryRequestProviders(env);
   const model = getPreferredAlphaSummaryProvider(env)?.model ?? getAlphaSummaryModel(env);
-  const db = openAlphaSummaryDb(getAlphaSummaryDbPath(env, normalizedAudience), normalizedAudience);
+  const db = openAlphaSummaryDb(getAlphaSummaryDbPath(env), normalizedAudience);
   try {
     const isSignals = normalizedAudience === "signals";
     let cached = readCachedSummary(period.key, db);

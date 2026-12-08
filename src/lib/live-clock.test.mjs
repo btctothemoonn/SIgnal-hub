@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { LIVE_CLOCK_INTERVAL_MS, subscribeLiveClock } from "./live-clock.ts";
-import { STOCKS_LIVE_QUOTE_MAX_AGE_MS, summarizeStocksPool } from "./stocks-pool-kpis.ts";
 
 function fakeHost(start) {
   const host = { t: start, hidden: false, timers: new Map(), listeners: new Set(), nextId: 1 };
@@ -24,22 +23,13 @@ function fakeHost(start) {
   });
 }
 
-// Codex 2026-12-01: page left open, 33 quotes fetched fresh, then every refresh fails.
+// Foreground tab: the clock ticks once per interval.
 const opened = Date.parse("2026-12-01T06:00:00.000Z");
-const quotes = Array.from({ length: 33 }, (_, i) => ({ ticker: `T${i}`, market: {
-  dayChangePct: i < 28 ? 1 : -1, sevenDayChangePct: 0, earningsStatus: "watch",
-  source: "live", freshness: "realtime", candlesSource: "mock", updatedAt: new Date(opened).toISOString(),
-} }));
-
 const host = fakeHost(opened);
 let nowMs = opened;
 const stop = subscribeLiveClock(t => { nowMs = t; }, host);
-assert.equal(summarizeStocksPool(quotes, nowMs).live, 33, "fresh at page load");
-
-host.advance(STOCKS_LIVE_QUOTE_MAX_AGE_MS + LIVE_CLOCK_INTERVAL_MS);
-const later = summarizeStocksPool(quotes, nowMs);
-assert.equal(later.live, 0, "after 2h with failed refreshes the open page no longer claims live quotes");
-assert.equal(later.staleLive, 33, "and reports the cache as expired");
+host.advance(LIVE_CLOCK_INTERVAL_MS);
+assert.equal(nowMs, opened + LIVE_CLOCK_INTERVAL_MS, "visible tab ticks every interval");
 
 // Background tab: timers throttled, but becoming visible re-reads the clock at once.
 const bg = fakeHost(opened);

@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
-  ChartNoAxesCombined,
   ClipboardCheck,
   Crosshair,
   Ellipsis,
@@ -28,7 +27,6 @@ export type AppShellNavKey =
   | "news"
   | "intel"
   | "holding"
-  | "stocks"
   | "review"
   | "watch"
   | "settings";
@@ -60,7 +58,6 @@ const shellNavItems: readonly ShellNavItemConfig[] = [
     icon: Sparkles,
   },
   { key: "holding", label: "Holding", href: "/holding", icon: WalletCards },
-  { key: "stocks", label: "STOCKS", href: "/stocks", icon: ChartNoAxesCombined },
   { key: "watch", label: "重点币", href: "/watch", icon: Crosshair },
   { key: "review", label: "复盘", href: "/review", icon: ClipboardCheck },
   { key: "settings", label: "设置", href: "/settings", icon: Settings },

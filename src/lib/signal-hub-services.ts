@@ -32,7 +32,7 @@ export const SIGNAL_HUB_SYSTEMD_SERVICES: SignalHubSystemdService[] = [
   },
   {
     name: "signal-hub-stocks-cache",
-    label: "Stocks 缓存预热",
+    label: "海力士溢价推送",
     category: "cache",
     required: true,
   },

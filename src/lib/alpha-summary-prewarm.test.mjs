@@ -44,7 +44,7 @@ assert.deepEqual(
   getAlphaSummaryPrewarmAudiences({
     AI_SUMMARY_PREWARM_AUDIENCES: "signals,stocks",
   }),
-  ["signals", "stocks"],
+  ["signals"], // the retired "stocks" audience folds into signals
 );
 
 const calls = [];

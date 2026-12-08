@@ -24,7 +24,7 @@ test("retired integrations have no settings, navigation, or active endpoints", a
   await page.getByRole("button", { name: "更多", exact: true }).click();
   const moreLinks = page.getByRole("navigation", { name: "更多页面" }).getByRole("link");
   expect(await moreLinks.evaluateAll(items => items.map(item => item.getAttribute("href"))))
-    .toEqual(["/intel", "/stocks", "/review", "/settings"]);
+    .toEqual(["/intel", "/watch", "/review", "/settings"]);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("navigation", { name: "更多页面" })).toHaveCount(0);
 
@@ -36,4 +36,10 @@ test("retired integrations have no settings, navigation, or active endpoints", a
   for (const path of ["/douyin", "/wecom"]) {
     expect((await page.request.get(path)).status()).toBe(404);
   }
+  for (const path of ["/stocks", "/alpha"]) {
+    const retired = await page.request.get(path, { maxRedirects: 0 });
+    expect(retired.status()).toBe(307);
+    expect(retired.headers().location).toBe("/alerts/equities");
+  }
+  await expect(page.locator('a[href="/stocks"]')).toHaveCount(0);
 });

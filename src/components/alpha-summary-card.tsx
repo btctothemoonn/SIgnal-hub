@@ -81,15 +81,8 @@ function scopeConfig(scope: AlphaSummaryScope) {
   return SUMMARY_SCOPES.find((item) => item.id === scope) ?? SUMMARY_SCOPES[0];
 }
 
-function scopeTitle(scope: AlphaSummaryScope, audience: AlphaSummaryAudience) {
-  if (audience !== "stocks") return scopeConfig(scope).title;
-  const titles: Record<AlphaSummaryScope, string> = {
-    "12h": "短线投研总结",
-    today: "24 小时投研总结",
-    "3d": "近 3 天投研总结",
-    "7d": "近 7 天投研总结",
-  };
-  return titles[scope];
+function scopeTitle(scope: AlphaSummaryScope) {
+  return scopeConfig(scope).title;
 }
 
 function statusLabel(snapshot: AlphaSummarySnapshot | null) {
@@ -170,7 +163,7 @@ function AlphaSummaryScopeResult({
   const summary = snapshot?.summary ?? null;
   const isProblem =
     snapshot?.status === "needs_key" || snapshot?.status === "error";
-  const activeScopeTitle = scopeTitle(scope, audience);
+  const activeScopeTitle = scopeTitle(scope);
 
   const insightGridClass = compact
     ? "grid gap-3"
@@ -295,10 +288,7 @@ export function AlphaSummaryCard({
         { label: "模型", value: snapshot.model },
         {
           label: "来源",
-          value:
-            audience === "stocks"
-              ? `${snapshot.itemCount} 条 · Stocks ${snapshot.sourceCounts.stocks ?? 0} / TG ${snapshot.sourceCounts.telegram} / X ${snapshot.sourceCounts.x}`
-              : `${snapshot.itemCount} 条 · TG ${snapshot.sourceCounts.telegram} / X ${snapshot.sourceCounts.x}`,
+          value: `${snapshot.itemCount} 条 · TG ${snapshot.sourceCounts.telegram} / X ${snapshot.sourceCounts.x}`,
         },
         {
           label: audience === "signals" ? "成功" : "更新",
