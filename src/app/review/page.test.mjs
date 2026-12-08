@@ -40,6 +40,7 @@ assert.match(card, /role="progressbar"/);
 assert.match(card, /progressCell\(group\)/);
 assert.match(read("../../lib/scorecard-format.ts"), /模拟交易 已平仓 \/ 进行中/);
 assert.doesNotMatch(card, /counts\.total - group\.counts\.late/);
+assert.doesNotMatch(card, /tradeOpen \?\? group\.counts\.open/, "no fallback to horizon open counts");
 
 // Board KPI tiles show the backtest next to the live record and link here.
 for (const board of ["market-runner-board.tsx", "market-equity-board.tsx"]) {

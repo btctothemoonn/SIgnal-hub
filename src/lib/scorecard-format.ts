@@ -35,5 +35,9 @@ export function observeSummary(group: SummaryGroup) {
 /** The count cell: closed / running simulated trades, or horizon settled / open for groups without trades. */
 export function progressCell(group: SummaryGroup) {
   if (!isSimulated(group)) return { label: "已结算 / 进行中", short: "结算/进行", done: String(group.counts.settled), open: String(group.counts.open) };
-  return { label: "模拟交易 已平仓 / 进行中", short: "模拟 平仓/进行", done: String(group.trade?.n ?? 0), open: group.counts.tradeOpen === undefined ? "—" : String(group.counts.tradeOpen) };
+  return { label: "模拟交易 已平仓 / 进行中", short: "模拟 平仓/进行", done: String(group.trade?.n ?? 0), open: tradeOpenText(group) };
 }
+
+/** Running simulated trades. Snapshots written before counts.tradeOpen show —, never counts.open (closed trades still tracking windows). */
+export const tradeOpenText = (group: Pick<ScorecardGroup, "counts">) =>
+  group.counts.tradeOpen === undefined ? "—" : String(group.counts.tradeOpen);

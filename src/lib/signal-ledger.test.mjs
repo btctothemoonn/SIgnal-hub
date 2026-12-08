@@ -16,7 +16,7 @@ import {
   summarizeLedger,
   withFunding,
 } from "./signal-ledger.ts";
-import { observeSummary, progressCell } from "./scorecard-format.ts";
+import { observeSummary, progressCell, tradeOpenText } from "./scorecard-format.ts";
 import { createTriggerRecorder } from "./market-trigger-snapshots.ts";
 import { openMarketSignalsStore } from "./market-signals.ts";
 import { runMarketSignalsCycle } from "./market-signals-worker.ts";
@@ -239,6 +239,13 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.equal(observeSummary(closedAndEnded).win, "100%");
   // A closed trade whose horizons are still open stays out of the running count.
   assert.equal(find(summarizeLedger(runRows(1, 4).map(row => ({ ...row, status: "open" }))), "run").counts.tradeOpen, 0);
+  // Trade card: two closed 庄撤退·强 trades whose windows are still tracked are not running; an old snapshot
+  // without counts.tradeOpen shows —, never counts.open.
+  const closedTracking = find(summarizeLedger(rows(2, 4).map(row => ({ ...row, status: "open" }))), "exitStrong");
+  assert.deepEqual([closedTracking.counts.open, tradeOpenText(closedTracking)], [2, "0"]);
+  const oldCounts = { ...closedTracking.counts };
+  delete oldCounts.tradeOpen;
+  assert.equal(tradeOpenText({ ...closedTracking, counts: oldCounts }), "—");
   // Groups without simulated trades keep horizon settled / open and the horizon hit rate.
   const gap = { trade: null, backtest: null, counts: { total: 2, open: 1, settled: 1, late: 0 },
     horizons: [{ key: "day", label: "d", subset: "all", n: 1, meanPct: 2, medianPct: 2, hitPct: 100 }] };

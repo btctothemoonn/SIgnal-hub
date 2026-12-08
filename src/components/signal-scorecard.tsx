@@ -6,7 +6,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { FreshnessBadge, useNow } from "@/components/market-context";
 import type { ScorecardEntryView, ScorecardGroup, ScorecardHorizon, ScorecardStatus } from "@/lib/signal-ledger";
 import type { ScorecardData } from "@/lib/signal-scorecard-view";
-import { observeSummary, progressCell } from "@/lib/scorecard-format";
+import { observeSummary, progressCell, tradeOpenText } from "@/lib/scorecard-format";
 
 // 复盘 · 信号实盘记分卡: each board signal's live record next to the backtest it was built on.
 const REFRESH_MS = 5 * 60_000;
@@ -203,7 +203,7 @@ function TradeCard({ group, min }: { group: ScorecardGroup; min: number }) {
         </div>
       </div>
       <p className="mt-2 text-[11px] text-muted tabular-nums">
-        均益（净）<b className={tone(group.trade?.meanNetPct)}>{pct(group.trade?.meanNetPct, 2)}</b> · 进行中 {group.counts.tradeOpen ?? group.counts.open}
+        均益（净）<b className={tone(group.trade?.meanNetPct)}>{pct(group.trade?.meanNetPct, 2)}</b> · 进行中 {tradeOpenText(group)}
       </p>
       <Disclosure label="展开详细数据与规则" className="mt-2"><GroupDetail group={group} /></Disclosure>
     </article>
