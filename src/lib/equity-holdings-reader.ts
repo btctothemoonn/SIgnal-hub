@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { LEVERAGED } from "./market-equities.ts";
 import { contractHoldings, stockHoldings, type EquityHoldings, type HoldingSide } from "./equity-holdings.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
@@ -48,4 +49,23 @@ export function readEquityHoldings(stockSymbols: ReadonlySet<string>, env: NodeJ
     contractsAt: monitor.at,
     stocksAt: tiger.at,
   };
+}
+
+/**
+ * Contract symbols the board keeps whatever the watchlist says: stock contracts held (and the stock a held
+ * leveraged product tracks) and `<ticker>USDT` for each Tiger stock or option underlying.
+ */
+export function readHeldEquitySymbols(stockSymbols: ReadonlySet<string>, env: NodeJS.ProcessEnv = process.env) {
+  const held = new Set<string>();
+  for (const p of readMonitorPositions(env).positions) {
+    if (!stockSymbols.has(p.symbol)) continue;
+    held.add(p.symbol);
+    if (LEVERAGED[p.symbol]) held.add(LEVERAGED[p.symbol].base);
+  }
+  for (const h of stockHoldings(readTigerPositions().positions)) {
+    held.add(`${h.ticker}USDT`);
+    if (h.source === "stock") held.add(`${h.instrument}USDT`);
+    if (h.ticker === "GOOG") held.add("GOOGLUSDT");
+  }
+  return held;
 }

@@ -319,18 +319,15 @@ function EntryList({ entries }: { entries: ScorecardEntryView[] }) {
   );
 }
 
-type Market = "all" | "crypto" | "equities";
 type EntryStatus = "all" | "open" | "settled" | "late";
 
 function RecentSignals({ entries }: { entries: ScorecardEntryView[] }) {
   const [open, setOpen] = useState(false);
-  const [market, setMarket] = useState<Market>("all");
   const [kind, setKind] = useState("all");
   const [status, setStatus] = useState<EntryStatus>("all");
   const late = entries.filter(entry => entry.late).length;
   const kinds = [...new Set(entries.map(kindLabel))];
-  const filtered = entries.filter(entry => (market === "all" || entry.market === market)
-    && (kind === "all" || kindLabel(entry) === kind)
+  const filtered = entries.filter(entry => (kind === "all" || kindLabel(entry) === kind)
     && (status === "all" || (status === "late" ? entry.late : !entry.late && entry.status === status)));
   const select = "min-w-0 rounded-lg border border-line bg-workspace-surface px-2 py-1.5 text-xs text-foreground";
   return (
@@ -342,12 +339,7 @@ function RecentSignals({ entries }: { entries: ScorecardEntryView[] }) {
       </button>
       {open ? (
         <div className="mt-3 grid min-w-0 gap-2">
-          <div className="grid grid-cols-3 gap-2 sm:flex sm:flex-wrap">
-            <label className="grid gap-0.5 text-[11px] text-muted">市场
-              <select className={select} value={market} onChange={event => { setMarket(event.target.value as Market); }}>
-                <option value="all">全部</option><option value="crypto">妖币雷达</option><option value="equities">美股</option>
-              </select>
-            </label>
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
             <label className="grid gap-0.5 text-[11px] text-muted">种类
               <select className={select} value={kind} onChange={event => setKind(event.target.value)}>
                 <option value="all">全部</option>{kinds.map(label => <option key={label} value={label}>{label}</option>)}
@@ -359,7 +351,7 @@ function RecentSignals({ entries }: { entries: ScorecardEntryView[] }) {
               </select>
             </label>
           </div>
-          <EntryList key={`${market}:${kind}:${status}`} entries={filtered} />
+          <EntryList key={`${kind}:${status}`} entries={filtered} />
         </div>
       ) : null}
     </section>
@@ -391,7 +383,9 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
 
   const snap = data.snapshot;
   const min = snap?.minTrades ?? 20;
-  const groups = snap?.groups[range] ?? [];
+  // US equities left the review on 2026-12-08; a snapshot written before that may still carry their groups.
+  const groups = (snap?.groups[range] ?? []).filter(group => group.market === "crypto");
+  const entries = (snap?.entries ?? []).filter(entry => entry.market === "crypto");
   const tradeGroups = groups.filter(group => group.mode === "trade");
   const observeGroups = groups.filter(group => group.mode !== "trade");
   const runGroup = observeGroups.find(group => group.key === "run");
@@ -399,7 +393,7 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
   const sum = (key: "total" | "open" | "settled") => groups.reduce((total, group) => total + group.counts[key], 0);
 
   const pill = (active: boolean) => `rounded-full px-3 py-1 text-xs font-semibold transition-colors ${active ? "bg-workspace-surface-raised text-foreground" : "text-muted hover:text-foreground"}`;
-  const methodology = `「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点，手续费按双边 ${snap?.feePct ?? 0.1}% 计。系统晚于 2 小时（美股 3 小时）才看到的信号标为「迟到」，只展示不计入统计。至少 ${min} 笔后才亮状态灯：盈亏比低于 1 为「可能失效」，胜率明显低于回测（约 95% 置信）为「偏弱」。`;
+  const methodology = `「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点，手续费按双边 ${snap?.feePct ?? 0.1}% 计。系统晚于 2 小时才看到的信号标为「迟到」，只展示不计入统计。至少 ${min} 笔后才亮状态灯：盈亏比低于 1 为「可能失效」，胜率明显低于回测（约 95% 置信）为「偏弱」。`;
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -424,17 +418,17 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
         </p>
       </header>
 
-      {!snap || snap.total === 0 ? (
+      {!snap || entries.length === 0 ? (
         <p className="rounded-xl bg-workspace-surface px-4 py-6 text-center text-sm text-muted">
           记分卡从上线那一刻开始累计。看板出现第一条新信号后，这里会按小时更新它的后续表现。
-          <span className="mt-1 block text-xs">信号来源：<Link href="/alerts" className="underline underline-offset-2">妖币雷达</Link> 和 <Link href="/alerts/equities" className="underline underline-offset-2">美股异动</Link>。</span>
+          <span className="mt-1 block text-xs">信号来源：<Link href="/alerts" className="underline underline-offset-2">妖币雷达</Link>（美股自 2026-12-08 起不复盘）。</span>
         </p>
       ) : null}
 
       {tradeGroups.length ? (
         <section aria-label="交易信号" className="grid min-w-0 gap-2">
           <h2 className="text-sm font-bold text-foreground">交易信号 <span className="ml-1 text-xs font-normal text-muted">按回测离场规则模拟，和回测同口径对比</span></h2>
-          <div className="grid min-w-0 items-start gap-3 lg:grid-cols-2">{tradeGroups.map(group => <TradeCard key={group.key} group={group} min={min} />)}</div>
+          <div className={`grid min-w-0 items-start gap-3 ${tradeGroups.length > 1 ? "lg:grid-cols-2" : ""}`}>{tradeGroups.map(group => <TradeCard key={group.key} group={group} min={min} />)}</div>
         </section>
       ) : null}
 
@@ -446,7 +440,7 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
         </section>
       ) : null}
 
-      <RecentSignals entries={snap?.entries ?? []} />
+      <RecentSignals entries={entries} />
 
       <p className="hidden text-[11px] leading-relaxed text-muted sm:block">{methodology}</p>
       <Disclosure label="口径说明" className="sm:hidden"><p className="mt-1 text-[11px] leading-relaxed text-muted">{methodology}</p></Disclosure>

@@ -44,6 +44,8 @@ export const LEVERAGED: Record<string, { base: string; multiple: number }> = {
   SKDDUSDT: { base: "SKHYUSDT", multiple: -2 }, TQQQUSDT: { base: "QQQUSDT", multiple: 3 },
   SQQQUSDT: { base: "QQQUSDT", multiple: -3 }, SOXLUSDT: { base: "SOXXUSDT", multiple: 3 },
   SOXSUSDT: { base: "SOXXUSDT", multiple: -3 }, TZAUSDT: { base: "IWMUSDT", multiple: -3 },
+  // INTC leveraged ETF, folded by the owner's call (2026-12-08); not in the correlation study.
+  INTWUSDT: { base: "INTCUSDT", multiple: 2 },
 };
 /** Decaying volatility and rate products: listed for moves, never as breakdowns or strong names. */
 const NO_SIGNAL = new Set(["UVXYUSDT", "TMFUSDT", "TBTUSDT"]);
@@ -202,7 +204,7 @@ export function equityBoardLists(snapshot: EquitySnapshot | null, quotes: Readon
   const strong = shown.flatMap(s => s.strong ? [{ ...fold(s), price: live(s) ?? s.lastClose }] : [])
     .sort((a, b) => (b.strong?.gainPct ?? 0) - (a.strong?.gainPct ?? 0));
 
-  return { market, offHours, gaps, breakdowns, strong };
+  return { market, offHours, gaps, breakdowns, strong, states: shown };
 }
 
 export type EquityBoardLists = ReturnType<typeof equityBoardLists>;

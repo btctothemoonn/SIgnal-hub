@@ -20,7 +20,7 @@ const shell = read("../../components/app-shell.tsx");
 assert.match(shell, /key: "review", label: "复盘", href: "\/review"/);
 
 const card = read("../../components/signal-scorecard.tsx");
-for (const label of ["交易信号", "观察信号", "最近信号", "上线以来", "近 30 天", "妖币雷达", "美股", "样本不足", "回测"]) {
+for (const label of ["交易信号", "观察信号", "最近信号", "上线以来", "近 30 天", "妖币雷达", "样本不足", "回测"]) {
   assert.match(card, new RegExp(label));
 }
 assert.match(card, /\/api\/scorecard/);
@@ -42,12 +42,18 @@ assert.match(read("../../lib/scorecard-format.ts"), /模拟交易 已平仓 \/ �
 assert.doesNotMatch(card, /counts\.total - group\.counts\.late/);
 assert.doesNotMatch(card, /tradeOpen \?\? group\.counts\.open/, "no fallback to horizon open counts");
 
-// Board KPI tiles show the backtest next to the live record and link here.
-for (const board of ["market-runner-board.tsx", "market-equity-board.tsx"]) {
-  const source = read(`../../components/${board}`);
-  assert.match(source, /回测\/实盘/);
-  assert.match(source, /href="\/review"/);
-}
+// The radar's KPI tiles show the backtest next to the live record and link here.
+const runnerBoard = read("../../components/market-runner-board.tsx");
+assert.match(runnerBoard, /回测\/实盘/);
+assert.match(runnerBoard, /href="\/review"/);
+// US equities left the review on 2026-12-08: no live numbers or link on their board, no market filter or equity
+// groups on this page (an older snapshot's equity rows are filtered out).
+const equityBoard = read("../../components/market-equity-board.tsx");
+assert.doesNotMatch(equityBoard, /回测\/实盘|href="\/review"|scorecard/);
+assert.doesNotMatch(card, /<option value="equities">/);
+assert.match(card, /group\.market === "crypto"/);
+assert.match(card, /entry\.market === "crypto"/);
+assert.doesNotMatch(read("../../lib/market-equities-view.ts"), /boardScorecard/);
 
 assert.equal(liveWinRate(undefined), "—");
 assert.equal(liveWinRate({ n: 0, winRatePct: null, profitFactor: null, status: "insufficient" }), "—");

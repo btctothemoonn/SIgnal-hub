@@ -4,7 +4,7 @@
 // backfilled from old bars. See docs/signal-scorecard.md.
 import type { DatabaseSync } from "node:sqlite";
 import type { PushEvent } from "./important-push-types.ts";
-import { EQUITY_BACKTEST, EQUITY_RULES, LEVERAGED, classifyEquity, type EquityBar, type EquitySnapshot } from "./market-equities.ts";
+import { EQUITY_RULES, LEVERAGED, classifyEquity, type EquityBar, type EquitySnapshot } from "./market-equities.ts";
 import { RUNNER_BACKTEST, RUNNER_RULES, type RunnerSnapshot } from "./market-runners.ts";
 import { usSessionOn, usSessionsBetween } from "./us-market-calendar.ts";
 
@@ -498,7 +498,7 @@ type GroupDef = {
   backtest: ScorecardBacktest | null; compare?: { label: string; test: (row: LedgerEntry) => boolean };
 };
 
-const RB = RUNNER_BACKTEST, EB = EQUITY_BACKTEST;
+const RB = RUNNER_BACKTEST;
 const longRule = `收盘进场，-${LEDGER_RULES.long.stopPct}% 硬止损（小时最低价），小时收盘跌破进场后最高收盘 ×${1 - LEDGER_RULES.long.trailPct / 100} 离场，最多 14 天`;
 const shortRule = `收盘做空，收盘站上前高止损，从最低收盘反弹 ${LEDGER_RULES.short.bouncePct}% 离场，最多 14 天`;
 
@@ -516,23 +516,8 @@ export const SCORECARD_GROUPS: readonly GroupDef[] = [
     backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, meanPct: RB.exitMedium.meanPct, profitFactor: RB.exitMedium.profitFactor, note: "回测亏损，仅作提醒" } },
   { key: "watch", label: "启动观察", kind: "runner_watch", direction: "long", mode: "observe", rule: longRule,
     backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径，扣费后打平，仅观察" } },
-  { key: "breakdown", label: "美股 · 大涨后破位", kind: "equity_breakdown", direction: "short", mode: "trade",
-    rule: `收盘做空，收盘站上前高止损，从最低收盘反弹 ${LEDGER_RULES.breakdown.bouncePct}% 离场，最多 ${LEDGER_RULES.breakdown.maxSessions} 个交易日`,
-    backtest: { period: EB.period, trades: EB.breakdown.trades, winRatePct: EB.breakdown.winRatePct, meanPct: EB.breakdown.meanPct, profitFactor: EB.breakdown.profitFactor, note: `回撤 ≥${EQUITY_RULES.strongBreakdownPct}% 时盈亏比 ${EB.breakdown.strongProfitFactor}` } },
-  { key: "gapDown", label: "美股 · 跳空低开", kind: "equity_gap", variant: "down", direction: "short", mode: "observe", rule: "开盘 30 分钟价格对比前一收盘",
-    backtest: { period: EB.period, horizons: { next: EB.gap.downNextPct }, note: `回测为 ≥${LEDGER_RULES.gapComparePct}% 的低开` },
-    compare: { label: `≥${LEDGER_RULES.gapComparePct}%`, test: row => Math.abs(Number(row.detail.gapPct)) >= LEDGER_RULES.gapComparePct } },
-  { key: "gapUp", label: "美股 · 跳空高开", kind: "equity_gap", variant: "up", direction: "long", mode: "observe", rule: "开盘 30 分钟价格对比前一收盘",
-    backtest: { period: EB.period, horizons: { day: EB.gap.upRestPct }, note: `回测为 ≥${LEDGER_RULES.gapComparePct}% 的高开` },
-    compare: { label: `≥${LEDGER_RULES.gapComparePct}%`, test: row => Math.abs(Number(row.detail.gapPct)) >= LEDGER_RULES.gapComparePct } },
-  { key: "offDown", label: "美股 · 休市大跌", kind: "equity_offhours", variant: "down", direction: "short", mode: "observe", rule: "开盘前 30 分钟价格对比上一收盘",
-    backtest: { period: EB.period, horizons: { session: EB.offHours.downSessionPct, next: EB.offHours.downNextPct }, note: `回测为 ≥${LEDGER_RULES.offHoursComparePct}% 的休市下跌` },
-    compare: { label: `≥${LEDGER_RULES.offHoursComparePct}%`, test: row => Math.abs(Number(row.detail.movePct)) >= LEDGER_RULES.offHoursComparePct } },
-  { key: "offUp", label: "美股 · 休市大涨", kind: "equity_offhours", variant: "up", direction: "long", mode: "observe", rule: "开盘前 30 分钟价格对比上一收盘",
-    backtest: { period: EB.period, horizons: { session: EB.offHours.upSessionPct, next: EB.offHours.upNextPct }, note: `回测为 ≥${LEDGER_RULES.offHoursComparePct}% 的休市上涨` },
-    compare: { label: `≥${LEDGER_RULES.offHoursComparePct}%`, test: row => Math.abs(Number(row.detail.movePct)) >= LEDGER_RULES.offHoursComparePct } },
-  { key: "strong", label: "美股 · 强势榜", kind: "equity_strong", direction: "long", mode: "observe", rule: "新进入强势榜时的收盘价",
-    backtest: { period: EB.period, horizons: { s10: -0.5 }, note: "回测追强势股平均亏损；同期随机持有 10 天平均 -0.5%" } },
+  // US equities left the review on 2026-12-08: the board watches an AI list and is not scored. Old equity_* rows
+  // stay in the ledger but are neither settled nor shown (docs/signal-scorecard.md).
 ];
 
 // Fingerprint of everything a release can change in the groups (labels, modes, rules, backtest numbers) plus the
@@ -650,7 +635,8 @@ export type ScorecardSnapshot = {
 };
 
 /** The page payload, built by the worker once per hour so the web process never scans the whole ledger. */
-export function buildScorecardSnapshot(rows: readonly LedgerEntry[], nowMs: number, startedAt: number): ScorecardSnapshot {
+export function buildScorecardSnapshot(input: readonly LedgerEntry[], nowMs: number, startedAt: number): ScorecardSnapshot {
+  const rows = input.filter(row => row.market === "crypto");
   const sorted = [...rows].sort((a, b) => b.signalAt - a.signalAt || a.id.localeCompare(b.id));
   return {
     computedAt: new Date(nowMs).toISOString(), definitions: SCORECARD_DEFINITIONS, startedAt, feePct: LEDGER_RULES.feePct, minTrades: LEDGER_RULES.minTrades, total: rows.length,

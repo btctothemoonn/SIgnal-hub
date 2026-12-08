@@ -3,6 +3,25 @@
 2026-12-02 起，美股页签不再展示分钟级预警卡片，改为围绕美股交易时段的四个板块。
 规则定义在 `src/lib/market-equities.ts` 的 `EQUITY_RULES`，交易时段定义在 `src/lib/us-market-calendar.ts`。
 
+## 监控名单（2026-12-08）
+
+看板不再覆盖 Binance 全部美股合约，只看 **AI 产业链名单 ∪ 持仓**。名单集中在 `src/lib/equity-watchlist.ts`，按分类分组，每个代码带中文名。
+
+- **依据**：2026-12-08 对 212 个 EQUITY 合约的分类调研，用户逐项拍板。保留报告中 AI 相关的 107 个、边缘里的加密股/航天/量子/查不出含义的 28 个，以及 INTC、STX、WDC、INTW（INTC 杠杆，归到 INTC，已加入 `LEVERAGED`）、ANT（Anthropic）。移除报告中非 AI 的 69 个（市值前 20 的除外），以及 SONY、TTWO、MP、USAR、RUM、EIDO。
+- **市值前 20**：`US_TOP20_BY_MARKET_CAP`，2026-12-04 公开排名，不计 SpaceX、Anthropic 等未上市公司。AAPL、NVDA、MSFT、GOOGL、AMZN、TSLA、META、AVGO、LLY、BRK.B、WMT、JPM、V、ORCL、MA、XOM、MU、AMD、JNJ、NFLX，Binance 有合约的全部保留；MA 没有合约。建议每季度复核。
+- **结果**：EQUITY 合约保留 145 个，移除 67 个；名单里另有 STX（暂无合约）。
+- **持仓一律保留**：`holding-monitor.sqlite` 的合约持仓（杠杆品种连同正股）和老虎快照的股票/期权标的，不在名单里也照样采集和展示，分类记为「其他」。
+- **作用范围**：signals worker 的小时 K 线采集、快照、财报日历的公司范围、看板和实时异动流都只用名单 ∪ 持仓。被移除的合约不再采集，`market_equity_hourly` 里的旧数据不删，90 天后随常规清理过期。
+- **亚洲 AI 合约 · 24h**（`ASIA_AI_WATCHLIST`）：SKHYNIX、SAMSUNG、SAMSUNGEM、HANMI、CXMT、GIGADEV、MEDIATEK、ASE、FOXCONN、ZHONGJI、ANTHROPIC、OPENAI、MOONSHOT、ZHIPU、MINIMAX，以及 CSOPSKHYNIX2L、CSOPSAMSUNG2L（归到海力士、三星）。它们是韩/台/港/A 股和盘前类型，24 小时交易，不套盘外异动、开盘跳空和 23/5 时段规则，也不算破位/强势（没有日 K 采集），只在看板单独一块展示现价、24h 涨跌和 24h 成交额，持仓置顶。数据来自现有的行情表 `market_alert_tickers`，不新增采集。
+
+## 分类涨跌（2026-12-08）
+
+看板顶部的「分类涨跌」每类一格：分类名、个数、涨跌幅、上涨/下跌家数、领涨和领跌代码。点某一类，下面的盘外异动、跳空、破位、强势榜、亚洲 24h 合约和实时异动流都只显示这一类；每个代码下方也标出中文名和分类。全部在前端计算。
+
+- **美股口径**：现价相对**上一常规收盘**的涨跌，按上一常规交易时段成交额加权（都没有成交额时取简单平均）；没有实时报价的不计入。杠杆品种已归到正股，不重复计算。
+- **亚洲口径**：Binance 的 **24h** 涨跌，简单平均，单独写在格子里「亚洲 24h」，不和美股混算。
+- 分类：AI 芯片、代工设备、存储 HBM/DRAM、NAND/SSD、硬盘、网络光模块、服务器电力散热、云厂商、自建算力大客户、AI 软件、ETF、市值前 20 非 AI、加密股、航天、量子、其他。
+
 ## 时段与布局
 
 - **时段日历**：按 NYSE 规则计算。常规交易时段为纽约时间 09:30–16:00；美国夏令时为 3 月第二个周日至 11 月第一个周日。休市日和 13:00 提前收盘日按年份列表维护，目前覆盖到 2028 年（`US_CALENDAR_LAST_YEAR`），每年需要补下一年的列表。
@@ -35,13 +54,17 @@
 
 ## 数据与计算
 
-- **采集**：signals worker 每小时对所有在交易的美股和 ETF 永续合约各请求一次 1h K 线（约 200 次），把收盘价和成交额写入 `market_equity_hourly`，保留 90 天。
+- **采集**：signals worker 每小时对名单 ∪ 持仓里在交易的美股和 ETF 永续合约各请求一次 1h K 线（约 145 次），把收盘价和成交额写入 `market_equity_hourly`，保留 90 天。
 - **补历史**：没有历史、或数据断档超过一天的合约，一次性补 900 根（约五周）。
 - **快照**：每小时根据 60 天的小时 K 线和交易日历，算出每个合约的上一收盘、前一收盘、开盘 30 分钟价格、交易时段成交额、休市成交额、近 20 个交易日收盘价、破位和强势状态，写入 `market_equity_snapshot`（单行）。快照记录的是它对应的小时，所以即使个别合约缺数据，也不会每 5 分钟反复重算。
 - **页面**：页面和 `/api/market-equities` 用快照加实时报价计算休市异动和跳空。页面每 15–60 秒刷新一次，也可以点「刷新」立即更新。
 - **已移除**：旧的分钟卡片面板（`market-signals-board.tsx` 及其卡片模型、图表、价格轴、概览、胜率表、搜索）和 `/api/market-signals`。
 - **已清理（2026-12-04）**：`market-card-metrics.ts`、5 分钟卡片 K 线表 `market_card_five_minutes` 和资金费率卡片表 `market_card_funding` 的写入与读取。生产库里的这两张旧表没有删除，删表要另外征得同意。
 - **仍在用**：1 分钟卡片 K 线（加密雷达实时区）；强平流（雷达的「爆仓 1h」）；5 分钟 K 线请求（实时异动流的波动计算，只拉 36 根，不再入库）。
+
+## 不再复盘（2026-12-08）
+
+美股信号不再进入复盘：signals worker 不再把破位、跳空、盘外异动、强势榜写进 `signal_ledger`，复盘页和美股失效推送随之去掉，看板上的「破位 · 胜率 回测/实盘」数字条和跳转复盘页的入口也已删除。下面的回测结论仍作为各板块的说明保留。详见 `docs/signal-scorecard.md`。
 
 ## 回测依据（2026-12-02）
 
@@ -59,5 +82,5 @@
 
 ## 验证
 
-- 单元测试：`src/lib/us-market-calendar.test.mjs`、`src/lib/calendar-display.test.mjs`、`src/lib/equity-holdings.test.mjs`、`src/components/event-calendar.test.mjs`、`src/lib/market-equities.test.mjs`、`src/lib/market-signals.test.mjs`（采集周期）。
+- 单元测试：`src/lib/equity-watchlist.test.mjs`、`src/lib/us-market-calendar.test.mjs`、`src/lib/calendar-display.test.mjs`、`src/lib/equity-holdings.test.mjs`、`src/components/event-calendar.test.mjs`、`src/lib/market-equities.test.mjs`、`src/lib/market-signals.test.mjs`（采集周期）。
 - 浏览器测试：`e2e/market-equities.spec.ts` 会按当前美股时段分别检查；`e2e/news-terminal.spec.ts` 检查美股页签的入口和跳转。

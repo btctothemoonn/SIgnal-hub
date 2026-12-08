@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   LEDGER_RULES,
   SCORECARD_DEFINITIONS,
+  SCORECARD_GROUPS,
   boardScorecard,
   buildScorecardSnapshot,
   createSignalLedgerRepo,
@@ -250,15 +251,11 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   const gap = { trade: null, backtest: null, counts: { total: 2, open: 1, settled: 1, late: 0 },
     horizons: [{ key: "day", label: "d", subset: "all", n: 1, meanPct: 2, medianPct: 2, hitPct: 100 }] };
   assert.deepEqual([progressCell(gap).label, progressCell(gap).done, progressCell(gap).open, observeSummary(gap).win], ["已结算 / 进行中", "1", "1", "100%"]);
-  // Observe groups never get a status light; the compare subset only takes large gaps.
-  const gaps = [
-    ledgerRow({ id: "g1", kind: "equity_gap", variant: "down", direction: "short", detail: { gapPct: -9 }, outcome: { horizons: { day: { pct: 1 }, next: { pct: -3 } }, trade: null, lastBarAt: T } }),
-    ledgerRow({ id: "g2", kind: "equity_gap", variant: "down", direction: "short", detail: { gapPct: -5 }, outcome: { horizons: { day: { pct: 2 }, next: { pct: 1 } }, trade: null, lastBarAt: T } }),
-  ];
-  const gapDown = find(summarizeLedger(gaps), "gapDown");
-  assert.equal(gapDown.status, "observe");
-  assert.deepEqual(gapDown.horizons.filter(h => h.key === "next").map(h => [h.subset, h.n, h.meanPct, h.hitPct]), [["all", 2, -1, 50], ["compare", 1, -3, 100]]);
-  assert.equal(gapDown.backtest.horizons.next, -2);
+  // US equities left the review (2026-12-08): no equity groups; old equity rows stay in the ledger but leave the snapshot.
+  assert.ok(SCORECARD_GROUPS.every(group => group.kind.startsWith("runner_")));
+  const oldGap = ledgerRow({ id: "g1", market: "equities", kind: "equity_gap", variant: "down", direction: "short", detail: { gapPct: -9 }, outcome: { horizons: { day: { pct: 1 } }, trade: null, lastBarAt: T } });
+  const mixed = buildScorecardSnapshot([oldGap, ...runRows(1, 4)], T, START);
+  assert.deepEqual([mixed.total, mixed.entries.map(e => e.kind), mixed.groups.all.some(g => g.market === "equities")], [1, ["runner_run"], false]);
 
   const snapshot = buildScorecardSnapshot([...runRows(2, 4)], T, START);
   assert.equal(snapshot.entries.length, 2);

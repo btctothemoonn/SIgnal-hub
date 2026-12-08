@@ -728,6 +728,11 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       return db.prepare("SELECT symbol FROM market_symbol_class WHERE underlying_type=? AND active_usdt_perpetual=1 ORDER BY symbol")
         .all(market === "equities" ? "EQUITY" : "COIN").map(row => String(row.symbol));
     },
+    /** Active non-US stock contracts (KR/TW/HK/CN_EQUITY, PREMARKET): 24h markets. `%_EQUITY` needs a prefix, so plain EQUITY is out. */
+    readAsiaStockSymbols(): string[] {
+      return db.prepare("SELECT symbol FROM market_symbol_class WHERE (underlying_type LIKE '%_EQUITY' OR underlying_type='PREMARKET') AND active_usdt_perpetual=1 ORDER BY symbol")
+        .all().map(row => String(row.symbol));
+    },
     /** Contracts on a stock, ETF or other non-crypto underlying (US, Korean, Hong Kong equities…). */
     readStockSymbols() {
       return new Set(db.prepare("SELECT symbol FROM market_symbol_class WHERE underlying_type <> 'COIN'").all().map(row => String(row.symbol)));

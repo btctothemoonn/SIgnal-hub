@@ -510,6 +510,12 @@ store.close();
   assert.deepEqual(signals.readSymbolClasses(), { NVDAUSDT: "EQUITY", PENDINGUSDT: "EQUITY", "0700USDT": "HK_EQUITY", XAUUSDT: "COMMODITY" });
   assert.deepEqual(signals.readBoardSymbols("crypto"), ["BTCUSDT"]);
   assert.deepEqual(signals.readBoardSymbols("equities"), ["NVDAUSDT"]);
+  // Asian 24h stock contracts: *_EQUITY and PREMARKET only, active ones.
+  const asia = openMarketSignalsStore(":memory:");
+  asia.replaceSymbolClasses([["SKHYNIXUSDT", "KR_EQUITY"], ["OPENAIUSDT", "PREMARKET"], ["NVDAUSDT", "EQUITY"], ["XAUUSDT", "COMMODITY"],
+    ["BTCUSDT", "COIN"], ["OLDHKUSDT", "HK_EQUITY", false]].map(([symbol, underlyingType, active = true]) => ({ symbol, underlyingType, activeUsdtPerpetual: active })), T);
+  assert.deepEqual(asia.readAsiaStockSymbols(), ["OPENAIUSDT", "SKHYNIXUSDT"]);
+  asia.close();
   await runMarketSignalsCycle({ env: { MARKET_SIGNAL_AI_ENABLED: "false" }, nowMs: T + 5 * 60_000, alerts, signals, client });
   assert.equal(calls, 1, "not refreshed within 15 minutes");
   await runMarketSignalsCycle({ env: { MARKET_SIGNAL_AI_ENABLED: "false" }, nowMs: T + 15 * 60_000, alerts, signals, client });

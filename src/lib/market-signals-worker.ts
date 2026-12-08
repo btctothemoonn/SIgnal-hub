@@ -1,10 +1,11 @@
 import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketClient } from "./market-alerts-binance.ts";
 import { isStableOrFiatBase } from "./market-alerts-core.ts";
 import { EQUITY_RULES, buildEquitySnapshot } from "./market-equities.ts";
+import { readHeldEquitySymbols } from "./equity-holdings-reader.ts";
+import { usWatchSymbols } from "./equity-watchlist.ts";
 import { RUNNER_RULES, buildRunnerSnapshot, quarterTriggers, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
 import {
   LEDGER_RULES,
-  equityLedgerCandidates,
   fundingCostPct,
   needsFunding,
   buildScorecardSnapshot,
@@ -12,7 +13,6 @@ import {
   SCORECARD_DEFINITIONS,
   runnerLedgerCandidates,
   settleCryptoEntry,
-  settleEquityEntry,
   withFunding,
   type LedgerEntry,
   type LedgerHourBar,
@@ -299,7 +299,7 @@ async function runPositioning(input: {
 // Watches and strong names repeat for days; record a coin again only after the repeat window.
 function recordLedger(signals: MarketSignalsStore, entries: LedgerEntry[], nowMs: number, result: MarketSignalsCycleResult) {
   const fresh = entries.filter(entry => {
-    const repeatMs = entry.kind === "runner_watch" ? LEDGER_RULES.watchRepeatMs : entry.kind === "equity_strong" ? LEDGER_RULES.strongRepeatMs : 0;
+    const repeatMs = entry.kind === "runner_watch" ? LEDGER_RULES.watchRepeatMs : 0;
     if (!repeatMs) return true;
     const last = signals.ledger.latestSignalAt(entry.kind, entry.symbol);
     return last === null || last === entry.signalAt || entry.signalAt - last >= repeatMs;
@@ -385,14 +385,15 @@ async function runQuarterChecks(input: {
   result.runnerChecks = { boundaryMs: boundary, symbols, events: added };
 }
 
-// US stock and ETF perpetuals: store each closed 1h bar and rebuild the equities board once per hour.
-// A symbol with no recent history (new listing or a gap over a day) gets about five weeks once.
-async function runEquities(input: { signals: MarketSignalsStore; client: BinanceMarketClient; nowMs: number; result: MarketSignalsCycleResult }) {
-  const { signals, client, nowMs, result } = input;
+// US stock and ETF perpetuals on the watchlist (or held): store each closed 1h bar and rebuild the equities
+// board once per hour. A symbol with no recent history (new listing or a gap over a day) gets about five weeks
+// once. US equities are not recorded in the scorecard ledger since 2026-12-08 (docs/signal-scorecard.md).
+async function runEquities(input: { signals: MarketSignalsStore; client: BinanceMarketClient; nowMs: number; env: EnvLike; result: MarketSignalsCycleResult }) {
+  const { signals, client, nowMs, env, result } = input;
   if (!client.getKlinesSince) return;
   const hourMs = Math.floor((nowMs - POSITIONING_SETTLE_MS) / HOUR_MS) * HOUR_MS - HOUR_MS;
   if ((signals.readEquitySnapshot()?.hourMs ?? -Infinity) >= hourMs) return;
-  const symbols = signals.readBoardSymbols("equities");
+  const symbols = usWatchSymbols(signals.readBoardSymbols("equities"), readHeldEquitySymbols(signals.readStockSymbols(), env as NodeJS.ProcessEnv));
   let stored = 0;
   for (const symbol of symbols) {
     try {
@@ -414,13 +415,6 @@ async function runEquities(input: { signals: MarketSignalsStore; client: Binance
   const built = buildEquitySnapshot(series, nowMs);
   // The snapshot records the hour it was built for, so a symbol missing that bar cannot cause a retry loop.
   signals.writeEquitySnapshot(built ? { ...built, hourMs } : { hourMs, computedAt: new Date(nowMs).toISOString(), lastSession: null, symbols: [] });
-  if (built) {
-    try {
-      recordLedger(signals, equityLedgerCandidates({ snapshot: built, series, hourMs, seenAt: nowMs, startedAt: signals.ledger.startedAt() }), nowMs, result);
-    } catch (error) {
-      result.errors.push(`ledger equities: ${safeError(error)}`);
-    }
-  }
   signals.pruneEquityBars(nowMs - EQUITY_RETENTION_MS);
   result.equities = {
     hourMs, symbols: stored,
@@ -486,14 +480,8 @@ async function runLedger(input: { signals: MarketSignalsStore; client: BinanceMa
       result.errors.push(`ledger ${row.id}: ${safeError(error)}`);
     }
   }
-  for (const row of ledger.listOpen("equities")) {
-    try {
-      await finish(row, settleEquityEntry(row, signals.readEquityBars(row.symbol, row.entryAt - 2 * 24 * HOUR_MS), nowMs));
-    } catch (error) {
-      result.errors.push(`ledger ${row.id}: ${safeError(error)}`);
-    }
-  }
-  result.ledger.open = ledger.listOpen("crypto").length + ledger.listOpen("equities").length;
+  // US equity rows stay as they are: no longer settled or shown (2026-12-08).
+  result.ledger.open = ledger.listOpen("crypto").length;
 }
 
 export async function runMarketSignalsCycle(input: {
@@ -550,7 +538,7 @@ export async function runMarketSignalsCycle(input: {
       result.errors.push(`runner checks: ${safeError(error)}`);
     }
     try {
-      await runEquities({ signals, client, nowMs, result });
+      await runEquities({ signals, client, nowMs, env, result });
     } catch (error) {
       result.errors.push(`equities: ${safeError(error)}`);
     }

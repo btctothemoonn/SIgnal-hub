@@ -1,5 +1,7 @@
 // Refreshes the market temperature (once per stored positioning hour) and the calendar sources (each on its
 // own cadence) inside the five-minute signals cycle. Failures keep the last good value and retry later.
+import { readHeldEquitySymbols } from "./equity-holdings-reader.ts";
+import { usWatchSymbols } from "./equity-watchlist.ts";
 import type { BinanceMarketClient } from "./market-alerts-binance.ts";
 import {
   CALENDAR_RULES, earningsContracts, mergeSourceEvents, newYorkDate, parseFinnhubEarnings, parseFomcCalendar,
@@ -116,7 +118,7 @@ async function fetchSource(source: CalendarSource, input: {
     return parseForexFactoryWeek(await response.json());
   }
   const key = getProviderApiKeys(env, ["STOCKS_FINNHUB_API_KEYS", "STOCKS_FINNHUB_API_KEY", "FINNHUB_API_KEYS", "FINNHUB_API_KEY"])[0];
-  const contracts = earningsContracts(signals.readBoardSymbols("equities"), LEVERAGED);
+  const contracts = earningsContracts(usWatchSymbols(signals.readBoardSymbols("equities"), readHeldEquitySymbols(signals.readStockSymbols(), env as NodeJS.ProcessEnv)), LEVERAGED);
   if (!key || !contracts.size) return null;
   // Two one-week windows keep each response small in a busy earnings season.
   const events: CalendarEvent[] = [];

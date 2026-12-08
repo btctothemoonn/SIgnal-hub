@@ -20,6 +20,10 @@ assert.match(equities, /\/api\/market-equities/);
 for (const label of ["盘外异动", "开盘跳空", "大涨后破位", "强势榜", "实时异动流", "常规开盘", "刷新行情"]) assert.match(equities, new RegExp(label));
 assert.match(equities, /EQUITY_BACKTEST/, "shows the replay results next to the live lists");
 assert.match(read("../api/market-equities/route.ts"), /getMarketEquityBoardData/);
+// 2026-12-08: AI watchlist only, category overview filtering every list, Asian contracts as a 24h block.
+for (const label of ["分类涨跌", "亚洲 AI 合约 · 24h", "显示全部", "领涨", "领跌", "24h 成交额"]) assert.match(equities, new RegExp(label));
+assert.match(equities, /inCategory\(data\.flow\.waves\)/);
+assert.match(read("../../lib/market-equities-view.ts"), /usWatchSymbols\(signals\.readBoardSymbols\("equities"\), held\)/);
 
 // Crypto shows the run lifecycle board.
 assert.match(source, /MarketRunnerBoard/);
