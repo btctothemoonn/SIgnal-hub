@@ -181,50 +181,54 @@ function Num({ value, label, digits = 1 }: { value: number | null; label: string
   );
 }
 
-function OffHoursRow({ row }: { row: Row }) {
+function OffHoursRow({ row, idPrefix = "", wide }: { row: Row; idPrefix?: string; wide?: boolean }) {
   return (
-    <li id={`equity-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_120px_110px_90px]">
+    <li id={`${idPrefix}equity-${row.symbol}`} data-symbol={row.symbol}
+      className={wide
+        ? "grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2.5 border-t border-line py-2 min-[1720px]:grid-cols-[minmax(0,1fr)_100px_100px_76px]"
+        : "grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_120px_110px_90px]"}>
       <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
-      <SessionSpark symbol={row.symbol} closes={row.spark} live={row.price} />
-      <span className="text-right">
-        <b className={`block text-[15px] font-extrabold tabular-nums ${tone(row.movePct)}`}>{pct(row.movePct)}</b>
-        <small className="font-mono text-[11px] text-muted">{price(row.lastClose)} → {price(row.price)}</small>
+      <div className={wide ? "hidden min-[1720px]:block" : "contents"}>
+        <SessionSpark symbol={row.symbol} closes={row.spark} live={row.price} />
+      </div>
+      <span className="shrink-0 text-right">
+        <b className={`block text-[14px] font-extrabold tabular-nums ${tone(row.movePct)}`}>{pct(row.movePct)}</b>
+        <small className="font-mono text-[10.5px] text-muted">{price(row.lastClose)} → {price(row.price)}</small>
       </span>
-      <span className={`text-right text-xs tabular-nums ${row.thin ? "text-warning" : "text-foreground"}`}>
+      <span className={`shrink-0 text-right text-xs tabular-nums ${row.thin ? "text-warning" : "text-foreground"}`}>
         {money(row.offVolume)}{row.thin ? <small className="block text-[10.5px]">成交薄</small> : null}
       </span>
     </li>
   );
 }
 
-function GapList({ rows, live }: { rows: GapRow[]; live: boolean }) {
+function GapList({ rows, live, idPrefix = "" }: { rows: GapRow[]; live: boolean; idPrefix?: string }) {
   return (
     <ul>
       {rows.map(row => (
-        <li key={row.symbol} id={`equity-gap-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_76px_84px_88px] sm:gap-2.5">
-          <div className="min-w-0">
-            <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
-            <div className="mt-0.5 truncate font-mono text-[10.5px] tabular-nums text-muted">
-              昨收 {price(row.prevClose)} / 开 {row.openPrice !== null ? price(row.openPrice) : "—"}
-            </div>
-          </div>
-          <span data-gap-price className="text-right">
+        <li key={row.symbol} id={`${idPrefix}equity-gap-${row.symbol}`} data-symbol={row.symbol}
+          className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-x-2 gap-y-0.5 border-t border-line py-2 sm:gap-x-2.5">
+          <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
+          <span data-gap-price className="shrink-0 text-right">
             <b className="block font-mono text-[12.5px] font-extrabold tabular-nums text-foreground">{price(row.price)}</b>
             <small className="text-[10.5px] text-muted">{row.priceIsLive ? "现价" : "收盘价"}</small>
           </span>
           <Num value={row.gapPct} label={live && row.sinceOpenPct === null ? "相对昨收（实时）" : "跳空"} />
-          {row.sinceOpenPct === null ? <span className="text-right text-[11px] text-muted">开盘 30 分钟后计算</span>
+          {row.sinceOpenPct === null ? <span className="shrink-0 text-right text-[11px] text-muted">开盘 30 分钟后计算</span>
             : <Num value={row.sinceOpenPct} label={live ? "开盘后（实时）" : "开盘后到收盘"} />}
+          <div data-gap-ref className="col-span-full font-mono text-[10.5px] tabular-nums text-muted">
+            昨收 {price(row.refPrevClose)} · 开盘30分 {row.openPrice !== null ? price(row.openPrice) : "—"}
+          </div>
         </li>
       ))}
     </ul>
   );
 }
 
-function BreakdownCard({ row }: { row: BreakdownRow }) {
+function BreakdownCard({ row, idPrefix = "" }: { row: BreakdownRow; idPrefix?: string }) {
   const b = row.breakdown!;
   return (
-    <li id={`equity-${row.symbol}`} className="rounded-xl border border-danger/25 bg-workspace-surface-raised p-3.5">
+    <li id={`${idPrefix}equity-${row.symbol}`} data-symbol={row.symbol} className="rounded-xl border border-danger/25 bg-workspace-surface-raised p-3.5">
       <header className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
@@ -314,11 +318,11 @@ function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; ac
   );
 }
 
-function AsiaList({ rows }: { rows: AsiaRow[] }) {
+function AsiaList({ rows, idPrefix = "" }: { rows: AsiaRow[]; idPrefix?: string }) {
   return (
     <ul>
       {rows.map(row => (
-        <li key={row.symbol} id={`equity-asia-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2 border-t border-line py-2 sm:gap-2.5">
+        <li key={row.symbol} id={`${idPrefix}equity-asia-${row.symbol}`} data-symbol={row.symbol} className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2 border-t border-line py-2 sm:gap-2.5">
           <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
           {/* The price stays visible on phones too: it is the reason this list exists (it used to be hidden below sm). */}
           <span data-asia-price className="shrink-0 text-right"><b className="block font-mono text-[12.5px] font-extrabold tabular-nums text-foreground">{price(row.price)}</b><small className="text-[10.5px] text-muted">现价</small></span>
@@ -367,15 +371,6 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const [allGaps, setAllGaps] = useState(false);
   const [category, setCategory] = useState<WatchCategory | null>(null);
   const [asiaSort, setAsiaSort] = useState<"gainers" | "losers">("gainers");
-  const [isWide, setIsWide] = useState(false);
-
-  useEffect(() => {
-    const mq = window.matchMedia("(min-width: 1440px)");
-    const update = () => setIsWide(mq.matches);
-    update();
-    mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
-  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -433,31 +428,31 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const flowAlerts = category ? view.allWaves.reduce((sum, wave) => sum + wave.count, 0) : data.flow.alerts;
   const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs, holdings }), [data.context, nowMs, holdings]);
   const offHoursRows = heldFirst(view.offHours, holdings), gapRows = heldFirst(view.gaps, holdings);
-  const offHours = (
+  const renderOffHours = (idPrefix = "", wide = false) => (
     <Section label="盘外异动" dot="bg-warning" count={`${view.offHours.length} 个 · 按幅度排序${holdings.length ? "，持仓在前" : ""}`}
       rule={`常规交易时段（UTC+8 夏令时 21:30–04:00、冬令时 22:30–05:00）以外——盘后、夜盘、盘前和周末——相对上一个常规收盘价涨跌 ${R.offHoursMovePct}% 以上的标的，财报和新闻常在这时先反映出来。`}
       empty="常规收盘以来没有涨跌超过 3% 的标的"
       note={<>回测（{B.period}）：常规时段外跌 ≥5% 的个股，当天常规时段平均再跌 <b className="text-foreground">{-B.offHours.downSessionPct}%</b>，次日再跌 <b className="text-foreground">{-B.offHours.downNextPct}%</b>；涨 ≥5% 的当天平均 +{B.offHours.upSessionPct}%，次日平均回落 <b className="text-foreground">{-B.offHours.upNextPct}%</b>。常规时段外每小时成交额只有常规时段的约 1/4，盘外成交额低于 100 万美元时价格可能失真。</>}>
       {view.offHours.length ? <>
-        <ul>{(allOffHours ? offHoursRows : offHoursRows.slice(0, OFF_HOURS_LIMIT)).map(row => <OffHoursRow key={row.symbol} row={row} />)}</ul>
+        <ul>{(allOffHours ? offHoursRows : offHoursRows.slice(0, OFF_HOURS_LIMIT)).map(row => <OffHoursRow key={row.symbol} row={row} idPrefix={idPrefix} wide={wide} />)}</ul>
         <MoreButton total={view.offHours.length} limit={OFF_HOURS_LIMIT} open={allOffHours} onToggle={() => setAllOffHours(value => !value)} />
       </> : null}
     </Section>
   );
-  const gaps = (
+  const renderGaps = (idPrefix = "") => (
     <Section label={open ? "今日开盘跳空" : "上一交易日开盘跳空"} dot="bg-info"
       count={`${open ? "实时" : market.lastClosed.key.slice(5)} · ${view.gaps.length} 个`}
       rule={`开盘后 30 分钟价格相对前一收盘 ±${R.gapPct}% 以上${open ? "；开盘 30 分钟内先用实时价相对昨收" : ""}。`}
       empty={open ? "今天没有跳空超过 4% 的标的" : "上一交易日没有跳空超过 4% 的标的"}
       note={<>回测：大幅高开（≥8%）当天倾向延续（平均 +{B.gap.upRestPct}%），次日倾向回落；大幅低开当天小反弹，<b className="text-foreground">次日平均再跌 {-B.gap.downNextPct}%</b>。</>}>
       {view.gaps.length ? <>
-        <GapList rows={allGaps ? gapRows : gapRows.slice(0, GAP_LIMIT)} live={open} />
+        <GapList rows={allGaps ? gapRows : gapRows.slice(0, GAP_LIMIT)} live={open} idPrefix={idPrefix} />
         <MoreButton total={view.gaps.length} limit={GAP_LIMIT} open={allGaps} onToggle={() => setAllGaps(value => !value)} />
       </> : null}
     </Section>
   );
 
-  const asiaSection = (
+  const renderAsia = (idPrefix = "") => (
     <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个`}
       action={(
         <div role="group" aria-label="亚洲合约排序" className="inline-flex gap-0.5 rounded-full border border-workspace-line-strong bg-workspace-surface-raised p-0.5 text-[11px]">
@@ -469,15 +464,15 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
       )}
       rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
       empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
-      {view.asia.length ? <AsiaList rows={view.asia} /> : null}
+      {view.asia.length ? <AsiaList rows={view.asia} idPrefix={idPrefix} /> : null}
     </Section>
   );
-  const breakdownsSection = (
+  const renderBreakdowns = (idPrefix = "") => (
     <Section label="大涨后破位" dot="bg-danger" count={`${view.breakdowns.length} 个 · ${R.breakdownShowSessions} 个交易日内触发`}
       rule={`${R.pumpSessions} 个交易日涨 ≥${R.pumpPct}%，收盘距高点回撤 ≥${R.breakdownPct}% 并跌破前 3 日收盘。触发时回撤 ≥${R.strongBreakdownPct}% 标「强」。`}
       empty="当前没有大涨后破位的标的"
       note={<>回测：{B.breakdown.winRatePct}% 继续下跌，平均 <b className="text-foreground">+{B.breakdown.meanPct}%</b>（做空方向，盈亏比 {B.breakdown.profitFactor}）；回撤 ≥{R.strongBreakdownPct}% 的盈亏比 <b className="text-foreground">{B.breakdown.strongProfitFactor}</b>。样本 {B.breakdown.trades} 笔，仅 8 个月数据。</>}>
-      {view.breakdowns.length ? <ul className="grid gap-3">{heldFirst(view.breakdowns, holdings).map(row => <BreakdownCard key={row.symbol} row={row} />)}</ul> : null}
+      {view.breakdowns.length ? <ul className="grid gap-3">{heldFirst(view.breakdowns, holdings).map(row => <BreakdownCard key={row.symbol} row={row} idPrefix={idPrefix} />)}</ul> : null}
     </Section>
   );
   const flowSection = (
@@ -514,100 +509,98 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </button>
       </div>
 
-      {isWide ? (
-        <div className="grid min-w-0 grid-cols-[280px_minmax(0,1fr)_300px] items-start gap-3">
-          {data.context ? (
-            <aside className="sticky top-[4.5rem] max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto">
-              <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} rail />
-            </aside>
+      <div data-wide-layout className="hidden min-w-0 grid-cols-[280px_minmax(0,1fr)_300px] items-start gap-3 min-[1440px]:!grid">
+        {data.context ? (
+          <aside className="sticky top-[4.5rem] max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto">
+            <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} rail />
+          </aside>
+        ) : null}
+
+        <div className="grid min-w-0 gap-3">
+          <div data-wide-compact-bar title={`交易日 ${market.day.key.slice(5)} · 上一常规收盘 ${dayKey(market.lastClosed.close).slice(5)} ${formatTime(market.lastClosed.close)} · ${CALENDAR_ZONE_LABEL}`}
+            className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-workspace-surface px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+              <b className={`text-sm ${phaseTone}`}>{PHASE_LABEL[market.phase]}</b>
+              <span className="text-muted">距{PHASE_NEXT[market.phase]} <b className="text-foreground">{duration(market.phaseEnd - nowMs)}</b> <span className="font-mono">{formatTime(market.phaseEnd)}</span></span>
+              {market.phase !== "open" && market.phase !== "pre" ? <span className="text-muted">· 距常规开盘 {duration(market.next.open - nowMs)}</span> : null}
+              <span className="text-[11px] text-muted">· {CALENDAR_ZONE_LABEL}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 tabular-nums">
+              <span className="text-muted">盘外 <b className="ml-0.5 text-sm text-foreground">{open ? "—" : data.offHours.length}</b></span>
+              <span className="text-muted">跳空 <b className="ml-0.5 text-sm text-foreground">{data.gaps.length}</b></span>
+              <span className="text-muted">破位 <b className="ml-0.5 text-sm text-danger">{data.breakdowns.length}</b></span>
+              <span className="text-muted">强势 <b className="ml-0.5 text-sm text-foreground">{data.strong.length}</b></span>
+            </div>
+          </div>
+
+          {data.context && holdings.length ? (
+            <div data-wide-holdings className="min-w-0">
+              <CalendarHoldingsStrip calendar={data.context.calendar} nowMs={nowMs} holdings={data.holdings} />
+            </div>
           ) : null}
 
-          <div className="grid min-w-0 gap-3">
-            <div data-wide-compact-bar title={`交易日 ${market.day.key.slice(5)} · 上一常规收盘 ${dayKey(market.lastClosed.close).slice(5)} ${formatTime(market.lastClosed.close)} · ${CALENDAR_ZONE_LABEL}`}
-              className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-workspace-surface px-4 py-2.5 text-xs">
-              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                <b className={`text-sm ${phaseTone}`}>{PHASE_LABEL[market.phase]}</b>
-                <span className="text-muted">距{PHASE_NEXT[market.phase]} <b className="text-foreground">{duration(market.phaseEnd - nowMs)}</b> <span className="font-mono">{formatTime(market.phaseEnd)}</span></span>
-                {market.phase !== "open" && market.phase !== "pre" ? <span className="text-muted">· 距常规开盘 {duration(market.next.open - nowMs)}</span> : null}
-                <span className="text-[11px] text-muted">· {CALENDAR_ZONE_LABEL}</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-4 tabular-nums">
-                <span className="text-muted">盘外 <b className="ml-0.5 text-sm text-foreground">{open ? "—" : data.offHours.length}</b></span>
-                <span className="text-muted">跳空 <b className="ml-0.5 text-sm text-foreground">{data.gaps.length}</b></span>
-                <span className="text-muted">破位 <b className="ml-0.5 text-sm text-danger">{data.breakdowns.length}</b></span>
-                <span className="text-muted">强势 <b className="ml-0.5 text-sm text-foreground">{data.strong.length}</b></span>
-              </div>
-            </div>
+          <div className="grid min-w-0 grid-cols-2 items-start gap-3">
+            {renderAsia("wide-")}
+            {renderGaps("wide-")}
+          </div>
 
-            {data.context && holdings.length ? (
-              <div data-wide-holdings className="min-w-0">
-                <CalendarHoldingsStrip calendar={data.context.calendar} nowMs={nowMs} holdings={data.holdings} />
-              </div>
-            ) : null}
+          <div className="grid min-w-0 grid-cols-2 items-start gap-3">
+            {open ? null : renderOffHours("wide-", true)}
+            <div className={`grid min-w-0 gap-3 ${open ? "col-span-2" : ""}`}>{renderBreakdowns("wide-")}</div>
+          </div>
 
-            <div className="grid min-w-0 grid-cols-2 items-start gap-3">
-              {asiaSection}
-              {gaps}
-            </div>
-
-            <div className="grid min-w-0 grid-cols-2 items-start gap-3">
-              {open ? null : offHours}
-              <div className={`grid min-w-0 gap-3 ${open ? "col-span-2" : ""}`}>{breakdownsSection}</div>
-            </div>
-
-            <div className="grid min-w-0 grid-cols-2 items-start gap-3">
-              <section aria-label="强势榜" className="min-w-0">
-                <details className="group rounded-xl bg-workspace-surface p-4">
-                  <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
-                    <span className="flex items-center gap-2 text-sm font-bold text-foreground">
-                      <span aria-hidden className="size-2 shrink-0 rounded-full bg-accent" />
-                      强势榜
-                      <span className="text-xs font-normal text-muted group-open:hidden">
-                        {view.strong.length ? `· ${heldFirst(view.strong, holdings).slice(0, 3).map(r => base(r.symbol)).join("、")}` : ""} 展开
-                      </span>
+          <div className="grid min-w-0 grid-cols-2 items-start gap-3">
+            <section aria-label="强势榜" className="min-w-0">
+              <details className="group rounded-xl bg-workspace-surface p-4">
+                <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
+                  <span className="flex items-center gap-2 text-sm font-bold text-foreground">
+                    <span aria-hidden className="size-2 shrink-0 rounded-full bg-accent" />
+                    强势榜
+                    <span className="text-xs font-normal text-muted group-open:hidden">
+                      {view.strong.length ? `· ${heldFirst(view.strong, holdings).slice(0, 3).map(r => base(r.symbol)).join("、")}` : ""} 展开
                     </span>
-                    <span className="text-xs text-muted">{view.strong.length} 个 · 只作观察</span>
-                  </summary>
-                  <p className="mt-1 mb-2 text-xs text-muted">{5} 个交易日涨 ≥{R.strongGainPct}% 且贴近 20 日高点。</p>
-                  {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-muted">当前没有符合条件的强势股</p>}
-                  <p className="mt-2 rounded-lg bg-workspace-surface-raised px-3 py-2 text-xs text-muted">回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。</p>
-                </details>
-              </section>
-              {flowSection}
-            </div>
+                  </span>
+                  <span className="text-xs text-muted">{view.strong.length} 个 · 只作观察</span>
+                </summary>
+                <p className="mt-1 mb-2 text-xs text-muted">{5} 个交易日涨 ≥{R.strongGainPct}% 且贴近 20 日高点。</p>
+                {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-muted">当前没有符合条件的强势股</p>}
+                <p className="mt-2 rounded-lg bg-workspace-surface-raised px-3 py-2 text-xs text-muted">回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。</p>
+              </details>
+            </section>
+            {flowSection}
           </div>
-
-          <aside className="sticky top-[4.5rem] max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto">
-            <CategoryOverview stats={stats} active={category} onPick={setCategory} />
-          </aside>
         </div>
-      ) : (
-        <>
-          <SessionBar nowMs={nowMs} />
-          {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} /> : null}
-          <KpiStrip label="美股异动概览" columns="xl:grid-cols-4">
-            <KpiTile label={open ? "今日跳空" : "盘外异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一常规收盘 ±${R.offHoursMovePct}% 以上`} />
-            <KpiTile label={open ? "盘外异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "常规时段不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
-            <KpiTile label="大涨后破位" value={data.breakdowns.length} valueClassName="text-danger" hint={`涨 ≥${R.pumpPct}% 后回撤 ≥${R.breakdownPct}% 破位`} />
-            <KpiTile label="强势榜" value={data.strong.length} hint={`5 个交易日 ≥+${R.strongGainPct}%，仅观察`} />
-          </KpiStrip>
+
+        <aside className="sticky top-[4.5rem] max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto">
           <CategoryOverview stats={stats} active={category} onPick={setCategory} />
-          {asiaSection}
-          <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
-            <div className="grid min-w-0 gap-4">{open ? gaps : offHours}</div>
-            <div className="grid min-w-0 gap-4">
-              {breakdownsSection}
-              {open ? null : gaps}
-              <Section label="强势榜" dot="bg-accent" count={`${view.strong.length} 个 · 只作观察`}
-                rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
-                note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
-                {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : null}
-              </Section>
-              {flowSection}
-            </div>
+        </aside>
+      </div>
+
+      <div data-narrow-layout className="grid min-w-0 gap-3 min-[1440px]:!hidden">
+        <SessionBar nowMs={nowMs} />
+        {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} /> : null}
+        <KpiStrip label="美股异动概览" columns="xl:grid-cols-4">
+          <KpiTile label={open ? "今日跳空" : "盘外异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一常规收盘 ±${R.offHoursMovePct}% 以上`} />
+          <KpiTile label={open ? "盘外异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "常规时段不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
+          <KpiTile label="大涨后破位" value={data.breakdowns.length} valueClassName="text-danger" hint={`涨 ≥${R.pumpPct}% 后回撤 ≥${R.breakdownPct}% 破位`} />
+          <KpiTile label="强势榜" value={data.strong.length} hint={`5 个交易日 ≥+${R.strongGainPct}%，仅观察`} />
+        </KpiStrip>
+        <CategoryOverview stats={stats} active={category} onPick={setCategory} />
+        {renderAsia()}
+        <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+          <div className="grid min-w-0 gap-4">{open ? renderGaps() : renderOffHours()}</div>
+          <div className="grid min-w-0 gap-4">
+            {renderBreakdowns()}
+            {open ? null : renderGaps()}
+            <Section label="强势榜" dot="bg-accent" count={`${view.strong.length} 个 · 只作观察`}
+              rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
+              note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
+              {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : null}
+            </Section>
+            {flowSection}
           </div>
-        </>
-      )}
+        </div>
+      </div>
     </div>
     </CalendarContext.Provider>
   );
