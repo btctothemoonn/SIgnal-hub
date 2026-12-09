@@ -51,12 +51,17 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
   if (flow) {
     const srcNodes = flow.sources.map(a => trace.nodes.get(a)!).filter(Boolean);
     const safes = srcNodes.filter(n => n.entity?.safe);
-    const projectLike = srcNodes.some(n => n.entity && ["project", "multisig"].includes(n.entity.role));
-    const tag: ProbeTag = projectLike ? "项目方充值" : "大户充值";
+    const walletSimpleInfo = srcNodes.find(n => n.entity?.walletSimple)?.entity?.walletSimple;
+    const walletSimpleText = walletSimpleInfo ? `${walletSimpleInfo.threshold}/${walletSimpleInfo.owners} WalletSimple` : null;
+    const projectAttributed = srcNodes.some(n => n.entity?.role === "project" || (n.entity?.role === "multisig" && !n.entity.walletSimple));
+    const multisigCount = srcNodes.filter(n => n.entity?.safe || n.entity?.walletSimple).length;
+    const tag: ProbeTag = projectAttributed ? "项目方充值" : "大户充值";
     const s0 = safes[0]?.entity?.safe;
     const srcText = safes.length >= 2 && s0 ? `${cn(safes.length)}个 ${s0.threshold}/${s0.owners} 多签`
       : s0 ? `${s0.threshold}/${s0.owners} 多签 ${short(safes[0].address)}`
-      : srcNodes.length > 1 ? `${srcNodes.length} 个大户地址` : `${projectLike ? "项目方" : "大户"} ${short(flow.sources[0])}`;
+      : srcNodes.length > 1 ? `${srcNodes.length} 个大户地址`
+      : walletSimpleText ? `${walletSimpleText} 多签 ${short(flow.sources[0])}`
+      : `${projectAttributed ? "项目方" : "大户"} ${short(flow.sources[0])}`;
     const ex = exchangeLabel(trace, flow.exchange);
     const split = flow.depositAddresses.length > 1 ? `，拆成 ${flow.depositAddresses.length} 笔归集` : "";
     // Duration runs from the source's first send (path row 1), not from the first landing on the exchange.
@@ -72,22 +77,23 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       amountTokens: flow.amount, amountUsd, amountTone: "sell",
       stats: [
         { label: `进 ${flow.exchange}`, value: `${wan(flow.amount)}枚`, sub: `现价约 ${usdWan(amountUsd)}${supplyPct(flow.amount)}`, tone: "warn" },
-        { label: "来源", value: safes.length ? `${safes.length} 个多签` : `${srcNodes.length} 个地址`, sub: s0 ? `${s0.threshold}/${s0.owners} Safe${shared ? ` · ${shared.replace(/ · $/, "")}` : ""}` : `最多 ${flow.hops} 跳`, tone: "info" },
+        { label: "来源", value: multisigCount ? `${multisigCount} 个多签` : `${srcNodes.length} 个地址`, sub: s0 ? `${s0.threshold}/${s0.owners} Safe${shared ? ` · ${shared.replace(/ · $/, "")}` : ""}` : walletSimpleText ?? `最多 ${flow.hops} 跳`, tone: "info" },
         priceCard, oiCard,
       ],
       path: trace.path,
       markers: trace.path.filter(r => r.highlight || flow.sources.some(s => r.from.includes(short(s)))).map(r => ({ atMs: r.fromMs, amount: r.amount, text: `${hm(r.fromMs)} ${r.from} → ${r.to} ${r.amountText}` })),
       why: [
-        `币来自 **${projectLike ? "项目方多签" : "大户地址"}**，经 ${flow.hops - 1} 层中转进 **${ex}**`,
-        flow.depositAddresses.length > 1 ? `拆成 **${flow.depositAddresses.length} 个充值地址** 归集，常见于分批出货或做市备货` : "单笔直接充值，意图更直接",
+        `币来自 **${projectAttributed ? "项目方多签" : walletSimpleText ? `${walletSimpleText} 多签` : "大户地址"}**，经 ${flow.hops - 1} 层中转进 **${ex}**`,
+        flow.depositAddresses.length > 1 ? `拆成 **${flow.depositAddresses.length} 个充值地址** 归集，常见于分批出货或做市备货`
+          : flow.hops > 1 ? "资金经中间地址归集进交易所" : "资金直接进入交易所地址",
         after ? `${after}` : "币价反应待观察",
       ],
       next: [
         `${flow.exchange} 盘口有没有 **持续卖压**`,
-        `${projectLike ? "多签" : "大户"}会不会 **继续往交易所打币**`,
+        `${projectAttributed || walletSimpleText ? "多签" : "大户"}会不会 **继续往交易所打币**`,
         pos.retailLongShort !== null ? `散户多空比 ${pos.retailLongShort.toFixed(2)}${pos.retailLongShort < 0.8 ? "，**空头扎堆** 有轧空风险" : pos.retailLongShort > 1.5 ? "，**多头拥挤**" : ""}` : "合约持仓变化",
       ],
-      verdict: `${input.symbol} ${projectLike ? "项目方" : "大户"}${span(flow.lastMs - startMs)}内往 ${flow.exchange} 充了 ${wan(flow.amount)}枚（约 ${usdWan(amountUsd)}），${after || "留意卖压"}`,
+      verdict: `${input.symbol} ${projectAttributed ? "项目方" : walletSimpleText ? "多签" : "大户"}${span(flow.lastMs - startMs)}内往 ${flow.exchange} 充了 ${wan(flow.amount)}枚（约 ${usdWan(amountUsd)}），${after || "留意卖压"}`,
     };
   }
 

@@ -9,7 +9,7 @@ export type EntityRole =
   | "exchange_deposit" // inferred personal deposit address (forwards most outflow to one exchange)
   | "market_maker"
   | "project"        // project / foundation / team (incl. its multisig)
-  | "multisig"       // Safe with unknown owner
+  | "multisig"       // multisig with unknown owner
   | "whale"          // top holder, not otherwise known
   | "kol"            // named person (e.g. Arthur Hayes)
   | "dex"
@@ -24,6 +24,7 @@ export type ProbeEntity = {
   role: EntityRole;
   exchange?: string;      // for exchange_hot / exchange_deposit: "KuCoin"
   safe?: { threshold: number; owners: number; sharedOwnersWith?: string[] };
+  walletSimple?: { threshold: number; owners: number };
   source: "label_db" | "own_db" | "arkham" | "inferred" | "safe_probe" | "nonce";
 };
 

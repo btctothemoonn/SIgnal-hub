@@ -4,9 +4,21 @@ import { DatabaseSync } from "node:sqlite";
 import type { LabelLookup, ProbeChain, ProbeEntity } from "./altcoin-probe-types.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
-export type ProbeLabel = Omit<ProbeEntity, "source" | "safe"> & {
+export type ProbeLabel = Omit<ProbeEntity, "source" | "safe" | "walletSimple"> & {
   source: "label_db" | "own_db";
 };
+
+// Ethereum addresses independently verified during the STRK acceptance replay.
+const VERIFIED_ETHEREUM_LABELS = new Map<string, ProbeEntity>([
+  ["0x690c3eebf6ee237f00fc96f9766282f096c191cc", {
+    chain: "ethereum", address: "0x690c3eebf6ee237f00fc96f9766282f096c191cc",
+    label: "Binance 151", role: "exchange_hot", exchange: "Binance", source: "label_db",
+  }],
+  ["0x7e65bb7ae3e7bf4fc08fbf9ecf06816cb1882320", {
+    chain: "ethereum", address: "0x7e65bb7ae3e7bf4fc08fbf9ecf06816cb1882320",
+    label: "WalletSimple", role: "multisig", source: "label_db", walletSimple: { threshold: 2, owners: 3 },
+  }],
+]);
 
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const EXCHANGES = [
@@ -94,7 +106,11 @@ export function createLabelLookup(db: DatabaseSync): LabelLookup {
   };
   return (chain, address) => {
     const own = read(chain, address);
-    if (own || chain === "ethereum") return own;
+    if (chain === "ethereum") {
+      if (own?.source === "own_db") return own;
+      return VERIFIED_ETHEREUM_LABELS.get(address.toLowerCase()) ?? own;
+    }
+    if (own) return own;
     // Exchanges run the same EOA hot wallets on every EVM chain, and the seed data is mostly Ethereum. Borrow only
     // exchange labels (a contract at the same address on another chain can be something else entirely).
     const eth = read("ethereum", address);

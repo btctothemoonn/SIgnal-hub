@@ -129,6 +129,7 @@ export function withHotWallets(base: LabelLookup, hot: ReadonlySet<string>): Lab
 async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: string[], fetchImpl: FetchLike, env: EnvLike): Promise<LabelLookup> {
   const safes = new Map<string, SafeInfo>();
   for (const a of addresses.slice(0, 6)) {
+    if (base(chain, a)?.walletSimple) continue;
     try {
       const info = await probeSafe(chain, a, { rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: fetchImpl });
       if (info) safes.set(a, info);
@@ -261,10 +262,11 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
       for (const row of store.openCases(nowMs).slice(0, PROBE_RULES.maxCasesPerCycle)) {
         try {
           let card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h });
-          const prevKey = row.card ? `${row.card.tag}:${Math.round(row.card.amountTokens)}` : null;
           if (card) {
-            const key = `${card.tag}:${Math.round(card.amountTokens)}`;
-            card = key === prevKey && row.card?.verdictSource === "minimax"
+            card = row.card?.verdictSource === "minimax"
+              && card.tag === row.card.tag
+              && card.headline === row.card.headline
+              && Math.round(card.amountTokens) === Math.round(row.card.amountTokens)
               ? { ...card, verdict: row.card.verdict, why: row.card.why, next: row.card.next, verdictSource: "minimax" }
               : await aiRewrite(card, env, fetchImpl);
             carded++;

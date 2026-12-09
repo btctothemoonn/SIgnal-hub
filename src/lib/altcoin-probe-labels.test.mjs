@@ -1,9 +1,48 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { buildProbeCase } from "./altcoin-probe-case.ts";
 import { createLabelLookup, importProbeLabels, mapSeedLabel } from "./altcoin-probe-labels.ts";
+import { traceTransfers } from "./altcoin-probe-trace.ts";
 
 const address = "0x0123456789abcdef0123456789abcdef01234567";
+
+test("STRK replay names Binance 151 and the 2/3 WalletSimple without attributing project ownership", () => {
+  const db = new DatabaseSync(":memory:");
+  const wallet = "0x7e65bb7ae3e7bf4fc08fbf9ecf06816cb1882320";
+  const relay = "0xb8ff000000000000000000000000000000000000";
+  const deposit = "0x112c5698e6ce9ab30ad4654de9005c2481f3e333";
+  const binance = "0x690c3eebf6ee237f00fc96f9766282f096c191cc";
+  const now = Date.parse("2026-12-08T20:00:00Z");
+  try {
+    const lookup = createLabelLookup(db);
+    assert.equal(lookup("ethereum", binance.toUpperCase()).label, "Binance 151");
+    assert.equal(lookup("base", wallet), null);
+    assert.equal(lookup("bsc", binance), null);
+    const trace = traceTransfers("ethereum", [
+      { from: wallet, to: relay, amount: 9054296, atMs: Date.parse("2026-12-08T19:16:23Z"), tx: "1" },
+      { from: relay, to: deposit, amount: 9054680, atMs: Date.parse("2026-12-08T19:42:11Z"), tx: "2" },
+      { from: deposit, to: binance, amount: 9054680, atMs: Date.parse("2026-12-08T19:48:11Z"), tx: "3" },
+    ], lookup);
+    const card = buildProbeCase({
+      symbol: "STRK", chain: "ethereum", contract: address, trigger: "running", nowMs: now, openedAtMs: now,
+      price: 0.15, change24hPct: 0, totalSupply: null, closes: [], hlPosition: null, trace,
+      positioning: { oiChange24hPct: null, retailLongShort: null, retailLongShortBefore: null, topLongShort: null },
+    });
+    assert.equal(card.tag, "大户充值");
+    assert.match(card.headline, /2\/3 WalletSimple 多签 0x7e65 32 分钟内打进 Binance/);
+    assert.equal(card.stats[1].sub, "2/3 WalletSimple");
+    assert.equal(card.path[0].from, "多签 0x7e65");
+    assert.equal(card.path.at(-1).to, "Binance 151 热钱包");
+    assert.equal(card.amountTokens, 9054680);
+    assert.doesNotMatch(card.why.join(" "), /项目方|直接充值/);
+
+    importProbeLabels(db, [{ ...lookup("ethereum", binance), label: "Binance manual", source: "own_db" }]);
+    assert.equal(lookup("ethereum", binance).label, "Binance manual");
+  } finally {
+    db.close();
+  }
+});
 
 test("maps named exchange wallets, market makers, bridges and DEX routers", () => {
   const cases = [
