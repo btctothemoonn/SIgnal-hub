@@ -74,13 +74,13 @@ function ItemRow({ item, nowMs, compact }: { item: CalendarItem; nowMs: number; 
   );
 }
 
-function HoldingsStrip({ holdings, items, nowMs, railOnWide }: { holdings: EquityHoldings; items: readonly CalendarItem[]; nowMs: number; railOnWide?: boolean }) {
+function HoldingsStrip({ holdings, items, nowMs, railOnWide, hideOnWide }: { holdings: EquityHoldings; items: readonly CalendarItem[]; nowMs: number; railOnWide?: boolean; hideOnWide?: boolean }) {
   const byTicker = new Map<string, EquityHolding[]>();
   for (const h of holdings.positions) byTicker.set(h.ticker, [...(byTicker.get(h.ticker) ?? []), h]);
   const ahead = upcomingItems(items, nowMs);
   const macro = ahead.filter(item => item.kind !== "earnings" && item.atMs - nowMs <= 7 * DAY_MS).slice(0, 3);
   return (
-    <div data-holdings-strip className={`mb-2 grid grid-cols-1 gap-1.5 min-[480px]:grid-cols-2 sm:flex sm:flex-wrap ${railOnWide ? "min-[1440px]:grid min-[1440px]:grid-cols-1" : ""}`}>
+    <div data-holdings-strip className={`mb-2 grid grid-cols-1 gap-1.5 min-[480px]:grid-cols-2 sm:flex sm:flex-wrap ${railOnWide ? "min-[1440px]:grid min-[1440px]:grid-cols-1" : ""} ${hideOnWide ? "min-[1440px]:hidden" : ""}`}>
       {[...byTicker].map(([ticker, held]) => {
         const own = ahead.filter(item => item.tickers.some(t => t.ticker === ticker && t.held.length));
         const related = ahead.flatMap(item => item.tickers.filter(t => t.relations.some(r => r.held === ticker))
@@ -214,8 +214,19 @@ function Timeline({ items, nowMs, railOnWide }: { items: readonly CalendarItem[]
  * Upcoming releases in UTC+8: a two-to-three-week calendar on wide screens, a timeline on phones, a
  * countdown row for the next few, and (equities) the user's stock holdings with their earnings.
  */
-export function EventCalendarStrip({ calendar, nowMs, market, holdings, railOnWide }: {
-  calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities"; holdings?: EquityHoldings | null; railOnWide?: boolean;
+export function CalendarHoldingsStrip({ calendar, nowMs, holdings }: {
+  calendar: MarketContextView["calendar"]; nowMs: number; holdings?: EquityHoldings | null;
+}) {
+  const positions = holdings?.positions ?? [];
+  if (!positions.length) return null;
+  const aheadMs = CALENDAR_RULES.earningsAheadDays * DAY_MS;
+  const events = calendar.events.filter(event => event.atMs >= nowMs - 7 * DAY_MS && event.atMs <= nowMs + aheadMs);
+  const items = calendarItems(events, positions);
+  return <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} />;
+}
+
+export function EventCalendarStrip({ calendar, nowMs, market, holdings, railOnWide, hideHoldingsOnWide }: {
+  calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities"; holdings?: EquityHoldings | null; railOnWide?: boolean; hideHoldingsOnWide?: boolean;
 }) {
   const aheadMs = (market === "equities" ? CALENDAR_RULES.earningsAheadDays : 7) * DAY_MS;
   const events = calendar.events.filter(event => event.atMs >= nowMs - 7 * DAY_MS && event.atMs <= nowMs + aheadMs &&
@@ -237,7 +248,7 @@ export function EventCalendarStrip({ calendar, nowMs, market, holdings, railOnWi
           {market === "equities" && holdings ? <FreshnessBadge label="持仓" atMs={holdingsAt} nowMs={nowMs} warnMs={HOLDINGS_LATE_MS} staleMs={HOLDINGS_STALE_MS} empty="未读到" /> : null}
         </span>
       </header>
-      {positions.length ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} railOnWide={railOnWide} /> : null}
+      {positions.length ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} railOnWide={railOnWide} hideOnWide={hideHoldingsOnWide} /> : null}
       {anyAhead ? <>
         <NextUp items={items} nowMs={nowMs} railOnWide={railOnWide} />
         <MonthGrid items={items} nowMs={nowMs} untilMs={nowMs + aheadMs} railOnWide={railOnWide} />

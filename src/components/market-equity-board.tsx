@@ -4,7 +4,7 @@ import Link from "next/link";
 import { RefreshCw } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { KpiStrip, KpiTile } from "@/components/kpi-tile";
-import { EventCalendarStrip } from "@/components/event-calendar";
+import { CalendarHoldingsStrip, EventCalendarStrip } from "@/components/event-calendar";
 import { EarningsTag, FreshnessBadge } from "@/components/market-context";
 import type { AlertWave } from "@/lib/market-alert-flow";
 import { CALENDAR_ZONE_LABEL, dayKey, formatTime } from "@/lib/calendar-display";
@@ -332,15 +332,16 @@ function MoreButton({ total, limit, open, onToggle }: { total: number; limit: nu
   );
 }
 
-function Section({ label, dot, count, rule, note, empty, children }: {
-  label: string; dot: string; count: string; rule: string; note?: ReactNode; empty: string; children: ReactNode;
+function Section({ label, dot, count, action, rule, note, empty, children }: {
+  label: string; dot: string; count: string; action?: ReactNode; rule: string; note?: ReactNode; empty: string; children: ReactNode;
 }) {
   return (
     <section aria-label={label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
-      <header className="mb-0.5 flex items-baseline gap-2">
-        <span aria-hidden className={`size-2 shrink-0 self-center rounded-full ${dot}`} />
+      <header className="mb-0.5 flex flex-wrap items-center gap-2">
+        <span aria-hidden className={`size-2 shrink-0 rounded-full ${dot}`} />
         <h2 className="text-base font-bold text-foreground">{label}</h2>
         <span className="text-xs font-semibold text-muted">{count}</span>
+        {action ? <div className="ml-auto">{action}</div> : null}
       </header>
       <p className="mb-2 text-xs text-muted">{rule}</p>
       {children ?? <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-muted">{empty}</p>}
@@ -357,6 +358,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const [allOffHours, setAllOffHours] = useState(false);
   const [allGaps, setAllGaps] = useState(false);
   const [category, setCategory] = useState<WatchCategory | null>(null);
+  const [asiaSort, setAsiaSort] = useState<"gainers" | "losers">("gainers");
 
   const load = useCallback(async () => {
     try {
@@ -403,7 +405,9 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const view = {
     offHours: inCategory(data.offHours), gaps: inCategory(data.gaps), breakdowns: inCategory(data.breakdowns),
     strong: inCategory(data.strong), allWaves: inCategory(data.flow.waves),
-    asia: inCategory(data.asia ?? []).sort((a, b) => (b.pct24h ?? -Infinity) - (a.pct24h ?? -Infinity)),
+    asia: inCategory(data.asia ?? []).sort((a, b) => asiaSort === "gainers"
+      ? (b.pct24h ?? -Infinity) - (a.pct24h ?? -Infinity)
+      : (a.pct24h ?? Infinity) - (b.pct24h ?? Infinity)),
   };
   // Filter first, then cut: the server sends every wave of the last 24 hours (capped), so a quiet category
   // is not hidden behind 40 waves of another one.
@@ -454,19 +458,19 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </button>
       </div>
 
-      <div className="grid min-w-0 gap-3 min-[1440px]:grid-cols-[300px_minmax(0,1fr)_320px] min-[1440px]:items-start min-[1440px]:gap-4">
+      <div className="grid min-w-0 gap-3 min-[1440px]:grid-cols-[280px_minmax(0,1fr)_300px] min-[1440px]:items-start min-[1440px]:gap-3">
         {data.context ? (
           <aside className="order-2 min-w-0 min-[1440px]:order-none min-[1440px]:col-start-1 min-[1440px]:row-start-1 min-[1440px]:sticky min-[1440px]:top-[4.5rem] min-[1440px]:max-h-[calc(100vh-5.5rem)] min-[1440px]:overflow-y-auto">
-            <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} railOnWide />
+            <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} railOnWide hideHoldingsOnWide />
           </aside>
         ) : null}
 
         <div className="contents min-[1440px]:col-start-2 min-[1440px]:row-start-1 min-[1440px]:grid min-[1440px]:min-w-0 min-[1440px]:gap-3">
-          <div className="order-1 min-w-0 min-[1440px]:order-none">
+          <div className="order-1 min-w-0 min-[1440px]:hidden">
             <SessionBar nowMs={nowMs} />
           </div>
 
-          <div className="order-3 min-w-0 min-[1440px]:order-none">
+          <div className="order-3 min-w-0 min-[1440px]:hidden">
             <KpiStrip label="美股异动概览" columns="xl:grid-cols-4">
               <KpiTile label={open ? "今日跳空" : "盘外异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一常规收盘 ±${R.offHoursMovePct}% 以上`} />
               <KpiTile label={open ? "盘外异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "常规时段不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
@@ -475,8 +479,37 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
             </KpiStrip>
           </div>
 
-          <div className="order-5 grid min-w-0 items-start gap-3 min-[1440px]:order-none min-[1440px]:grid-cols-2 min-[1440px]:gap-4">
-            <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个 · 按涨跌幅排行`}
+          <div data-wide-compact-bar title="美股 23/5 时段（UTC+8）：夜盘、盘前、常规、盘后"
+            className="hidden min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-workspace-surface px-4 py-2.5 min-[1440px]:flex">
+            <div className="flex items-center gap-2 text-xs">
+              <span className={`inline-block size-2 rounded-full ${open ? "bg-success" : "bg-warning"}`} />
+              <b className="text-foreground">{open ? "常规交易中" : "盘外时段"}</b>
+              <span className="text-muted">UTC+8 · {open && market.session ? `距收盘 ${Math.max(1, Math.round((market.session.close - nowMs) / 60_000))}m` : "悬停查看时段"}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
+              <span className="text-muted">盘外 <b className="ml-0.5 text-sm text-foreground">{open ? "—" : data.offHours.length}</b></span>
+              <span className="text-muted">跳空 <b className="ml-0.5 text-sm text-foreground">{data.gaps.length}</b></span>
+              <span className="text-muted">破位 <b className="ml-0.5 text-sm text-danger">{data.breakdowns.length}</b></span>
+              <span className="text-muted">强势 <b className="ml-0.5 text-sm text-foreground">{data.strong.length}</b></span>
+            </div>
+          </div>
+
+          {data.context && holdings.length ? (
+            <div data-wide-holdings className="hidden min-w-0 min-[1440px]:block">
+              <CalendarHoldingsStrip calendar={data.context.calendar} nowMs={nowMs} holdings={data.holdings} />
+            </div>
+          ) : null}
+
+          <div className="order-5 grid min-w-0 items-start gap-3 min-[1440px]:order-none min-[1440px]:grid-cols-2 min-[1440px]:gap-3">
+            <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个`}
+              action={(
+                <div role="group" aria-label="亚洲合约排序" className="inline-flex gap-0.5 rounded-full border border-workspace-line-strong bg-workspace-surface-raised p-0.5 text-[11px]">
+                  <button type="button" aria-pressed={asiaSort === "gainers"} onClick={() => setAsiaSort("gainers")}
+                    className={`rounded-full px-2 py-0.5 font-semibold transition-colors ${asiaSort === "gainers" ? "bg-workspace-surface text-foreground" : "text-muted hover:text-foreground"}`}>涨幅榜</button>
+                  <button type="button" aria-pressed={asiaSort === "losers"} onClick={() => setAsiaSort("losers")}
+                    className={`rounded-full px-2 py-0.5 font-semibold transition-colors ${asiaSort === "losers" ? "bg-workspace-surface text-foreground" : "text-muted hover:text-foreground"}`}>跌幅榜</button>
+                </div>
+              )}
               rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
               empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
               {view.asia.length ? <AsiaList rows={view.asia} /> : null}
@@ -484,32 +517,47 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
             {gaps}
           </div>
 
-          <div className="order-6 grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] min-[1440px]:order-none">
-            {open ? null : <div className="grid min-w-0 gap-4">{offHours}</div>}
-            <div className={`grid min-w-0 gap-4 ${open ? "lg:col-span-2" : ""}`}>
+          <div className="order-6 grid min-w-0 items-start gap-3 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] min-[1440px]:order-none min-[1440px]:grid-cols-2">
+            {open ? null : <div className="grid min-w-0 gap-3">{offHours}</div>}
+            <div className={`grid min-w-0 gap-3 ${open ? "lg:col-span-2" : ""}`}>
               <Section label="大涨后破位" dot="bg-danger" count={`${view.breakdowns.length} 个 · ${R.breakdownShowSessions} 个交易日内触发`}
                 rule={`${R.pumpSessions} 个交易日涨 ≥${R.pumpPct}%，收盘距高点回撤 ≥${R.breakdownPct}% 并跌破前 3 日收盘。触发时回撤 ≥${R.strongBreakdownPct}% 标「强」。`}
                 empty="当前没有大涨后破位的标的"
                 note={<>回测：{B.breakdown.winRatePct}% 继续下跌，平均 <b className="text-foreground">+{B.breakdown.meanPct}%</b>（做空方向，盈亏比 {B.breakdown.profitFactor}）；回撤 ≥{R.strongBreakdownPct}% 的盈亏比 <b className="text-foreground">{B.breakdown.strongProfitFactor}</b>。样本 {B.breakdown.trades} 笔，仅 8 个月数据。</>}>
                 {view.breakdowns.length ? <ul className="grid gap-3">{heldFirst(view.breakdowns, holdings).map(row => <BreakdownCard key={row.symbol} row={row} />)}</ul> : null}
               </Section>
-              <Section label="强势榜" dot="bg-accent" count={`${view.strong.length} 个 · 只作观察`}
-                rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
-                note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
-                {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : null}
-              </Section>
-              <section aria-label="实时异动流" className="min-w-0">
-                <details className="group rounded-xl bg-workspace-surface p-4">
-                  <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
-                    <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
-                    <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
-                  </summary>
-                  <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌预警，同一波升级合并为一条；杠杆 ETF 的预警算到对应正股上。只含监控名单、持仓和亚洲 AI 合约{category ? `，当前只看「${category}」` : ""}。</p>
-                  {waves.length ? <ol className="mt-1 divide-y divide-line">{waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
-                    : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
-                </details>
-              </section>
             </div>
+          </div>
+
+          <div className="order-7 grid min-w-0 items-start gap-3 min-[1440px]:order-none min-[1440px]:grid-cols-2">
+            <section aria-label="强势榜" className="min-w-0">
+              <details className="group rounded-xl bg-workspace-surface p-4">
+                <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
+                  <span className="flex items-center gap-2 text-sm font-bold text-foreground">
+                    <span aria-hidden className="size-2 shrink-0 rounded-full bg-accent" />
+                    强势榜
+                    <span className="text-xs font-normal text-muted group-open:hidden">
+                      {view.strong.length ? `· ${heldFirst(view.strong, holdings).slice(0, 3).map(r => base(r.symbol)).join("、")}` : ""} 展开
+                    </span>
+                  </span>
+                  <span className="text-xs text-muted">{view.strong.length} 个 · 只作观察</span>
+                </summary>
+                <p className="mt-1 mb-2 text-xs text-muted">{5} 个交易日涨 ≥{R.strongGainPct}% 且贴近 20 日高点。</p>
+                {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-muted">当前没有符合条件的强势股</p>}
+                <p className="mt-2 rounded-lg bg-workspace-surface-raised px-3 py-2 text-xs text-muted">回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。</p>
+              </details>
+            </section>
+            <section aria-label="实时异动流" className="min-w-0">
+              <details className="group rounded-xl bg-workspace-surface p-4">
+                <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
+                  <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
+                  <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
+                </summary>
+                <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌预警，同一波升级合并为一条；杠杆 ETF 的预警算到对应正股上。只含监控名单、持仓和亚洲 AI 合约{category ? `，当前只看「${category}」` : ""}。</p>
+                {waves.length ? <ol className="mt-1 divide-y divide-line">{waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
+                  : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
+              </details>
+            </section>
           </div>
         </div>
 

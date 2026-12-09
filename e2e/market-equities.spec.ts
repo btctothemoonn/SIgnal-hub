@@ -128,13 +128,15 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     expect(categoryBox && asiaBox && gapBox && calendarBox).toBeTruthy();
 
     if (viewport.width >= 1440) {
-      // Wide desktop 3-column layout: calendar left rail, Asia + Gaps side-by-side in center, categories right rail.
+      // Wide desktop Plan B 3-column layout: calendar left rail (280px), compact bar + holdings + symmetric 2-col center, categories right rail (300px).
+      await expect(page.locator("[data-wide-compact-bar]")).toBeVisible();
+      await expect(page.locator("[data-wide-holdings]")).toBeVisible();
       expect(calendarBox!.x + calendarBox!.width).toBeLessThanOrEqual(asiaBox!.x + 1);
       expect(asiaBox!.x + asiaBox!.width).toBeLessThanOrEqual(gapBox!.x + 1);
       expect(Math.abs(asiaBox!.y - gapBox!.y)).toBeLessThanOrEqual(2);
       expect(gapBox!.x + gapBox!.width).toBeLessThanOrEqual(categoryBox!.x + 1);
       const catItemBoxes = await page.getByRole("region", { name: "分类涨跌", exact: true }).locator("li").evaluateAll(items => items.map(el => el.getBoundingClientRect().width));
-      for (const w of catItemBoxes) expect(w).toBeGreaterThanOrEqual(250);
+      for (const w of catItemBoxes) expect(w).toBeGreaterThanOrEqual(230);
     } else {
       // Mobile/narrow keeps vertical order: Category Overview -> Asia AI contracts -> US sections.
       const firstUsSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
