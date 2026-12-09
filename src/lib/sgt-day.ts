@@ -58,3 +58,18 @@ export function dayOpenFromKlines(klines: ReadonlyArray<ReadonlyArray<unknown>> 
 /** Display label for the unified change. */
 export const SGT_DAY_LABEL = "今日";
 export const SGT_DAY_HINT = "今日涨跌：从新加坡时间（UTC+8）0 点起算";
+
+/** Milliseconds until the next 00:00 SGT after `nowMs` (at least 1). */
+export function msUntilNextSgtDay(nowMs: number) {
+  return Math.max(1, sgtDayStartMs(nowMs) + DAY_MS - nowMs);
+}
+
+/**
+ * A server-computed "today" change as the open page should show it: null once the viewer's clock has moved
+ * past the SGT day it was measured in (or when that day is unknown), so yesterday's change never lingers.
+ */
+export function changeForSgtDay(pct: number | null | undefined, changeDayStartMs: number | null | undefined, nowMs: number) {
+  if (pct == null || !Number.isFinite(pct)) return null;
+  if (changeDayStartMs == null || changeDayStartMs !== sgtDayStartMs(nowMs)) return null;
+  return pct;
+}

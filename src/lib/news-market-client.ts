@@ -1,5 +1,6 @@
 import { readNewsJson } from "./news-terminal-client.ts";
 import type { NewsMarket } from "./news-terminal-types.ts";
+import { sgtDayKey } from "./sgt-day.ts";
 
 export type NewsMarketSelection = {
   symbol: string;
@@ -19,6 +20,11 @@ const preloadQueue = new Map<string, NewsMarketSelection>();
 const preloadAttempts = new Map<string, number>();
 let preloadWindowAt = 0;
 let preloadCount = 0;
+
+/** Statistics (with today's change) are cached per SGT day: after 00:00 SGT yesterday's entry is never served. */
+export function newsStatsKey(selection: NewsMarketSelection, nowMs = Date.now()) {
+  return `${newsMarketKey(selection)}|${sgtDayKey(nowMs)}`;
+}
 
 export function newsMarketKey(selection: NewsMarketSelection) {
   return `${selection.symbol}|${selection.venue}|${selection.assetId || ""}|${selection.interval}`;
@@ -54,7 +60,7 @@ export function persistNewsMarkets() {
 }
 
 export async function fetchNewsMarket(selection: NewsMarketSelection, view: "chart" | "stats", refresh = false): Promise<NewsMarket> {
-  const key = newsMarketKey(selection);
+  const key = view === "stats" ? newsStatsKey(selection) : newsMarketKey(selection);
   const requestKey = `${view}:${key}`;
   const cached = view === "chart" ? readCachedNewsMarket(selection) : stats.get(key);
   if (!refresh && cached && Date.now() - (verifiedAt.get(requestKey) ?? 0) < (view === "chart" ? 15_000 : 30_000)) return cached;

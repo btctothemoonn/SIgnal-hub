@@ -160,12 +160,10 @@ const n = (value: unknown) => {
 };
 const first = (rows: unknown) => (Array.isArray(rows) ? (rows.at(-1) as Record<string, unknown> | undefined) ?? {} : {});
 
-async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promise<MarketSnapshot> {
+export async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promise<MarketSnapshot> {
   const base = "https://fapi.binance.com";
   const s = encodeURIComponent(coin.perp);
   const settle = <T>(promise: Promise<T>) => promise.catch(() => null);
-  // Taken before the requests: a price fetched just after midnight is then labelled with yesterday's day and dropped.
-  const fetchedMs = Date.now();
   const [premium, ticker, oiHist, globalLs, topLs, taker, klines] = await Promise.all([
     getJson<Record<string, unknown>>(fetchImpl, `${base}/fapi/v1/premiumIndex?symbol=${s}`),
     getJson<Record<string, unknown>>(fetchImpl, `${base}/fapi/v1/ticker/24hr?symbol=${s}`),
@@ -176,6 +174,7 @@ async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promi
     settle(getJson<unknown[][]>(fetchImpl, `${base}/fapi/v1/klines?symbol=${s}&interval=1h&limit=336`)),
   ]);
   const price = n(ticker.lastPrice);
+  const quotedMs = n(ticker.closeTime);
   if (price === null) throw new Error("ticker without lastPrice");
   const oi = first(oiHist);
   const global = first(globalLs);
@@ -183,8 +182,9 @@ async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promi
     price,
     markPrice: n(premium.markPrice),
     change24hPct: n(ticker.priceChangePercent),
-    changeDayPct: sgtDayChangePct({ price, open: dayOpenFromKlines(Array.isArray(klines) ? klines : null, fetchedMs), nowMs: fetchedMs }),
-    changeDayStartMs: sgtDayStartMs(fetchedMs),
+    // The SGT day is the one of Binance's quote time (closeTime); without it there is no change.
+    changeDayPct: quotedMs === null ? null : sgtDayChangePct({ price, priceAtMs: quotedMs, open: dayOpenFromKlines(Array.isArray(klines) ? klines : null, quotedMs), nowMs: quotedMs }),
+    changeDayStartMs: quotedMs === null ? undefined : sgtDayStartMs(quotedMs),
     high24h: n(ticker.highPrice),
     low24h: n(ticker.lowPrice),
     quoteVolume24h: n(ticker.quoteVolume),

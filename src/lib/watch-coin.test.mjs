@@ -6,7 +6,7 @@ import { openWatchCoinStore } from "./watch-coin-store.ts";
 import { summarizeUnlocks, unlockSchedule, vestingCheck } from "./watch-coin-unlocks.ts";
 import { downsample, getWatchCoinData } from "./watch-coin-view.ts";
 import { buildWatchPushes } from "./watch-coin-push.ts";
-import { earliestAt, poolPrice, pushEnabled, runWatchCoinCycle } from "./watch-coin-worker.ts";
+import { earliestAt, poolPrice, pushEnabled, refreshMarket, runWatchCoinCycle } from "./watch-coin-worker.ts";
 import { archiveRpc } from "./watch-coin-config.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -534,3 +534,26 @@ console.log("ok - watch coin: unlocks, flows, worker cycle and page wiring");
   assert.equal(pieView.coin.symbol, "PIEVERSE");
   assert.deepEqual(pieView.coins.map(c => c.symbol), ["BTW", "PIEVERSE"]);
 }
+
+// 2026-12-09 (PM #34 round 2): today's change uses Binance's quote time (closeTime) to pick the SGT day.
+{
+  const midnight = Date.parse("2026-12-09T16:00:00Z");
+  const marketFetch = closeTime => async url => {
+    const u = String(url);
+    const body = u.includes("ticker/24hr") ? { lastPrice: "110", priceChangePercent: "-1", ...(closeTime ? { closeTime } : {}) }
+      : u.includes("klines") ? [[midnight - 3_600_000, "90", "1", "1", "1", "1"], [midnight, "100", "1", "1", "1", "1"]]
+      : u.includes("premiumIndex") ? { markPrice: "110" } : [];
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const coin = getWatchCoin("BTW");
+  const after = await refreshMarket(coin, marketFetch(midnight + 5_000));
+  assert.equal(after.changeDayStartMs, midnight);
+  assert.equal(after.changeDayPct.toFixed(6), "10.000000", "110 / 00:00 SGT open 100");
+  const before = await refreshMarket(coin, marketFetch(midnight - 1_000));
+  assert.equal(before.changeDayStartMs, midnight - 86_400_000, "a 23:59:59 SGT quote belongs to yesterday");
+  assert.equal(before.changeDayPct, null, "yesterday's 00:00 candle is not in this window → —, never today's open");
+  const unknown = await refreshMarket(coin, marketFetch(null));
+  assert.equal(unknown.changeDayPct, null, "no exchange time → —");
+  console.log("ok - watch coin today change by exchange quote time");
+}
+

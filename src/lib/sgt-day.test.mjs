@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dayOpenFromKlines, sgtDayChangePct, sgtDayKey, sgtDayStartMs } from "./sgt-day.ts";
+import { changeForSgtDay, dayOpenFromKlines, msUntilNextSgtDay, sgtDayChangePct, sgtDayKey, sgtDayStartMs } from "./sgt-day.ts";
 import { refreshDayOpens } from "./market-alerts-binance.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 
@@ -103,24 +103,59 @@ assert.equal(sgtDayChangePct({ price: Number.NaN, open, nowMs: now }), null);
     calls.length = 0;
     await refreshDayOpens({ client, store, state, symbols: many, nowMs: now, budget: 4, concurrency: 1 });
     assert.equal(calls.some(c => ["X0USDT", "X1USDT", "X2USDT", "X3USDT"].includes(c[0])), false, "rotated past the first four");
-    // 429: the round stops at once, counts the request, and the next calls back off (doubling).
-    mode = "429"; calls.length = 0;
-    const r429 = await refreshDayOpens({ client, store, state, symbols: many, nowMs: now, budget: 10, concurrency: 1 });
+    // 429: the round stops at once and counts the request. Backoff starts when the 429 actually arrived (the
+    // response took 5s), doubles, and never ends before Binance's Retry-After.
+    let t = now;
+    let retryAfterAt = 0;
+    const clock = () => t;
+    const limitedClient = { async getDayOpenKline(symbol) {
+      calls.push([symbol]); t += 5_000;
+      throw Object.assign(new Error("HTTP 429"), { rateLimited: true, ...(retryAfterAt ? { retryAt: retryAfterAt } : {}) });
+    } };
+    calls.length = 0;
+    const r429 = await refreshDayOpens({ client: limitedClient, store, state, symbols: many, nowMs: now, budget: 10, concurrency: 1, now: clock });
     assert.deepEqual([r429.rateLimited, r429.requests, calls.length], [true, 1, 1]);
-    assert.equal(state.backoffUntil, now + 60_000);
-    const skipped = await refreshDayOpens({ client, store, state, symbols: many, nowMs: now + 30_000 });
+    assert.equal(state.backoffUntil, now + 5_000 + 60_000, "from the 429's arrival, at least 60s");
+    t = now + 30_000;
+    const skipped = await refreshDayOpens({ client: limitedClient, store, state, symbols: many, nowMs: t, now: clock });
     assert.deepEqual([skipped.skipped, skipped.requests, calls.length], [true, 0, 1], "no request during backoff");
-    await refreshDayOpens({ client, store, state, symbols: many, nowMs: now + 61_000, concurrency: 1 });
-    assert.equal(state.backoffUntil, now + 61_000 + 120_000, "second 429 doubles the backoff");
+    t = now + 66_000;
+    await refreshDayOpens({ client: limitedClient, store, state, symbols: many, nowMs: t, concurrency: 1, now: clock });
+    assert.equal(state.backoffUntil, now + 71_000 + 120_000, "second 429 doubles the backoff");
+    // Retry-After longer than our backoff wins.
+    t = now + 200_000; retryAfterAt = now + 200_000 + 900_000;
+    await refreshDayOpens({ client: limitedClient, store, state, symbols: many, nowMs: t, concurrency: 1, now: clock });
+    assert.equal(state.backoffUntil, now + 200_000 + 900_000, "max(Retry-After, backoff)");
+    // A short Retry-After does not shorten the backoff (4th: 480s from arrival).
+    t = state.backoffUntil; retryAfterAt = t + 1_000;
+    const fourth = t;
+    await refreshDayOpens({ client: limitedClient, store, state, symbols: many, nowMs: t, concurrency: 1, now: clock });
+    assert.equal(state.backoffUntil, fourth + 5_000 + 480_000);
     mode = "ok";
-    await refreshDayOpens({ client, store, state, symbols: ["ETHUSDT"], nowMs: now + 200_000 });
+    t = state.backoffUntil;
+    await refreshDayOpens({ client, store, state, symbols: ["ETHUSDT"], nowMs: now + 200_000, now: clock });
+    assert.equal(state.rateLimitStreak, 0, "a clean round resets the streak");
+
+    // A slow K-line endpoint never runs past the deadline (the next regular scan): no request starts after it.
+    {
+      let s = 0;
+      const slow = { async getDayOpenKline(symbol, startTime) { calls.push([symbol]); s += 20_000; return [k(startTime, 1)]; } };
+      const fresh = { cursor: 0, backoffUntil: 0, rateLimitStreak: 0 };
+      calls.length = 0;
+      const syms = Array.from({ length: 10 }, (_, i) => `SLOW${i}USDT`);
+      const r = await refreshDayOpens({ client: slow, store, state: fresh, symbols: syms, nowMs: now, concurrency: 1, now: () => s, deadlineMs: 43_000 });
+      assert.deepEqual([r.requests, r.deadline], [3, true], "starts at 0s, 20s, 40s; none at 60s");
+      calls.length = 0;
+      const late = await refreshDayOpens({ client: slow, store, state: fresh, symbols: syms, nowMs: now, now: () => 50_000, deadlineMs: 43_000 });
+      assert.deepEqual([late.skipped, late.requests, calls.length], [true, 0, 0], "no time left this interval: skipped");
+    }
     assert.equal(state.rateLimitStreak, 0, "a clean round resets the streak");
 
     // A wrong stored base (not the 00:00 candle) does not count and is overwritten once the right one arrives.
     store.upsertDayOpens([{ symbol: "WRONGUSDT", dayStartMs: midnight, open: 1, openTimeMs: midnight + 2 * H }]);
     assert.equal(store.getDayOpens(now).has("WRONGUSDT"), false);
     calls.length = 0;
-    await refreshDayOpens({ client, store, state, symbols: ["WRONGUSDT"], nowMs: now + 200_000 });
+    await refreshDayOpens({ client, store, state, symbols: ["WRONGUSDT"], nowMs: now + 200_000, now: clock });
     assert.deepEqual(calls.map(c => c[0]), ["WRONGUSDT"]);
     assert.deepEqual(store.getDayOpens(now).get("WRONGUSDT"), { dayStartMs: midnight, open: 10, openTimeMs: midnight });
 
@@ -141,6 +176,17 @@ assert.equal(sgtDayChangePct({ price: Number.NaN, open, nowMs: now }), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+// Open pages: a change is shown only in the SGT day it was measured for; the hook re-renders at the next midnight.
+{
+  const day = at("2026-12-08T16:00:00Z");
+  assert.equal(changeForSgtDay(3.2, day, at("2026-12-09T15:59:59.999Z")), 3.2);
+  assert.equal(changeForSgtDay(3.2, day, at("2026-12-09T16:00:00Z")), null, "— at 00:00 SGT exactly");
+  assert.equal(changeForSgtDay(3.2, null, at("2026-12-09T03:00:00Z")), null, "unknown day → —");
+  assert.equal(changeForSgtDay(null, day, at("2026-12-09T03:00:00Z")), null);
+  assert.equal(msUntilNextSgtDay(at("2026-12-09T15:59:59Z")), 1000);
+  assert.equal(msUntilNextSgtDay(at("2026-12-09T16:00:00Z")), 24 * H);
 }
 
 console.log("sgt-day tests passed");

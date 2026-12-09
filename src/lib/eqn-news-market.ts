@@ -244,19 +244,22 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     if (venue === "binance") return revalidated("metadata:binance", 300000, async () => {
       const value = eqnObject(await binance("exchangeInfo", true));
       if (!Array.isArray(value.symbols)) throw new EqnUpstreamError("Binance metadata unavailable");
-      return { rows: value.symbols, contexts: [] as unknown[], fetchedAt: now() };
+      return { rows: value.symbols, contexts: [] as unknown[], quotedAt: [] as number[] };
     });
     return revalidated("metadata:hyperliquid", 15000, async () => {
+      // Hyperliquid contexts carry no exchange timestamp: each group (main, xyz) records when its own request was
+      // sent, so a quote asked for before 00:00 SGT is never paired with today's open.
       const read = async (dex?: string) => {
+        const askedAt = now();
         const value = eqnArray(await hl(dex ? { type: "metaAndAssetCtxs", dex } : { type: "metaAndAssetCtxs" }));
         const rows = eqnObject(value[0]).universe;
         if (!Array.isArray(rows) || !Array.isArray(value[1]) || rows.length !== value[1].length) throw new EqnUpstreamError("Hyperliquid metadata unavailable");
-        return { rows: rows as unknown[], contexts: value[1] as unknown[] };
+        return { rows: rows as unknown[], contexts: value[1] as unknown[], quotedAt: rows.map(() => askedAt) };
       };
       const main = await read();
       // The HIP-3 xyz dex carries equity charts such as xyz:NVDA; main-market crypto must keep working if it is unavailable.
-      const xyz = await read("xyz").catch(() => ({ rows: [] as unknown[], contexts: [] as unknown[] }));
-      return { rows: [...main.rows, ...xyz.rows], contexts: [...main.contexts, ...xyz.contexts], fetchedAt: now() };
+      const xyz = await read("xyz").catch(() => ({ rows: [] as unknown[], contexts: [] as unknown[], quotedAt: [] as number[] }));
+      return { rows: [...main.rows, ...xyz.rows], contexts: [...main.contexts, ...xyz.contexts], quotedAt: [...main.quotedAt, ...xyz.quotedAt] };
     });
   }
   async function asset(request: EqnMarketRequest) {
@@ -330,9 +333,10 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
         let priceAtMs: number | null = null;
         await Promise.all([
           candles,
-          optional(() => cached(`ticker:${mapping.pair}:${dayStart}`, 15000, async () => ({ body: await binance(`ticker/24hr?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats"), at: now() })), (value) => {
-            const ticker = eqnObject(value.body);
-            result.price = eqnNumber(ticker.lastPrice); priceAtMs = value.at;
+          optional(() => cached(`ticker:${mapping.pair}:${dayStart}`, 15000, () => binance(`ticker/24hr?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => {
+            const ticker = eqnObject(value);
+            // The exchange's own quote time (closeTime), not when our response finished; missing → no change.
+            result.price = eqnNumber(ticker.lastPrice); priceAtMs = eqnNumber(ticker.closeTime) ?? 0;
             result.volume24h = eqnNumber(ticker.quoteVolume);
           }),
           optional(() => cached(`dayopen:${mapping.pair}:${dayStart}`, 3600000, () => sgtDayOpen(dayStart, () => binance(`klines?symbol=${encodeURIComponent(mapping.pair)}&interval=1h&startTime=${dayStart}&limit=1`, view === "stats"), (value) => value as unknown[][])), (value) => {
@@ -350,6 +354,7 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
           else if (snap) { result.price = snap.price; priceAtMs = snap.updatedAt; }
         }
         result.change24h = sgtDayChangePct({ price: result.price, priceAtMs, open: dayOpen, nowMs: now() });
+        result.changeDayStartMs = result.change24h === null ? null : dayStart;
         if (result.volume24h === null && valuation.ticker && now() - valuation.ticker.updatedAt < 180000) result.volume24h = valuation.ticker.volume24h;
         if (result.price === null) errors.push("Ticker price missing");
       } else {
@@ -363,7 +368,8 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
         await optional(() => cached(`hl-dayopen:${mapping.pair}:${dayStart}`, 3600000, () => sgtDayOpen(dayStart,
           () => hl({ type: "candleSnapshot", req: { coin: mapping.pair, interval: "1h", startTime: dayStart, endTime: dayStart + 3600000 } }), hlCandleRows)),
         (value) => { dayOpen = value; });
-        result.change24h = sgtDayChangePct({ price, priceAtMs: meta.fetchedAt, open: dayOpen, nowMs: now() });
+        result.change24h = sgtDayChangePct({ price, priceAtMs: meta.quotedAt[index] ?? 0, open: dayOpen, nowMs: now() });
+        result.changeDayStartMs = result.change24h === null ? null : dayStart;
         result.volume24h = eqnNumber(ticker.dayNtlVlm); result.fundingRate = eqnNumber(ticker.funding); result.openInterest = eqnNumber(ticker.openInterest);
         if (result.price === null) errors.push("Ticker unavailable");
         await candles;
@@ -387,7 +393,7 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
         return await cached(key, 15000, async () => {
           const fresh = await loadMarket(request, view);
           if (fresh.error && entry?.pair && now() - entry.fetchedAt < 120000 && fresh.pair === entry.pair) {
-            return { ...fresh, price: fresh.price ?? entry.price, change24h: fresh.change24h ?? entry.change24h, volume24h: fresh.volume24h ?? entry.volume24h, candles: fresh.candles.length ? fresh.candles : entry.candles, fetchedAt: entry.fetchedAt, error: `Partial/stale market data: ${fresh.error}` };
+            return { ...fresh, price: fresh.price ?? entry.price, change24h: fresh.change24h ?? entry.change24h, changeDayStartMs: fresh.change24h !== null ? fresh.changeDayStartMs : entry.changeDayStartMs, volume24h: fresh.volume24h ?? entry.volume24h, candles: fresh.candles.length ? fresh.candles : entry.candles, fetchedAt: entry.fetchedAt, error: `Partial/stale market data: ${fresh.error}` };
           }
           return fresh;
         });

@@ -238,10 +238,12 @@ export function createBinanceFuturesClient(
         if (!response.ok) {
           const error = new Error(`HTTP ${response.status} ${response.statusText}`) as Error & {
             rateLimited?: boolean;
+            retryAt?: number;
           };
           if (response.status === 429 || response.status === 418) {
             error.rateLimited = true;
             const retryAt = now() + rateLimitDelay(response, attempt);
+            error.retryAt = retryAt;
             blockedUntil = Math.max(
               blockedUntil,
               retryAt,
@@ -269,7 +271,7 @@ export function createBinanceFuturesClient(
       }
     }
     throw Object.assign(new Error(`Binance request failed: ${safeError(lastError)}`),
-      { rateLimited: Boolean((lastError as { rateLimited?: boolean })?.rateLimited) });
+      { rateLimited: Boolean((lastError as { rateLimited?: boolean })?.rateLimited), retryAt: (lastError as { retryAt?: number })?.retryAt });
   }
 
   async function getCoinGeckoValuations(
@@ -645,12 +647,17 @@ export async function refreshDayOpens(input: {
   budget?: number;
   concurrency?: number;
   state?: DayOpenRefreshState;
+  /** No request is started at or after this time (the caller's next scan). */
+  deadlineMs?: number;
+  now?: () => number;
 }) {
+  const clock = input.now ?? Date.now;
   const state = input.state ?? dayOpenState;
   const fetchOpen = input.client.getDayOpenKline;
-  const result = { found: 0, requests: 0, rateLimited: false, skipped: false };
+  const result = { found: 0, requests: 0, rateLimited: false, skipped: false, deadline: false };
   if (!fetchOpen) return result;
-  if (input.nowMs < state.backoffUntil) return { ...result, skipped: true };
+  if (Math.max(input.nowMs, clock()) < state.backoffUntil) return { ...result, skipped: true };
+  if (input.deadlineMs !== undefined && clock() >= input.deadlineMs) return { ...result, skipped: true, deadline: true };
   const have = input.store.getDayOpens(input.nowMs);
   const priority = ["BTCUSDT", "ETHUSDT"];
   const missing = [...new Set(input.symbols)].filter(symbol => !have.has(symbol));
@@ -662,8 +669,11 @@ export async function refreshDayOpens(input: {
   const found: Array<{ symbol: string } & DayOpen> = [];
   let next = 0;
   let restTried = 0;
+  let retryAt = 0;
+  let limitedAt = 0;
   const worker = async () => {
     while (next < queue.length && !result.rateLimited) {
+      if (input.deadlineMs !== undefined && clock() >= input.deadlineMs) { result.deadline = true; break; }
       const symbol = queue[next++];
       result.requests += 1;
       if (!priority.includes(symbol)) restTried += 1;
@@ -671,7 +681,12 @@ export async function refreshDayOpens(input: {
         const open = dayOpenFromKlines(await fetchOpen(symbol, dayStart), input.nowMs);
         if (open) found.push({ symbol, ...open });
       } catch (error) {
-        if ((error as { rateLimited?: boolean })?.rateLimited) result.rateLimited = true;
+        if ((error as { rateLimited?: boolean })?.rateLimited) {
+          result.rateLimited = true;
+          // Back off from when the 429 actually arrived, and never sooner than Binance's Retry-After.
+          limitedAt = Math.max(limitedAt, clock());
+          retryAt = Math.max(retryAt, Number((error as { retryAt?: number }).retryAt) || 0);
+        }
       }
     }
   };
@@ -679,7 +694,8 @@ export async function refreshDayOpens(input: {
   state.cursor = rest.length ? (start + restTried) % rest.length : 0;
   if (result.rateLimited) {
     state.rateLimitStreak += 1;
-    state.backoffUntil = input.nowMs + Math.min(DAY_OPEN_BACKOFF_MAX_MS, DAY_OPEN_BACKOFF_MS * 2 ** (state.rateLimitStreak - 1));
+    const backoff = Math.min(DAY_OPEN_BACKOFF_MAX_MS, DAY_OPEN_BACKOFF_MS * 2 ** (state.rateLimitStreak - 1));
+    state.backoffUntil = Math.max(limitedAt + backoff, retryAt);
   } else {
     state.rateLimitStreak = 0;
   }
@@ -1135,7 +1151,10 @@ export async function runVolatilityRestScan(input: {
     });
     // Today's 00:00 SGT opens for the displayed "today" change; a fetch failure never fails the scan.
     try {
-      await refreshDayOpens({ client, store, symbols: dayOpenSymbols, nowMs: Date.now() });
+      // Never past the next scan: no new request once there is less than one request timeout (+2s) left in
+      // this interval, so a slow K-line cannot push the regular 60-second scan back.
+      await refreshDayOpens({ client, store, symbols: dayOpenSymbols, nowMs: Date.now(),
+        deadlineMs: nowMs + config.restIntervalMs - config.requestTimeoutMs - 2_000 });
     } catch { /* retried next scan */ }
     return { universe: markets.length, scanned: selected.length, alerts };
   } catch (error) {

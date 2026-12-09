@@ -150,7 +150,7 @@ try {
   assert.equal(binance.marketCap, 42);
   assert.equal(binance.candles[0].close, 110);
   assert.equal(binance.candles[0].time, 1794826800, "public NewsMarket candle time is UNIX seconds");
-  assert.deepEqual(Object.keys(binance).sort(), ["symbol", "pair", "venue", "tradable", "price", "change24h", "marketCap", "fdv", "volume24h", "fundingRate", "openInterest", "candles", "fetchedAt", "error"].sort());
+  assert.deepEqual(Object.keys(binance).sort(), ["symbol", "pair", "venue", "tradable", "price", "change24h", "changeDayStartMs", "marketCap", "fdv", "volume24h", "fundingRate", "openInterest", "candles", "fetchedAt", "error"].sort());
   const scaled = await market.getMarket({ symbol: "PEPE", venue: "binance", interval: "1m" });
   assert.equal(scaled.symbol, "PEPE");
   assert.equal(scaled.pair, "1000PEPEUSDT");
@@ -232,12 +232,13 @@ try {
   let clock = dayStart + 3 * 3600000;
   let hlOpen = [{ t: dayStart, o: "100", h: "1", l: "1", c: "1", v: "1" }];
   let bnOpen = [[dayStart, "200", "0", "0", "0", "0"]];
+  let quoteAt = null;
   const seen = [];
   const sgt = createEqnMarketClient({ fetch: async (url, opts) => {
     if (String(url).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
     if (String(url).includes("interval=1h&startTime=") && String(url).endsWith("limit=1")) { seen.push("bn-dayopen"); return Response.json(bnOpen); }
     if (String(url).includes("klines")) return Response.json([[clock - 60000, "1", "1", "1", "1", "1"]]);
-    if (String(url).includes("24hr")) return Response.json({ lastPrice: "210", priceChangePercent: "-50", quoteVolume: "1" });
+    if (String(url).includes("24hr")) return Response.json({ lastPrice: "210", priceChangePercent: "-50", quoteVolume: "1", closeTime: quoteAt ?? clock });
     if (String(url).includes("premiumIndex")) return Response.json({ lastFundingRate: "0" });
     if (String(url).includes("openInterest")) return Response.json({ openInterest: "1" });
     const body = JSON.parse(opts.body);
@@ -266,6 +267,29 @@ try {
   assert.ok(seen.length > before, "empty day-open results were fetched again, not cached");
   assert.equal(h2.change24h.toFixed(6), "100.000000");
   assert.equal(b2.change24h.toFixed(6), "100.000000");
+  assert.equal(b2.changeDayStartMs, dayStart + 86400000, "the change carries its SGT day for the page");
+  // Exchange quote time decides the day: a Binance quote stamped 23:59:59 SGT is not compared with today's open.
+  clock += 20000; quoteAt = dayStart + 86400000 - 1000;
+  const b3 = await sgt.getMarket({ symbol: "BTC", venue: "binance", interval: "5m" });
+  assert.equal(b3.change24h, null, "pre-midnight quote → —");
+  quoteAt = null;
+  // Hyperliquid main and xyz groups each keep the time their own request was sent.
+  {
+    let t2 = dayStart + 86400000 - 500;
+    const groups = createEqnMarketClient({ fetch: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      if (body.type === "metaAndAssetCtxs" && body.dex === "xyz") { return Response.json([{ universe: [{ name: "xyz:NVDA" }] }, [{ markPx: "110", prevDayPx: "1", dayNtlVlm: "1", funding: "0", openInterest: "1" }]]); }
+      // The main response lands after midnight, so the xyz request is sent after it.
+      if (body.type === "metaAndAssetCtxs") { t2 = dayStart + 86400000 + 1000; return Response.json([{ universe: [{ name: "BTC" }] }, [{ markPx: "110", prevDayPx: "1", dayNtlVlm: "1", funding: "0", openInterest: "1" }]]); }
+      if (body.type === "candleSnapshot" && body.req.interval === "1h") return Response.json([{ t: dayStart + 86400000, o: "100", h: "1", l: "1", c: "1", v: "1" }]);
+      if (body.type === "candleSnapshot") return Response.json([]);
+      throw new Error(`unexpected ${url}`);
+    }, now: () => t2, sleep: async () => {}, valuations: () => ({ marketCap: null, fdv: null }), rateLimit: null });
+    const main = await groups.getMarket({ symbol: "BTC", venue: "hyperliquid", interval: "1m" });
+    assert.equal(main.change24h, null, "main group asked before midnight → —");
+    const xyz = await groups.getMarket({ symbol: "NVDA", venue: "hyperliquid", interval: "1m" });
+    assert.equal(xyz.change24h.toFixed(6), "10.000000", "xyz group asked after midnight → compared");
+  }
   console.log("ok - news market today change from 00:00 SGT on Binance and Hyperliquid");
 }
 
