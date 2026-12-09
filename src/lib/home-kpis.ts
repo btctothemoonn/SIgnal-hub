@@ -16,7 +16,7 @@ export function countRecent(items: readonly Timestamped[], nowMs: number, window
   return count;
 }
 
-type Ticker = { symbol: string; price: number; pct24h: number | null; updatedAt: string };
+type Ticker = { symbol: string; price: number; updatedAt: string };
 
 export function freshTicker<T extends Ticker>(tickers: readonly T[], symbol: string, nowMs: number, freshMs: number): T | null {
   const ticker = tickers.find(item => item.symbol === symbol);

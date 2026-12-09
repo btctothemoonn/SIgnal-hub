@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs, type DayOpen } from "./sgt-day.ts";
 import { DatabaseSync } from "node:sqlite";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 import { eqnArray, eqnNumber, eqnObject, eqnText, isEqnSymbol } from "./eqn-news-core.ts";
@@ -118,6 +119,22 @@ export function readEqnMarketContext(pair: string, since?: number, path = proces
   return empty;
 }
 
+/**
+ * Today's 00:00 SGT open from one fetch. Throws when the 00:00 candle is not there yet, so `cached` keeps no
+ * empty result and the next poll asks again.
+ */
+export async function sgtDayOpen(dayStart: number, fetch: () => Promise<unknown>, rows: (value: unknown) => unknown[][]) {
+  const value = await fetch();
+  const open = dayOpenFromKlines(Array.isArray(value) ? rows(value) : null, dayStart);
+  if (!open) throw new Error("00:00 SGT candle not available yet");
+  return open;
+}
+
+/** Hyperliquid candleSnapshot rows ({ t, o, ... }) as Binance-style [openTime, open] rows for dayOpenFromKlines. */
+export function hlCandleRows(value: unknown): unknown[][] {
+  return Array.isArray(value) ? value.map((row) => { const r = eqnObject(row); return [Number(r.t), r.o]; }) : [];
+}
+
 export type EqnTickerSnapshot = { price: number; change24h: number | null; volume24h: number | null; updatedAt: number };
 // Shared with the market-alert worker. Interactive chart requests may jump at most 1s of background backlog,
 // but they still advance the shared slot and always honor a Binance 429/418 block.
@@ -227,19 +244,22 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     if (venue === "binance") return revalidated("metadata:binance", 300000, async () => {
       const value = eqnObject(await binance("exchangeInfo", true));
       if (!Array.isArray(value.symbols)) throw new EqnUpstreamError("Binance metadata unavailable");
-      return { rows: value.symbols, contexts: [] as unknown[] };
+      return { rows: value.symbols, contexts: [] as unknown[], quotedAt: [] as number[] };
     });
     return revalidated("metadata:hyperliquid", 15000, async () => {
+      // Hyperliquid contexts carry no exchange timestamp: each group (main, xyz) records when its own request was
+      // sent, so a quote asked for before 00:00 SGT is never paired with today's open.
       const read = async (dex?: string) => {
+        const askedAt = now();
         const value = eqnArray(await hl(dex ? { type: "metaAndAssetCtxs", dex } : { type: "metaAndAssetCtxs" }));
         const rows = eqnObject(value[0]).universe;
         if (!Array.isArray(rows) || !Array.isArray(value[1]) || rows.length !== value[1].length) throw new EqnUpstreamError("Hyperliquid metadata unavailable");
-        return { rows: rows as unknown[], contexts: value[1] as unknown[] };
+        return { rows: rows as unknown[], contexts: value[1] as unknown[], quotedAt: rows.map(() => askedAt) };
       };
       const main = await read();
       // The HIP-3 xyz dex carries equity charts such as xyz:NVDA; main-market crypto must keep working if it is unavailable.
-      const xyz = await read("xyz").catch(() => ({ rows: [] as unknown[], contexts: [] as unknown[] }));
-      return { rows: [...main.rows, ...xyz.rows], contexts: [...main.contexts, ...xyz.contexts] };
+      const xyz = await read("xyz").catch(() => ({ rows: [] as unknown[], contexts: [] as unknown[], quotedAt: [] as number[] }));
+      return { rows: [...main.rows, ...xyz.rows], contexts: [...main.contexts, ...xyz.contexts], quotedAt: [...main.quotedAt, ...xyz.quotedAt] };
     });
   }
   async function asset(request: EqnMarketRequest) {
@@ -306,28 +326,50 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
       };
       const candles = view === "stats" ? Promise.resolve() : capture("Candles", () => getCandles(request), (value) => { result.candles = value; if (!value.length) errors.push("Candles empty"); });
       if (request.venue === "binance") {
+        // Today's change: price / today's 00:00 SGT open (src/lib/sgt-day.ts). Every cache key carries the SGT day,
+        // so nothing from before midnight is served after it, and a price older than midnight is never compared.
+        const dayStart = sgtDayStartMs(now());
+        let dayOpen: DayOpen | null = null;
+        let priceAtMs: number | null = null;
         await Promise.all([
           candles,
-          optional(() => cached(`ticker:${mapping.pair}`, 15000, () => binance(`ticker/24hr?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => {
+          optional(() => cached(`ticker:${mapping.pair}:${dayStart}`, 15000, () => binance(`ticker/24hr?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => {
             const ticker = eqnObject(value);
-            result.price = eqnNumber(ticker.lastPrice);
-            result.change24h = eqnNumber(ticker.priceChangePercent); result.volume24h = eqnNumber(ticker.quoteVolume);
+            // The exchange's own quote time (closeTime), not when our response finished; missing → no change.
+            result.price = eqnNumber(ticker.lastPrice); priceAtMs = eqnNumber(ticker.closeTime) ?? 0;
+            result.volume24h = eqnNumber(ticker.quoteVolume);
+          }),
+          optional(() => cached(`dayopen:${mapping.pair}:${dayStart}`, 3600000, () => sgtDayOpen(dayStart, () => binance(`klines?symbol=${encodeURIComponent(mapping.pair)}&interval=1h&startTime=${dayStart}&limit=1`, view === "stats"), (value) => value as unknown[][])), (value) => {
+            dayOpen = value;
           }),
           optional(() => cached(`funding:${mapping.pair}`, 30000, () => binance(`premiumIndex?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => { result.fundingRate = eqnNumber(eqnObject(value).lastFundingRate); }),
           optional(() => cached(`oi:${mapping.pair}`, 30000, () => binance(`openInterest?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => { result.openInterest = eqnNumber(eqnObject(value).openInterest); }),
         ]);
         settled = true;
-        // The current candle close is live; the market-alert snapshot fills 24h stats while the ticker cache warms.
-        result.price ??= result.candles.at(-1)?.close ?? (valuation.ticker && now() - valuation.ticker.updatedAt < 180000 ? valuation.ticker.price : null);
-        if (result.change24h === null && valuation.ticker && now() - valuation.ticker.updatedAt < 180000) {
-          result.change24h = valuation.ticker.change24h; result.volume24h = valuation.ticker.volume24h;
+        // The current candle close is live; the market-alert snapshot fills 24h volume while the ticker cache warms.
+        if (result.price === null) {
+          const last = result.candles.at(-1);
+          const snap = valuation.ticker && now() - valuation.ticker.updatedAt < 180000 ? valuation.ticker : null;
+          if (last) { result.price = last.close; priceAtMs = last.time + 1; }
+          else if (snap) { result.price = snap.price; priceAtMs = snap.updatedAt; }
         }
+        result.change24h = sgtDayChangePct({ price: result.price, priceAtMs, open: dayOpen, nowMs: now() });
+        result.changeDayStartMs = result.change24h === null ? null : dayStart;
+        if (result.volume24h === null && valuation.ticker && now() - valuation.ticker.updatedAt < 180000) result.volume24h = valuation.ticker.volume24h;
         if (result.price === null) errors.push("Ticker price missing");
       } else {
         const index = meta.rows.findIndex((row) => eqnObject(row).name === mapping.pair);
-        const ticker = eqnObject(meta.contexts[index]); const price = eqnNumber(ticker.markPx); const previous = eqnNumber(ticker.prevDayPx);
+        const ticker = eqnObject(meta.contexts[index]); const price = eqnNumber(ticker.markPx);
         result.price = price;
-        result.change24h = price !== null && previous && previous > 0 ? (price / previous - 1) * 100 : null;
+        // Today's change from 00:00 SGT like the rest of the site, not the venue's prevDayPx (UTC day). The base is
+        // this market's own Hyperliquid 1h candle at 16:00 UTC, so price and base come from one venue; none → "—".
+        const dayStart = sgtDayStartMs(now());
+        let dayOpen: DayOpen | null = null;
+        await optional(() => cached(`hl-dayopen:${mapping.pair}:${dayStart}`, 3600000, () => sgtDayOpen(dayStart,
+          () => hl({ type: "candleSnapshot", req: { coin: mapping.pair, interval: "1h", startTime: dayStart, endTime: dayStart + 3600000 } }), hlCandleRows)),
+        (value) => { dayOpen = value; });
+        result.change24h = sgtDayChangePct({ price, priceAtMs: meta.quotedAt[index] ?? 0, open: dayOpen, nowMs: now() });
+        result.changeDayStartMs = result.change24h === null ? null : dayStart;
         result.volume24h = eqnNumber(ticker.dayNtlVlm); result.fundingRate = eqnNumber(ticker.funding); result.openInterest = eqnNumber(ticker.openInterest);
         if (result.price === null) errors.push("Ticker unavailable");
         await candles;
@@ -345,14 +387,19 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     resolve: async (request: EqnMarketRequest) => (await asset(request)).mapping,
     getCandles,
     async getMarket(request: EqnMarketRequest, view: EqnMarketView = "full"): Promise<NewsMarket> {
-      const key = `market:${view}:${request.venue}:${request.symbol}:${request.interval}:${request.assetId ?? ""}`;
+      const key = `market:${view}:${request.venue}:${request.symbol}:${request.interval}:${request.assetId ?? ""}:${sgtDayStartMs(now())}`;
       const entry = cache.get(key)?.value as NewsMarket | undefined;
       try {
         return await cached(key, 15000, async () => {
           const fresh = await loadMarket(request, view);
           if (fresh.error && entry?.pair && now() - entry.fetchedAt < 120000 && fresh.pair === entry.pair) {
-            return { ...fresh, price: fresh.price ?? entry.price, change24h: fresh.change24h ?? entry.change24h, volume24h: fresh.volume24h ?? entry.volume24h, candles: fresh.candles.length ? fresh.candles : entry.candles, fetchedAt: entry.fetchedAt, error: `Partial/stale market data: ${fresh.error}` };
+            // A stale fallback keeps only a change from the SGT day it is answered in (never yesterday's across 00:00).
+            const today = sgtDayStartMs(now());
+            const kept = fresh.change24h !== null ? fresh : entry.changeDayStartMs === today ? entry : null;
+            return { ...fresh, price: fresh.price ?? entry.price, change24h: kept?.change24h ?? null, changeDayStartMs: kept ? kept.changeDayStartMs : null, volume24h: fresh.volume24h ?? entry.volume24h, candles: fresh.candles.length ? fresh.candles : entry.candles, fetchedAt: entry.fetchedAt, error: `Partial/stale market data: ${fresh.error}` };
           }
+          // A request that started before 00:00 SGT and answered after it carries no change.
+          if (fresh.changeDayStartMs != null && fresh.changeDayStartMs !== sgtDayStartMs(now())) return { ...fresh, change24h: null, changeDayStartMs: null };
           return fresh;
         });
       } catch { return { symbol: request.symbol, pair: null, venue: request.venue, tradable: false, price: null, change24h: null, marketCap: null, fdv: null, volume24h: null, fundingRate: null, openInterest: null, candles: [], fetchedAt: now(), error: "Market capacity reached; retry later" }; }

@@ -150,7 +150,7 @@ try {
   assert.equal(binance.marketCap, 42);
   assert.equal(binance.candles[0].close, 110);
   assert.equal(binance.candles[0].time, 1794826800, "public NewsMarket candle time is UNIX seconds");
-  assert.deepEqual(Object.keys(binance).sort(), ["symbol", "pair", "venue", "tradable", "price", "change24h", "marketCap", "fdv", "volume24h", "fundingRate", "openInterest", "candles", "fetchedAt", "error"].sort());
+  assert.deepEqual(Object.keys(binance).sort(), ["symbol", "pair", "venue", "tradable", "price", "change24h", "changeDayStartMs", "marketCap", "fdv", "volume24h", "fundingRate", "openInterest", "candles", "fetchedAt", "error"].sort());
   const scaled = await market.getMarket({ symbol: "PEPE", venue: "binance", interval: "1m" });
   assert.equal(scaled.symbol, "PEPE");
   assert.equal(scaled.pair, "1000PEPEUSDT");
@@ -164,7 +164,8 @@ try {
   assert.equal(marketRequests, count, "market data is cached");
   const hl = await market.getMarket({ symbol: "BTC", venue: "hyperliquid", interval: "1m" });
   assert.equal(hl.pair, "BTC");
-  assert.equal(hl.change24h, 10.000000000000009);
+  // 2026-12-09: no prevDayPx; the mock has no 00:00 SGT candle (11:00 UTC only), so today's change is "—".
+  assert.equal(hl.change24h, null);
   assert.equal(hl.candles[0].open, 100);
   const hlScaled = await market.getMarket({ symbol: "PEPE", venue: "hyperliquid", interval: "1m" });
   assert.equal(hlScaled.pair, "kPEPE");
@@ -197,7 +198,9 @@ try {
   assert.ok(Date.now() - started < 1500, "slow ticker/funding/OI do not block the chart");
   assert.equal(quick.error, null);
   assert.equal(quick.price, 0.0163, "live candle close is the fallback price");
-  assert.equal(quick.change24h, 18.7, "fresh market-alert snapshot fills 24h stats");
+  // 2026-12-09: the change is from today's 00:00 SGT open (the mock K-line), not the rolling 24h snapshot.
+  // 2026-12-09: the mock K-line is not the 00:00 SGT candle and the rolling 24h snapshot is no longer used: "—".
+  assert.equal(quick.change24h, null, "no 00:00 SGT candle, no change");
   assert.equal(quick.candles.length, 1);
   assert.ok(urls.some((url) => url.includes("symbol=龙虾USDT") && url.includes("limit=500")), "recent window requests exactly 500 bars");
   releaseSlow();
@@ -222,3 +225,94 @@ try {
   store?.close();
   rmSync(dir, { recursive: true, force: true });
 }
+
+// 2026-12-09 (PM #34): today's change from 00:00 SGT on both venues; Hyperliquid uses its own 1h candle, not prevDayPx.
+{
+  const dayStart = Date.parse("2026-12-08T16:00:00Z");
+  let clock = dayStart + 3 * 3600000;
+  let hlOpen = [{ t: dayStart, o: "100", h: "1", l: "1", c: "1", v: "1" }];
+  let bnOpen = [[dayStart, "200", "0", "0", "0", "0"]];
+  let quoteAt = null;
+  const seen = [];
+  const sgt = createEqnMarketClient({ fetch: async (url, opts) => {
+    if (String(url).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+    if (String(url).includes("interval=1h&startTime=") && String(url).endsWith("limit=1")) { seen.push("bn-dayopen"); return Response.json(bnOpen); }
+    if (String(url).includes("klines")) return Response.json([[clock - 60000, "1", "1", "1", "1", "1"]]);
+    if (String(url).includes("24hr")) return Response.json({ lastPrice: "210", priceChangePercent: "-50", quoteVolume: "1", closeTime: quoteAt ?? clock });
+    if (String(url).includes("premiumIndex")) return Response.json({ lastFundingRate: "0" });
+    if (String(url).includes("openInterest")) return Response.json({ openInterest: "1" });
+    const body = JSON.parse(opts.body);
+    if (body.type === "metaAndAssetCtxs" && body.dex === "xyz") return Response.json([{ universe: [] }, []]);
+    if (body.type === "metaAndAssetCtxs") return Response.json([{ universe: [{ name: "BTC" }] }, [{ markPx: "110", prevDayPx: "50", dayNtlVlm: "1", funding: "0", openInterest: "1" }]]);
+    if (body.type === "candleSnapshot" && body.req.interval === "1h" && body.req.startTime === sgtStart()) { seen.push("hl-dayopen"); return Response.json(hlOpen); }
+    if (body.type === "candleSnapshot") return Response.json([{ t: clock - 60000, o: "1", h: "1", l: "1", c: "1", v: "1" }]);
+    throw new Error(`unexpected ${url}`);
+  }, now: () => clock, sleep: async () => {}, valuations: () => ({ marketCap: null, fdv: null }), rateLimit: null });
+  function sgtStart() { return Math.floor((clock + 8 * 3600000) / 86400000) * 86400000 - 8 * 3600000; }
+  const h = await sgt.getMarket({ symbol: "BTC", venue: "hyperliquid", interval: "1m" });
+  assert.equal(h.change24h.toFixed(6), "10.000000", "Hyperliquid: 110 / its own 00:00 SGT open 100, not prevDayPx 50");
+  const b = await sgt.getMarket({ symbol: "BTC", venue: "binance", interval: "1m" });
+  assert.equal(b.change24h.toFixed(6), "5.000000", "Binance: 210 / 200, not the ticker's rolling -50%");
+  // Next SGT day, the 00:00 candle not out yet: "—" at once (no cached yesterday), and the empty result is not cached.
+  clock = dayStart + 86400000 + 30000;
+  hlOpen = []; bnOpen = [];
+  assert.equal((await sgt.getMarket({ symbol: "BTC", venue: "hyperliquid", interval: "1m" })).change24h, null);
+  assert.equal((await sgt.getMarket({ symbol: "BTC", venue: "binance", interval: "1m" })).change24h, null);
+  const before = seen.length;
+  clock += 20000;
+  hlOpen = [{ t: dayStart + 86400000, o: "55", h: "1", l: "1", c: "1", v: "1" }];
+  bnOpen = [[dayStart + 86400000, "105", "0", "0", "0", "0"]];
+  const h2 = await sgt.getMarket({ symbol: "BTC", venue: "hyperliquid", interval: "1m" });
+  const b2 = await sgt.getMarket({ symbol: "BTC", venue: "binance", interval: "1m" });
+  assert.ok(seen.length > before, "empty day-open results were fetched again, not cached");
+  assert.equal(h2.change24h.toFixed(6), "100.000000");
+  assert.equal(b2.change24h.toFixed(6), "100.000000");
+  assert.equal(b2.changeDayStartMs, dayStart + 86400000, "the change carries its SGT day for the page");
+  // Exchange quote time decides the day: a Binance quote stamped 23:59:59 SGT is not compared with today's open.
+  clock += 20000; quoteAt = dayStart + 86400000 - 1000;
+  const b3 = await sgt.getMarket({ symbol: "BTC", venue: "binance", interval: "5m" });
+  assert.equal(b3.change24h, null, "pre-midnight quote → —");
+  quoteAt = null;
+  // Hyperliquid main and xyz groups each keep the time their own request was sent.
+  {
+    let t2 = dayStart + 86400000 - 500;
+    const groups = createEqnMarketClient({ fetch: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      if (body.type === "metaAndAssetCtxs" && body.dex === "xyz") { return Response.json([{ universe: [{ name: "xyz:NVDA" }] }, [{ markPx: "110", prevDayPx: "1", dayNtlVlm: "1", funding: "0", openInterest: "1" }]]); }
+      // The main response lands after midnight, so the xyz request is sent after it.
+      if (body.type === "metaAndAssetCtxs") { t2 = dayStart + 86400000 + 1000; return Response.json([{ universe: [{ name: "BTC" }] }, [{ markPx: "110", prevDayPx: "1", dayNtlVlm: "1", funding: "0", openInterest: "1" }]]); }
+      if (body.type === "candleSnapshot" && body.req.interval === "1h") return Response.json([{ t: dayStart + 86400000, o: "100", h: "1", l: "1", c: "1", v: "1" }]);
+      if (body.type === "candleSnapshot") return Response.json([]);
+      throw new Error(`unexpected ${url}`);
+    }, now: () => t2, sleep: async () => {}, valuations: () => ({ marketCap: null, fdv: null }), rateLimit: null });
+    const main = await groups.getMarket({ symbol: "BTC", venue: "hyperliquid", interval: "1m" });
+    assert.equal(main.change24h, null, "main group asked before midnight → —");
+    const xyz = await groups.getMarket({ symbol: "NVDA", venue: "hyperliquid", interval: "1m" });
+    assert.equal(xyz.change24h.toFixed(6), "10.000000", "xyz group asked after midnight → compared");
+  }
+  // A failing request that started at 23:59:59.900 and answered after 00:00 never falls back to yesterday's +20%.
+  {
+    const mid = dayStart + 2 * 86400000;
+    let t3 = mid - 19000;
+    let failing = false;
+    const across = createEqnMarketClient({ fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+      if (failing && !u.includes("exchangeInfo")) { t3 = mid + 1000; return new Response("down", { status: 500 }); }
+      if (u.includes("interval=1h&startTime=") && u.endsWith("limit=1")) return Response.json([[mid - 86400000, "100", "0", "0", "0", "0"]]);
+      if (u.includes("klines")) return Response.json([[t3 - 60000, "120", "120", "120", "120", "1"]]);
+      if (u.includes("24hr")) return Response.json({ lastPrice: "120", quoteVolume: "1", closeTime: t3 });
+      if (u.includes("premiumIndex")) return Response.json({ lastFundingRate: "0" });
+      if (u.includes("openInterest")) return Response.json({ openInterest: "1" });
+      throw new Error(`unexpected ${u}`);
+    }, now: () => t3, sleep: async () => {}, valuations: () => ({ marketCap: null, fdv: null }), rateLimit: null });
+    const before = await across.getMarket({ symbol: "BTC", venue: "binance", interval: "1m" });
+    assert.equal(before.change24h.toFixed(4), "20.0000");
+    t3 = mid - 100; failing = true;
+    const afterFail = await across.getMarket({ symbol: "BTC", venue: "binance", interval: "1m" });
+    assert.equal(afterFail.change24h, null, "no stale change across 00:00");
+    assert.equal(afterFail.changeDayStartMs ?? null, null);
+  }
+  console.log("ok - news market today change from 00:00 SGT on Binance and Hyperliquid");
+}
+

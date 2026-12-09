@@ -54,7 +54,10 @@ export type NewsMarket = {
   venue: "binance" | "hyperliquid";
   tradable: boolean;
   price: number | null;
+  /** Change since today's 00:00 SGT on Binance (src/lib/sgt-day.ts); Hyperliquid still reports its own prevDayPx (UTC day). Name kept for compatibility. */
   change24h: number | null;
+  /** The 00:00 SGT that change24h is measured from; the page drops the change once its own SGT day moves on. */
+  changeDayStartMs?: number | null;
   marketCap: number | null;
   fdv: number | null;
   volume24h: number | null;

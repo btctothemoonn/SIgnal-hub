@@ -44,8 +44,11 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       state("BEUSDT", 120, { strong: { gainPct: 20, high: 120 } }),
       state("THINUSDT", 10, { sessionVolume: 100_000 }),
     ] });
-    const quote = (symbol: string, price: number) => ({ symbol, price, pct24h: 0, quoteVolume: 5_000_000, updatedAt: new Date(now).toISOString() });
+    const quote = (symbol: string, price: number) => ({ symbol, price, pct24h: 0, quoteVolume: 5_000_000, updatedAt: new Date(now).toISOString(), quotedAt: new Date(now).toISOString() });
     store.upsertMarketTickers([quote("MRVLUSDT", 92), quote("MVLLUSDT", 42), quote("OKLOUSDT", 105), quote("BEUSDT", 121), quote("THINUSDT", 5), quote("SKHYNIXUSDT", 936.01)]);
+    // PM #34: today's change from the 00:00 SGT open (900 → 936.01 = +4.0%).
+    const dayStart = Math.floor((now + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000;
+    store.upsertDayOpens([{ symbol: "SKHYNIXUSDT", dayStartMs: dayStart, open: 900, openTimeMs: dayStart }]);
     // An alert on the 2x product is a move of MRVL in the flow.
     store.insertMarketAlertEvent({
       id: "equity-flow-mvll", symbol: "MVLLUSDT", type: "volatility", side: "SHORT", level: 2, stage: "暴跌升级", trigger: "A趋势·实时",
@@ -118,6 +121,8 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     const asiaPrice = asiaSection.locator('[data-symbol="SKHYNIXUSDT"] [data-asia-price]');
     await expect(asiaPrice).toBeVisible();
     await expect(asiaPrice).toContainText("936.01");
+    // Both layouts show the SGT-midnight change, labelled 今日.
+    await expect(asiaSection.locator('[data-symbol="SKHYNIXUSDT"]')).toContainText("+4.0%今日");
 
     const categoryBox = await scope.getByRole("region", { name: "分类涨跌", exact: true }).boundingBox();
     const asiaBox = await asiaSection.boundingBox();

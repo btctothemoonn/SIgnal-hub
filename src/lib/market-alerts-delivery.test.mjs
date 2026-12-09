@@ -19,7 +19,7 @@ const event = {
   changePct: 12.1,
   volumeRatio: 2.4,
   score: null,
-  metrics: { pct24h: 18.5 },
+  metrics: { pct24h: 18.5, dayPct: 3.25 },
   reasons: ["近25m上涨12.10%", "成交量比2.40x"],
   deliveryStatus: "site",
   telegramMessageId: null,
@@ -28,7 +28,9 @@ const event = {
 };
 
 assert.match(formatMarketAlertTelegram(event), /BTCUSDT 暴涨升级/);
-assert.match(formatMarketAlertTelegram(event), /24h \+18\.50%/);
+// 2026-12-09: the text shows today's change from 00:00 SGT, not the rolling 24h one.
+assert.match(formatMarketAlertTelegram(event), /今日 \+3\.25%/);
+assert.match(formatMarketAlertTelegram({ ...event, metrics: { pct24h: 18.5 } }), /今日 —/);
 
 let requests = 0;
 const disabled = createMarketAlertDeliverer({ env: {}, fetchImpl: async () => {

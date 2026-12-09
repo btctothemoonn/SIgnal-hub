@@ -53,6 +53,8 @@ import {
 import styles from "./news-terminal.module.css";
 import { prefetchNewsMarket } from "@/lib/news-market-client";
 import { useNewsMarket } from "./use-news-market";
+import { useSgtDayStart } from "./use-sgt-day";
+import { changeForSgtDay } from "@/lib/sgt-day";
 
 const NewsCandleChart = dynamic(
   () => import("./news-candle-chart").then((module) => module.NewsCandleChart),
@@ -767,6 +769,9 @@ export function NewsTerminal({
     ).length || 0;
   const currentPrice = matchingMarket?.price;
   const sinceNewsPct = computeSinceNewsPct(selected, matchingMarket);
+  // Today's change only for the SGT day it was measured in: at 00:00 SGT it turns to -- at once.
+  const sgtDayStart = useSgtDayStart();
+  const todayChange = changeForSgtDay(matchingMarket?.change24h, matchingMarket?.changeDayStartMs, sgtDayStart);
   const volumeSpike = computeVolumeSpike(matchingMarket?.candles);
   const symbolDraftPending = symbolDraft.trim().toUpperCase() !== symbol;
   const fundingRate = matchingMarket?.fundingRate ?? null;
@@ -1304,16 +1309,17 @@ export function NewsTerminal({
               </strong>
             </div>
             <div className={styles.kpiMetric}>
-              <span>24h 涨跌</span>
+              <span title="从新加坡时间（UTC+8）0 点起算">今日涨跌</span>
               <strong
+                data-news-today-change
                 className={
-                  (matchingMarket?.change24h || 0) >= 0
+                  (todayChange ?? 0) >= 0
                     ? styles.positive
                     : styles.negative
                 }
               >
-                {matchingMarket?.change24h != null
-                  ? `${matchingMarket.change24h >= 0 ? "+" : ""}${matchingMarket.change24h.toFixed(2)}%`
+                {todayChange != null
+                  ? `${todayChange >= 0 ? "+" : ""}${todayChange.toFixed(2)}%`
                   : "--"}
               </strong>
             </div>

@@ -24,6 +24,7 @@ import { CARD_CANDLE_MS, CARD_WINDOW_MS } from "./market-card-window.ts";
 import { closedCardMinute } from "./market-volume-observations.ts";
 import type { MarketCardMinute } from "./market-volume-observations.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
+import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs, type DayOpen } from "./sgt-day.ts";
 
 type Store = ReturnType<typeof openMarketAlertsStore>;
 type JsonRecord = Record<string, unknown>;
@@ -51,6 +52,8 @@ export interface BinanceMarketClient {
   getPremiumIndex?(): Promise<JsonRecord[]>;
   getOpenInterestHistory?(symbol: string): Promise<JsonRecord[]>;
   getKlinesSince?(symbol: string, interval: "5m" | "15m" | "1h" | "1d", startTime: number, limit: number): Promise<KlineRow[]>;
+  /** The 1h candle opening at `startTime`, in exactly one HTTP request (no retries). */
+  getDayOpenKline?(symbol: string, startTime: number): Promise<KlineRow[]>;
   getHourlyOpenInterest?(symbol: string, limit: number): Promise<JsonRecord[]>;
   /** Settled funding rates of one contract in [startTime, endTime], oldest first (at most 1000 rows). */
   getFundingRateHistory?(symbol: string, startTime: number, endTime: number): Promise<JsonRecord[]>;
@@ -216,13 +219,14 @@ export function createBinanceFuturesClient(
     path: string,
     params?: Record<string, string | number>,
     baseUrl = config.restBaseUrl,
+    attempts = 3,
   ) {
     const url = new URL(path, baseUrl);
     for (const [key, value] of Object.entries(params ?? {})) {
       url.searchParams.set(key, String(value));
     }
     let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {
         await reserveRequestSlot();
         const response = await fetchImpl(url, {
@@ -234,10 +238,12 @@ export function createBinanceFuturesClient(
         if (!response.ok) {
           const error = new Error(`HTTP ${response.status} ${response.statusText}`) as Error & {
             rateLimited?: boolean;
+            retryAt?: number;
           };
           if (response.status === 429 || response.status === 418) {
             error.rateLimited = true;
             const retryAt = now() + rateLimitDelay(response, attempt);
+            error.retryAt = retryAt;
             blockedUntil = Math.max(
               blockedUntil,
               retryAt,
@@ -259,12 +265,13 @@ export function createBinanceFuturesClient(
       } catch (error) {
         runtime.signal?.throwIfAborted();
         lastError = error;
-        if (attempt < 2 && !(error as { rateLimited?: boolean })?.rateLimited) {
+        if (attempt < attempts - 1 && !(error as { rateLimited?: boolean })?.rateLimited) {
           await sleepImpl(config.requestRetryBaseMs * 2 ** attempt);
         }
       }
     }
-    throw new Error(`Binance request failed: ${safeError(lastError)}`);
+    throw Object.assign(new Error(`Binance request failed: ${safeError(lastError)}`),
+      { rateLimited: Boolean((lastError as { rateLimited?: boolean })?.rateLimited), retryAt: (lastError as { retryAt?: number })?.retryAt });
   }
 
   async function getCoinGeckoValuations(
@@ -332,6 +339,9 @@ export function createBinanceFuturesClient(
         period: "5m",
         limit: 5,
       }) as Promise<JsonRecord[]>,
+    // One HTTP request, no retries: the day-open refresher counts its own budget and backs off itself.
+    getDayOpenKline: (symbol, startTime) =>
+      requestJson("/fapi/v1/klines", { symbol, interval: "1h", startTime, limit: 1 }, config.restBaseUrl, 1) as Promise<KlineRow[]>,
     getKlinesSince: (symbol, interval, startTime, limit) =>
       requestJson("/fapi/v1/klines", { symbol, interval, startTime, limit }) as Promise<KlineRow[]>,
     getHourlyOpenInterest: (symbol, limit) =>
@@ -442,6 +452,8 @@ export type SelectedMarket = {
   price: number;
   pct24h: number;
   quoteVolume: number;
+  /** Binance's own time of this quote (ticker closeTime, or the WebSocket statistics close time). */
+  quotedAtMs: number | null;
   meta: JsonRecord;
 };
 
@@ -482,6 +494,7 @@ export function selectFuturesUniverse(
         price: numberValue(ticker.lastPrice),
         pct24h: numberValue(ticker.priceChangePercent),
         quoteVolume: numberValue(ticker.quoteVolume),
+        quotedAtMs: nullableNumber(ticker.closeTime),
         meta,
       } satisfies SelectedMarket;
     })
@@ -606,6 +619,145 @@ export function acceptTickerFrame(lastEventAt: Map<string, number>, symbol: stri
   return at;
 }
 
+/** HTTP requests per scan for day opens (every attempt counts, failures and 429s included). */
+export const DAY_OPEN_REQUEST_BUDGET = 60;
+const DAY_OPEN_BACKOFF_MS = 60_000;
+const DAY_OPEN_BACKOFF_MAX_MS = 15 * 60_000;
+
+export type DayOpenRefreshState = { cursor: number; backoffUntil: number; rateLimitStreak: number };
+const dayOpenState: DayOpenRefreshState = { cursor: 0, backoffUntil: 0, rateLimitStreak: 0 };
+
+/** The change since today's 00:00 SGT at alert time, for the alert text; null when the open is unknown. */
+export function dayPctAt(store: { getDayOpens?(nowMs?: number): Map<string, DayOpen> }, symbol: string, price: number, nowMs: number, quotedAtMs: number | null | undefined) {
+  try {
+    // Judged on the exchange's quote time: a 23:59:59 quote scanned at 00:00:01 gets no change ("今日 —").
+    return sgtDayChangePct({ price, priceAtMs: quotedAtMs ?? 0, open: store.getDayOpens?.(nowMs).get(symbol), nowMs });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fills today's 00:00 SGT open (src/lib/sgt-day.ts) for symbols that lack one: the 1h candle opening at
+ * 16:00 UTC, one HTTP request each. At most `budget` requests per call, each counted whether it succeeds,
+ * fails or is rate-limited. BTC/ETH go first; the rest rotate from where the last call stopped, so failures
+ * at the front never starve the tail. A 429/418 stops the round and backs off (doubling, up to 15 minutes).
+ */
+export async function refreshDayOpens(input: {
+  client: Pick<BinanceMarketClient, "getDayOpenKline">;
+  store: { getDayOpens(nowMs?: number): Map<string, DayOpen>; upsertDayOpens(rows: Array<{ symbol: string } & DayOpen>): void };
+  symbols: readonly string[];
+  nowMs: number;
+  budget?: number;
+  concurrency?: number;
+  state?: DayOpenRefreshState;
+  /** No request is started at or after this time (the caller's next scan). */
+  deadlineMs?: number;
+  now?: () => number;
+}) {
+  const clock = input.now ?? Date.now;
+  const state = input.state ?? dayOpenState;
+  const fetchOpen = input.client.getDayOpenKline;
+  const result = { found: 0, requests: 0, rateLimited: false, skipped: false, deadline: false };
+  if (!fetchOpen) return result;
+  if (Math.max(input.nowMs, clock()) < state.backoffUntil) return { ...result, skipped: true };
+  if (input.deadlineMs !== undefined && clock() >= input.deadlineMs) return { ...result, skipped: true, deadline: true };
+  const have = input.store.getDayOpens(input.nowMs);
+  const priority = ["BTCUSDT", "ETHUSDT"];
+  const missing = [...new Set(input.symbols)].filter(symbol => !have.has(symbol));
+  const first = priority.filter(symbol => missing.includes(symbol));
+  const rest = missing.filter(symbol => !priority.includes(symbol));
+  const start = rest.length ? state.cursor % rest.length : 0;
+  const queue = [...first, ...rest.slice(start), ...rest.slice(0, start)].slice(0, input.budget ?? DAY_OPEN_REQUEST_BUDGET);
+  const dayStart = sgtDayStartMs(input.nowMs);
+  const found: Array<{ symbol: string } & DayOpen> = [];
+  let next = 0;
+  let restTried = 0;
+  let retryAt = 0;
+  let limitedAt = 0;
+  const worker = async () => {
+    while (next < queue.length && !result.rateLimited) {
+      if (input.deadlineMs !== undefined && clock() >= input.deadlineMs) { result.deadline = true; break; }
+      // Checked right before every send: once any request saw a 429 no further one goes out.
+      if (clock() < state.backoffUntil) { result.rateLimited = true; break; }
+      const symbol = queue[next++];
+      result.requests += 1;
+      if (!priority.includes(symbol)) restTried += 1;
+      try {
+        const open = dayOpenFromKlines(await fetchOpen(symbol, dayStart), input.nowMs);
+        if (open) found.push({ symbol, ...open });
+      } catch (error) {
+        if ((error as { rateLimited?: boolean })?.rateLimited) {
+          result.rateLimited = true;
+          // Back off from when the 429 actually arrived, and never sooner than Binance's Retry-After.
+          limitedAt = Math.max(limitedAt, clock());
+          retryAt = Math.max(retryAt, Number((error as { retryAt?: number }).retryAt) || 0);
+          state.backoffUntil = Math.max(state.backoffUntil, limitedAt + DAY_OPEN_BACKOFF_MS, retryAt);
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(input.concurrency ?? 4, queue.length) }, worker));
+  state.cursor = rest.length ? (start + restTried) % rest.length : 0;
+  if (result.rateLimited) {
+    state.rateLimitStreak += 1;
+    const backoff = Math.min(DAY_OPEN_BACKOFF_MAX_MS, DAY_OPEN_BACKOFF_MS * 2 ** (state.rateLimitStreak - 1));
+    state.backoffUntil = Math.max(state.backoffUntil, limitedAt + backoff, retryAt);
+  } else {
+    state.rateLimitStreak = 0;
+  }
+  if (found.length) input.store.upsertDayOpens(found);
+  result.found = found.length;
+  return result;
+}
+
+/**
+ * The day-open refresher as its own background loop (PM #34): its own store connection, Binance client,
+ * request budget and 429 backoff, one request at a time. It never runs inside the regular scan, so that scan
+ * keeps its 60-second rhythm, and it is never starved by a slow scan. Symbols are every quote written in the
+ * last hour by any scan (REST, squeeze, WebSocket).
+ */
+export async function runDayOpenLoop(input: {
+  config?: MarketAlertsConfig;
+  signal?: AbortSignal;
+  intervalMs?: number;
+  budget?: number;
+  client?: Pick<BinanceMarketClient, "getDayOpenKline">;
+  store?: ReturnType<typeof openMarketAlertsStore>;
+  state?: DayOpenRefreshState;
+  once?: boolean;
+  now?: () => number;
+  wait?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
+}) {
+  const config = input.config ?? getMarketAlertsConfig();
+  const store = input.store ?? openMarketAlertsStore();
+  const ownsStore = !input.store;
+  const client = input.client ?? createBinanceFuturesClient(config, { rateLimitStore: store, signal: input.signal });
+  const clock = input.now ?? Date.now;
+  const intervalMs = input.intervalMs ?? 60_000;
+  const wait = input.wait ?? ((ms: number, signal?: AbortSignal) => new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(undefined); }, { once: true });
+  }));
+  const results = [];
+  try {
+    do {
+      const startedAt = clock();
+      try {
+        const symbols = store.getMarketTickers(startedAt)
+          .filter(t => startedAt - Date.parse(t.updatedAt) < 3_600_000).map(t => t.symbol);
+        results.push(await refreshDayOpens({ client, store, symbols, nowMs: startedAt, budget: input.budget,
+          concurrency: 1, state: input.state, now: clock }));
+      } catch { /* next round */ }
+      if (input.once || input.signal?.aborted) break;
+      await wait(Math.max(1_000, intervalMs - (clock() - startedAt)), input.signal);
+    } while (!input.signal?.aborted);
+  } finally {
+    if (ownsStore) store.close();
+  }
+  return results;
+}
+
 function tickerInputs(markets: SelectedMarket[], updatedAt: string) {
   return markets.map((market) => ({
     symbol: market.symbol,
@@ -613,6 +765,8 @@ function tickerInputs(markets: SelectedMarket[], updatedAt: string) {
     pct24h: market.pct24h,
     quoteVolume: market.quoteVolume,
     updatedAt,
+    // The SGT day of the displayed change is judged on this exchange time, never on when we scanned.
+    quotedAt: market.quotedAtMs ? new Date(market.quotedAtMs).toISOString() : null,
   }));
 }
 
@@ -805,6 +959,7 @@ async function persistVolatilitySignal(input: {
       metrics: {
         strengthPct: input.signal.strengthPct,
         pct24h: input.market.pct24h,
+        dayPct: dayPctAt(input.store, input.signal.symbol, input.signal.price, input.nowMs, input.market.quotedAtMs),
         quoteVolume: input.market.quoteVolume,
         statusText: input.signal.statusText,
         ...(input.equityBoardOnly ? { equityBoardOnly: true } : {}),
@@ -1345,6 +1500,7 @@ export async function runSqueezeScan(input: {
             sourceTimes: item.metrics.sourceTimes,
             candleWindow: item.metrics.candleWindow,
             pct24h: item.market.pct24h,
+            dayPct: dayPctAt(store, item.market.symbol, item.metrics.price, nowMs, item.market.quotedAtMs),
             quoteVolume: item.market.quoteVolume,
           },
           reasons: item.result.reasons,
@@ -1724,6 +1880,7 @@ export async function startVolatilityWebSocketWorker(input: {
             item.market.price = numberValue(payload.c);
             item.market.pct24h = numberValue(payload.P);
             item.market.quoteVolume = numberValue(payload.q);
+            item.market.quotedAtMs = nullableNumber(payload.C) ?? nullableNumber(payload.E);
             const tickerNowMs = Date.now();
             // Only symbols that got a ticker since the last write, each stamped with its own event time: an
             // unrelated update must not re-stamp (or roll back) another symbol's quote.

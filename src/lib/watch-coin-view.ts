@@ -1,4 +1,5 @@
 // Everything the 重点监控币 page shows, read from the worker's store; the web process never calls an outside API.
+import { sgtDayStartMs } from "./sgt-day.ts";
 import { getWatchCoin, getWatchCoins, type WatchCoinConfig } from "./watch-coin-config.ts";
 import { BEARISH_KINDS, KIND_LABEL, makeResolver, type HourFlow, type TransferKind } from "./watch-coin-flows.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchPoint } from "./watch-coin-store.ts";
@@ -116,7 +117,10 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now(), symbol?:
       if (!entity && rank) return { address, label: `前十大户 #${rank}`, role: "holder", basis: "GoPlus 前十持仓" };
       return { address, label: entity?.label ?? null, role: entity?.role ?? null, basis: entity?.basis ?? null };
     };
-    const market = fresh(store.readSnapshot<MarketSnapshot>(key, "market"));
+    const marketRow = fresh(store.readSnapshot<MarketSnapshot>(key, "market"));
+    // Today's change belongs to the SGT day it was computed for: after 00:00 SGT a snapshot from yesterday shows "—".
+    const market = marketRow.value && marketRow.value.changeDayStartMs !== sgtDayStartMs(nowMs)
+      ? { ...marketRow, value: { ...marketRow.value, changeDayPct: null } } : marketRow;
     const bithumb = fresh(store.readSnapshot<BithumbSnapshot>(key, "bithumb"));
     const tvl = fresh(store.readSnapshot<TvlSnapshot>(key, "tvl"));
     const holdersRow = fresh(store.readSnapshot<HoldersSnapshot>(key, "holders"));

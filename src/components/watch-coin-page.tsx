@@ -1,6 +1,8 @@
 "use client";
 
 // 重点监控币: due diligence, market + derivatives, supply and unlocks, top holders and large on-chain transfers.
+import { changeForSgtDay } from "@/lib/sgt-day";
+import { useSgtDayStart } from "./use-sgt-day";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { FreshnessBadge, useNow } from "@/components/market-context";
 import { WatchCoinChart } from "@/components/watch-coin-chart";
@@ -141,6 +143,8 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
   const [data, setData] = useState(initialData);
   const [filter, setFilter] = useState<KindFilter>("all");
   const nowMs = useNow(30_000, initialData.generatedAt);
+  // Today's change turns to — exactly at 00:00 SGT, without waiting for the next poll.
+  const sgtDayStart = useSgtDayStart();
 
   useEffect(() => {
     let cancelled = false;
@@ -188,7 +192,7 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           </div>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-          <Stat label="Binance 永续" value={price(m?.price)} sub={<>24h <b className={tone(m?.change24hPct)}>{pct(m?.change24hPct)}</b> · 成交 {usd(m?.quoteVolume24h)}</>} />
+          <Stat label="Binance 永续" value={price(m?.price)} sub={<><span title="从新加坡时间（UTC+8）0 点起算">今日</span> <b className={tone(changeForSgtDay(m?.changeDayPct, m?.changeDayStartMs, sgtDayStart))}>{pct(changeForSgtDay(m?.changeDayPct, m?.changeDayStartMs, sgtDayStart))}</b> · 成交 {usd(m?.quoteVolume24h)}</>} />
           <Stat label="未平仓量 OI" value={usd(m?.oiUsd)} sub={m?.cmcCirculating ? `CMC 流通 ${compact(m.cmcCirculating)}` : undefined} />
           <Stat label="资金费率" value={m?.funding == null ? "—" : `${(m.funding * 100).toFixed(4)}%`} valueClass={tone(m?.funding == null ? null : -m.funding)}
             sub={m?.nextFundingAt ? `下次结算 ${dateTime.format(m.nextFundingAt)}` : undefined} />

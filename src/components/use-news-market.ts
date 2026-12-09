@@ -147,6 +147,7 @@ export function useNewsMarket(selection: NewsMarketSelection, revision: number) 
 }
 
 function applyStats(market: NewsMarket, stats: NewsMarket): NewsMarket {
-  return { ...market, change24h: stats.change24h, marketCap: stats.marketCap, fdv: stats.fdv,
+  // The change travels with its SGT day, or the page cannot tell it is today's and shows --.
+  return { ...market, change24h: stats.change24h, changeDayStartMs: stats.changeDayStartMs ?? null, marketCap: stats.marketCap, fdv: stats.fdv,
     volume24h: stats.volume24h, fundingRate: stats.fundingRate, openInterest: stats.openInterest };
 }

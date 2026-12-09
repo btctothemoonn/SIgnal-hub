@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { cacheNewsMarket, fetchNewsMarket, newsMarketKey, persistNewsMarkets, prefetchNewsMarket, readCachedNewsMarket } from "./news-market-client.ts";
+import { cacheNewsMarket, fetchNewsMarket, newsMarketKey, newsStatsKey, persistNewsMarkets, prefetchNewsMarket, readCachedNewsMarket } from "./news-market-client.ts";
+
+// Statistics are cached per SGT day, so a page left open past 00:00 SGT never reuses yesterday's change.
+assert.notEqual(newsStatsKey({ symbol: "BTC", venue: "binance", interval: "5m" }, Date.parse("2026-12-09T15:59:59Z")), newsStatsKey({ symbol: "BTC", venue: "binance", interval: "5m" }, Date.parse("2026-12-09T16:00:00Z")));
+assert.equal(newsStatsKey({ symbol: "BTC", venue: "binance", interval: "5m" }, Date.parse("2026-12-09T03:00:00Z")), newsStatsKey({ symbol: "BTC", venue: "binance", interval: "5m" }, Date.parse("2026-12-09T15:00:00Z")));
 
 const originalFetch = globalThis.fetch;
 const originalStorage = globalThis.localStorage;

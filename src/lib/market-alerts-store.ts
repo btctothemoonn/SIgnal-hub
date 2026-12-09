@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { StatementSync } from "node:sqlite";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
+import { sgtDayChangePct, sgtDayStartMs, type DayOpen } from "./sgt-day.ts";
 import {
   MARKET_TICKER_FRESH_MS,
   MARKET_TICKER_RETENTION_MS,
@@ -63,6 +64,8 @@ export type MarketTickerInput = {
   pct24h: number;
   quoteVolume: number;
   updatedAt?: string;
+  /** Exchange time of the quote; the "today" change is only computed when it is on today's SGT day. */
+  quotedAt?: string | null;
 };
 
 export type MarketValuationInput = {
@@ -354,6 +357,14 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     );
     CREATE INDEX IF NOT EXISTS idx_market_alert_tickers_updated
       ON market_alert_tickers (updated_at DESC);
+    -- Today's 00:00 SGT (UTC+8) open per symbol, the base of every displayed "today" change (src/lib/sgt-day.ts).
+    CREATE TABLE IF NOT EXISTS market_day_opens (
+      symbol TEXT PRIMARY KEY,
+      day_start_ms INTEGER NOT NULL,
+      open REAL NOT NULL,
+      open_time_ms INTEGER NOT NULL,
+      updated_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS market_alert_charts (
       symbol TEXT PRIMARY KEY,
       event_id TEXT NOT NULL,
@@ -466,6 +477,9 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   }
   if (!tickerColumns.has("valuation_updated_at")) {
     db.exec("ALTER TABLE market_alert_tickers ADD COLUMN valuation_updated_at TEXT;");
+  }
+  if (!tickerColumns.has("quoted_at")) {
+    db.exec("ALTER TABLE market_alert_tickers ADD COLUMN quoted_at TEXT;");
   }
 
   db.exec(`
@@ -653,13 +667,14 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     WHERE id=?
   `);
   const tickerUpsert = db.prepare(`
-    INSERT INTO market_alert_tickers (symbol, price, pct_24h, quote_volume, updated_at)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO market_alert_tickers (symbol, price, pct_24h, quote_volume, updated_at, quoted_at)
+    VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(symbol) DO UPDATE SET
       price=excluded.price,
       pct_24h=excluded.pct_24h,
       quote_volume=excluded.quote_volume,
-      updated_at=excluded.updated_at
+      updated_at=excluded.updated_at,
+      quoted_at=excluded.quoted_at
     -- Never let an older quote (an earlier REST scan, a stale cache) overwrite a newer one.
     WHERE excluded.updated_at >= market_alert_tickers.updated_at
   `);
@@ -1129,6 +1144,34 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     "DELETE FROM market_alert_tickers WHERE updated_at < ?",
   );
 
+  const dayOpenUpsert = db.prepare(`
+    INSERT INTO market_day_opens (symbol, day_start_ms, open, open_time_ms, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(symbol) DO UPDATE SET
+      day_start_ms=excluded.day_start_ms, open=excluded.open,
+      open_time_ms=excluded.open_time_ms, updated_at=excluded.updated_at
+    WHERE excluded.day_start_ms >= market_day_opens.day_start_ms
+  `);
+
+  function upsertDayOpens(rows: Array<{ symbol: string } & DayOpen>, nowIso = new Date().toISOString()) {
+    transaction(() => {
+      for (const row of rows) run(dayOpenUpsert, row.symbol, row.dayStartMs, row.open, row.openTimeMs, nowIso);
+    });
+  }
+
+  /**
+   * Today's SGT-midnight opens, by symbol. Yesterday's rows and any row whose candle is not the 00:00 one are
+   * left out, so the refresher fetches them again and the correct candle overwrites them.
+   */
+  function getDayOpens(nowMs = Date.now()) {
+    const dayStart = sgtDayStartMs(nowMs);
+    const rows = db.prepare("SELECT symbol, day_start_ms, open, open_time_ms FROM market_day_opens WHERE day_start_ms=? AND open_time_ms=day_start_ms")
+      .all(dayStart) as DbRow[];
+    return new Map(rows.map(row => [stringValue(row.symbol), {
+      dayStartMs: Number(row.day_start_ms), open: numberValue(row.open), openTimeMs: Number(row.open_time_ms),
+    } satisfies DayOpen]));
+  }
+
   function upsertMarketTickers(tickers: MarketTickerInput[]) {
     let newestMs = Number.NEGATIVE_INFINITY;
     transaction(() => {
@@ -1143,6 +1186,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
           ticker.pct24h,
           ticker.quoteVolume,
           updatedAt,
+          ticker.quotedAt ?? null,
         );
       }
     });
@@ -2071,14 +2115,31 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     getMarketAlertsSnapshot,
     getMarketAlertsLatestUpdatedAt,
     getMarketAlertsRevision,
-    getMarketTickers() {
+    upsertDayOpens,
+    getDayOpens,
+    /**
+     * Latest quotes. `pct24h` is Binance's rolling 24h change, kept for rules; `dayPct` is the displayed
+     * change since today's 00:00 SGT (null until today's open is known, see src/lib/sgt-day.ts).
+     */
+    getMarketTickers(nowMs = Date.now()) {
+      const opens = getDayOpens(nowMs);
       return db
-        .prepare("SELECT symbol, price, pct_24h, quote_volume, market_cap_usd, fdv_usd, updated_at FROM market_alert_tickers")
+        .prepare("SELECT symbol, price, pct_24h, quote_volume, market_cap_usd, fdv_usd, updated_at, quoted_at FROM market_alert_tickers")
         .all()
         .map((row) => ({
           symbol: stringValue((row as DbRow).symbol),
           price: numberValue((row as DbRow).price),
           pct24h: numberValue((row as DbRow).pct_24h),
+          dayPct: sgtDayChangePct({
+            price: numberValue((row as DbRow).price),
+            // Exchange quote time; a row without one (written before this column) gets no change.
+            priceAtMs: Date.parse(stringValue((row as DbRow).quoted_at)) || 0,
+            open: opens.get(stringValue((row as DbRow).symbol)),
+            nowMs,
+          }),
+          dayOpen: opens.get(stringValue((row as DbRow).symbol))?.open ?? null,
+          /** The SGT day `dayPct` belongs to, for pages left open across midnight. */
+          dayStartMs: sgtDayStartMs(nowMs),
           quoteVolume: numberValue((row as DbRow).quote_volume),
           marketCapUsd: nullableNumber((row as DbRow).market_cap_usd),
           fdvUsd: nullableNumber((row as DbRow).fdv_usd),
