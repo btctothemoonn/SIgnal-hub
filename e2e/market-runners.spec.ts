@@ -156,6 +156,13 @@ test("the crypto board shows each coin once in its run stage, with merged minute
       expect(symMetrics.clipped).toBe(false);
       const chartBox = await sRunner.getByRole("img").boundingBox();
       expect(chartBox && chartBox.width).toBeGreaterThanOrEqual(180);
+      // Metrics row & text visible width check at 1440px.
+      const metricText = sRunner.getByText(/OI 24h/).first();
+      const metricMetrics = await metricText.evaluate(el => ({ w: el.getBoundingClientRect().width, clipped: el.scrollWidth > el.clientWidth + 1 }));
+      expect(metricMetrics.w).toBeGreaterThanOrEqual(25);
+      expect(metricMetrics.clipped).toBe(false);
+      // Compact bar shows 回测/实盘 labels.
+      await expect(scope.locator("[data-wide-compact-bar]")).toContainText("回测/实盘");
       const dupIds = await page.evaluate(() => {
         const seen = new Set<string>();
         const dups: string[] = [];
@@ -176,13 +183,20 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
-  // Hash anchor /alerts#coin-DUMPUSDT at 1920px must scroll to the visible wide card.
-  await page.setViewportSize({ width: 1920, height: 1080 });
-  await page.goto("/alerts#coin-DUMPUSDT", { waitUntil: "load" });
+  // Off-screen hash anchor /alerts#coin-DUMPUSDT at 1920x360: initially below viewport (scrollY=0), navigating scrolls visible wide card into viewport.
+  await page.setViewportSize({ width: 1920, height: 360 });
+  await page.goto("/alerts", { waitUntil: "load" });
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
   const anchoredDump = page.locator('[data-wide-layout] [data-symbol="DUMPUSDT"]');
   await expect(anchoredDump).toBeVisible();
+  const initialDumpTop = await anchoredDump.evaluate(el => el.getBoundingClientRect().top);
+  expect(initialDumpTop).toBeGreaterThan(360);
+  await page.goto("/alerts#coin-DUMPUSDT", { waitUntil: "load" });
+  await expect(anchoredDump).toBeVisible();
   await expect(anchoredDump).toBeInViewport();
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
   // Pre-hydration SSR 1920px check: block client JS bundles so hydration never runs; SSR HTML+CSS must already be 3-column.
+  await page.setViewportSize({ width: 1920, height: 1080 });
   await page.route("**/*.js", route => route.abort());
   await page.goto("/alerts", { waitUntil: "load" });
   const coldRunBox = await page.locator("[data-wide-layout]").getByRole("region", { name: "主升中", exact: true }).boundingBox();

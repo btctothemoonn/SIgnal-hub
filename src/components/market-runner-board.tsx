@@ -218,7 +218,7 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
   const room = 100 * (1 - coin.trail / live);
   const position = Math.max(0, Math.min(100, 100 * (live - coin.trail) / (Math.max(coin.peak, live) - coin.trail || 1)));
   return (
-    <li id={`${idPrefix}coin-run-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl bg-workspace-surface p-4">
+    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={pill}
         pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}
         tags={<>
@@ -266,7 +266,7 @@ function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, idPr
   const live = ticker?.price ?? coin.price;
   const since = 100 * (live / coin.triggerPrice - 1);
   return (
-    <li id={`${idPrefix}coin-exit-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl border border-danger/25 bg-workspace-surface p-4">
+    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl border border-danger/25 bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={`庄撤退 · ${coin.strength === "strong" ? "强" : "中"}`} pillClass="bg-danger-soft text-danger"
         tags={<MacroEventTag events={events} atMs={coin.triggeredAt} />} />
       <p className="mt-1.5 text-[13px] text-muted">
@@ -289,7 +289,7 @@ function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, idPr
 
 function WatchRow({ coin, ticker, idPrefix = "" }: { coin: RunnerWatch; ticker?: Ticker; idPrefix?: string }) {
   return (
-    <li id={`${idPrefix}coin-watch-${coin.symbol}`} data-symbol={coin.symbol} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 py-2 text-sm">
+    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 py-2 text-sm">
       <SymbolLink symbol={coin.symbol} />
       <span className="text-xs text-muted">3 天 <b className="text-success">{pct(coin.gain3dPct, 0)}</b> · 连涨 3 天</span>
       <span className="font-mono tabular-nums text-foreground">{price(ticker?.price ?? coin.price)}</span>
@@ -378,16 +378,34 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   }, [load]);
 
   useEffect(() => {
-    const scrollToHash = () => {
-      const match = /^#coin-([A-Za-z0-9_-]+)$/.exec(window.location.hash);
+    const mq = window.matchMedia("(min-width: 1440px)");
+    const scrollToHash = (rawHash?: string) => {
+      const h = rawHash ?? window.location.hash;
+      let decoded = h;
+      try { decoded = decodeURIComponent(h); } catch { /* keep raw */ }
+      const match = /^#coin-(.+)$/.exec(decoded);
       if (!match) return;
-      const scope = window.matchMedia("(min-width: 1440px)").matches ? "[data-wide-layout]" : "[data-narrow-layout]";
+      const scope = mq.matches ? "[data-wide-layout]" : "[data-narrow-layout]";
       const target = document.querySelector(`${scope} [data-symbol="${CSS.escape(match[1])}"]`);
       if (target instanceof HTMLElement) target.scrollIntoView({ block: "center" });
     };
+    const onHash = () => scrollToHash();
+    const onClick = (event: MouseEvent) => {
+      const anchor = (event.target as Element | null)?.closest?.('a[href*="#coin-"]');
+      if (!anchor) return;
+      const href = anchor.getAttribute("href") ?? "";
+      const hashIdx = href.indexOf("#coin-");
+      if (hashIdx >= 0) window.setTimeout(() => scrollToHash(href.slice(hashIdx)), 0);
+    };
     scrollToHash();
-    window.addEventListener("hashchange", scrollToHash);
-    return () => window.removeEventListener("hashchange", scrollToHash);
+    window.addEventListener("hashchange", onHash);
+    mq.addEventListener("change", onHash);
+    document.addEventListener("click", onClick);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      mq.removeEventListener("change", onHash);
+      document.removeEventListener("click", onClick);
+    };
   }, []);
 
   const refreshNow = async () => {
@@ -496,10 +514,10 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
             </div>
             <div className="flex flex-wrap items-center gap-4">
               <Link href="/review" className="text-muted hover:text-foreground">
-                主升胜率 <b className="ml-0.5 text-foreground">{B.run.winRatePct}%/{liveWinRate(data.scorecard?.run)}</b>
+                主升 · 胜率 回测/实盘 <b className="ml-0.5 text-foreground">{B.run.winRatePct}%/{liveWinRate(data.scorecard?.run)}</b>
               </Link>
               <Link href="/review" className="text-muted hover:text-foreground">
-                强撤退胜率 <b className="ml-0.5 text-foreground">{B.exitStrong.winRatePct}%/{liveWinRate(data.scorecard?.exitStrong)}</b>
+                强撤退 · 胜率 回测/实盘 <b className="ml-0.5 text-foreground">{B.exitStrong.winRatePct}%/{liveWinRate(data.scorecard?.exitStrong)}</b>
               </Link>
             </div>
           </div>
