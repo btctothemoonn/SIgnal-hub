@@ -377,6 +377,19 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
     };
   }, [load]);
 
+  useEffect(() => {
+    const scrollToHash = () => {
+      const match = /^#coin-([A-Za-z0-9_-]+)$/.exec(window.location.hash);
+      if (!match) return;
+      const scope = window.matchMedia("(min-width: 1440px)").matches ? "[data-wide-layout]" : "[data-narrow-layout]";
+      const target = document.querySelector(`${scope} [data-symbol="${CSS.escape(match[1])}"]`);
+      if (target instanceof HTMLElement) target.scrollIntoView({ block: "center" });
+    };
+    scrollToHash();
+    window.addEventListener("hashchange", scrollToHash);
+    return () => window.removeEventListener("hashchange", scrollToHash);
+  }, []);
+
   const refreshNow = async () => {
     setRefreshing(true);
     await load();
@@ -430,7 +443,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
     <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
       rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
       empty="当前没有大涨后破位的币"
-      note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向，盈亏比 {B.exitStrong.profitFactor}）。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
+      note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向），盈亏比 {B.exitStrong.profitFactor}。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
       {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
     </Column>
   );

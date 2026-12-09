@@ -149,11 +149,13 @@ test("the crypto board shows each coin once in its run stage, with merged minute
       expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(2);
       expect(Math.abs(top!.x - below!.x)).toBeLessThanOrEqual(2);
       expect(below!.x + below!.width).toBeLessThanOrEqual(tempBox!.x + 1);
-      // Key text width & no-clip check at 1440px, plus zero duplicate DOM IDs.
+      // Key text, K-line chart, and metrics row visible width & no-clip check at 1440px, plus zero duplicate DOM IDs.
       const symLink = sRunner.locator("a").first();
       const symMetrics = await symLink.evaluate(el => ({ w: el.getBoundingClientRect().width, clipped: el.scrollWidth > el.clientWidth + 1 }));
       expect(symMetrics.w).toBeGreaterThanOrEqual(45);
       expect(symMetrics.clipped).toBe(false);
+      const chartBox = await sRunner.getByRole("img").boundingBox();
+      expect(chartBox && chartBox.width).toBeGreaterThanOrEqual(180);
       const dupIds = await page.evaluate(() => {
         const seen = new Set<string>();
         const dups: string[] = [];
@@ -164,6 +166,8 @@ test("the crypto board shows each coin once in its run stage, with merged minute
         return dups;
       });
       expect(dupIds).toEqual([]);
+      // Cross-breakpoint controlled details state: flow was opened at 1280px and stays open at >=1440px.
+      await expect(scope.getByRole("region", { name: "实时异动流", exact: true }).locator("details")).toHaveAttribute("open", "");
     } else if (viewport.width >= 1024) {
       expect(top!.x).toBeGreaterThanOrEqual(left!.x + left!.width - 1);
       expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(2);
@@ -172,8 +176,13 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
-  // Pre-hydration SSR 1920px check: block client JS bundles so hydration never runs; SSR HTML+CSS must already be 3-column.
+  // Hash anchor /alerts#coin-DUMPUSDT at 1920px must scroll to the visible wide card.
   await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto("/alerts#coin-DUMPUSDT", { waitUntil: "load" });
+  const anchoredDump = page.locator('[data-wide-layout] [data-symbol="DUMPUSDT"]');
+  await expect(anchoredDump).toBeVisible();
+  await expect(anchoredDump).toBeInViewport();
+  // Pre-hydration SSR 1920px check: block client JS bundles so hydration never runs; SSR HTML+CSS must already be 3-column.
   await page.route("**/*.js", route => route.abort());
   await page.goto("/alerts", { waitUntil: "load" });
   const coldRunBox = await page.locator("[data-wide-layout]").getByRole("region", { name: "主升中", exact: true }).boundingBox();
