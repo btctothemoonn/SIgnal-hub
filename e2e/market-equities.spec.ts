@@ -120,6 +120,9 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     const categoryBox = await page.getByRole("region", { name: "分类涨跌", exact: true }).boundingBox();
     const asiaBox = await asiaSection.boundingBox();
     const gapSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "上一交易日开盘跳空", exact: true });
+    const gapPrice = gapSection.locator("#equity-gap-MRVLUSDT [data-gap-price]");
+    await expect(gapPrice).toBeVisible();
+    await expect(gapPrice).toContainText("92");
     const gapBox = await gapSection.boundingBox();
     const calendarBox = await calendar.boundingBox();
     expect(categoryBox && asiaBox && gapBox && calendarBox).toBeTruthy();

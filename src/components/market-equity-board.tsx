@@ -201,8 +201,9 @@ function GapList({ rows, live }: { rows: GapRow[]; live: boolean }) {
   return (
     <ul>
       {rows.map(row => (
-        <li key={row.symbol} id={`equity-gap-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_100px_110px] items-center gap-3 border-t border-line py-2">
+        <li key={row.symbol} id={`equity-gap-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2.5 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_84px_92px_96px] sm:gap-3">
           <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
+          <span data-gap-price className="text-right"><b className="block font-mono text-[13px] font-extrabold tabular-nums text-foreground">{price(row.price)}</b><small className="text-[11px] text-muted">现价</small></span>
           <Num value={row.gapPct} label={live && row.sinceOpenPct === null ? "相对昨收（实时）" : "跳空"} />
           {row.sinceOpenPct === null ? <span className="text-right text-[11px] text-muted">开盘 30 分钟后计算</span>
             : <Num value={row.sinceOpenPct} label={live ? "开盘后（实时）" : "开盘后到收盘"} />}
@@ -401,7 +402,8 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const inCategory = <T extends { symbol: string }>(rows: readonly T[]) => (category ? rows.filter(row => watchInfo(row.symbol).category === category) : [...rows]);
   const view = {
     offHours: inCategory(data.offHours), gaps: inCategory(data.gaps), breakdowns: inCategory(data.breakdowns),
-    strong: inCategory(data.strong), allWaves: inCategory(data.flow.waves), asia: heldFirst(inCategory(data.asia ?? []), holdings),
+    strong: inCategory(data.strong), allWaves: inCategory(data.flow.waves),
+    asia: inCategory(data.asia ?? []).sort((a, b) => (b.pct24h ?? -Infinity) - (a.pct24h ?? -Infinity)),
   };
   // Filter first, then cut: the server sends every wave of the last 24 hours (capped), so a quiet category
   // is not hidden behind 40 waves of another one.
@@ -474,7 +476,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
           </div>
 
           <div className="order-5 grid min-w-0 items-start gap-3 min-[1440px]:order-none min-[1440px]:grid-cols-2 min-[1440px]:gap-4">
-            <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个${holdings.length ? " · 持仓在前" : " · 按成交额排序"}`}
+            <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个 · 按涨跌幅排行`}
               rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
               empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
               {view.asia.length ? <AsiaList rows={view.asia} /> : null}
