@@ -34,6 +34,7 @@ export const PROBE_ATTRIBUTION_VERSION = "altcoin-probe-v2";
 
 /** Evidence for one mined Transfer log. Raw units preserve ERC-20 precision. */
 export type ProbeTransferEvidence = {
+  chain?: ProbeChain; // Older stored evidence inherits the card's chain.
   tx: string;
   blockNumber: number;
   blockHash: string;
@@ -60,7 +61,7 @@ export type ProbePathRow = {
   highlight: boolean;     // the hop that lands on an exchange / the key move
 };
 
-export type ProbeTag = "项目方充值" | "大户充值" | "名人买入" | "提币新地址" | "做市商" | "量化空军" | "囤币";
+export type ProbeTag = "项目方充值" | "大户充值" | "名人买入" | "提币新地址" | "做市商" | "量化空军" | "囤币" | "大额转入";
 
 export type ProbeCase = {
   attributionVersion?: typeof PROBE_ATTRIBUTION_VERSION;

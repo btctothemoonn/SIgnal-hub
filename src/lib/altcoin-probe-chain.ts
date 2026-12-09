@@ -157,7 +157,7 @@ export class ChainReader {
         const amount = Number(raw/scale) + Number(raw%scale)/Number(scale);
         const inventoryOnly = amount < minTokens;
         if (!inventoryOnly) {largeSenders.add(sender); largeReceivers.add(receiver);}
-        events.push({from:sender,to:receiver, amount, inventoryOnly, atMs:0, blockNumber:block, blockHash, transactionIndex:Number(log.transactionIndex),
+        events.push({chain:this.chain, from:sender,to:receiver, amount, inventoryOnly, atMs:0, blockNumber:block, blockHash, transactionIndex:Number(log.transactionIndex),
           logIndex, rawAmount:raw.toString(), decimals, tx:log.transactionHash});
       }
     }
