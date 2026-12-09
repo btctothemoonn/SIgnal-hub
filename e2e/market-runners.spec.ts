@@ -24,6 +24,8 @@ test("the crypto board shows each coin once in its run stage, with merged minute
       RISERUSDT: [...flat(239, 1.04), 1, ...ramp(18, 1, 1.9)],
       // Pumped +200% and broke down on the latest hour.
       DUMPUSDT: [...flat(221), ...ramp(24, 1, 3), ...flat(12, 2.4), 2.0],
+      // Chinese-named exit coin to verify real /holding [data-position-runner] anchor navigation.
+      牛来USDT: [...flat(221), ...ramp(24, 1, 3), ...flat(12, 2.4), 2.0],
       CLIMBUSDT: [...flat(186), ...ramp(24, 1, 1.05), ...ramp(24, 1.05, 1.15), ...ramp(24, 1.15, 1.3)],
       QUIETUSDT: flat(258),
       // +200% over its base and still at the high: tagged 强主升.
@@ -223,35 +225,49 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     await expect(chart.getByText("起涨", { exact: true })).toBeVisible();
     await expect(chart.getByText("高点", { exact: true })).toHaveCount(0);
   }
-  // Verify URL-encoded Chinese holding anchor (#coin-牛来USDT) across 390/1440/1920.
-  const exitTemplate = board.runners.coins.find((c: { stage: string }) => c.stage === "exit");
-  expect(exitTemplate).toBeTruthy();
-  board.runners.coins.push({ ...exitTemplate, symbol: "牛来USDT" });
-  board.tickers.push({ symbol: "牛来USDT", price: 1.23, pct24h: -12, quoteVolume: 5_000_000, updatedAt: new Date().toISOString() });
-  await page.route("**/api/market-runners", route => route.fulfill({ json: board }));
-  const encodedCnHref = `/alerts#coin-${encodeURIComponent("牛来USDT")}`;
+  // Verify real /holding [data-position-runner] link for Chinese symbol (牛来USDT) across 390/1440/1920.
+  await page.route("**/api/holdings/binance", route => route.fulfill({
+    json: {
+      success: true,
+      snapshot: {
+        exchange: "binance", accountMode: "standard", updatedAt: new Date().toISOString(),
+        spotBalances: [], warnings: [],
+        futuresPositions: [{
+          symbol: "牛来USDT", side: "LONG", positionAmt: 100, entryPrice: 1.5, markPrice: 2.0,
+          notional: 200, unrealizedProfit: 50, leverage: 5, liquidationPrice: 0.9, marginType: "cross",
+        }],
+        summary: {
+          spotAssetCount: 0, futuresPositionCount: 1, futuresWalletBalance: 1000,
+          futuresUnrealizedPnl: 50, futuresMarginBalance: 1050, futuresAvailableBalance: 900,
+          futuresLongNotional: 200, futuresShortNotional: 0, futuresGrossNotional: 200, futuresNetNotional: 200,
+        },
+      },
+      equityHistory: [],
+    },
+  }));
+  await page.route("**/api/holdings/monitor", route => route.fulfill({
+    json: { success: true, snapshot: { status: "live", positions: [], events: [], updatedAt: null, lastSuccessAt: null, error: null } },
+  }));
   for (const width of [390, 1440, 1920]) {
     await page.setViewportSize({ width, height: 320 });
     await page.goto("/alerts", { waitUntil: "load" });
-    await page.getByRole("button", { name: "刷新行情" }).click();
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
     const scope = page.locator(width >= 1440 ? "[data-wide-layout]" : "[data-narrow-layout]");
     const target = scope.locator('[data-symbol="牛来USDT"]');
     await expect(target).toBeVisible();
-    await page.evaluate(() => window.scrollTo(0, 0));
-    expect(await page.evaluate(() => window.scrollY)).toBe(0);
     expect(await target.evaluate(el => el.getBoundingClientRect().top)).toBeGreaterThan(320);
-    await page.evaluate((href) => {
-      const a = document.createElement("a");
-      a.href = href;
-      a.textContent = "妖币雷达";
-      a.id = "test-holding-cn-link";
-      document.body.prepend(a);
-    }, encodedCnHref);
-    await page.locator("#test-holding-cn-link").click();
+
+    await page.goto("/holding", { waitUntil: "load" });
+    const runnerLink = page.locator('a[data-position-runner][href*="牛来USDT"], a[data-position-runner][href*="%E7%89%9B%E6%9D%A5USDT"]').first();
+    await expect(runnerLink).toBeVisible();
+    await runnerLink.click();
+    await expect(page).toHaveURL(/\/alerts#coin-/);
+    await expect(target).toBeVisible();
     await expect(target).toBeInViewport();
     expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
   }
-  await page.unroute("**/api/market-runners");
+  await page.unroute("**/api/holdings/binance");
+  await page.unroute("**/api/holdings/monitor");
 
   await page.getByRole("link", { name: "美股与 ETF", exact: true }).click();
   await expect(page).toHaveURL(/\/alerts\/equities$/);
