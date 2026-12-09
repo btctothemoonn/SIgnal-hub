@@ -183,7 +183,7 @@ function Num({ value, label, digits = 1 }: { value: number | null; label: string
 
 function OffHoursRow({ row, idPrefix = "", wide }: { row: Row; idPrefix?: string; wide?: boolean }) {
   return (
-    <li id={`${idPrefix}equity-${row.symbol}`} data-symbol={row.symbol}
+    <li id={`${idPrefix}equity-offhours-${row.symbol}`} data-symbol={row.symbol}
       className={wide
         ? "grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2.5 border-t border-line py-2 min-[1720px]:grid-cols-[minmax(0,1fr)_100px_100px_76px]"
         : "grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_120px_110px_90px]"}>
@@ -228,7 +228,7 @@ function GapList({ rows, live, idPrefix = "" }: { rows: GapRow[]; live: boolean;
 function BreakdownCard({ row, idPrefix = "" }: { row: BreakdownRow; idPrefix?: string }) {
   const b = row.breakdown!;
   return (
-    <li id={`${idPrefix}equity-${row.symbol}`} data-symbol={row.symbol} className="rounded-xl border border-danger/25 bg-workspace-surface-raised p-3.5">
+    <li id={`${idPrefix}equity-breakdown-${row.symbol}`} data-symbol={row.symbol} className="rounded-xl border border-danger/25 bg-workspace-surface-raised p-3.5">
       <header className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
@@ -371,6 +371,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const [allGaps, setAllGaps] = useState(false);
   const [category, setCategory] = useState<WatchCategory | null>(null);
   const [asiaSort, setAsiaSort] = useState<"gainers" | "losers">("gainers");
+  const [flowOpen, setFlowOpen] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -477,7 +478,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   );
   const flowSection = (
     <section aria-label="实时异动流" className="min-w-0">
-      <details className="group rounded-xl bg-workspace-surface p-4">
+      <details open={flowOpen} onToggle={event => setFlowOpen(event.currentTarget.open)} className="group rounded-xl bg-workspace-surface p-4">
         <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
           <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
           <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
