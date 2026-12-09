@@ -223,6 +223,36 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     await expect(chart.getByText("起涨", { exact: true })).toBeVisible();
     await expect(chart.getByText("高点", { exact: true })).toHaveCount(0);
   }
+  // Verify URL-encoded Chinese holding anchor (#coin-牛来USDT) across 390/1440/1920.
+  const exitTemplate = board.runners.coins.find((c: { stage: string }) => c.stage === "exit");
+  expect(exitTemplate).toBeTruthy();
+  board.runners.coins.push({ ...exitTemplate, symbol: "牛来USDT" });
+  board.tickers.push({ symbol: "牛来USDT", price: 1.23, pct24h: -12, quoteVolume: 5_000_000, updatedAt: new Date().toISOString() });
+  await page.route("**/api/market-runners", route => route.fulfill({ json: board }));
+  const encodedCnHref = `/alerts#coin-${encodeURIComponent("牛来USDT")}`;
+  for (const width of [390, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 320 });
+    await page.goto("/alerts", { waitUntil: "load" });
+    await page.getByRole("button", { name: "刷新行情" }).click();
+    const scope = page.locator(width >= 1440 ? "[data-wide-layout]" : "[data-narrow-layout]");
+    const target = scope.locator('[data-symbol="牛来USDT"]');
+    await expect(target).toBeVisible();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    expect(await target.evaluate(el => el.getBoundingClientRect().top)).toBeGreaterThan(320);
+    await page.evaluate((href) => {
+      const a = document.createElement("a");
+      a.href = href;
+      a.textContent = "妖币雷达";
+      a.id = "test-holding-cn-link";
+      document.body.prepend(a);
+    }, encodedCnHref);
+    await page.locator("#test-holding-cn-link").click();
+    await expect(target).toBeInViewport();
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+  }
+  await page.unroute("**/api/market-runners");
+
   await page.getByRole("link", { name: "美股与 ETF", exact: true }).click();
   await expect(page).toHaveURL(/\/alerts\/equities$/);
   expect(errors).toEqual([]);
