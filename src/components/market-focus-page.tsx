@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { AltcoinProbePanel } from "@/components/altcoin-probe-panel";
 import { AppShell } from "@/components/app-shell";
 import { MarketEquityBoard } from "@/components/market-equity-board";
 import { MarketRunnerBoard } from "@/components/market-runner-board";
+import { readProbeSnapshot } from "@/lib/altcoin-probe-worker";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import type { MarketBoardMarket } from "@/lib/market-signals";
 import { getMarketEquityBoardData } from "@/lib/market-equities-view";
@@ -41,7 +43,21 @@ export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
         {equities ? <p className="text-xs text-muted">币安美股及 ETF 的 USDT 永续合约：盘外异动、开盘跳空、大涨后破位，杠杆 ETF 归到对应正股。</p>
           : <p className="text-xs text-muted">妖币雷达：跟住持续上涨的币，在大涨后破位时提示庄撤退。阶段按小时收盘价计算，离场与撤退每 15 分钟确认。</p>}
       </div>
-      {"offHours" in data ? <MarketEquityBoard initialData={data} /> : <MarketRunnerBoard initialData={data} />}
+      {"offHours" in data ? <MarketEquityBoard initialData={data} /> : (
+        <>
+          <MarketRunnerBoard initialData={data} />
+          <AltcoinProbePanel snapshot={readProbeSnapshotSafe()} />
+        </>
+      )}
     </AppShell>
   );
+}
+
+// The probe store is written by the market worker; a missing or locked file must not break the board.
+function readProbeSnapshotSafe() {
+  try {
+    return readProbeSnapshot();
+  } catch (error) {
+    return { generatedAtMs: Date.now(), dayVerdict: null, cases: [], calendar: [], errors: [`尽调数据暂不可读：${error instanceof Error ? error.message : String(error)}`.slice(0, 120)] };
+  }
 }

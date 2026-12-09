@@ -6,6 +6,7 @@ import { runMarketBriefCheck } from "../src/lib/market-alert-brief-worker.ts";
 import { MARKET_BRIEF_INTERVAL_MS } from "../src/lib/market-alert-brief-types.ts";
 import { runMarketSignalsCycle } from "../src/lib/market-signals-worker.ts";
 import { runWatchCoinCycles } from "../src/lib/watch-coin-worker.ts";
+import { runAltcoinProbeCycle } from "../src/lib/altcoin-probe-worker.ts";
 import {
   installWorkerShutdown,
   loadWorkerEnv,
@@ -82,6 +83,21 @@ const watchCoinTask = (async () => {
   } while (!once && !controller.signal.aborted);
 })();
 
+// 山寨尽调 (/alerts): on-chain due diligence for coins the runner board flags. Own loop: RPC reads can be slow.
+const ALTCOIN_PROBE_INTERVAL_MS = 15 * 60_000;
+const altcoinProbeTask = (async () => {
+  do {
+    const startedAt = Date.now();
+    try {
+      const result = await runAltcoinProbeCycle();
+      logWorker("altcoin.probe.done", { ...result, durationMs: Date.now() - startedAt, errors: result.errors.slice(0, 5) });
+    } catch (error) {
+      logWorker("altcoin.probe.error", { error: safeError(error) });
+    }
+    if (!once) await waitFor(nextWorkerDelay(ALTCOIN_PROBE_INTERVAL_MS, startedAt), controller.signal);
+  } while (!once && !controller.signal.aborted);
+})();
+
 do {
   const cycleStartedAt = Date.now();
   try {
@@ -102,4 +118,5 @@ do {
 await briefTask;
 await signalsTask;
 await watchCoinTask;
+await altcoinProbeTask;
 closeMarketAlertsStore();

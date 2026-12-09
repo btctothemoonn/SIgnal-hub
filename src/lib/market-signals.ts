@@ -1,3 +1,4 @@
+import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -766,6 +767,7 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
     getBaseline: () => ({ lastSequence: outbox.getBaseline().lastSequence }),
     revalidate(event: PushEvent, nowMs: number) {
       if (event.source === "signals" && event.stage === "watch_coin") return Date.parse(event.expiresAt) > nowMs;
+      if (event.source === "signals" && event.stage === "altcoin_probe") return event.ruleVersion === PROBE_ATTRIBUTION_VERSION && Date.parse(event.expiresAt) > nowMs;
       // A scorecard push still goes out only while that signal's light is red.
       if (event.source === "signals" && event.stage === "scorecard_status" && event.episodeId.startsWith("scorecard:")) {
         const key = event.episodeId.split(":")[1];
