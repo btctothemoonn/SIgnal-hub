@@ -20,8 +20,8 @@ test("retired integrations have no settings, navigation, or active endpoints", a
   }
   const mobileNav = page.getByRole("navigation", { name: "Mobile primary navigation" });
   const links = mobileNav.getByRole("link");
-  for (const width of [360, 390]) {
-    await page.setViewportSize({ width, height: 844 });
+  for (const width of [360, 390, 440]) {
+    await page.setViewportSize({ width, height: width === 440 ? 956 : 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(await links.evaluateAll(items => items.map(item => item.getAttribute("href"))))
       .toEqual(["/", "/alerts", "/news", "/intel", "/holding", "/watch", "/review", "/settings"]);

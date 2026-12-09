@@ -238,7 +238,7 @@ export function AppShell({
         >
           <item.icon aria-hidden className="h-[18px] w-[18px]" />
         </span>
-        <span className="max-w-full truncate whitespace-nowrap">{mobileLabel}</span>
+        <span className="max-w-full truncate whitespace-nowrap px-[1px] leading-[15px]">{mobileLabel}</span>
       </Link>
     );
   };
