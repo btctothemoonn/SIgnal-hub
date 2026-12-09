@@ -7,7 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
-| Claude Code | `claude/altcoin-probe` | `signal-hub-altcoin-probe` | 用户 2026-12-09 批准：/alerts 新增「山寨尽调」（仿链上博主尽调）。妖币雷达主升中/庄撤退或 24h ≥40% 开调查，48h 内每 15 分钟复查；ETH/BSC/Base 大额转账追踪（充值地址推断、多层中转、Safe 多签、交易所跨链同址标签、高 nonce 热钱包），MiniMax-M3 写判断（失败回退规则），项目方/大户充交易所 ≥100 万美元推送。合入 Codex 标签库与 Antigravity 界面 | `src/lib/altcoin-probe-{types,trace,case,chain,worker}.ts`、`scripts/market-opportunity-worker.mjs`（新循环，不加服务）、`market-focus-page.tsx`、推送 stage `altcoin_probe` | Codex 独立验收分支 `codex/altcoin-probe-accept`。推送幂等 `3edbe65`，STRK 标签与 2/3 WalletSimple 来源修复 `ab0a901`，回放通过；ZETA 两笔共 543.57 万枚进入 Bitvavo Hot 3。VPS 临时实跑开 4 案、出 2 张 MiniMax 卡，推送关闭，BLESS 遇 CoinGecko 429。全量复验及链上归因剩余问题见下文；分支已推送、未合并、未部署 | 2026-12-09 |
+| Claude Code | `claude/altcoin-probe` | `signal-hub-altcoin-probe` | 用户 2026-12-09 批准：/alerts 新增「山寨尽调」（仿链上博主尽调）。妖币雷达主升中/庄撤退或 24h ≥40% 开调查，48h 内每 15 分钟复查；ETH/BSC/Base 大额转账追踪（充值地址推断、多层中转、Safe 多签、交易所地址标签、高活跃地址提示），MiniMax-M3 写判断（失败回退规则），项目方/大户充交易所 ≥100 万美元推送。合入 Codex 标签库与 Antigravity 界面 | `src/lib/altcoin-probe-{types,trace,case,chain,worker}.ts`、`scripts/market-opportunity-worker.mjs`（新循环，不加服务）、`market-focus-page.tsx`、推送 stage `altcoin_probe` | Codex 独立验收分支 `codex/altcoin-probe-accept`。归因修复 `bedddc6`，高活跃中性卡与逐笔链标识 `b37fc9c`。STRK 核实 2/3 WalletSimple → Binance 151，ZETA 两笔进入 Bitvavo Hot 3。三项复验结果见下文。本轮仅推分支，未合并、未部署 | 2026-12-09 |
 | Codex | `codex/altcoin-probe-labels` | `signal-hub-labels` | 山寨尽调的地址标签导入、SQLite 查询、Safe 识别与 EDEN 核对 | `src/lib/altcoin-probe-{labels,safe}.*`、`scripts/import-altcoin-probe-labels.mjs`、`docs/altcoin-probe.md` | 相关测试 7/7、`tsc --noEmit` 和改动文件 ESLint 通过；链上确认两个 3/4 Safe 共用两名签名人，SQLite 命中 KuCoin 20；未合并、未部署 | 2026-12-09 |
 | Antigravity | `agy/altcoin-probe-ui` | `signal-hub-agy-altcoin-probe-ui` | 山寨尽调 UI（Fang 2026-12-09 批准三方分工）：`/alerts` 加密货币页签「妖币雷达」下方新增「山寨尽调」组件，严格按 `ProbeSnapshot` 契约渲染今日判断、异动列表、点击展开详情（4 个 stats 卡、资金路径表、价格线+数量气泡图、为什么/接下来看粗体、sources 与 AI 判断标识）、底部合约面/接下来看两栏及空态/错误提示；暂用 fixture 数据，不改契约与后端 | `src/components/altcoin-probe-panel.tsx`、`src/components/altcoin-probe-panel.test.mjs`、`src/lib/altcoin-probe-fixture.ts`、`src/components/market-focus-page.tsx`、`docs/COLLAB_STATUS.md` | 契约单测与 `alerts/page.test.mjs` 2/2、`tsc --noEmit`、改动文件 ESLint（0 错 0 警）、`next build --webpack` 通过；Chromium 1440/390（深浅色、展开/收起）0 横向溢出、0 控制台/页面报错；仅推送功能分支，未合并 `main`、未部署 VPS | 2026-12-09 |
 | Antigravity | `agy/mobile-nav-all` | `signal-hub-agy-mobile-nav-all` | 手机版底部导航缩小并单行直接展示全部 8 个入口（取消「更多」折叠菜单），360px/390px 无横向溢出且点击高度 ≥40px；不动桌面端、路由与功能 | `src/components/app-shell.tsx`、`src/lib/app-shell-navigation.ts`、`src/components/app-shell.test.mjs`、`src/lib/app-shell-navigation.test.mjs`、`e2e/retired-integrations.spec.ts`、`e2e/news-terminal.spec.ts`、`docs/COLLAB_STATUS.md` | 单测 2/2、e2e 13/13（含 360/390 8 入口单行可见+高亮+无溢出断言）、`tsc --noEmit`、ESLint（0 错 0 警）、`next build --webpack` 通过；功能提交 `4ebbaa4` 随本登记快进合入 `main`；VPS 自动切换到本提交后即为已上线，实机核验结果见事项 #30 | 2026-12-09 |
@@ -86,6 +86,16 @@
 | Codex（配置核对，只读） | 无开发分支 | 核对小号交易配置；11 月 17 日交接为待配置，当前 VPS 未安装独立 trader 服务，已核验的本机与线上配置均为同一 Holding API Key | 已核对历史排查记录；本次范围仅复核服务状态（Codex 12-04）。项目配置与 VPS 实机交叉核对；仅记状态，无密钥值 | 无应用改动、推送或部署 |
 
 ## 山寨尽调独立验收（Codex，2026-12-09）
+
+本轮在 `bedddc6` 上补齐高活跃地址展示和逐笔链标识，代码提交 `b37fc9c`。三项回归如下。
+
+VPS 在独立临时目录以 Node `v24.22.1` 验证 `b37fc9c`。全量 `node --test` 覆盖 309 个文件，568 项通过，0 失败、0 跳过。`tsc --noEmit`、20 个改动文件的 ESLint 和 `next build --webpack` 均通过。Webpack 仍报告 `tiger-holdings.ts` 的动态 `require` 警告。
+
+- 时序：`a later receipt cannot fund an earlier sweep` 的两笔反例在 `977fa4c` 误归因 100 枚，在现分支返回空路径。同块交易按日志序号排序，中转支出按先入先出消耗已观察到的余额。
+- 高 nonce：`high nonce annotates a large receipt without exchange attribution or push` 验证未标注收款地址在收款区块的交易计数仅用于「未识别地址（高活跃）」提示。卡片沿用大额门槛，使用中性规则文案，无充值推送。已核实的交易所路径优先。
+- 逐笔证据：`STRK/ZETA RPC logs survive exact timestamp lookup, attribution and SQLite roundtrip` 覆盖从节点日志、真实区块头到卡片存储。每条证据保留链、区块号、交易哈希、日志序号、时间、原额与归因额。面板测试覆盖三链浏览器链接、旧证据继承卡片链和无证据行的显示。
+
+生产只读快照实跑使用临时库、实时 RPC 和规则文案，关闭推送。正常轮开 4 案、出 3 卡、0 推送，FIGHT 与 PORTAL 遇 CoinGecko 429，STRK/ZETA 未进入本轮处理名额。随后从另一份快照定向运行同一 worker，仅处理两目标币种，指定已核验的 ETH 合约，出 2 卡、0 错误、0 推送。STRK 三笔原额和时间均匹配，末端 Binance 151 实收 9,054,680 枚，其中 9,054,296 枚可归因于 2/3 WalletSimple。ZETA 两笔共 5,435,713.130593424373729895 枚进入 Bitvavo Hot 3。两卡共五笔哈希与下表 Etherscan 交易页一致，实时回执的日志、区块头时间、收付款地址及原额复核通过。三项验收通过。本轮 BSC/Base 仅有测试覆盖。
 
 **归因修复复验（事项 #37/#38）**：在 `codex/altcoin-probe-accept` 修复资金先后、nonce 误判和逐笔证据。新卡按来源归因，保留区块时间、哈希、日志序号和精确原额。五笔 Ethereum 回执回放中，STRK 的三笔均可核对，末端 9,054,680 枚中仅 9,054,296 枚可追到 2/3 WalletSimple；ZETA 两笔进入 Bitvavo Hot 3。BSC/Base 使用合成节点回包验证，尚无两链实卡。下文为修复前的验收记录。
 
