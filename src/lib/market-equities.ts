@@ -201,11 +201,11 @@ export function equityBoardLists(snapshot: EquitySnapshot | null, quotes: Readon
       const open = s.liveOpen30;
       if (price === null || s.sessionVolume < R.minSessionVolume) return [];
       const gapPct = 100 * ((open ?? price) / s.lastClose - 1);
-      return Math.abs(gapPct) >= R.gapPct ? [{ ...fold(s), price, gapPct, sinceOpenPct: open ? 100 * (price / open - 1) : null, session: today.key, live: true }] : [];
+      return Math.abs(gapPct) >= R.gapPct ? [{ ...fold(s), price, prevClose: s.lastClose, openPrice: open, priceIsLive: true, gapPct, sinceOpenPct: open ? 100 * (price / open - 1) : null, session: today.key, live: true }] : [];
     }
     if (s.prevClose === null || s.open30 === null || s.lastSession !== market.lastClosed.key || s.sessionVolume < R.minSessionVolume) return [];
     const gapPct = 100 * (s.open30 / s.prevClose - 1);
-    return Math.abs(gapPct) >= R.gapPct ? [{ ...fold(s), price: price ?? s.lastClose, gapPct, sinceOpenPct: 100 * (s.lastClose / s.open30 - 1), session: s.lastSession, live: false }] : [];
+    return Math.abs(gapPct) >= R.gapPct ? [{ ...fold(s), price: price ?? s.lastClose, prevClose: s.prevClose, openPrice: s.open30, priceIsLive: price !== null, gapPct, sinceOpenPct: 100 * (s.lastClose / s.open30 - 1), session: s.lastSession, live: false }] : [];
   }).sort((a, b) => Math.abs(b.gapPct) - Math.abs(a.gapPct));
 
   const breakdowns = shown.flatMap(s => {

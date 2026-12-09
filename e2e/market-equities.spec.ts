@@ -106,6 +106,8 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     { width: 2560, height: 1200 },
     { width: 1920, height: 1080 },
     { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
+    { width: 1024, height: 800 },
     { width: 440, height: 956 },
     { width: 390, height: 844 },
   ]) {
@@ -123,27 +125,37 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     const gapPrice = gapSection.locator("#equity-gap-MRVLUSDT [data-gap-price]");
     await expect(gapPrice).toBeVisible();
     await expect(gapPrice).toContainText("92");
+    await expect(gapPrice).toContainText("现价");
     const gapBox = await gapSection.boundingBox();
     const calendarBox = await calendar.boundingBox();
     expect(categoryBox && asiaBox && gapBox && calendarBox).toBeTruthy();
 
     if (viewport.width >= 1440) {
-      // Wide desktop Plan B 3-column layout: calendar left rail (280px), compact bar + holdings + symmetric 2-col center, categories right rail (300px).
-      await expect(page.locator("[data-wide-compact-bar]")).toBeVisible();
+      // Wide desktop Plan B 3-column layout: calendar left rail (280px, no month grid, no duplicate holdings), compact bar + holdings + symmetric 2-col center, categories right rail (300px).
+      const compactBar = page.locator("[data-wide-compact-bar]");
+      await expect(compactBar).toBeVisible();
+      await expect(compactBar).toContainText(/距/);
       await expect(page.locator("[data-wide-holdings]")).toBeVisible();
+      await expect(calendar.locator("[data-calendar-grid]")).toHaveCount(0);
+      await expect(calendar.locator("[data-holdings-strip]")).toHaveCount(0);
       expect(calendarBox!.x + calendarBox!.width).toBeLessThanOrEqual(asiaBox!.x + 1);
       expect(asiaBox!.x + asiaBox!.width).toBeLessThanOrEqual(gapBox!.x + 1);
       expect(Math.abs(asiaBox!.y - gapBox!.y)).toBeLessThanOrEqual(2);
       expect(gapBox!.x + gapBox!.width).toBeLessThanOrEqual(categoryBox!.x + 1);
       const catItemBoxes = await page.getByRole("region", { name: "分类涨跌", exact: true }).locator("li").evaluateAll(items => items.map(el => el.getBoundingClientRect().width));
       for (const w of catItemBoxes) expect(w).toBeGreaterThanOrEqual(230);
+      // 1440px Asia symbol must not be ellipsized.
+      const symEl = asiaSection.locator("#equity-asia-SKHYNIXUSDT").locator("b").first();
+      const symClipped = await symEl.evaluate(el => el.scrollWidth > el.clientWidth + 1);
+      expect(symClipped).toBe(false);
     } else {
-      // Mobile/narrow keeps vertical order: Category Overview -> Asia AI contracts -> US sections.
+      // <1440 keeps origin/main layout: Category Overview -> Asia AI contracts -> US sections, Strong expanded.
       const firstUsSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
       const usBox = await firstUsSection.boundingBox();
       expect(usBox).toBeTruthy();
       expect(asiaBox!.y).toBeGreaterThanOrEqual(categoryBox!.y + categoryBox!.height - 1);
       expect(asiaBox!.y + asiaBox!.height).toBeLessThanOrEqual(usBox!.y + 1);
+      await expect(page.getByRole("region", { name: "强势榜", exact: true }).locator("details")).toHaveCount(0);
     }
   }
   expect(errors).toEqual([]);
