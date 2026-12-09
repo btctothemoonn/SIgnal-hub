@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { AltcoinProbePanel } from "@/components/altcoin-probe-panel";
 import { AppShell } from "@/components/app-shell";
 import { MarketEquityBoard } from "@/components/market-equity-board";
 import { MarketRunnerBoard } from "@/components/market-runner-board";
+import { ALTCOIN_PROBE_FIXTURE } from "@/lib/altcoin-probe-fixture";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import type { MarketBoardMarket } from "@/lib/market-signals";
 import { getMarketEquityBoardData } from "@/lib/market-equities-view";
@@ -41,7 +43,12 @@ export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
         {equities ? <p className="text-xs text-muted">币安美股及 ETF 的 USDT 永续合约：盘外异动、开盘跳空、大涨后破位，杠杆 ETF 归到对应正股。</p>
           : <p className="text-xs text-muted">妖币雷达：跟住持续上涨的币，在大涨后破位时提示庄撤退。阶段按小时收盘价计算，离场与撤退每 15 分钟确认。</p>}
       </div>
-      {"offHours" in data ? <MarketEquityBoard initialData={data} /> : <MarketRunnerBoard initialData={data} />}
+      {"offHours" in data ? <MarketEquityBoard initialData={data} /> : (
+        <>
+          <MarketRunnerBoard initialData={data} />
+          <AltcoinProbePanel snapshot={ALTCOIN_PROBE_FIXTURE} />
+        </>
+      )}
     </AppShell>
   );
 }

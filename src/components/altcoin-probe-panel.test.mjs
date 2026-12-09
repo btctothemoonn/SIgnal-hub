@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import React from "react";
+import TestRenderer, { act } from "react-test-renderer";
+import ts from "typescript";
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+const directory = dirname(fileURLToPath(import.meta.url));
+const lib = (name) => pathToFileURL(join(directory, "..", "lib", `${name}.ts`)).href;
+const panelFile = join(directory, `altcoin-probe-panel.runtime-${process.pid}.mjs`);
+const fixtureFile = join(directory, `altcoin-probe-fixture.runtime-${process.pid}.mjs`);
+
+const text = (node) =>
+  node.children
+    .map((child) => (typeof child === "string" || typeof child === "number" ? String(child) : text(child)))
+    .join("");
+
+const transpile = (filePath, replacements = []) => {
+  let out = ts.transpileModule(readFileSync(filePath, "utf8"), {
+    compilerOptions: {
+      jsx: ts.JsxEmit.ReactJSX,
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+    },
+    fileName: filePath,
+  }).outputText;
+  for (const [from, to] of replacements) out = out.replaceAll(`"${from}"`, `"${to}"`);
+  return out;
+};
+
+let renderer;
+try {
+  writeFileSync(
+    fixtureFile,
+    transpile(join(directory, "..", "lib", "altcoin-probe-fixture.ts"), [
+      ["@/lib/altcoin-probe-types", lib("altcoin-probe-types")],
+    ]),
+    "utf8",
+  );
+  writeFileSync(
+    panelFile,
+    transpile(join(directory, "altcoin-probe-panel.tsx"), [
+      ["@/lib/altcoin-probe-types", lib("altcoin-probe-types")],
+    ]),
+    "utf8",
+  );
+
+  const { ALTCOIN_PROBE_FIXTURE } = await import(`${pathToFileURL(fixtureFile).href}?run=${Date.now()}`);
+  const { AltcoinProbePanel } = await import(`${pathToFileURL(panelFile).href}?run=${Date.now()}`);
+
+  const render = async (snapshot) => {
+    await act(async () => {
+      const element = React.createElement(AltcoinProbePanel, { snapshot });
+      if (renderer) renderer.update(element);
+      else renderer = TestRenderer.create(element);
+    });
+    return renderer.root.findByProps({ "data-altcoin-probe": true });
+  };
+
+  // 1. Fixture snapshot renders dayVerdict, 3 cases, derivatives, and calendar.
+  const section = await render(ALTCOIN_PROBE_FIXTURE);
+  const fullText = text(section);
+  assert.match(fullText, /山寨尽调/);
+  assert.match(fullText, /3 个案例/);
+
+  const dayVerdict = section.findByProps({ "data-day-verdict": true });
+  assert.match(dayVerdict.props.className, /border-l-orange-500/);
+  assert.match(text(dayVerdict), /今日判断/);
+
+  assert.equal(section.findAll((node) => node.props["data-probe-errors"] !== undefined).length, 0);
+  assert.equal(section.findAll((node) => node.props["data-probe-empty"] !== undefined).length, 0);
+
+  // Tag badge tones & amount formatting.
+  const edenTag = section.findByProps({ "data-probe-tag": "项目方充值" });
+  assert.match(edenTag.props.className, /text-danger/);
+  const zetaTag = section.findByProps({ "data-probe-tag": "大户充值" });
+  assert.match(zetaTag.props.className, /text-danger/);
+  const enaTag = section.findByProps({ "data-probe-tag": "名人买入" });
+  assert.match(enaTag.props.className, /text-success/);
+
+  const edenCard = section.findByProps({ "data-probe-case": ALTCOIN_PROBE_FIXTURE.cases[0].id });
+  assert.match(text(edenCard), /EDEN/);
+  assert.match(text(edenCard), /-11\.4%/);
+  assert.match(text(edenCard), /4720 万枚/);
+  assert.match(text(edenCard), /≈ 472 万美元/);
+
+  const enaCard = section.findByProps({ "data-probe-case": ALTCOIN_PROBE_FIXTURE.cases[2].id });
+  assert.match(text(enaCard), /\+14\.8%/);
+  assert.match(text(enaCard), /1250 万枚/);
+  assert.match(text(enaCard), /≈ 775 万美元/);
+
+  // 2. Click EDEN to expand detail panel (verdictSource === "minimax").
+  const edenButton = edenCard.findByType("button");
+  assert.equal(edenButton.props["aria-expanded"], false);
+  await act(async () => {
+    edenButton.props.onClick();
+  });
+  assert.equal(edenCard.findByType("button").props["aria-expanded"], true);
+  const edenDetail = edenCard.findByProps({ "data-probe-detail": ALTCOIN_PROBE_FIXTURE.cases[0].id });
+  const stats = edenDetail.findByProps({ "data-probe-stats": true });
+  assert.equal(stats.children.length, 4);
+
+  const pathBlock = edenDetail.findByProps({ "data-probe-path": true });
+  const highlightedRows = pathBlock.findAll((node) => node.props["data-path-highlight"] === "true");
+  assert.equal(highlightedRows.length, 1);
+  assert.match(text(highlightedRows[0]), /KuCoin 20/);
+
+  // Chart and markers legend present, with largest marker getting largest bubble dot.
+  const chartBlock = edenDetail.findByProps({ "data-probe-chart": "EDEN" });
+  const markerList = chartBlock.findByProps({ "data-probe-chart-markers": true });
+  assert.equal(markerList.children.length, 3);
+  const dotWidths = markerList.children.map((li) => Number.parseInt(li.children[0].props.style.width, 10));
+  assert.ok(dotWidths[2] > dotWidths[1], "largest marker amount renders a larger bubble");
+
+  // Inline **bold** parsing in why & next.
+  const whyBlock = edenDetail.findByProps({ "data-probe-why": true });
+  const whyStrongs = whyBlock.findAllByType("strong");
+  assert.ok(whyStrongs.length >= 3);
+  assert.doesNotMatch(text(whyBlock), /\*\*/);
+  const nextBlock = edenDetail.findByProps({ "data-probe-next": true });
+  assert.ok(nextBlock.findAllByType("strong").length >= 3);
+  assert.doesNotMatch(text(nextBlock), /\*\*/);
+
+  // Sources and AI 判断 badge.
+  assert.match(text(edenDetail.findByProps({ "data-probe-sources": true })), /Safe 多签探测/);
+  assert.equal(text(edenDetail.findByProps({ "data-ai-verdict": "true" })), "AI 判断");
+
+  // 3. Click ZETA to expand (verdictSource === "rule" -> no AI 判断 badge).
+  const zetaCard = section.findByProps({ "data-probe-case": ALTCOIN_PROBE_FIXTURE.cases[1].id });
+  await act(async () => {
+    zetaCard.findByType("button").props.onClick();
+  });
+  const zetaDetail = zetaCard.findByProps({ "data-probe-detail": ALTCOIN_PROBE_FIXTURE.cases[1].id });
+  assert.equal(zetaDetail.findAll((node) => node.props["data-ai-verdict"] !== undefined).length, 0);
+
+  // Collapse EDEN again.
+  await act(async () => {
+    edenCard.findByType("button").props.onClick();
+  });
+  assert.equal(edenCard.findAll((node) => node.props["data-probe-detail"] !== undefined).length, 0);
+
+  // 4. Bottom two columns: derivatives + calendar.
+  const derivatives = section.findByProps({ "data-probe-derivatives": true });
+  assert.match(text(derivatives), /EDEN/);
+  assert.match(text(derivatives), /ZETA/);
+  assert.match(text(derivatives), /ENA/);
+  assert.match(text(derivatives), /Top 空单净增 \$185 万/);
+
+  const calendar = section.findByProps({ "data-probe-calendar": true });
+  assert.match(text(calendar), /FOMC 利率决议/);
+  assert.match(text(calendar), /EDEN 生态激励解锁/);
+
+  // 5. Additional tag colors (提币新地址=blue, 量化空军=yellow).
+  const extraTagsSection = await render({
+    ...ALTCOIN_PROBE_FIXTURE,
+    cases: [
+      { ...ALTCOIN_PROBE_FIXTURE.cases[0], id: "NEW-1", tag: "提币新地址", amountTone: "neutral" },
+      { ...ALTCOIN_PROBE_FIXTURE.cases[1], id: "QUANT-1", tag: "量化空军", amountTone: "sell" },
+    ],
+  });
+  assert.match(extraTagsSection.findByProps({ "data-probe-tag": "提币新地址" }).props.className, /text-blue-/);
+  assert.match(extraTagsSection.findByProps({ "data-probe-tag": "量化空军" }).props.className, /text-warning/);
+
+  // 6. Empty state, hidden dayVerdict when null, and errors notice when non-empty.
+  const emptySection = await render({
+    generatedAtMs: ALTCOIN_PROBE_FIXTURE.generatedAtMs,
+    dayVerdict: null,
+    cases: [],
+    calendar: [],
+    errors: ["Binance OI 请求超时", "Arkham 标签限流"],
+  });
+  assert.equal(emptySection.findAll((node) => node.props["data-day-verdict"] !== undefined).length, 0);
+  assert.equal(text(emptySection.findByProps({ "data-probe-empty": true })), "暂无尽调");
+  assert.match(
+    text(emptySection.findByProps({ "data-probe-errors": true })),
+    /Binance OI 请求超时；Arkham 标签限流/,
+  );
+
+  // 7. Page wiring check: /alerts crypto tab mounts AltcoinProbePanel below MarketRunnerBoard.
+  const focusSource = readFileSync(join(directory, "market-focus-page.tsx"), "utf8");
+  assert.match(focusSource, /AltcoinProbePanel/);
+  assert.match(focusSource, /ALTCOIN_PROBE_FIXTURE/);
+
+  console.log("ok - altcoin probe panel: dayVerdict, tags, expand/collapse, path, chart markers, bold, AI badge, empty & errors");
+} finally {
+  if (renderer) await act(async () => renderer.unmount());
+  rmSync(panelFile, { force: true });
+  rmSync(fixtureFile, { force: true });
+}
