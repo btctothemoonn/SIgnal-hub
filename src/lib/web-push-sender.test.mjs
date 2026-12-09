@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { createECDH, randomBytes } from 'node:crypto';
+import webPush from 'web-push';
+import { randomBytes } from 'node:crypto';
 import { createWebPushSender } from './web-push-sender.ts';
-const ec = createECDH('prime256v1'); ec.generateKeys();
-const config = { enabled: true, configured: true, publicKey: ec.getPublicKey().toString('base64url'), privateKey: ec.getPrivateKey().toString('base64url'), subject: 'mailto:ops@example.com', errorCode: null };
+const { publicKey, privateKey } = webPush.generateVAPIDKeys();
+const config = { enabled: true, configured: true, publicKey, privateKey, subject: 'mailto:ops@example.com', errorCode: null };
 const sub = { endpoint: 'https://fcm.googleapis.com/example', expirationTime: null, keys: { p256dh: config.publicKey, auth: randomBytes(16).toString('base64url') } };
 const options = { ttlSeconds: 100, urgency: 'high', timeoutMs: 10000 };
 let calls = 0;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createECDH } from 'node:crypto';
+import webPush from 'web-push';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,8 +7,8 @@ import { openWebPushStore } from '../src/lib/web-push-store.ts';
 import { webPushHealthItem } from '../src/lib/system-health.ts';
 import { getEnabledSignalHubSystemdServices } from '../src/lib/signal-hub-services.ts';
 const dir = mkdtempSync(join(tmpdir(), 'push-health-')); const now = new Date('2026-10-02T02:00:00Z');
-const ec = createECDH('prime256v1'); ec.generateKeys();
-const env = { SIGNAL_HUB_RUNTIME_DIR: dir, WEB_PUSH_ENABLED: 'true', WEB_PUSH_VAPID_PUBLIC_KEY: ec.getPublicKey().toString('base64url'), WEB_PUSH_VAPID_PRIVATE_KEY: ec.getPrivateKey().toString('base64url'), WEB_PUSH_VAPID_SUBJECT: 'mailto:ops@example.com', SIGNAL_HUB_PUBLIC_ORIGIN: 'https://hub.example.com' };
+const { publicKey, privateKey } = webPush.generateVAPIDKeys();
+const env = { SIGNAL_HUB_RUNTIME_DIR: dir, WEB_PUSH_ENABLED: 'true', WEB_PUSH_VAPID_PUBLIC_KEY: publicKey, WEB_PUSH_VAPID_PRIVATE_KEY: privateKey, WEB_PUSH_VAPID_SUBJECT: 'mailto:ops@example.com', SIGNAL_HUB_PUBLIC_ORIGIN: 'https://hub.example.com' };
 try {
  assert.equal(webPushHealthItem({ ...env, WEB_PUSH_ENABLED: 'false' }, now).status, 'ok');
  assert.equal(webPushHealthItem({ ...env, WEB_PUSH_VAPID_PRIVATE_KEY: '' }, now).status, 'error');

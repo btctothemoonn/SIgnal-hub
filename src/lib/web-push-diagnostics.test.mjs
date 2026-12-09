@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createECDH, randomBytes, randomUUID } from "node:crypto";
+import webPush from "web-push";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,13 +11,11 @@ import { readWebPushDiagnostics } from "./web-push-diagnostics.ts";
 const dir = mkdtempSync(join(tmpdir(), "push-diagnostics-"));
 const now = new Date("2026-10-30T08:00:00.000Z");
 const nowMs = now.getTime();
-const ec = createECDH("prime256v1");
-ec.generateKeys();
-const privateKey = ec.getPrivateKey().toString("base64url");
+const { publicKey, privateKey } = webPush.generateVAPIDKeys();
 const env = {
   SIGNAL_HUB_RUNTIME_DIR: dir,
   WEB_PUSH_ENABLED: "true",
-  WEB_PUSH_VAPID_PUBLIC_KEY: ec.getPublicKey().toString("base64url"),
+  WEB_PUSH_VAPID_PUBLIC_KEY: publicKey,
   WEB_PUSH_VAPID_PRIVATE_KEY: privateKey,
   WEB_PUSH_VAPID_SUBJECT: "mailto:ops@example.com",
   SIGNAL_HUB_PUBLIC_ORIGIN: "https://hub.example.com",
@@ -24,7 +23,7 @@ const env = {
 const endpoint = "https://fcm.googleapis.com/secret-endpoint";
 try {
   const store = openWebPushStore(join(dir, "web-push.sqlite"));
-  const keys = { p256dh: ec.getPublicKey().toString("base64url"), auth: randomBytes(16).toString("base64url") };
+  const keys = { p256dh: publicKey, auth: randomBytes(16).toString("base64url") };
   const device = store.enrollDevice({
     subscription: { endpoint, keys },
     device: { deviceId: randomUUID(), deviceKey: randomBytes(32).toString("base64url") },

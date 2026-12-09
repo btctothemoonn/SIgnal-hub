@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { createECDH, randomBytes, randomUUID } from 'node:crypto';
+import webPush from 'web-push';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { openWebPushStore } from './web-push-store.ts';
 import { createAdminSessionToken } from './admin-auth.ts';
 import { createWebPushApiHandlers, revokePushForLogout } from './web-push-api.ts';
 const nowMs = Date.parse('2026-10-02T02:00:00Z');
-const ec = createECDH('prime256v1'); ec.generateKeys();
-const env = { ADMIN_PASSWORD: 'test-password', ADMIN_SESSION_SECRET: randomBytes(32).toString('hex'), WEB_PUSH_ENABLED: 'true', WEB_PUSH_VAPID_PUBLIC_KEY: ec.getPublicKey().toString('base64url'), WEB_PUSH_VAPID_PRIVATE_KEY: ec.getPrivateKey().toString('base64url'), WEB_PUSH_VAPID_SUBJECT: 'mailto:ops@example.com', SIGNAL_HUB_PUBLIC_ORIGIN: 'https://hub.example.com' };
+const { publicKey, privateKey } = webPush.generateVAPIDKeys();
+const env = { ADMIN_PASSWORD: 'test-password', ADMIN_SESSION_SECRET: randomBytes(32).toString('hex'), WEB_PUSH_ENABLED: 'true', WEB_PUSH_VAPID_PUBLIC_KEY: publicKey, WEB_PUSH_VAPID_PRIVATE_KEY: privateKey, WEB_PUSH_VAPID_SUBJECT: 'mailto:ops@example.com', SIGNAL_HUB_PUBLIC_ORIGIN: 'https://hub.example.com' };
 const cookie = `signal_hub_admin=${createAdminSessionToken(env, nowMs)}`;
 const store = openWebPushStore(':memory:');
 const deviceId = randomUUID(), deviceKey = randomBytes(32).toString('base64url');

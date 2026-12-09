@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import https from 'node:https';
 import { EventEmitter } from 'node:events';
-import { createECDH, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import webPush from 'web-push';
 import { createWebPushSender } from './web-push-sender.ts';
 
-const ec = createECDH('prime256v1'); ec.generateKeys();
-const config = { enabled: true, configured: true, publicKey: ec.getPublicKey().toString('base64url'), privateKey: ec.getPrivateKey().toString('base64url'), subject: 'mailto:ops@example.com', errorCode: null };
+const { publicKey, privateKey } = webPush.generateVAPIDKeys();
+const config = { enabled: true, configured: true, publicKey, privateKey, subject: 'mailto:ops@example.com', errorCode: null };
 const sub = { endpoint: 'https://fcm.googleapis.com/example', expirationTime: null, keys: { p256dh: config.publicKey, auth: randomBytes(16).toString('base64url') } };
 
 function useTransportFixture(t, mode = 'slow') {
