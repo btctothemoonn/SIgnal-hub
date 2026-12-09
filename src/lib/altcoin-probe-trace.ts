@@ -177,13 +177,16 @@ export function buildPath(transfers: readonly ProbeTransfer[], nodes: ReadonlyMa
     const sends = transfers.filter(pick);
     if (!sends.length) break;
     const next = new Set(sends.map((t) => t.to));
-    const allDeposits = [...next].every((a) => deposits.has(a));
-    const fromName = cur.size === 1 ? `${hop ? "二层中转" : "中转"} ${short([...cur][0])}` : `${cur.size} 个${hop ? "二层" : ""}中转`;
-    const toName = allDeposits ? `${next.size} 个充值地址` : `${next.size} 个${hop ? "下层" : "二层"}中转`;
+    const nextDeposits = [...next].filter((a) => deposits.has(a)).length;
+    const layerName = (h: number) => (h === 0 ? "中转" : `${["", "二", "三", "四", "五"][h] ?? h + 1}层中转`);
+    const fromName = cur.size === 1 ? `${layerName(hop)} ${short([...cur][0])}` : `${cur.size} 个${layerName(hop)}`;
+    const toName = nextDeposits === next.size ? `${next.size} 个充值地址`
+      : nextDeposits === 0 ? `${next.size} 个${layerName(hop + 1)}` : `${next.size} 个地址（${nextDeposits} 个为充值地址）`;
     group(pick, sends.length > 1 && cur.size === 1 ? `${fromName} 拆成 ${sends.length} 笔` : fromName, toName, false, true);
     layer = new Set([...next].filter((a) => !deposits.has(a)));
   }
   const exName = nodes.get(transfers.find((t) => deposits.has(t.from) && nodes.get(t.to)?.kind === "exchange")?.to ?? "")?.entity?.label ?? flow.exchange;
-  group((t) => deposits.has(t.from) && nodes.get(t.to)?.kind === "exchange", `${deposits.size} 个充值地址`, `${exName} 热钱包`, true, false);
+  const depName = deposits.size === 1 ? `充值地址 ${short([...deposits][0])}` : `${deposits.size} 个充值地址`;
+  group((t) => deposits.has(t.from) && nodes.get(t.to)?.kind === "exchange", depName, `${exName} 热钱包`, true, false);
   return rows;
 }

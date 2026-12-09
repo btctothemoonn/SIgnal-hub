@@ -41,12 +41,16 @@ test("lookup is case insensitive and chain scoped, with manual overrides", () =>
     assert.equal(lookup("ethereum", address), null);
     importProbeLabels(db, [{ ...seeded, address: address.toUpperCase() }]);
     assert.deepEqual(lookup("ethereum", address.toUpperCase()), seeded);
-    assert.equal(lookup("base", address), null);
+    // Exchange hot wallets are the same EOA on every EVM chain: borrowed from Ethereum, marked inferred.
+    assert.deepEqual(lookup("base", address), { ...seeded, chain: "base", source: "inferred" });
+    const mm = "0x00000000000000000000000000000000000000aa";
+    importProbeLabels(db, [mapSeedLabel("ethereum", mm, "Wintermute", ["market-maker"])]);
+    assert.equal(lookup("base", mm), null);
     const manual = { ...seeded, label: "KuCoin: verified wallet", source: "own_db" };
     importProbeLabels(db, [manual]);
     importProbeLabels(db, [seeded]);
     assert.deepEqual(lookup("ethereum", address), manual);
-    assert.equal(db.prepare("SELECT count(*) AS count FROM probe_labels").get().count, 2);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM probe_labels").get().count, 3);
   } finally {
     db.close();
   }

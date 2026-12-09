@@ -86,11 +86,19 @@ export function createLabelLookup(db: DatabaseSync): LabelLookup {
     ORDER BY source DESC
     LIMIT 1
   `);
-  return (chain, address) => {
-    const row = find.get(chain, address) as (Omit<ProbeLabel, "exchange"> & { exchange: string | null }) | undefined;
+  const read = (chain: ProbeChain, address: string) => {
+    const row = find.get(chain, address.toLowerCase()) as (Omit<ProbeLabel, "exchange"> & { exchange: string | null }) | undefined;
     if (!row) return null;
     const { exchange, ...entity } = row;
     return exchange ? { ...entity, exchange } : entity;
+  };
+  return (chain, address) => {
+    const own = read(chain, address);
+    if (own || chain === "ethereum") return own;
+    // Exchanges run the same EOA hot wallets on every EVM chain, and the seed data is mostly Ethereum. Borrow only
+    // exchange labels (a contract at the same address on another chain can be something else entirely).
+    const eth = read("ethereum", address);
+    return eth && eth.role === "exchange_hot" ? { ...eth, chain, source: "inferred" } : null;
   };
 }
 

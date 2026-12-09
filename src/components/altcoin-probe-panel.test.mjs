@@ -181,7 +181,7 @@ try {
   // 7. Page wiring check: /alerts crypto tab mounts AltcoinProbePanel below MarketRunnerBoard.
   const focusSource = readFileSync(join(directory, "market-focus-page.tsx"), "utf8");
   assert.match(focusSource, /AltcoinProbePanel/);
-  assert.match(focusSource, /ALTCOIN_PROBE_FIXTURE/);
+  assert.match(focusSource, /readProbeSnapshot/);
 
   console.log("ok - altcoin probe panel: dayVerdict, tags, expand/collapse, path, chart markers, bold, AI badge, empty & errors");
 } finally {

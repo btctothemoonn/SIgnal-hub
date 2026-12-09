@@ -3,7 +3,7 @@ import { AltcoinProbePanel } from "@/components/altcoin-probe-panel";
 import { AppShell } from "@/components/app-shell";
 import { MarketEquityBoard } from "@/components/market-equity-board";
 import { MarketRunnerBoard } from "@/components/market-runner-board";
-import { ALTCOIN_PROBE_FIXTURE } from "@/lib/altcoin-probe-fixture";
+import { readProbeSnapshot } from "@/lib/altcoin-probe-worker";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import type { MarketBoardMarket } from "@/lib/market-signals";
 import { getMarketEquityBoardData } from "@/lib/market-equities-view";
@@ -46,9 +46,18 @@ export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
       {"offHours" in data ? <MarketEquityBoard initialData={data} /> : (
         <>
           <MarketRunnerBoard initialData={data} />
-          <AltcoinProbePanel snapshot={ALTCOIN_PROBE_FIXTURE} />
+          <AltcoinProbePanel snapshot={readProbeSnapshotSafe()} />
         </>
       )}
     </AppShell>
   );
+}
+
+// The probe store is written by the market worker; a missing or locked file must not break the board.
+function readProbeSnapshotSafe() {
+  try {
+    return readProbeSnapshot();
+  } catch (error) {
+    return { generatedAtMs: Date.now(), dayVerdict: null, cases: [], calendar: [], errors: [`尽调数据暂不可读：${error instanceof Error ? error.message : String(error)}`.slice(0, 120)] };
+  }
 }
