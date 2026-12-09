@@ -8,8 +8,12 @@ export type ProbeLabel = Omit<ProbeEntity, "source" | "safe" | "walletSimple"> &
   source: "label_db" | "own_db";
 };
 
-// Ethereum addresses independently verified during the STRK acceptance replay.
+// Ethereum addresses independently verified during the STRK and ZETA acceptance replays.
 const VERIFIED_ETHEREUM_LABELS = new Map<string, ProbeEntity>([
+  ["0xab782bc7d4a2b306825de5a7730034f8f63ee1bc", {
+    chain: "ethereum", address: "0xab782bc7d4a2b306825de5a7730034f8f63ee1bc",
+    label: "Bitvavo: Hot 3", role: "exchange_hot", exchange: "Bitvavo", source: "label_db",
+  }],
   ["0x690c3eebf6ee237f00fc96f9766282f096c191cc", {
     chain: "ethereum", address: "0x690c3eebf6ee237f00fc96f9766282f096c191cc",
     label: "Binance 151", role: "exchange_hot", exchange: "Binance", source: "label_db",

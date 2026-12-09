@@ -30,6 +30,24 @@ export type ProbeEntity = {
 
 export type LabelLookup = (chain: ProbeChain, address: string) => ProbeEntity | null;
 
+export const PROBE_ATTRIBUTION_VERSION = "altcoin-probe-v2";
+
+/** Evidence for one mined Transfer log. Raw units preserve ERC-20 precision. */
+export type ProbeTransferEvidence = {
+  tx: string;
+  blockNumber: number;
+  blockHash: string;
+  transactionIndex: number;
+  logIndex: number;
+  atMs: number;
+  from: string;
+  to: string;
+  rawAmount: string;
+  decimals: number;
+  amount: number;
+  creditedAmount: number;
+};
+
 /** One hop of the money path table. */
 export type ProbePathRow = {
   fromMs: number;
@@ -38,12 +56,14 @@ export type ProbePathRow = {
   to: string;             // e.g. "中转 0x8679" or "6 个充值地址"
   amount: number;         // tokens
   amountText: string;     // "1620 万" or "724 — 907 万 / 笔"
+  transfers?: ProbeTransferEvidence[];
   highlight: boolean;     // the hop that lands on an exchange / the key move
 };
 
 export type ProbeTag = "项目方充值" | "大户充值" | "名人买入" | "提币新地址" | "做市商" | "量化空军" | "囤币";
 
 export type ProbeCase = {
+  attributionVersion?: typeof PROBE_ATTRIBUTION_VERSION;
   id: string;             // `${symbol}-${openedAtMs}`
   symbol: string;         // "EDEN"
   chain: ProbeChain;

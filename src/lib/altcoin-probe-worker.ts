@@ -1,3 +1,4 @@
+import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 // 山寨尽调 worker: open a case when the runner board flags a coin (主升中 / 庄撤退) or it gains ≥ 40% in 24h, then
 // every cycle re-read its last 24h of large transfers on ETH/BSC/Base, trace them, and write a ProbeCase card.
 import { mkdirSync } from "node:fs";
@@ -25,7 +26,7 @@ export const PROBE_RULES = {
   maxNewCasesPerCycle: 4,
   maxCasesPerCycle: 8,
   contractCacheMs: 7 * 24 * 3600_000,
-  ruleVersion: "altcoin-probe-v1",
+  ruleVersion: PROBE_ATTRIBUTION_VERSION,
 } as const;
 
 type CaseRow = { id: string; symbol: string; perp: string; trigger: ProbeCase["trigger"]; openedAtMs: number; card: ProbeCase | null; pushed: string[] };
@@ -39,9 +40,13 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     CREATE INDEX IF NOT EXISTS probe_cases_symbol ON probe_cases(symbol, opened_at);
     CREATE TABLE IF NOT EXISTS probe_contracts (symbol TEXT PRIMARY KEY, json TEXT, checked_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS probe_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+  const readCard = (json: unknown) => {
+    const card = json ? JSON.parse(String(json)) as ProbeCase : null;
+    return card?.attributionVersion === PROBE_ATTRIBUTION_VERSION ? card : null;
+  };
   const toRow = (r: Record<string, unknown>): CaseRow => ({
     id: String(r.id), symbol: String(r.symbol), perp: String(r.perp), trigger: r.trig as CaseRow["trigger"], openedAtMs: Number(r.opened_at),
-    card: r.card_json ? JSON.parse(String(r.card_json)) as ProbeCase : null, pushed: JSON.parse(String(r.pushed_json)) as string[],
+    card: readCard(r.card_json), pushed: JSON.parse(String(r.pushed_json)) as string[],
   });
   return {
     db,
@@ -81,7 +86,7 @@ export function readProbeSnapshot(nowMs = Date.now(), store?: ProbeStore): Probe
     const cases = s.openCases(nowMs).map(r => r.card).filter((c): c is ProbeCase => !!c).sort((a, b) => b.amountUsd - a.amountUsd);
     return {
       generatedAtMs: Number(s.meta("generatedAt") ?? 0) || nowMs,
-      dayVerdict: s.meta("dayVerdict"),
+      dayVerdict: cases.length ? s.meta(PROBE_ATTRIBUTION_VERSION + ":dayVerdict") : null,
       cases, calendar: JSON.parse(s.meta("calendar") ?? "[]"), errors: JSON.parse(s.meta("errors") ?? "[]"),
     };
   } finally { if (own) s.close(); }
@@ -98,31 +103,6 @@ export function pickTriggers(board: { symbol: string; stage: string }[], tickers
     if (!out.has(t.symbol)) out.set(t.symbol, { perp: t.symbol, trigger: "gain24h" });
   }
   return [...out.values()];
-}
-
-/**
- * Unlabelled big receivers with a huge nonce are exchange hot wallets (same rule as /watch, lower bar because L2 and
- * BSC hot wallets are younger). The exchange name stays unknown; the card says 未标注交易所.
- */
-export const HOT_WALLET_NONCE = 200_000;
-export async function probeHotWallets(reader: ChainReader, transfers: readonly { to: string; amount: number }[], lookup: LabelLookup) {
-  const inflow = new Map<string, number>();
-  for (const t of transfers) inflow.set(t.to.toLowerCase(), (inflow.get(t.to.toLowerCase()) ?? 0) + t.amount);
-  const hot = new Set<string>();
-  for (const [address] of [...inflow].sort((a, b) => b[1] - a[1]).slice(0, 6)) {
-    if (lookup(reader.chain, address)) continue;
-    try {
-      const nonce = parseInt(await reader.rpc<string>("eth_getTransactionCount", [address, "latest"]), 16);
-      if (nonce >= HOT_WALLET_NONCE && (await reader.code(address)).length <= 2) hot.add(address);
-    } catch { /* skip */ }
-  }
-  return hot;
-}
-
-export function withHotWallets(base: LabelLookup, hot: ReadonlySet<string>): LabelLookup {
-  return (chain, address) => base(chain, address) ?? (hot.has(address.toLowerCase())
-    ? { address, chain, label: `未标注交易所 ${address.slice(0, 6)}`, role: "exchange_hot", exchange: "未标注交易所", source: "nonce" }
-    : null);
 }
 
 /** Wrap the label DB with Safe probing for the few source addresses that matter. */
@@ -172,7 +152,7 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
     try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }
     const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price);
     if (!transfers.length) continue;
-    const labelled = withHotWallets(ctx.lookup, await probeHotWallets(reader, transfers, ctx.lookup));
+    const labelled = ctx.lookup;
     const first = traceTransfers(chain, transfers, labelled);
     const sources = first.flows.flatMap(f => f.sources);
     const lookup = sources.length ? await enrichSources(chain, labelled, sources, ctx.fetchImpl, ctx.env) : labelled;

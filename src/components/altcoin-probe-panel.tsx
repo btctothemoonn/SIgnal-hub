@@ -42,6 +42,17 @@ const CHAIN_LABELS: Record<ProbeChain, string> = {
   base: "BASE",
 };
 
+const EXPLORERS: Record<ProbeChain, string> = {
+  ethereum: "https://etherscan.io", bsc: "https://bscscan.com", base: "https://basescan.org",
+};
+
+function tokenUnits(raw: string, decimals: number) {
+  if (!decimals) return raw;
+  const value = raw.padStart(decimals + 1, "0");
+  const fraction = value.slice(-decimals).replace(/0+$/, "");
+  return value.slice(0, -decimals) + (fraction ? "." + fraction : "");
+}
+
 const TAG_STYLE: Record<ProbeTag, string> = {
   项目方充值: "border border-danger/25 bg-danger-soft text-danger",
   大户充值: "border border-danger/25 bg-danger-soft text-danger",
@@ -471,7 +482,7 @@ function CaseCard({
             <div className="min-w-0 rounded-lg border border-line bg-workspace-surface p-3" data-probe-path>
               <div className="mb-2 flex items-baseline justify-between gap-2">
                 <h4 className="text-xs font-bold text-foreground">资金路径</h4>
-                <span className="text-[11px] text-muted">按链上流转顺序 · UTC+8</span>
+                <span className="text-[11px] text-muted">路径时间 UTC+8 · 数量按可追溯资金计算</span>
               </div>
               {item.path.length > 0 ? (
                 <div className="min-w-0">
@@ -481,7 +492,7 @@ function CaseCard({
                   >
                     <span>时间</span>
                     <span>路径</span>
-                    <span className="text-right">数量</span>
+                    <span className="text-right">归因数量</span>
                   </div>
                   <ol className="divide-y divide-line">
                     {item.path.map((row, index) => (
@@ -509,6 +520,22 @@ function CaseCard({
                         >
                           {row.amountText}
                         </span>
+                        {row.transfers?.length ? (
+                          <details className="col-span-full min-w-0 text-[11px] font-normal text-muted">
+                            <summary className="cursor-pointer">查看链上记录（{row.transfers.length} 笔）</summary>
+                            <ul className="mt-1 space-y-1 break-all">
+                              {row.transfers.map(t => (
+                                <li key={t.tx + ":" + t.logIndex}>
+                                  <time dateTime={new Date(t.atMs).toISOString()}>{new Date(t.atMs).toISOString().replace("T", " ").slice(0, 19)} UTC</time>
+                                  {" · "}{tokenUnits(t.rawAmount, t.decimals)} {item.symbol}
+                                  {t.creditedAmount < t.amount && <> · 其中按路径归因约 {t.creditedAmount.toLocaleString("zh-CN", {maximumSignificantDigits: 12})} 枚</>}
+                                  {" · "}<a href={`${EXPLORERS[item.chain]}/tx/${t.tx}#eventlog`} className="underline" target="_blank" rel="noreferrer">{t.tx}</a>
+                                  {" · 日志 "}{t.logIndex}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        ) : null}
                       </li>
                     ))}
                   </ol>

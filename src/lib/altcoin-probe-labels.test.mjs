@@ -34,7 +34,7 @@ test("STRK replay names Binance 151 and the 2/3 WalletSimple without attributing
     assert.equal(card.stats[1].sub, "2/3 WalletSimple");
     assert.equal(card.path[0].from, "多签 0x7e65");
     assert.equal(card.path.at(-1).to, "Binance 151 热钱包");
-    assert.equal(card.amountTokens, 9054680);
+    assert.equal(card.amountTokens, 9054296);
     assert.doesNotMatch(card.why.join(" "), /项目方|直接充值/);
 
     importProbeLabels(db, [{ ...lookup("ethereum", binance), label: "Binance manual", source: "own_db" }]);

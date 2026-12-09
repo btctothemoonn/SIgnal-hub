@@ -87,6 +87,8 @@
 
 ## 山寨尽调独立验收（Codex，2026-12-09）
 
+**归因修复复验（事项 #37/#38）**：在 `codex/altcoin-probe-accept` 修复资金先后、nonce 误判和逐笔证据。新卡按来源归因，保留区块时间、哈希、日志序号和精确原额。五笔 Ethereum 回执回放中，STRK 的三笔均可核对，末端 9,054,680 枚中仅 9,054,296 枚可追到 2/3 WalletSimple；ZETA 两笔进入 Bitvavo Hot 3。BSC/Base 使用合成节点回包验证，尚无两链实卡。下文为修复前的验收记录。
+
 - 验收基线 `d3d222d`。推送幂等修复 `3edbe65`。地址识别修复 `ab0a901` 补入已核验的 Ethereum 地址，Binance 151 命中标签库，STRK 来源显示 `2/3 WalletSimple` 且保留「大户充值」。卡片标题变化时重新生成 AI 结论。STRK 三跳回放验证末端、来源和归集量，地址仅在 Ethereum 生效，手工标签保有优先级。
 - VPS Node `v24.22.1` 对 `ab0a901` 在独立 `/tmp` 目录复验。全量 `node --test` 覆盖 308 个测试文件，557 项通过、0 失败、0 跳过。`tsc --noEmit`、19 个改动文件的 ESLint 和 `next build --webpack` 均通过。构建有 `tiger-holdings.ts` 既有动态 `require` 警告。
 - VPS 实跑基线 2026-12-09 16:53:41 UTC。使用生产信号库的只读 SQLite 快照、独立临时运行目录、Ankr 节点和生产 MiniMax-M3 设置。导入 987 条标签（ETH 894、BSC 88、Base 5）。`opened=4`、`carded=2`、`pushed=0`，唯一错误 `BLESS: coingecko 429`。实跑目录已清理。

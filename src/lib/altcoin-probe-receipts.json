@@ -1,0 +1,62 @@
+[
+  {
+    "symbol": "STRK",
+    "token": "0xca14007eff0db1f8135f4c25b34de49ab0d42766",
+    "tx": "0x4b4ffa30fd744b4356fc11fa96dc9cc9cabf1e1141c072ed2fb13edf1e8da7d9",
+    "blockNumber": 26587499,
+    "transactionIndex": 148,
+    "logIndex": 483,
+    "atMs": 1796757383000,
+    "from": "0x7e65bb7ae3e7bf4fc08fbf9ecf06816cb1882320",
+    "to": "0xb8ffb182038836666f1fc350b943c6b2cdaf4193",
+    "rawAmount": "9054296000000000000000000"
+  },
+  {
+    "symbol": "STRK",
+    "token": "0xca14007eff0db1f8135f4c25b34de49ab0d42766",
+    "tx": "0x89ef9113ff6e760056e877e67dbaf3a490b51600494b88785144bc2fab30a691",
+    "blockNumber": 26587627,
+    "transactionIndex": 333,
+    "logIndex": 525,
+    "atMs": 1796758931000,
+    "from": "0xb8ffb182038836666f1fc350b943c6b2cdaf4193",
+    "to": "0x112c5698e6ce9ab30ad4654de9005c2481f3e333",
+    "rawAmount": "9054680000000000000000000"
+  },
+  {
+    "symbol": "STRK",
+    "token": "0xca14007eff0db1f8135f4c25b34de49ab0d42766",
+    "tx": "0x1a401ac1979fbcf1ebeba053fd6c753e0ca8f31500eee27e5023089810c2b0f7",
+    "blockNumber": 26587657,
+    "transactionIndex": 368,
+    "logIndex": 962,
+    "atMs": 1796759291000,
+    "from": "0x112c5698e6ce9ab30ad4654de9005c2481f3e333",
+    "to": "0x690c3eebf6ee237f00fc96f9766282f096c191cc",
+    "rawAmount": "9054680000000000000000000"
+  },
+  {
+    "symbol": "ZETA",
+    "token": "0xf091867ec603a6628ed83d274e835539d82e9cc8",
+    "tx": "0x716948aee059bc40d8af4bf5dc1fff8269021a901f47ae9da25ff95bdfaf6790",
+    "blockNumber": 26591646,
+    "transactionIndex": 163,
+    "logIndex": 813,
+    "atMs": 1796807411000,
+    "from": "0xa8823ac8ec14445dad066f5fff448f2c20709e50",
+    "to": "0xab782bc7d4a2b306825de5a7730034f8f63ee1bc",
+    "rawAmount": "2000000000000000000000000"
+  },
+  {
+    "symbol": "ZETA",
+    "token": "0xf091867ec603a6628ed83d274e835539d82e9cc8",
+    "tx": "0x47afcb9f36edb659a7dcd457a2732a1e50312b60941350c5abe5489bdcc85edb",
+    "blockNumber": 26592202,
+    "transactionIndex": 293,
+    "logIndex": 447,
+    "atMs": 1796814143000,
+    "from": "0xa8823ac8ec14445dad066f5fff448f2c20709e50",
+    "to": "0xab782bc7d4a2b306825de5a7730034f8f63ee1bc",
+    "rawAmount": "3435713130593424373729895"
+  }
+]

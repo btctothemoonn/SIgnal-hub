@@ -16,15 +16,19 @@ export function probeRpcUrls(chain: ProbeChain, env: EnvLike): string[] {
   return [...extra("PROBE_BSC_RPC"), "https://bsc-rpc.publicnode.com", ...extra("WATCH_COIN_BSC_RPC")];
 }
 
-/** Max blocks per eth_getLogs and seconds per block. */
-const CHAIN_SPEC: Record<ProbeChain, { span: number; blockSec: number }> = {
-  ethereum: { span: 2_000, blockSec: 12 },
-  base: { span: 5_000, blockSec: 2 },
-  bsc: { span: 5_000, blockSec: 0.45 },
+/** Max blocks per eth_getLogs. */
+const CHAIN_SPEC: Record<ProbeChain, { span: number; typicalBlockMs: number }> = {
+  ethereum: { span: 2_000, typicalBlockMs: 12_000 },
+  base: { span: 5_000, typicalBlockMs: 2_000 },
+  bsc: { span: 5_000, typicalBlockMs: 450 },
 };
+
+type BlockHeader = { number: string; timestamp: string; hash: string };
 
 export class ChainReader {
   private calls = 0;
+  private blockHashes = new Map<number,string>();
+  private blockTimes = new Map<number, number>();
   readonly chain: ProbeChain;
   private urls: string[];
   private fetchImpl: FetchLike;
@@ -34,39 +38,80 @@ export class ChainReader {
     this.chain = chain; this.urls = urls; this.fetchImpl = fetchImpl; this.budget = budget;
   }
 
-  async rpc<T>(method: string, params: unknown[]): Promise<T> {
-    let last: unknown = null;
+  private async request<T>(payload: unknown, parse: (value: unknown) => T): Promise<T> {
+    let last: unknown;
     for (const url of this.urls) {
-      if (this.calls++ >= this.budget) throw new Error(`${this.chain} RPC budget used up`);
+      if (this.calls >= this.budget) throw new Error(`${this.chain} RPC budget used up`);
+      this.calls++;
       try {
-        const res = await this.fetchImpl(url, {
+        const response = await this.fetchImpl(url, {
           method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(20_000),
+          body: JSON.stringify(payload), signal: AbortSignal.timeout(20_000),
         });
-        const json = await res.json() as { result?: T; error?: { message?: string } };
-        if (json.error) throw new Error(json.error.message ?? "rpc error");
-        return json.result as T;
+        if (!response.ok) throw new Error(`RPC HTTP ${response.status}`);
+        return parse(await response.json());
       } catch (error) { last = error; }
     }
-    throw last instanceof Error ? last : new Error(String(last));
+    throw last instanceof Error ? last : new Error("RPC unavailable");
   }
 
-  async latest() { return parseInt(await this.rpc<string>("eth_blockNumber", []), 16); }
-  async blockTime(n: number) {
-    const b = await this.rpc<{ timestamp: string } | null>("eth_getBlockByNumber", [`0x${n.toString(16)}`, false]);
-    if (!b) throw new Error(`${this.chain} block ${n} missing`);
-    return parseInt(b.timestamp, 16) * 1000;
+  async rpc<T>(method: string, params: unknown[]): Promise<T> {
+    return this.request({ jsonrpc: "2.0", id: 1, method, params }, value => {
+      const json = value as {result?: T; error?: {message?: string}};
+      if (json.error || !("result" in json)) throw new Error(json.error?.message ?? "Missing RPC result");
+      return json.result as T;
+    });
   }
 
-  /** First block at or after `ms`: estimate from block time, then correct with two probes. */
-  async blockAt(ms: number, latest: number, latestMs: number) {
-    const { blockSec } = CHAIN_SPEC[this.chain];
-    let guess = Math.max(1, latest - Math.round((latestMs - ms) / 1000 / blockSec));
-    for (let i = 0; i < 2; i++) {
-      const t = await this.blockTime(guess);
-      guess = Math.min(latest, Math.max(1, guess + Math.round((ms - t) / 1000 / blockSec)));
+  async latest() { return Number(await this.rpc<string>("eth_blockNumber", [])); }
+  private recordHeader(block: number, header: BlockHeader | null, expectedHash?: string) {
+    if (!header || Number(header.number) !== block || !/^0x[0-9a-f]+$/i.test(header.timestamp)
+        || (expectedHash && header.hash?.toLowerCase() !== expectedHash)) throw new Error(`${this.chain} missing or changed block ${block}`);
+    this.blockTimes.set(block, Number(header.timestamp) * 1000);
+    if (header.hash) this.blockHashes.set(block, header.hash.toLowerCase());
+  }
+  async blockTime(block: number) {
+    if (!this.blockTimes.has(block)) {
+      const header = await this.rpc<BlockHeader | null>("eth_getBlockByNumber", [`0x${block.toString(16)}`, false]);
+      this.recordHeader(block, header);
     }
-    return guess;
+    return this.blockTimes.get(block)!;
+  }
+
+  private async loadHeaders(blocks: Map<number, string>) {
+    const missing = [...blocks].filter(([n, hash]) => this.blockHashes.get(n) !== hash);
+    // A hot token can occupy hundreds of blocks. Keep both the batch payload and HTTP budget bounded.
+    for (let i = 0; i < missing.length; i += 20) {
+      const batch = missing.slice(i, i + 20);
+      const calls = batch.map(([n]) => ({jsonrpc:"2.0", id:n, method:"eth_getBlockByNumber", params:[`0x${n.toString(16)}`,false]}));
+      const headers = await this.request(calls, value => {
+        if (!Array.isArray(value)) throw new Error("RPC does not support batched block headers");
+        return new Map(value.map(r => [r.id, r.result as BlockHeader | null]));
+      }).catch(() => null);
+      for (const [n, hash] of batch) {
+        const header = headers?.get(n) ?? await this.rpc<BlockHeader | null>("eth_getBlockByNumber", [`0x${n.toString(16)}`,false]);
+        this.recordHeader(n, header, hash);
+      }
+    }
+  }
+
+  /** Find the inclusive lower bound by block timestamp; retained logs reuse the header cache. */
+  async blockAt(ms: number, latest: number, latestMs: number) {
+    if (ms > latestMs) return latest;
+    // Keep historical header queries near the requested window on pruned public nodes.
+    let step = Math.max(1, Math.ceil((latestMs - ms) / CHAIN_SPEC[this.chain].typicalBlockMs));
+    let hi = latest, lo = Math.max(0, hi - step);
+    while (lo > 0 && await this.blockTime(lo) >= ms) {
+      hi = lo;
+      step *= 2;
+      lo = Math.max(0, hi - step);
+    }
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (await this.blockTime(mid) < ms) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   async decimals(token: string) {
@@ -78,38 +123,54 @@ export class ChainReader {
 
   async code(address: string) { return await this.rpc<string>("eth_getCode", [address, "latest"]); }
 
-  /**
-   * Transfers of `token` in [fromMs, now] at or above `minTokens`. Block times are interpolated from the window
-   * ends (accurate to about a minute), so no per-block lookups are needed.
-   */
+  /** Fetch the actual header once per qualifying block; fail the scan on incomplete evidence. */
   async transfers(token: string, decimals: number, fromMs: number, minTokens: number): Promise<ProbeTransfer[]> {
     const latest = await this.latest();
     const latestMs = await this.blockTime(latest);
     const first = await this.blockAt(fromMs, latest, latestMs);
-    const firstMs = await this.blockTime(first);
-    const msPerBlock = latest > first ? (latestMs - firstMs) / (latest - first) : 0;
     const { span } = CHAIN_SPEC[this.chain];
     const scale = BigInt(10) ** BigInt(decimals);
-    const minRaw = BigInt(Math.floor(minTokens)) * scale;
-    const out: ProbeTransfer[] = [];
+    const events: ProbeTransfer[] = [];
+    const seen = new Map<string, string>();
+    const largeSenders = new Set<string>(), largeReceivers = new Set<string>();
     for (let from = first; from <= latest; from += span) {
       const to = Math.min(latest, from + span - 1);
-      const logs = await this.rpc<{ topics: string[]; data: string; blockNumber: string; transactionHash: string }[]>("eth_getLogs", [
+      const logs = await this.rpc<{ topics: string[]; data: string; blockNumber: string; blockHash: string; transactionHash: string; transactionIndex: string; logIndex: string; removed?: boolean }[]>("eth_getLogs", [
         { address: token, topics: [TRANSFER_TOPIC], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` },
       ]);
       for (const log of logs) {
-        if (log.topics.length < 3 || log.data === "0x") continue;
+        if (log.removed || log.topics.length !== 3 || log.data === "0x") continue;
         const raw = BigInt(log.data);
-        if (raw < minRaw) continue;
-        const block = parseInt(log.blockNumber, 16);
-        out.push({
-          atMs: Math.round(firstMs + (block - first) * msPerBlock),
-          from: `0x${log.topics[1].slice(26)}`, to: `0x${log.topics[2].slice(26)}`,
-          amount: Number(raw / scale) + Number(raw % scale) / Number(scale), tx: log.transactionHash,
-        });
+        if (raw === BigInt(0)) continue;
+        const block = Number(log.blockNumber), logIndex = Number(log.logIndex);
+        if (![log.transactionHash,log.blockHash].every(h => /^0x[0-9a-f]{64}$/i.test(h)) ||
+            ![log.transactionIndex,log.logIndex].every(v => /^0x[0-9a-f]+$/i.test(v)) ||
+            !Number.isSafeInteger(block) || block < from || block > to) throw new Error(`${this.chain} invalid transfer log`);
+        const blockHash = log.blockHash.toLowerCase(), key = `${block}:${logIndex}`;
+        if (seen.has(key)) {
+          if (seen.get(key) !== blockHash) throw new Error(`${this.chain} inconsistent transfer logs`);
+          continue;
+        }
+        seen.set(key,blockHash);
+        const sender = `0x${log.topics[1].slice(-40)}`.toLowerCase(), receiver = `0x${log.topics[2].slice(-40)}`.toLowerCase();
+        if (sender === receiver) continue;
+        const amount = Number(raw/scale) + Number(raw%scale)/Number(scale);
+        const inventoryOnly = amount < minTokens;
+        if (!inventoryOnly) {largeSenders.add(sender); largeReceivers.add(receiver);}
+        events.push({from:sender,to:receiver, amount, inventoryOnly, atMs:0, blockNumber:block, blockHash, transactionIndex:Number(log.transactionIndex),
+          logIndex, rawAmount:raw.toString(), decimals, tx:log.transactionHash});
       }
     }
-    return out;
+    // Small movements at intermediaries consume/add inventory, but cannot seed a reportable path.
+    const intermediaries = new Set([...largeReceivers].filter(a => largeSenders.has(a)));
+    const retained = events.filter(t => !t.inventoryOnly || intermediaries.has(t.from) || intermediaries.has(t.to));
+    const blocks = new Map<number,string>();
+    for (const t of retained) {
+      if (blocks.has(t.blockNumber) && blocks.get(t.blockNumber) !== t.blockHash) throw new Error(`${this.chain} inconsistent block hashes`);
+      blocks.set(t.blockNumber,t.blockHash);
+    }
+    await this.loadHeaders(blocks);
+    return retained.map(t => ({...t,atMs:this.blockTimes.get(t.blockNumber)!})).filter(t=>t.atMs >= fromMs);
   }
 }
 

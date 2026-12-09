@@ -1,4 +1,5 @@
 // 山寨尽调: turn one coin's trace + market data into a ProbeCase card (pure; the AI only rewrites verdict/why/next).
+import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 import type { ProbeCase, ProbeChain, ProbeTag } from "./altcoin-probe-types.ts";
 import { short, wan, type TraceResult } from "./altcoin-probe-trace.ts";
 
@@ -40,6 +41,7 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
   const pos = input.positioning;
   const derivatives = { oiChange24hPct: pos.oiChange24hPct, retailLongShort: pos.retailLongShort, topLongShort: pos.topLongShort, hlPosition: input.hlPosition };
   const common = {
+    attributionVersion: PROBE_ATTRIBUTION_VERSION as typeof PROBE_ATTRIBUTION_VERSION,
     id: `${input.symbol}-${input.openedAtMs}`, symbol: input.symbol, chain: input.chain, contract: input.contract,
     openedAtMs: input.openedAtMs, updatedAtMs: input.nowMs, trigger: input.trigger, change24hPct: input.change24hPct, price,
     derivatives, priceSeries: input.closes, verdictSource: "rule" as const,
@@ -53,7 +55,7 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
     const safes = srcNodes.filter(n => n.entity?.safe);
     const walletSimpleInfo = srcNodes.find(n => n.entity?.walletSimple)?.entity?.walletSimple;
     const walletSimpleText = walletSimpleInfo ? `${walletSimpleInfo.threshold}/${walletSimpleInfo.owners} WalletSimple` : null;
-    const projectAttributed = srcNodes.some(n => n.entity?.role === "project" || (n.entity?.role === "multisig" && !n.entity.walletSimple));
+    const projectAttributed = srcNodes.every(n => n.entity?.role === "project");
     const multisigCount = srcNodes.filter(n => n.entity?.safe || n.entity?.walletSimple).length;
     const tag: ProbeTag = projectAttributed ? "项目方充值" : "大户充值";
     const s0 = safes[0]?.entity?.safe;
@@ -83,14 +85,14 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       path: trace.path,
       markers: trace.path.filter(r => r.highlight || flow.sources.some(s => r.from.includes(short(s)))).map(r => ({ atMs: r.fromMs, amount: r.amount, text: `${hm(r.fromMs)} ${r.from} → ${r.to} ${r.amountText}` })),
       why: [
-        `币来自 **${projectAttributed ? "项目方多签" : walletSimpleText ? `${walletSimpleText} 多签` : "大户地址"}**，经 ${flow.hops - 1} 层中转进 **${ex}**`,
+        `币来自 **${projectAttributed ? "已标注项目方地址" : walletSimpleText ? `${walletSimpleText} 多签` : multisigCount ? "多签钱包" : "大户地址"}**，经 ${flow.hops - 1} 层中转进 **${ex}**`,
         flow.depositAddresses.length > 1 ? `拆成 **${flow.depositAddresses.length} 个充值地址** 归集，常见于分批出货或做市备货`
           : flow.hops > 1 ? "资金经中间地址归集进交易所" : "资金直接进入交易所地址",
         after ? `${after}` : "币价反应待观察",
       ],
       next: [
         `${flow.exchange} 盘口有没有 **持续卖压**`,
-        `${projectAttributed || walletSimpleText ? "多签" : "大户"}会不会 **继续往交易所打币**`,
+        `${multisigCount ? "多签" : projectAttributed ? "项目方" : "大户"}会不会 **继续往交易所打币**`,
         pos.retailLongShort !== null ? `散户多空比 ${pos.retailLongShort.toFixed(2)}${pos.retailLongShort < 0.8 ? "，**空头扎堆** 有轧空风险" : pos.retailLongShort > 1.5 ? "，**多头拥挤**" : ""}` : "合约持仓变化",
       ],
       verdict: `${input.symbol} ${projectAttributed ? "项目方" : walletSimpleText ? "多签" : "大户"}${span(flow.lastMs - startMs)}内往 ${flow.exchange} 充了 ${wan(flow.amount)}枚（约 ${usdWan(amountUsd)}），${after || "留意卖压"}`,
@@ -114,7 +116,7 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       { label: "接收地址", value: `${addrs.length} 个`, sub: exs.join(" / "), tone: "info" },
       priceCard, oiCard,
     ],
-    path: big.slice(0, 8).map(w => ({ fromMs: w.atMs, toMs: w.atMs, from: w.exchange, to: `地址 ${short(w.to)}`, amount: w.amount, amountText: wan(w.amount), highlight: true })),
+    path: big.map(w => ({ transfers: [{...w.transfer, creditedAmount: w.amount}], fromMs: w.atMs, toMs: w.atMs, from: w.exchange, to: `地址 ${short(w.to)}`, amount: w.amount, amountText: wan(w.amount), highlight: true })),
     markers: big.slice(0, 8).map(w => ({ atMs: w.atMs, amount: w.amount, text: `${hm(w.atMs)} ${w.exchange} → ${short(w.to)} ${wan(w.amount)}` })),
     why: ["币从交易所 **提到未标注地址**", addrs.length > 1 ? `分散到 **${addrs.length} 个地址**` : "集中到 **一个地址**", "提币通常是囤币或场外交割，不是直接卖压"],
     next: ["接收地址会不会 **再转回交易所**", "是否 **继续提币**", "解锁与项目方动向"],

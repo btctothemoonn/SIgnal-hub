@@ -32,3 +32,9 @@ NODE_USE_ENV_PROXY=1 node --experimental-strip-types scripts/import-altcoin-prob
 | `0x58edf78281334335effa23101bbe3371b6a36a51` | SQLite 命中 `KuCoin 20`，`exchange=KuCoin`、`role=exchange_hot`、`source=label_db`。[收款回执](https://etherscan.io/tx/0xed06236957ee85b958992a80dd100f43fde02b998e9fb69d6656cf189e1e686a) |
 
 两个 Safe 共用签名人 `0xcfc865258fdef9d03c9d6b31ee8d1b95bd52c2ca` 和 `0x5eb055295565c61ab8b59ec2c07b65fab75b854a`。`masterCopy()` 均返回 `0xff51a5898e281db6dfc7855790607438df2ca44b`，与 Safe 官方登记的 1.5.0 实现地址一致。[Safe 部署清单](https://github.com/safe-global/safe-deployments/blob/main/src/assets/v1.5.0/safe.json)
+
+## 链上归因与逐笔复核
+
+追踪器按区块和日志顺序处理 ERC-20 转账。中转地址按先入先出分配已观测的余额，小额转出同样扣减余额；超过已追溯余额的部分只计入该笔链上原额。归集卡的数量是沿这条路径可归因的金额。多方混款时，项目方与其他来源分别统计。高交易计数（nonce）不证明交易所身份，单独识别出多签也不证明项目方归属。
+
+展开资金路径的「查看链上记录」可核对交易哈希、日志序号、区块时间（UTC）和链上原额。时间读取自对应区块头，节点返回不一致的区块哈希时，本轮扫描报错。新规则启用后，旧卡在重算前不参与展示，旧版待发事件停止投递，保留历史去重记录。

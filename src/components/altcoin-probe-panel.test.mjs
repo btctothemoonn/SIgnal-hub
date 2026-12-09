@@ -60,7 +60,11 @@ try {
   };
 
   // 1. Fixture snapshot renders dayVerdict, 3 cases, derivatives, and calendar.
-  const section = await render(ALTCOIN_PROBE_FIXTURE);
+  const snapshot = structuredClone(ALTCOIN_PROBE_FIXTURE);
+  const tx = "0x" + "a".repeat(64);
+  snapshot.cases[0].path[0].transfers = [{ tx, atMs: Date.parse("2026-12-08T19:16:23Z"), rawAmount: "100050000000000000000",
+    decimals: 18, amount: 100.05, creditedAmount: 99, logIndex: 483 }];
+  const section = await render(snapshot);
   const fullText = text(section);
   assert.match(fullText, /山寨尽调/);
   assert.match(fullText, /3 个案例/);
@@ -103,6 +107,12 @@ try {
   assert.equal(stats.children.length, 4);
 
   const pathBlock = edenDetail.findByProps({ "data-probe-path": true });
+  const receipt = pathBlock.findByProps({href: `https://etherscan.io/tx/${tx}#eventlog`});
+  assert.ok(receipt);
+  assert.match(text(pathBlock), /19:16:23 UTC/);
+  assert.match(text(pathBlock), /100\.05 EDEN/);
+  assert.match(text(pathBlock), /归因约 99 枚/);
+  assert.match(text(pathBlock), /日志 483/);
   const highlightedRows = pathBlock.findAll((node) => node.props["data-path-highlight"] === "true");
   assert.equal(highlightedRows.length, 1);
   assert.match(text(highlightedRows[0]), /KuCoin 20/);
