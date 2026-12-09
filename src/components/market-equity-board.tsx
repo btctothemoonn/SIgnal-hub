@@ -465,6 +465,12 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
 
       <CategoryOverview stats={stats} active={category} onPick={setCategory} />
 
+      <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个${holdings.length ? " · 持仓在前" : " · 按成交额排序"}`}
+        rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
+        empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
+        {view.asia.length ? <AsiaList rows={view.asia} /> : null}
+      </Section>
+
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
         <div className="grid min-w-0 gap-4">{open ? gaps : offHours}</div>
         <div className="grid min-w-0 gap-4">
@@ -479,11 +485,6 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
             rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
             note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
             {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : null}
-          </Section>
-          <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个${holdings.length ? " · 持仓在前" : " · 按成交额排序"}`}
-            rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
-            empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
-            {view.asia.length ? <AsiaList rows={view.asia} /> : null}
           </Section>
           <section aria-label="实时异动流" className="min-w-0">
             <details className="group rounded-xl bg-workspace-surface p-4">

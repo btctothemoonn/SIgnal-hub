@@ -106,9 +106,18 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     await page.setViewportSize(viewport);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     // Regression: the Asian contract price was hidden below sm, so phones showed no price at all.
-    const asiaPrice = page.getByRole("region", { name: "亚洲 AI 合约 · 24h", exact: true }).locator("#equity-asia-SKHYNIXUSDT [data-asia-price]");
+    const asiaSection = page.getByRole("region", { name: "亚洲 AI 合约 · 24h", exact: true });
+    const asiaPrice = asiaSection.locator("#equity-asia-SKHYNIXUSDT [data-asia-price]");
     await expect(asiaPrice).toBeVisible();
     await expect(asiaPrice).toContainText("936.01");
+    // Order: Asia AI contracts appear right after Category Overview and before US equity sections.
+    const categoryBox = await page.getByRole("region", { name: "分类涨跌", exact: true }).boundingBox();
+    const asiaBox = await asiaSection.boundingBox();
+    const firstUsSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
+    const usBox = await firstUsSection.boundingBox();
+    expect(categoryBox && asiaBox && usBox).toBeTruthy();
+    expect(asiaBox!.y).toBeGreaterThanOrEqual(categoryBox!.y + categoryBox!.height - 1);
+    expect(asiaBox!.y + asiaBox!.height).toBeLessThanOrEqual(usBox!.y + 1);
   }
   expect(errors).toEqual([]);
 });
