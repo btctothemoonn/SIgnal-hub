@@ -1,5 +1,5 @@
 import { getMarketAlertsConfig } from "../src/lib/market-alerts-config.ts";
-import { runVolatilityRestScan } from "../src/lib/market-alerts-binance.ts";
+import { runDayOpenLoop, runVolatilityRestScan } from "../src/lib/market-alerts-binance.ts";
 import { createMarketAlertDeliverer } from "../src/lib/market-alerts-delivery.ts";
 import { writeMarketAlertKlineChart } from "../src/lib/market-alerts-chart.ts";
 import {
@@ -35,6 +35,14 @@ async function run(reason) {
 if (!config.enabled) {
   logWorker("market.volatility_rest.disabled");
   process.exit(0);
+}
+
+// Today's 00:00 SGT opens for the displayed "today" change: its own background loop, store, budget and 429
+// backoff, never inside the regular scan (PM #34).
+if (!once) {
+  runDayOpenLoop({ config, signal: controller.signal }).catch(error => {
+    logWorker("market.day_open.error", { error: error instanceof Error ? error.message : String(error) });
+  });
 }
 
 do {

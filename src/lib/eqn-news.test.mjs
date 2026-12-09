@@ -290,6 +290,29 @@ try {
     const xyz = await groups.getMarket({ symbol: "NVDA", venue: "hyperliquid", interval: "1m" });
     assert.equal(xyz.change24h.toFixed(6), "10.000000", "xyz group asked after midnight → compared");
   }
+  // A failing request that started at 23:59:59.900 and answered after 00:00 never falls back to yesterday's +20%.
+  {
+    const mid = dayStart + 2 * 86400000;
+    let t3 = mid - 19000;
+    let failing = false;
+    const across = createEqnMarketClient({ fetch: async (url) => {
+      const u = String(url);
+      if (u.includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+      if (failing && !u.includes("exchangeInfo")) { t3 = mid + 1000; return new Response("down", { status: 500 }); }
+      if (u.includes("interval=1h&startTime=") && u.endsWith("limit=1")) return Response.json([[mid - 86400000, "100", "0", "0", "0", "0"]]);
+      if (u.includes("klines")) return Response.json([[t3 - 60000, "120", "120", "120", "120", "1"]]);
+      if (u.includes("24hr")) return Response.json({ lastPrice: "120", quoteVolume: "1", closeTime: t3 });
+      if (u.includes("premiumIndex")) return Response.json({ lastFundingRate: "0" });
+      if (u.includes("openInterest")) return Response.json({ openInterest: "1" });
+      throw new Error(`unexpected ${u}`);
+    }, now: () => t3, sleep: async () => {}, valuations: () => ({ marketCap: null, fdv: null }), rateLimit: null });
+    const before = await across.getMarket({ symbol: "BTC", venue: "binance", interval: "1m" });
+    assert.equal(before.change24h.toFixed(4), "20.0000");
+    t3 = mid - 100; failing = true;
+    const afterFail = await across.getMarket({ symbol: "BTC", venue: "binance", interval: "1m" });
+    assert.equal(afterFail.change24h, null, "no stale change across 00:00");
+    assert.equal(afterFail.changeDayStartMs ?? null, null);
+  }
   console.log("ok - news market today change from 00:00 SGT on Binance and Hyperliquid");
 }
 

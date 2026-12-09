@@ -393,8 +393,13 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
         return await cached(key, 15000, async () => {
           const fresh = await loadMarket(request, view);
           if (fresh.error && entry?.pair && now() - entry.fetchedAt < 120000 && fresh.pair === entry.pair) {
-            return { ...fresh, price: fresh.price ?? entry.price, change24h: fresh.change24h ?? entry.change24h, changeDayStartMs: fresh.change24h !== null ? fresh.changeDayStartMs : entry.changeDayStartMs, volume24h: fresh.volume24h ?? entry.volume24h, candles: fresh.candles.length ? fresh.candles : entry.candles, fetchedAt: entry.fetchedAt, error: `Partial/stale market data: ${fresh.error}` };
+            // A stale fallback keeps only a change from the SGT day it is answered in (never yesterday's across 00:00).
+            const today = sgtDayStartMs(now());
+            const kept = fresh.change24h !== null ? fresh : entry.changeDayStartMs === today ? entry : null;
+            return { ...fresh, price: fresh.price ?? entry.price, change24h: kept?.change24h ?? null, changeDayStartMs: kept ? kept.changeDayStartMs : null, volume24h: fresh.volume24h ?? entry.volume24h, candles: fresh.candles.length ? fresh.candles : entry.candles, fetchedAt: entry.fetchedAt, error: `Partial/stale market data: ${fresh.error}` };
           }
+          // A request that started before 00:00 SGT and answered after it carries no change.
+          if (fresh.changeDayStartMs != null && fresh.changeDayStartMs !== sgtDayStartMs(now())) return { ...fresh, change24h: null, changeDayStartMs: null };
           return fresh;
         });
       } catch { return { symbol: request.symbol, pair: null, venue: request.venue, tradable: false, price: null, change24h: null, marketCap: null, fdv: null, volume24h: null, fundingRate: null, openInterest: null, candles: [], fetchedAt: now(), error: "Market capacity reached; retry later" }; }

@@ -1311,6 +1311,7 @@ export function NewsTerminal({
             <div className={styles.kpiMetric}>
               <span title="从新加坡时间（UTC+8）0 点起算">今日涨跌</span>
               <strong
+                data-news-today-change
                 className={
                   (todayChange ?? 0) >= 0
                     ? styles.positive

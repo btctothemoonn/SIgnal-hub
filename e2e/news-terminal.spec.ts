@@ -294,6 +294,8 @@ test("chart renders before slow display statistics and keeps its candles when th
   await expect(page.locator("[data-news-market-status]")).toHaveText("轮询");
   release();
   await expect(page.getByText("FDV", { exact: false }).first()).toContainText("80B");
+  // PM #34: the stats' today change (with its SGT day) reaches the page as a number, not --.
+  await expect(page.locator("[data-news-today-change]")).toHaveText("+4.20%");
   await expect(page.locator("[data-news-chart] canvas").first()).toBeVisible();
 });
 

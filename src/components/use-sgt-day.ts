@@ -12,8 +12,10 @@ export function useSgtDayStart() {
     let timer = 0;
     const arm = () => {
       window.clearTimeout(timer);
-      setDayStart(sgtDayStartMs(Date.now()));
-      timer = window.setTimeout(arm, msUntilNextSgtDay(Date.now()) + 50);
+      // One clock read for both, so a read straddling midnight cannot leave yesterday armed for a whole day.
+      const now = Date.now();
+      setDayStart(sgtDayStartMs(now));
+      timer = window.setTimeout(arm, msUntilNextSgtDay(now) + 50);
     };
     const onVisible = () => { if (!document.hidden) arm(); };
     arm();

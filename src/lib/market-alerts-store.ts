@@ -64,6 +64,8 @@ export type MarketTickerInput = {
   pct24h: number;
   quoteVolume: number;
   updatedAt?: string;
+  /** Exchange time of the quote; the "today" change is only computed when it is on today's SGT day. */
+  quotedAt?: string | null;
 };
 
 export type MarketValuationInput = {
@@ -476,6 +478,9 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   if (!tickerColumns.has("valuation_updated_at")) {
     db.exec("ALTER TABLE market_alert_tickers ADD COLUMN valuation_updated_at TEXT;");
   }
+  if (!tickerColumns.has("quoted_at")) {
+    db.exec("ALTER TABLE market_alert_tickers ADD COLUMN quoted_at TEXT;");
+  }
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS market_alert_revision (
@@ -662,13 +667,14 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     WHERE id=?
   `);
   const tickerUpsert = db.prepare(`
-    INSERT INTO market_alert_tickers (symbol, price, pct_24h, quote_volume, updated_at)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO market_alert_tickers (symbol, price, pct_24h, quote_volume, updated_at, quoted_at)
+    VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(symbol) DO UPDATE SET
       price=excluded.price,
       pct_24h=excluded.pct_24h,
       quote_volume=excluded.quote_volume,
-      updated_at=excluded.updated_at
+      updated_at=excluded.updated_at,
+      quoted_at=excluded.quoted_at
     -- Never let an older quote (an earlier REST scan, a stale cache) overwrite a newer one.
     WHERE excluded.updated_at >= market_alert_tickers.updated_at
   `);
@@ -1180,6 +1186,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
           ticker.pct24h,
           ticker.quoteVolume,
           updatedAt,
+          ticker.quotedAt ?? null,
         );
       }
     });
@@ -2117,7 +2124,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     getMarketTickers(nowMs = Date.now()) {
       const opens = getDayOpens(nowMs);
       return db
-        .prepare("SELECT symbol, price, pct_24h, quote_volume, market_cap_usd, fdv_usd, updated_at FROM market_alert_tickers")
+        .prepare("SELECT symbol, price, pct_24h, quote_volume, market_cap_usd, fdv_usd, updated_at, quoted_at FROM market_alert_tickers")
         .all()
         .map((row) => ({
           symbol: stringValue((row as DbRow).symbol),
@@ -2125,11 +2132,14 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
           pct24h: numberValue((row as DbRow).pct_24h),
           dayPct: sgtDayChangePct({
             price: numberValue((row as DbRow).price),
-            priceAtMs: Date.parse(stringValue((row as DbRow).updated_at)),
+            // Exchange quote time; a row without one (written before this column) gets no change.
+            priceAtMs: Date.parse(stringValue((row as DbRow).quoted_at)) || 0,
             open: opens.get(stringValue((row as DbRow).symbol)),
             nowMs,
           }),
           dayOpen: opens.get(stringValue((row as DbRow).symbol))?.open ?? null,
+          /** The SGT day `dayPct` belongs to, for pages left open across midnight. */
+          dayStartMs: sgtDayStartMs(nowMs),
           quoteVolume: numberValue((row as DbRow).quote_volume),
           marketCapUsd: nullableNumber((row as DbRow).market_cap_usd),
           fdvUsd: nullableNumber((row as DbRow).fdv_usd),

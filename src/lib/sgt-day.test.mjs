@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { changeForSgtDay, dayOpenFromKlines, msUntilNextSgtDay, sgtDayChangePct, sgtDayKey, sgtDayStartMs } from "./sgt-day.ts";
-import { refreshDayOpens } from "./market-alerts-binance.ts";
+import { dayPctAt, refreshDayOpens, runDayOpenLoop } from "./market-alerts-binance.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 
 const at = (iso) => Date.parse(iso);
@@ -160,8 +160,9 @@ assert.equal(sgtDayChangePct({ price: Number.NaN, open, nowMs: now }), null);
     assert.deepEqual(store.getDayOpens(now).get("WRONGUSDT"), { dayStartMs: midnight, open: 10, openTimeMs: midnight });
 
     // Tickers carry dayPct beside the rolling pct24h; yesterday's opens do not count after midnight.
-    store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 99_000, pct24h: -3, quoteVolume: 1, updatedAt: new Date(now).toISOString() }]);
+    store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 99_000, pct24h: -3, quoteVolume: 1, updatedAt: new Date(now).toISOString(), quotedAt: new Date(now).toISOString() }]);
     const btc = store.getMarketTickers(now).find(t => t.symbol === "BTCUSDT");
+    assert.equal(btc.dayStartMs, midnight, "the change carries its SGT day");
     assert.equal(btc.pct24h, -3);
     assert.equal(btc.dayPct.toFixed(4), "10.0000");
     assert.equal(btc.dayOpen, 90_000);
@@ -169,9 +170,43 @@ assert.equal(sgtDayChangePct({ price: Number.NaN, open, nowMs: now }), null);
     assert.equal(store.getMarketTickers(next).find(t => t.symbol === "BTCUSDT").dayPct, null, "new day: yesterday's quote and open both dropped");
     store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 99_100, pct24h: -3, quoteVolume: 1, updatedAt: new Date(next).toISOString() }]);
     assert.equal(store.getMarketTickers(next).find(t => t.symbol === "BTCUSDT").dayPct, null, "new day, open not fetched yet");
+    // The day is judged on the exchange quote time: scanned at 00:00:01 but quoted 23:59:59 → no change.
+    {
+      const today = at("2026-12-09T16:00:00Z");
+      store.upsertDayOpens([{ symbol: "BTCUSDT", dayStartMs: today, open: 100, openTimeMs: today }]);
+      store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 107, pct24h: 1, quoteVolume: 1, updatedAt: new Date(today + 120_000).toISOString(), quotedAt: new Date(today - 1000).toISOString() }]);
+      assert.equal(store.getMarketTickers(today + 120_000).find(t => t.symbol === "BTCUSDT").dayPct, null, "23:59:59 quote → —");
+      store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 107, pct24h: 1, quoteVolume: 1, updatedAt: new Date(today + 121_000).toISOString(), quotedAt: new Date(today + 1000).toISOString() }]);
+      assert.equal(store.getMarketTickers(today + 121_000).find(t => t.symbol === "BTCUSDT").dayPct.toFixed(4), "7.0000");
+      store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 107, pct24h: 1, quoteVolume: 1, updatedAt: new Date(today + 122_000).toISOString() }]);
+      assert.equal(store.getMarketTickers(today + 122_000).find(t => t.symbol === "BTCUSDT").dayPct, null, "no quote time → —");
+    }
     // An older day's row never overwrites a newer one.
     store.upsertDayOpens([{ symbol: "BTCUSDT", dayStartMs: midnight - 24 * H, open: 1, openTimeMs: midnight - 24 * H }]);
-    assert.equal(store.getDayOpens(now).get("BTCUSDT").open, 90_000);
+    assert.equal(store.getDayOpens(at("2026-12-09T16:00:30Z")).get("BTCUSDT").open, 100, "an older day never overwrites");
+
+    // Background loop: its own rounds regardless of any scan; after a 429 every later request checks the
+    // backoff before it is sent, so nothing queued slips out.
+    {
+      const loopState = { cursor: 0, backoffUntil: 0, rateLimitStreak: 0 };
+      let lt = at("2026-12-09T16:00:30Z");
+      const sent = [];
+      store.upsertMarketTickers(["L1USDT", "L2USDT", "L3USDT", "L4USDT"].map(symbol => ({ symbol, price: 1, pct24h: 0, quoteVolume: 1, updatedAt: new Date(lt).toISOString(), quotedAt: new Date(lt).toISOString() })));
+      const limited = { async getDayOpenKline(symbol) { sent.push([symbol, lt]); lt += 3_400; throw Object.assign(new Error("HTTP 429"), { rateLimited: true, retryAt: lt + 2_000 }); } };
+      const waits = [];
+      const rounds = await runDayOpenLoop({ client: limited, store, state: loopState, once: true, now: () => lt, wait: async ms => { waits.push(ms); } });
+      assert.equal(sent.length, 1, "after the 429 no other request goes out in that round");
+      assert.equal(loopState.backoffUntil, sent[0][1] + 3_400 + 60_000, "≥60s from the 429's arrival, Retry-After 2s does not shorten it");
+      assert.equal(rounds[0].rateLimited, true);
+      // Two rounds of the loop with a slow-but-fine endpoint each fill symbols; nothing else gates them.
+      lt = loopState.backoffUntil + 1;
+      const ok = { async getDayOpenKline(symbol, startTime) { sent.push([symbol, lt]); lt += 11_000; return [k(startTime, 2)]; } };
+      const controller = new AbortController();
+      let n = 0;
+      await runDayOpenLoop({ client: ok, store, state: loopState, now: () => lt, intervalMs: 60_000, signal: controller.signal,
+        wait: async ms => { waits.push(ms); if (++n >= 2) controller.abort(); lt += ms; } });
+      assert.ok(["L1USDT", "L2USDT", "L3USDT", "L4USDT"].every(symbol => store.getDayOpens(lt).has(symbol)), "slow responses still fill every base");
+    }
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -187,6 +222,15 @@ assert.equal(sgtDayChangePct({ price: Number.NaN, open, nowMs: now }), null);
   assert.equal(changeForSgtDay(null, day, at("2026-12-09T03:00:00Z")), null);
   assert.equal(msUntilNextSgtDay(at("2026-12-09T15:59:59Z")), 1000);
   assert.equal(msUntilNextSgtDay(at("2026-12-09T16:00:00Z")), 24 * H);
+}
+
+// Alert text (Telegram): judged on the market's exchange quote time, not the scan time.
+{
+  const today = at("2026-12-09T16:00:00Z");
+  const store = { getDayOpens: () => new Map([["XUSDT", { dayStartMs: today, open: 100, openTimeMs: today }]]) };
+  assert.equal(dayPctAt(store, "XUSDT", 107, today + 1000, today - 1000), null, "23:59:59 quote at a 00:00:01 scan → 今日 —");
+  assert.equal(dayPctAt(store, "XUSDT", 107, today + 1000, null), null);
+  assert.equal(dayPctAt(store, "XUSDT", 107, today + 2000, today + 1000).toFixed(4), "7.0000");
 }
 
 console.log("sgt-day tests passed");

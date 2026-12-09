@@ -452,6 +452,8 @@ export type SelectedMarket = {
   price: number;
   pct24h: number;
   quoteVolume: number;
+  /** Binance's own time of this quote (ticker closeTime, or the WebSocket statistics close time). */
+  quotedAtMs: number | null;
   meta: JsonRecord;
 };
 
@@ -492,6 +494,7 @@ export function selectFuturesUniverse(
         price: numberValue(ticker.lastPrice),
         pct24h: numberValue(ticker.priceChangePercent),
         quoteVolume: numberValue(ticker.quoteVolume),
+        quotedAtMs: nullableNumber(ticker.closeTime),
         meta,
       } satisfies SelectedMarket;
     })
@@ -625,9 +628,10 @@ export type DayOpenRefreshState = { cursor: number; backoffUntil: number; rateLi
 const dayOpenState: DayOpenRefreshState = { cursor: 0, backoffUntil: 0, rateLimitStreak: 0 };
 
 /** The change since today's 00:00 SGT at alert time, for the alert text; null when the open is unknown. */
-function dayPctAt(store: { getDayOpens?(nowMs?: number): Map<string, DayOpen> }, symbol: string, price: number, nowMs: number) {
+export function dayPctAt(store: { getDayOpens?(nowMs?: number): Map<string, DayOpen> }, symbol: string, price: number, nowMs: number, quotedAtMs: number | null | undefined) {
   try {
-    return sgtDayChangePct({ price, open: store.getDayOpens?.(nowMs).get(symbol), nowMs });
+    // Judged on the exchange's quote time: a 23:59:59 quote scanned at 00:00:01 gets no change ("今日 —").
+    return sgtDayChangePct({ price, priceAtMs: quotedAtMs ?? 0, open: store.getDayOpens?.(nowMs).get(symbol), nowMs });
   } catch {
     return null;
   }
@@ -674,6 +678,8 @@ export async function refreshDayOpens(input: {
   const worker = async () => {
     while (next < queue.length && !result.rateLimited) {
       if (input.deadlineMs !== undefined && clock() >= input.deadlineMs) { result.deadline = true; break; }
+      // Checked right before every send: once any request saw a 429 no further one goes out.
+      if (clock() < state.backoffUntil) { result.rateLimited = true; break; }
       const symbol = queue[next++];
       result.requests += 1;
       if (!priority.includes(symbol)) restTried += 1;
@@ -686,6 +692,7 @@ export async function refreshDayOpens(input: {
           // Back off from when the 429 actually arrived, and never sooner than Binance's Retry-After.
           limitedAt = Math.max(limitedAt, clock());
           retryAt = Math.max(retryAt, Number((error as { retryAt?: number }).retryAt) || 0);
+          state.backoffUntil = Math.max(state.backoffUntil, limitedAt + DAY_OPEN_BACKOFF_MS, retryAt);
         }
       }
     }
@@ -695,13 +702,60 @@ export async function refreshDayOpens(input: {
   if (result.rateLimited) {
     state.rateLimitStreak += 1;
     const backoff = Math.min(DAY_OPEN_BACKOFF_MAX_MS, DAY_OPEN_BACKOFF_MS * 2 ** (state.rateLimitStreak - 1));
-    state.backoffUntil = Math.max(limitedAt + backoff, retryAt);
+    state.backoffUntil = Math.max(state.backoffUntil, limitedAt + backoff, retryAt);
   } else {
     state.rateLimitStreak = 0;
   }
   if (found.length) input.store.upsertDayOpens(found);
   result.found = found.length;
   return result;
+}
+
+/**
+ * The day-open refresher as its own background loop (PM #34): its own store connection, Binance client,
+ * request budget and 429 backoff, one request at a time. It never runs inside the regular scan, so that scan
+ * keeps its 60-second rhythm, and it is never starved by a slow scan. Symbols are every quote written in the
+ * last hour by any scan (REST, squeeze, WebSocket).
+ */
+export async function runDayOpenLoop(input: {
+  config?: MarketAlertsConfig;
+  signal?: AbortSignal;
+  intervalMs?: number;
+  budget?: number;
+  client?: Pick<BinanceMarketClient, "getDayOpenKline">;
+  store?: ReturnType<typeof openMarketAlertsStore>;
+  state?: DayOpenRefreshState;
+  once?: boolean;
+  now?: () => number;
+  wait?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
+}) {
+  const config = input.config ?? getMarketAlertsConfig();
+  const store = input.store ?? openMarketAlertsStore();
+  const ownsStore = !input.store;
+  const client = input.client ?? createBinanceFuturesClient(config, { rateLimitStore: store, signal: input.signal });
+  const clock = input.now ?? Date.now;
+  const intervalMs = input.intervalMs ?? 60_000;
+  const wait = input.wait ?? ((ms: number, signal?: AbortSignal) => new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(undefined); }, { once: true });
+  }));
+  const results = [];
+  try {
+    do {
+      const startedAt = clock();
+      try {
+        const symbols = store.getMarketTickers(startedAt)
+          .filter(t => startedAt - Date.parse(t.updatedAt) < 3_600_000).map(t => t.symbol);
+        results.push(await refreshDayOpens({ client, store, symbols, nowMs: startedAt, budget: input.budget,
+          concurrency: 1, state: input.state, now: clock }));
+      } catch { /* next round */ }
+      if (input.once || input.signal?.aborted) break;
+      await wait(Math.max(1_000, intervalMs - (clock() - startedAt)), input.signal);
+    } while (!input.signal?.aborted);
+  } finally {
+    if (ownsStore) store.close();
+  }
+  return results;
 }
 
 function tickerInputs(markets: SelectedMarket[], updatedAt: string) {
@@ -711,6 +765,8 @@ function tickerInputs(markets: SelectedMarket[], updatedAt: string) {
     pct24h: market.pct24h,
     quoteVolume: market.quoteVolume,
     updatedAt,
+    // The SGT day of the displayed change is judged on this exchange time, never on when we scanned.
+    quotedAt: market.quotedAtMs ? new Date(market.quotedAtMs).toISOString() : null,
   }));
 }
 
@@ -903,7 +959,7 @@ async function persistVolatilitySignal(input: {
       metrics: {
         strengthPct: input.signal.strengthPct,
         pct24h: input.market.pct24h,
-        dayPct: dayPctAt(input.store, input.signal.symbol, input.signal.price, input.nowMs),
+        dayPct: dayPctAt(input.store, input.signal.symbol, input.signal.price, input.nowMs, input.market.quotedAtMs),
         quoteVolume: input.market.quoteVolume,
         statusText: input.signal.statusText,
         ...(input.equityBoardOnly ? { equityBoardOnly: true } : {}),
@@ -1037,12 +1093,6 @@ export async function runVolatilityRestScan(input: {
       equityBoardScanned(market.symbol, typeOf(market), heldStocks));
     // All equity quotes are already in ticker/24hr. Only liquid additions need K-line requests.
     store.upsertMarketTickers(tickerInputs([...rankedAndTracked, ...additionalEquities], scanIso));
-    // Symbols that need today's 00:00 SGT open; fetched after the scan's own work, so it never delays it.
-    const dayOpenSymbols = [
-      ...[...rankedAndTracked, ...additionalEquities].map(m => m.symbol),
-      // Quotes the squeeze and WebSocket scans wrote too, so every shown ticker gets a base.
-      ...(store.getMarketTickers?.(nowMs) ?? []).filter(t => nowMs - Date.parse(t.updatedAt) < 3_600_000).map(t => t.symbol),
-    ];
     const liquidEquities = additionalEquities.filter(market => market.quoteVolume >= config.minQuoteVolumeUsd);
     const markets = [...rankedAndTracked, ...liquidEquities];
     const valuationRefreshes = await refreshTriggeredMarketValuations({
@@ -1149,13 +1199,6 @@ export async function runVolatilityRestScan(input: {
       lastError: latestError,
       now: new Date().toISOString(),
     });
-    // Today's 00:00 SGT opens for the displayed "today" change; a fetch failure never fails the scan.
-    try {
-      // Never past the next scan: no new request once there is less than one request timeout (+2s) left in
-      // this interval, so a slow K-line cannot push the regular 60-second scan back.
-      await refreshDayOpens({ client, store, symbols: dayOpenSymbols, nowMs: Date.now(),
-        deadlineMs: nowMs + config.restIntervalMs - config.requestTimeoutMs - 2_000 });
-    } catch { /* retried next scan */ }
     return { universe: markets.length, scanned: selected.length, alerts };
   } catch (error) {
     store.setMarketAlertsHeartbeat({
@@ -1457,7 +1500,7 @@ export async function runSqueezeScan(input: {
             sourceTimes: item.metrics.sourceTimes,
             candleWindow: item.metrics.candleWindow,
             pct24h: item.market.pct24h,
-            dayPct: dayPctAt(store, item.market.symbol, item.metrics.price, nowMs),
+            dayPct: dayPctAt(store, item.market.symbol, item.metrics.price, nowMs, item.market.quotedAtMs),
             quoteVolume: item.market.quoteVolume,
           },
           reasons: item.result.reasons,
@@ -1837,6 +1880,7 @@ export async function startVolatilityWebSocketWorker(input: {
             item.market.price = numberValue(payload.c);
             item.market.pct24h = numberValue(payload.P);
             item.market.quoteVolume = numberValue(payload.q);
+            item.market.quotedAtMs = nullableNumber(payload.C) ?? nullableNumber(payload.E);
             const tickerNowMs = Date.now();
             // Only symbols that got a ticker since the last write, each stamped with its own event time: an
             // unrelated update must not re-stamp (or roll back) another symbol's quote.
