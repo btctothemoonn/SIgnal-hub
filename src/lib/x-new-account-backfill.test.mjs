@@ -14,7 +14,11 @@ test("concurrent saves backfill only new authors, respect the REST cap and isola
   writeFileSync(".signal-hub/runtime-config.json", JSON.stringify({ twitterAccounts: ["@Existing"] }));
   process.env.TWITTER_TOKEN = "fixture";
   process.env.TWITTER_CONNECTOR_ENABLED = "false";
-  process.env.X_PIPELINE_DB = ":memory:";
+  process.env.X_PIPELINE_DB = join(dir, "x.sqlite");
+  delete process.env.X_NEW_ACCOUNT_BACKFILL_ENABLED;
+  delete process.env.X_NEW_ACCOUNT_BACKFILL_DAILY_ACCOUNTS;
+  delete process.env.X_DAILY_POINT_LIMIT;
+  process.env.X_USER_TWEETS_POINTS = "3";
   process.env.MONITOR985_ENABLED = "false";
   const afterResponse = [];
   globalThis.afterSettingsResponse = callback => afterResponse.push(callback);
@@ -67,7 +71,9 @@ test("concurrent saves backfill only new authors, respect the REST cap and isola
   const save = async body => {
     const response = await POST(new Request("http://local/api/settings", { method: "POST", body: JSON.stringify(body) }));
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).success, true);
+    const data = await response.json();
+    assert.equal(data.success, true);
+    return data;
   };
   await Promise.all([
     save({ action: "twitter.batchAdd", usernames: ["existing", "@New"] }),
@@ -83,10 +89,39 @@ test("concurrent saves backfill only new authors, respect the REST cap and isola
   assert.equal(getXPipelineSnapshot(20, db).feed.length, 18);
   await save({ action: "twitter.add", username: "fails" });
   await save({ action: "twitter.batchAdd", usernames: ["limited", "cooldown"] });
-  await Promise.all(afterResponse.map(run => run()));
+  await Promise.all(afterResponse.splice(0).map(run => run()));
   assert.deepEqual(requests, ["New", "fails", "limited", "cooldown"]);
   assert.ok(times[3] - times[2] >= 120_000);
   assert.ok(times[2] - times[1] >= 1000);
   assert.deepEqual((await loadRuntimeConfig()).twitterAccounts.slice(-3).map(r => r.ref), ["fails", "limited", "cooldown"]);
+  const points = () => db.prepare("select sum(points_used) as used from x_api_usage_daily").get().used;
+  assert.equal(points(), 12, "upstream failures also consume reserved points");
+  process.env.X_NEW_ACCOUNT_BACKFILL_ENABLED = "false";
+  await save({ action: "twitter.add", username: "disabled" });
+  assert.equal(afterResponse.length, 0);
+  process.env.X_NEW_ACCOUNT_BACKFILL_ENABLED = "true";
+  process.env.X_DAILY_POINT_LIMIT = "14";
+  await save({ action: "twitter.add", username: "overpoints" });
+  await afterResponse.shift()();
+  assert.equal(requests.length, 4);
+  assert.equal(points(), 12);
+  delete process.env.X_DAILY_POINT_LIMIT;
+
+  const names = prefix => Array.from({ length: 11 }, (_, i) => prefix + i);
+  for (const prefix of ["batchA", "batchB"]) {
+    const response = await save({ action: "twitter.batchAdd", usernames: names(prefix) });
+    assert.match(response.warning, /1 个超出回补上限/);
+    assert.ok(response.config.twitterAccounts.some(item => item.ref === prefix + "10"));
+  }
+  const overflow = await save({ action: "twitter.add", username: "overflow" });
+  assert.match(overflow.warning, /1 个超出回补上限/);
+  assert.equal(afterResponse.length, 2, "after-response registrations count toward pending capacity");
+  await Promise.all(afterResponse.splice(0).map(run => run()));
+  assert.deepEqual(requests.slice(4), [...names("batchA").slice(0, 10), ...names("batchB").slice(0, 6)]);
+  assert.equal(points(), 60, "20 durable daily reservations across the individual requests");
+  process.env.X_NEW_ACCOUNT_BACKFILL_DAILY_ACCOUNTS = "21";
+  await save({ action: "twitter.add", username: "released" });
+  await afterResponse.shift()();
+  assert.equal(requests.at(-1), "released", "queue capacity released after completion");
   await assert.rejects(get6551TwitterUserTweets("Existing", 20), /停用/);
 });

@@ -10,9 +10,9 @@ export type XApiUsageKind = "tweet_by_id" | "user_tweets";
 export type XApiUsageSnapshot = {
   dateKey: string;
   timeZone: string;
-  limit: number;
+  limit: number | null;
   pointsUsed: number;
-  remaining: number;
+  remaining: number | null;
   authorized: boolean;
   blocked: boolean;
   updatedAt: string | null;
@@ -29,7 +29,7 @@ export type XApiUsageReservation = {
 
 type DbRow = Record<string, unknown>;
 
-const DEFAULT_DAILY_LIMIT = 500;
+const INVALID_LIMIT_FALLBACK = 500;
 const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 
 function positiveInt(raw: string | undefined, fallback: number): number {
@@ -58,8 +58,11 @@ export function getXApiUsageTimeZone(env: EnvLike = process.env): string {
   return env.X_API_USAGE_TIME_ZONE?.trim() || DEFAULT_TIME_ZONE;
 }
 
-export function getXApiDailyPointLimit(env: EnvLike = process.env): number {
-  return positiveInt(env.X_DAILY_POINT_LIMIT, DEFAULT_DAILY_LIMIT);
+export function getXApiDailyPointLimit(env: EnvLike = process.env): number | null {
+  const raw = env.X_DAILY_POINT_LIMIT?.trim();
+  if (!raw) return null;
+  const limit = Number(raw);
+  return Number.isSafeInteger(limit) && limit >= 0 ? limit : INVALID_LIMIT_FALLBACK;
 }
 
 export function getXApiPointCost(
@@ -89,9 +92,9 @@ export function openXApiUsageDb(path = getXPipelineConfig().dbPath): DatabaseSyn
     mkdirSync(dirname(path), { recursive: true });
   }
   const db = new DatabaseSync(path);
+  db.exec("pragma busy_timeout = 5000");
   db.exec("pragma journal_mode = wal");
   db.exec("pragma synchronous = normal");
-  db.exec("pragma busy_timeout = 5000");
   initXApiUsageDb(db);
   return db;
 }
@@ -125,7 +128,6 @@ function ensureDailyRow(
   timeZone: string,
   now: Date,
 ) {
-  initXApiUsageDb(db);
   db.prepare(
     `
     insert into x_api_usage_daily(date_key, time_zone, points_used, authorized, authorized_at, updated_at)
@@ -135,10 +137,8 @@ function ensureDailyRow(
   ).run(dateKey, timeZone, nowIso(now));
 }
 
-function snapshotFromRow(
-  row: DbRow,
-  env: EnvLike,
-): XApiUsageSnapshot {
+function readDailySnapshot(db: DatabaseSync, dateKey: string, env: EnvLike): XApiUsageSnapshot {
+  const row = db.prepare("select * from x_api_usage_daily where date_key = ?").get(dateKey) as DbRow;
   const limit = getXApiDailyPointLimit(env);
   const pointsUsed = numberValue(row.points_used);
   const authorized = boolValue(row.authorized);
@@ -147,9 +147,9 @@ function snapshotFromRow(
     timeZone: String(row.time_zone || getXApiUsageTimeZone(env)),
     limit,
     pointsUsed,
-    remaining: Math.max(0, limit - pointsUsed),
+    remaining: limit === null ? null : Math.max(0, limit - pointsUsed),
     authorized,
-    blocked: !authorized && pointsUsed >= limit,
+    blocked: limit !== null && !authorized && pointsUsed >= limit,
     updatedAt: nullableString(row.updated_at),
     authorizedAt: nullableString(row.authorized_at),
   };
@@ -166,13 +166,11 @@ export function getXApiUsageSnapshot({
 } = {}): XApiUsageSnapshot {
   const ownedDb = db ?? openXApiUsageDb();
   try {
+    if (db) initXApiUsageDb(db);
     const dateKey = getXApiUsageDateKey(now, env);
     const timeZone = getXApiUsageTimeZone(env);
     ensureDailyRow(ownedDb, dateKey, timeZone, now);
-    const row = ownedDb
-      .prepare("select * from x_api_usage_daily where date_key = ?")
-      .get(dateKey) as DbRow;
-    return snapshotFromRow(row, env);
+    return readDailySnapshot(ownedDb, dateKey, env);
   } finally {
     if (!db) ownedDb.close();
   }
@@ -189,6 +187,7 @@ export function authorizeXApiUsageToday({
 } = {}): XApiUsageSnapshot {
   const ownedDb = db ?? openXApiUsageDb();
   try {
+    if (db) initXApiUsageDb(db);
     const dateKey = getXApiUsageDateKey(now, env);
     const timeZone = getXApiUsageTimeZone(env);
     ensureDailyRow(ownedDb, dateKey, timeZone, now);
@@ -202,10 +201,7 @@ export function authorizeXApiUsageToday({
       `,
       )
       .run(at, at, dateKey);
-    const row = ownedDb
-      .prepare("select * from x_api_usage_daily where date_key = ?")
-      .get(dateKey) as DbRow;
-    return snapshotFromRow(row, env);
+    return readDailySnapshot(ownedDb, dateKey, env);
   } finally {
     if (!db) ownedDb.close();
   }
@@ -218,6 +214,7 @@ export function reserveXApiPoints({
   kind,
   points = getXApiPointCost(kind, env),
   detail = "",
+  dailyRequestLimit,
 }: {
   db?: DatabaseSync;
   env?: EnvLike;
@@ -225,21 +222,39 @@ export function reserveXApiPoints({
   kind: XApiUsageKind;
   points?: number;
   detail?: string;
+  // A capped operation has a separate daily count by (kind, detail), and a hard point ceiling.
+  dailyRequestLimit?: number;
 }): XApiUsageReservation {
   const ownedDb = db ?? openXApiUsageDb();
+  let reservationStarted = false;
   try {
+    if (db) initXApiUsageDb(db);
+    ownedDb.exec("savepoint x_api_reserve");
+    reservationStarted = true;
     const dateKey = getXApiUsageDateKey(now, env);
     const timeZone = getXApiUsageTimeZone(env);
     ensureDailyRow(ownedDb, dateKey, timeZone, now);
-    const current = getXApiUsageSnapshot({ db: ownedDb, env, now });
+    const current = readDailySnapshot(ownedDb, dateKey, env);
 
-    if (!current.authorized && current.pointsUsed + points > current.limit) {
+    let reason: string | null = null;
+    if (current.limit !== null && current.pointsUsed + points > current.limit && (!current.authorized || dailyRequestLimit !== undefined)) {
+      reason = `daily X API point limit reached (${current.pointsUsed}/${current.limit})`;
+    } else if (dailyRequestLimit !== undefined) {
+      const row = ownedDb.prepare(`
+        select count(*) as count from x_api_usage_events
+        where date_key = ? and kind = ? and detail = ? and status = 'reserved'
+      `).get(dateKey, kind, detail);
+      const used = Number(row?.count);
+      if (used >= dailyRequestLimit) reason = `daily request limit reached (${used}/${dailyRequestLimit})`;
+    }
+    if (reason) {
+      ownedDb.exec("release x_api_reserve");
       return {
         allowed: false,
         kind,
         points,
         snapshot: current,
-        reason: `daily X API point limit reached (${current.pointsUsed}/${current.limit})`,
+        reason,
       };
     }
 
@@ -262,13 +277,18 @@ export function reserveXApiPoints({
       )
       .run(dateKey, kind, points, detail, at);
 
+    const snapshot = readDailySnapshot(ownedDb, dateKey, env);
+    ownedDb.exec("release x_api_reserve");
     return {
       allowed: true,
       kind,
       points,
-      snapshot: getXApiUsageSnapshot({ db: ownedDb, env, now }),
+      snapshot,
       reason: null,
     };
+  } catch (error) {
+    if (reservationStarted) ownedDb.exec("rollback to x_api_reserve; release x_api_reserve");
+    throw error;
   } finally {
     if (!db) ownedDb.close();
   }

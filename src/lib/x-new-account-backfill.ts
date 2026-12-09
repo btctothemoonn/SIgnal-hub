@@ -1,10 +1,14 @@
 import { get6551NewAccountUpdates, has6551TwitterToken, NewAccountRateLimit } from "./6551-twitter.ts";
+import { isNewAccountBackfillEnabled } from "./x-pipeline-config.ts";
 import { loadRuntimeConfig } from "./runtime-config.ts";
 import { getXPipelineConfiguredAccounts } from "./x-pipeline-accounts.ts";
 import { upsertXPipelineAccount, upsertXPipelineRealtimeUpdate } from "./x-pipeline-store.ts";
 
 let queue = Promise.resolve();
 let nextRequestAt = 0;
+let pending = 0;
+const MAX_PER_SAVE = 10;
+const MAX_PENDING = 20;
 
 async function configuredAccount(username: string) {
   const config = await loadRuntimeConfig();
@@ -28,12 +32,32 @@ async function backfill(username: string) {
   for (const update of updates) upsertXPipelineRealtimeUpdate(update);
 }
 
-export function backfillNewTwitterAccounts(usernames: string[]): Promise<void> {
-  for (const username of usernames) {
-    queue = queue.then(() => backfill(username)).catch((error: unknown) => {
-      if (error instanceof NewAccountRateLimit) nextRequestAt = error.retryAt;
-      console.warn("x_new_account_backfill_failed", username, error instanceof Error ? error.message : "unknown");
-    });
+// Reserve queue slots while forming the response, including work registered
+// with Next after() whose response has not finished yet.
+export function scheduleNewTwitterAccounts(
+  usernames: string[],
+  after: (callback: () => Promise<void>) => void,
+): string | null {
+  if (!isNewAccountBackfillEnabled() || !usernames.length) return null;
+  if (!has6551TwitterToken()) return "账号已保存；缺少 6551 token，未安排历史回补。";
+  const accepted = usernames.slice(0, Math.min(MAX_PER_SAVE, MAX_PENDING - pending));
+  if (accepted.length) {
+    pending += accepted.length;
+    try {
+      after(() => {
+        for (const username of accepted) {
+          queue = queue.then(() => backfill(username)).catch((error: unknown) => {
+            if (error instanceof NewAccountRateLimit) nextRequestAt = error.retryAt;
+            console.warn("x_new_account_backfill_failed", username, error instanceof Error ? error.message : "unknown");
+          }).finally(() => { pending--; });
+        }
+        return queue;
+      });
+    } catch {
+      pending -= accepted.length;
+      return "账号已保存；未能安排 6551 历史回补。";
+    }
   }
-  return queue;
+  const skipped = usernames.length - accepted.length;
+  return skipped ? `账号均已保存；${skipped} 个超出回补上限（每次 ${MAX_PER_SAVE} 个，待处理最多 ${MAX_PENDING} 个），未安排历史回补。` : null;
 }

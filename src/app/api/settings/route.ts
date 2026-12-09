@@ -11,7 +11,7 @@ import {
   setTwitterAccountTags,
   type RuntimeConfig,
 } from "@/lib/runtime-config";
-import { backfillNewTwitterAccounts } from "@/lib/x-new-account-backfill";
+import { scheduleNewTwitterAccounts } from "@/lib/x-new-account-backfill";
 import { isValidHynixPremiumAlertThresholdPct } from "@/lib/hynix-premium-alert";
 import { reloadTelegramChannels } from "@/lib/telegram-channels";
 import {
@@ -266,8 +266,8 @@ export async function POST(request: Request) {
         }
         const saved = await addTwitterAccountsWithDelta([body.username]);
         config = saved.config;
-        if (saved.added.length) after(() => backfillNewTwitterAccounts(saved.added));
-        warning = await syncTwitterWatchAdd(body.username);
+        warning = scheduleNewTwitterAccounts(saved.added, after);
+        warning = combineWarnings([warning, await syncTwitterWatchAdd(body.username)]);
         break;
       }
       case "twitter.remove": {
@@ -294,7 +294,7 @@ export async function POST(request: Request) {
         }
         const saved = await addTwitterAccountsWithDelta(cleaned);
         config = saved.config;
-        if (saved.added.length) after(() => backfillNewTwitterAccounts(saved.added));
+        warning = scheduleNewTwitterAccounts(saved.added, after);
         const results: TwitterSyncResult[] = [];
         for (const username of saved.added) {
           const sync = await syncTwitterWatchAdd(username);

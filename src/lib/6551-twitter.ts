@@ -6,7 +6,8 @@ import {
   onRuntimeConfigChange,
 } from "./runtime-config.ts";
 import { createSnapshotCache } from "./snapshot-cache.ts";
-import { isXPipelineEnabled } from "./x-pipeline-config.ts";
+import { reserveXApiPoints, type XApiUsageSnapshot } from "./x-api-usage.ts";
+import { isXPipelineEnabled, isNewAccountBackfillEnabled } from "./x-pipeline-config.ts";
 import { isLikelyAbruptlyCutText, isCompleteReferencedTweet } from "./tweet-quality.ts";
 import {
   deletePersistedTwitterSnapshot,
@@ -201,17 +202,7 @@ export type TwitterDashboardSnapshot = {
   feed: TwitterFeedItem[];
   note: string;
   errors: string[];
-  usage?: {
-    dateKey: string;
-    timeZone: string;
-    limit: number;
-    pointsUsed: number;
-    remaining: number;
-    authorized: boolean;
-    blocked: boolean;
-    updatedAt: string | null;
-    authorizedAt: string | null;
-  };
+  usage?: XApiUsageSnapshot;
 };
 
 export type TwitterRealtimeStatus = {
@@ -1158,6 +1149,18 @@ async function requestUserTweets(username: string, maxResults: number, newAccoun
 
 // One fixed endpoint and page size for an explicit addition in Settings.
 export async function get6551NewAccountUpdates(username: string) {
+  if (!isNewAccountBackfillEnabled() || !has6551TwitterToken()) return [];
+  const rawLimit = process.env.X_NEW_ACCOUNT_BACKFILL_DAILY_ACCOUNTS?.trim();
+  const limit = rawLimit ? Number(rawLimit) : 20;
+  const reservation = reserveXApiPoints({
+    kind: "user_tweets",
+    detail: "new-account-backfill",
+    dailyRequestLimit: Number.isSafeInteger(limit) && limit >= 0 ? limit : 0,
+  });
+  if (!reservation.allowed) {
+    console.warn("x_new_account_backfill_skipped", username, reservation.reason);
+    return [];
+  }
   const items = await requestUserTweets(username, 20, true);
   const updates: TwitterRealtimeUpdate[] = [];
   for (const item of items.slice(0, 20)) {

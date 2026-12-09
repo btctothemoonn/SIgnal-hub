@@ -259,6 +259,9 @@ async function ingestRawEvent(rawEvent, allowedAccountKeys) {
   }
 
   update = await translateMonitor985Update(await refreshMonitor985Update(update));
+  if (!shouldAcceptUpdate(update, allowedAccountKeys)) {
+    return { accepted: false, reason: `not-configured:${update.account}` };
+  }
   upsertXPipelineRealtimeUpdate({
     ...update,
     remark: "985monitor",
