@@ -218,7 +218,7 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
   const room = 100 * (1 - coin.trail / live);
   const position = Math.max(0, Math.min(100, 100 * (live - coin.trail) / (Math.max(coin.peak, live) - coin.trail || 1)));
   return (
-    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl bg-workspace-surface p-4">
+    <li id={`${idPrefix}coin-run-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={pill}
         pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}
         tags={<>
@@ -266,7 +266,7 @@ function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, idPr
   const live = ticker?.price ?? coin.price;
   const since = 100 * (live / coin.triggerPrice - 1);
   return (
-    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl border border-danger/25 bg-workspace-surface p-4">
+    <li id={`${idPrefix}coin-exit-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl border border-danger/25 bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={`庄撤退 · ${coin.strength === "strong" ? "强" : "中"}`} pillClass="bg-danger-soft text-danger"
         tags={<MacroEventTag events={events} atMs={coin.triggeredAt} />} />
       <p className="mt-1.5 text-[13px] text-muted">
@@ -289,7 +289,7 @@ function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, idPr
 
 function WatchRow({ coin, ticker, idPrefix = "" }: { coin: RunnerWatch; ticker?: Ticker; idPrefix?: string }) {
   return (
-    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 py-2 text-sm">
+    <li id={`${idPrefix}coin-watch-${coin.symbol}`} data-symbol={coin.symbol} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 py-2 text-sm">
       <SymbolLink symbol={coin.symbol} />
       <span className="text-xs text-muted">3 天 <b className="text-success">{pct(coin.gain3dPct, 0)}</b> · 连涨 3 天</span>
       <span className="font-mono tabular-nums text-foreground">{price(ticker?.price ?? coin.price)}</span>
@@ -337,6 +337,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   const [nowMs, setNowMs] = useState(() => Date.parse(initialData.generatedAt));
   const [connection, setConnection] = useState<"live" | "retrying">("live");
   const [showAllRuns, setShowAllRuns] = useState(false);
+  const [flowOpen, setFlowOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const load = useCallback(async () => {
@@ -435,7 +436,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   );
   const flowSection = (
     <section aria-label="实时异动流" className="min-w-0">
-      <details className="group rounded-xl bg-workspace-surface p-4">
+      <details open={flowOpen} onToggle={event => setFlowOpen(event.currentTarget.open)} className="group rounded-xl bg-workspace-surface p-4">
         <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
           <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
           <span className="text-xs text-muted">24h {data.flow.total} 波 · 原始 {data.flow.alerts} 条预警</span>

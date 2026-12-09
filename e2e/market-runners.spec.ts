@@ -69,7 +69,7 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   const running = page.getByRole("region", { name: "主升中", exact: true });
   const exits = page.getByRole("region", { name: "庄撤退", exact: true });
   const watch = page.getByRole("region", { name: "启动观察", exact: true });
-  const runner = running.locator("#coin-RUNNERUSDT");
+  const runner = running.locator('[data-symbol="RUNNERUSDT"]');
   await expect(runner).toBeVisible();
   // The live price is 27.5% under the peak, so the pill reads topping and the trail warning shows.
   await expect(runner).toContainText("见顶迹象");
@@ -78,17 +78,17 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   await expect(runner).toContainText("OI 24h+50.0%");
   // RUNNER's run is +100%, under the +150% strong-run tag.
   await expect(runner.getByText("强主升 · 待验证")).toHaveCount(0);
-  await expect(running.locator("#coin-ROCKETUSDT").getByText("强主升 · 待验证")).toBeVisible();
+  await expect(running.locator('[data-symbol="ROCKETUSDT"]').getByText("强主升 · 待验证")).toBeVisible();
   // The hourly line is extended to the live quote, which is under the trail here.
   await expect(runner.getByRole("img", { name: "RUNNER 近 10 天小时收盘价，现价 1.4500" })).toBeVisible();
   await expect(runner.locator("[data-live-price]")).toHaveCount(1);
   await expect(runner.getByRole("link", { name: "打开 RUNNER 实时 K 线" })).toHaveAttribute("href", "/news?symbol=RUNNERUSDT");
   await expect(runner.getByRole("link", { name: "查看 RUNNER 实时行情" })).toHaveAttribute("href", "/news?symbol=RUNNERUSDT");
-  const dump = exits.locator("#coin-DUMPUSDT");
+  const dump = exits.locator('[data-symbol="DUMPUSDT"]');
   await expect(dump).toContainText("庄撤退 · 强");
   await expect(dump).toContainText("失效条件：收盘收复高点 3.0000");
-  await expect(watch.locator("#coin-CLIMBUSDT")).toContainText("连涨 3 天");
-  await expect(page.locator("#coin-QUIETUSDT")).toHaveCount(0);
+  await expect(watch.locator('[data-symbol="CLIMBUSDT"]')).toContainText("连涨 3 天");
+  await expect(page.locator('[data-symbol="QUIETUSDT"]')).toHaveCount(0);
   await expect(page.getByRole("region", { name: "突发异动" })).toHaveCount(0);
 
   const flow = page.getByRole("region", { name: "实时异动流", exact: true });
@@ -110,7 +110,7 @@ test("the crypto board shows each coin once in its run stage, with merged minute
 
   const peak = last + H - 10 * H;
   const sincePeakHours = Math.round((Date.parse(board.generatedAt) - peak) / H);
-  const riser = running.locator("#coin-RISERUSDT");
+  const riser = running.locator('[data-symbol="RISERUSDT"]');
   const cardDate = new Intl.DateTimeFormat("zh-CN", {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai",
   });
@@ -149,6 +149,21 @@ test("the crypto board shows each coin once in its run stage, with merged minute
       expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(2);
       expect(Math.abs(top!.x - below!.x)).toBeLessThanOrEqual(2);
       expect(below!.x + below!.width).toBeLessThanOrEqual(tempBox!.x + 1);
+      // Key text width & no-clip check at 1440px, plus zero duplicate DOM IDs.
+      const symLink = sRunner.locator("a").first();
+      const symMetrics = await symLink.evaluate(el => ({ w: el.getBoundingClientRect().width, clipped: el.scrollWidth > el.clientWidth + 1 }));
+      expect(symMetrics.w).toBeGreaterThanOrEqual(45);
+      expect(symMetrics.clipped).toBe(false);
+      const dupIds = await page.evaluate(() => {
+        const seen = new Set<string>();
+        const dups: string[] = [];
+        for (const el of document.querySelectorAll("[id]")) {
+          if (seen.has(el.id)) dups.push(el.id);
+          seen.add(el.id);
+        }
+        return dups;
+      });
+      expect(dupIds).toEqual([]);
     } else if (viewport.width >= 1024) {
       expect(top!.x).toBeGreaterThanOrEqual(left!.x + left!.width - 1);
       expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(2);
@@ -157,12 +172,16 @@ test("the crypto board shows each coin once in its run stage, with merged minute
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
-  // Cold-start 1920px check: SSR first paint must already be 3-column (no hydration jump).
+  // Pre-hydration SSR 1920px check: block client JS bundles so hydration never runs; SSR HTML+CSS must already be 3-column.
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await page.goto("/alerts", { waitUntil: "domcontentloaded" });
+  await page.route("**/*.js", route => route.abort());
+  await page.goto("/alerts", { waitUntil: "load" });
   const coldRunBox = await page.locator("[data-wide-layout]").getByRole("region", { name: "主升中", exact: true }).boundingBox();
   expect(coldRunBox).toBeTruthy();
   expect(coldRunBox!.y).toBeLessThan(350);
+  await expect(page.locator("[data-narrow-layout]")).toBeHidden();
+  await page.unroute("**/*.js");
+  await page.goto("/alerts", { waitUntil: "load" });
   await page.setViewportSize({ width: 1280, height: 800 });
 
   // Older snapshots may omit the peak time or encode it as null.
