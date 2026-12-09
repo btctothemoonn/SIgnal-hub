@@ -74,19 +74,19 @@ function ItemRow({ item, nowMs, compact }: { item: CalendarItem; nowMs: number; 
   );
 }
 
-function HoldingsStrip({ holdings, items, nowMs }: { holdings: EquityHoldings; items: readonly CalendarItem[]; nowMs: number }) {
+function HoldingsStrip({ holdings, items, nowMs, railOnWide }: { holdings: EquityHoldings; items: readonly CalendarItem[]; nowMs: number; railOnWide?: boolean }) {
   const byTicker = new Map<string, EquityHolding[]>();
   for (const h of holdings.positions) byTicker.set(h.ticker, [...(byTicker.get(h.ticker) ?? []), h]);
   const ahead = upcomingItems(items, nowMs);
   const macro = ahead.filter(item => item.kind !== "earnings" && item.atMs - nowMs <= 7 * DAY_MS).slice(0, 3);
   return (
-    <div data-holdings-strip className="mb-2 grid grid-cols-1 gap-1.5 min-[480px]:grid-cols-2 sm:flex sm:flex-wrap">
+    <div data-holdings-strip className={`mb-2 grid grid-cols-1 gap-1.5 min-[480px]:grid-cols-2 sm:flex sm:flex-wrap ${railOnWide ? "min-[1440px]:grid min-[1440px]:grid-cols-1" : ""}`}>
       {[...byTicker].map(([ticker, held]) => {
         const own = ahead.filter(item => item.tickers.some(t => t.ticker === ticker && t.held.length));
         const related = ahead.flatMap(item => item.tickers.filter(t => t.relations.some(r => r.held === ticker))
           .map(t => ({ item, ticker: t.ticker, reason: t.relations.find(r => r.held === ticker)!.reason })));
         return (
-          <div key={ticker} data-holding={ticker} className="min-w-0 rounded-lg border-[1.5px] sm:min-w-52 border-warning bg-warning-soft px-2.5 py-1.5 sm:shrink">
+          <div key={ticker} data-holding={ticker} className={`min-w-0 rounded-lg border-[1.5px] border-warning bg-warning-soft px-2.5 py-1.5 sm:min-w-52 sm:shrink ${railOnWide ? "min-[1440px]:min-w-0" : ""}`}>
             <div className="flex flex-wrap items-baseline gap-x-1.5">
               <b className="text-[13.5px] text-foreground">{held[0].name}</b>
               {held.map(h => (
@@ -102,7 +102,7 @@ function HoldingsStrip({ holdings, items, nowMs }: { holdings: EquityHoldings; i
         );
       })}
       {macro.length ? (
-        <div className="min-w-0 rounded-lg border border-line px-2.5 py-1.5 text-[11px] text-muted sm:min-w-44">
+        <div className={`min-w-0 rounded-lg border border-line px-2.5 py-1.5 text-[11px] text-muted sm:min-w-44 ${railOnWide ? "min-[1440px]:min-w-0" : ""}`}>
           <b className="text-[12px] text-foreground">影响全部持仓</b>
           <div className="mt-0.5">{macro.map(item => `${item.title} ${dayLabel(item.day).date} ${item.time}`).join(" · ")}</div>
         </div>
@@ -111,11 +111,11 @@ function HoldingsStrip({ holdings, items, nowMs }: { holdings: EquityHoldings; i
   );
 }
 
-function NextUp({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: number }) {
+function NextUp({ items, nowMs, railOnWide }: { items: readonly CalendarItem[]; nowMs: number; railOnWide?: boolean }) {
   const next = nextUp(items, nowMs);
   if (!next.length) return null;
   return (
-    <ol aria-label="接下来" className="mb-2 grid grid-cols-2 gap-1.5 lg:grid-cols-4">
+    <ol aria-label="接下来" className={`mb-2 grid grid-cols-2 gap-1.5 lg:grid-cols-4 ${railOnWide ? "min-[1440px]:grid-cols-1" : ""}`}>
       {next.map(item => {
         const { date, weekday } = dayLabel(item.day);
         const soon = item.atMs - nowMs <= DAY_MS;
@@ -136,7 +136,7 @@ function NextUp({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: numbe
   );
 }
 
-function MonthGrid({ items, nowMs, untilMs }: { items: readonly CalendarItem[]; nowMs: number; untilMs: number }) {
+function MonthGrid({ items, nowMs, untilMs, railOnWide }: { items: readonly CalendarItem[]; nowMs: number; untilMs: number; railOnWide?: boolean }) {
   const today = dayKey(nowMs);
   const byDay = new Map<string, CalendarItem[]>();
   for (const item of items) byDay.set(item.day, [...(byDay.get(item.day) ?? []), item]);
@@ -145,7 +145,7 @@ function MonthGrid({ items, nowMs, untilMs }: { items: readonly CalendarItem[]; 
   const weekendHasEvents = weeks.some(week => week.slice(5).some(key => (byDay.get(key)?.length ?? 0) > 0));
   const gridCols = weekendHasEvents ? "grid-cols-7" : "grid-cols-[repeat(5,minmax(0,1fr))_repeat(2,minmax(0,0.45fr))]";
   return (
-    <div data-calendar-grid className="hidden overflow-hidden rounded-lg border border-line lg:block">
+    <div data-calendar-grid className={`hidden overflow-hidden rounded-lg border border-line lg:block ${railOnWide ? "min-[1440px]:hidden" : ""}`}>
       <div className={`grid ${gridCols} border-b border-line bg-workspace-surface-raised text-[10px] font-bold text-muted`}>
         {["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map(day => <div key={day} className="px-1.5 py-0.5">{day}</div>)}
       </div>
@@ -173,12 +173,12 @@ function MonthGrid({ items, nowMs, untilMs }: { items: readonly CalendarItem[]; 
   );
 }
 
-function Timeline({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: number }) {
+function Timeline({ items, nowMs, railOnWide }: { items: readonly CalendarItem[]; nowMs: number; railOnWide?: boolean }) {
   const today = dayKey(nowMs);
   const days = new Map<string, CalendarItem[]>([[today, []]]);
   for (const item of upcomingItems(items, nowMs)) days.set(item.day, [...(days.get(item.day) ?? []), item]);
   return (
-    <ol data-calendar-timeline className="relative ml-12 border-l-2 border-line pl-3 lg:hidden">
+    <ol data-calendar-timeline className={`relative ml-12 border-l-2 border-line pl-3 lg:hidden ${railOnWide ? "min-[1440px]:block" : ""}`}>
       {[...days].sort(([a], [b]) => a.localeCompare(b)).map(([key, dayItems]) => {
         const { date, weekday } = dayLabel(key);
         const row = (item: CalendarItem) => (
@@ -214,8 +214,8 @@ function Timeline({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: num
  * Upcoming releases in UTC+8: a two-to-three-week calendar on wide screens, a timeline on phones, a
  * countdown row for the next few, and (equities) the user's stock holdings with their earnings.
  */
-export function EventCalendarStrip({ calendar, nowMs, market, holdings }: {
-  calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities"; holdings?: EquityHoldings | null;
+export function EventCalendarStrip({ calendar, nowMs, market, holdings, railOnWide }: {
+  calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities"; holdings?: EquityHoldings | null; railOnWide?: boolean;
 }) {
   const aheadMs = (market === "equities" ? CALENDAR_RULES.earningsAheadDays : 7) * DAY_MS;
   const events = calendar.events.filter(event => event.atMs >= nowMs - 7 * DAY_MS && event.atMs <= nowMs + aheadMs &&
@@ -237,11 +237,11 @@ export function EventCalendarStrip({ calendar, nowMs, market, holdings }: {
           {market === "equities" && holdings ? <FreshnessBadge label="持仓" atMs={holdingsAt} nowMs={nowMs} warnMs={HOLDINGS_LATE_MS} staleMs={HOLDINGS_STALE_MS} empty="未读到" /> : null}
         </span>
       </header>
-      {positions.length ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} /> : null}
+      {positions.length ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} railOnWide={railOnWide} /> : null}
       {anyAhead ? <>
-        <NextUp items={items} nowMs={nowMs} />
-        <MonthGrid items={items} nowMs={nowMs} untilMs={nowMs + aheadMs} />
-        <Timeline items={items} nowMs={nowMs} />
+        <NextUp items={items} nowMs={nowMs} railOnWide={railOnWide} />
+        <MonthGrid items={items} nowMs={nowMs} untilMs={nowMs + aheadMs} railOnWide={railOnWide} />
+        <Timeline items={items} nowMs={nowMs} railOnWide={railOnWide} />
       </> : <p className="py-3 text-center text-xs text-muted">未来 {aheadMs / DAY_MS} 天没有已公布的重要事件</p>}
       <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10.5px] text-muted">
         <span><i className="mr-1 inline-block size-2 rounded-sm bg-danger" />美联储</span>

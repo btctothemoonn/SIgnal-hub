@@ -275,7 +275,7 @@ function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; ac
         <span className="text-xs text-muted">美股相对最近一个常规收盘（按其常规时段成交额加权，09:00–10:00 那根 K 线按时间折半）· 亚洲合约另计 24h · 点分类筛选下面各板块</span>
         {active ? <button type="button" onClick={() => onPick(null)} className="ml-auto rounded-full border border-line px-2.5 py-0.5 text-xs font-semibold text-foreground hover:border-accent">显示全部</button> : null}
       </header>
-      <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
+      <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 min-[1440px]:grid-cols-1 min-[1440px]:gap-1.5">
         {stats.map(stat => {
           const on = active === stat.category;
           return (
@@ -452,52 +452,68 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </button>
       </div>
 
-      <SessionBar nowMs={nowMs} />
+      <div className="grid min-w-0 gap-3 min-[1440px]:grid-cols-[300px_minmax(0,1fr)_320px] min-[1440px]:items-start min-[1440px]:gap-4">
+        {data.context ? (
+          <aside className="order-2 min-w-0 min-[1440px]:order-none min-[1440px]:col-start-1 min-[1440px]:row-start-1 min-[1440px]:sticky min-[1440px]:top-[4.5rem] min-[1440px]:max-h-[calc(100vh-5.5rem)] min-[1440px]:overflow-y-auto">
+            <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} railOnWide />
+          </aside>
+        ) : null}
 
-      {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} /> : null}
+        <div className="contents min-[1440px]:col-start-2 min-[1440px]:row-start-1 min-[1440px]:grid min-[1440px]:min-w-0 min-[1440px]:gap-3">
+          <div className="order-1 min-w-0 min-[1440px]:order-none">
+            <SessionBar nowMs={nowMs} />
+          </div>
 
-      <KpiStrip label="美股异动概览" columns="xl:grid-cols-4">
-        <KpiTile label={open ? "今日跳空" : "盘外异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一常规收盘 ±${R.offHoursMovePct}% 以上`} />
-        <KpiTile label={open ? "盘外异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "常规时段不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
-        <KpiTile label="大涨后破位" value={data.breakdowns.length} valueClassName="text-danger" hint={`涨 ≥${R.pumpPct}% 后回撤 ≥${R.breakdownPct}% 破位`} />
-        <KpiTile label="强势榜" value={data.strong.length} hint={`5 个交易日 ≥+${R.strongGainPct}%，仅观察`} />
-      </KpiStrip>
+          <div className="order-3 min-w-0 min-[1440px]:order-none">
+            <KpiStrip label="美股异动概览" columns="xl:grid-cols-4">
+              <KpiTile label={open ? "今日跳空" : "盘外异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一常规收盘 ±${R.offHoursMovePct}% 以上`} />
+              <KpiTile label={open ? "盘外异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "常规时段不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
+              <KpiTile label="大涨后破位" value={data.breakdowns.length} valueClassName="text-danger" hint={`涨 ≥${R.pumpPct}% 后回撤 ≥${R.breakdownPct}% 破位`} />
+              <KpiTile label="强势榜" value={data.strong.length} hint={`5 个交易日 ≥+${R.strongGainPct}%，仅观察`} />
+            </KpiStrip>
+          </div>
 
-      <CategoryOverview stats={stats} active={category} onPick={setCategory} />
+          <div className="order-5 grid min-w-0 items-start gap-3 min-[1440px]:order-none min-[1440px]:grid-cols-2 min-[1440px]:gap-4">
+            <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个${holdings.length ? " · 持仓在前" : " · 按成交额排序"}`}
+              rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
+              empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
+              {view.asia.length ? <AsiaList rows={view.asia} /> : null}
+            </Section>
+            {gaps}
+          </div>
 
-      <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个${holdings.length ? " · 持仓在前" : " · 按成交额排序"}`}
-        rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
-        empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
-        {view.asia.length ? <AsiaList rows={view.asia} /> : null}
-      </Section>
-
-      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
-        <div className="grid min-w-0 gap-4">{open ? gaps : offHours}</div>
-        <div className="grid min-w-0 gap-4">
-          <Section label="大涨后破位" dot="bg-danger" count={`${view.breakdowns.length} 个 · ${R.breakdownShowSessions} 个交易日内触发`}
-            rule={`${R.pumpSessions} 个交易日涨 ≥${R.pumpPct}%，收盘距高点回撤 ≥${R.breakdownPct}% 并跌破前 3 日收盘。触发时回撤 ≥${R.strongBreakdownPct}% 标「强」。`}
-            empty="当前没有大涨后破位的标的"
-            note={<>回测：{B.breakdown.winRatePct}% 继续下跌，平均 <b className="text-foreground">+{B.breakdown.meanPct}%</b>（做空方向，盈亏比 {B.breakdown.profitFactor}）；回撤 ≥{R.strongBreakdownPct}% 的盈亏比 <b className="text-foreground">{B.breakdown.strongProfitFactor}</b>。样本 {B.breakdown.trades} 笔，仅 8 个月数据。</>}>
-            {view.breakdowns.length ? <ul className="grid gap-3">{heldFirst(view.breakdowns, holdings).map(row => <BreakdownCard key={row.symbol} row={row} />)}</ul> : null}
-          </Section>
-          {open ? null : gaps}
-          <Section label="强势榜" dot="bg-accent" count={`${view.strong.length} 个 · 只作观察`}
-            rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
-            note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
-            {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : null}
-          </Section>
-          <section aria-label="实时异动流" className="min-w-0">
-            <details className="group rounded-xl bg-workspace-surface p-4">
-              <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
-                <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
-                <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
-              </summary>
-              <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌预警，同一波升级合并为一条；杠杆 ETF 的预警算到对应正股上。只含监控名单、持仓和亚洲 AI 合约{category ? `，当前只看「${category}」` : ""}。</p>
-              {waves.length ? <ol className="mt-1 divide-y divide-line">{waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
-                : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
-            </details>
-          </section>
+          <div className="order-6 grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] min-[1440px]:order-none">
+            {open ? null : <div className="grid min-w-0 gap-4">{offHours}</div>}
+            <div className={`grid min-w-0 gap-4 ${open ? "lg:col-span-2" : ""}`}>
+              <Section label="大涨后破位" dot="bg-danger" count={`${view.breakdowns.length} 个 · ${R.breakdownShowSessions} 个交易日内触发`}
+                rule={`${R.pumpSessions} 个交易日涨 ≥${R.pumpPct}%，收盘距高点回撤 ≥${R.breakdownPct}% 并跌破前 3 日收盘。触发时回撤 ≥${R.strongBreakdownPct}% 标「强」。`}
+                empty="当前没有大涨后破位的标的"
+                note={<>回测：{B.breakdown.winRatePct}% 继续下跌，平均 <b className="text-foreground">+{B.breakdown.meanPct}%</b>（做空方向，盈亏比 {B.breakdown.profitFactor}）；回撤 ≥{R.strongBreakdownPct}% 的盈亏比 <b className="text-foreground">{B.breakdown.strongProfitFactor}</b>。样本 {B.breakdown.trades} 笔，仅 8 个月数据。</>}>
+                {view.breakdowns.length ? <ul className="grid gap-3">{heldFirst(view.breakdowns, holdings).map(row => <BreakdownCard key={row.symbol} row={row} />)}</ul> : null}
+              </Section>
+              <Section label="强势榜" dot="bg-accent" count={`${view.strong.length} 个 · 只作观察`}
+                rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
+                note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
+                {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : null}
+              </Section>
+              <section aria-label="实时异动流" className="min-w-0">
+                <details className="group rounded-xl bg-workspace-surface p-4">
+                  <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
+                    <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
+                    <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
+                  </summary>
+                  <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌预警，同一波升级合并为一条；杠杆 ETF 的预警算到对应正股上。只含监控名单、持仓和亚洲 AI 合约{category ? `，当前只看「${category}」` : ""}。</p>
+                  {waves.length ? <ol className="mt-1 divide-y divide-line">{waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
+                    : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
+                </details>
+              </section>
+            </div>
+          </div>
         </div>
+
+        <aside className="order-4 min-w-0 min-[1440px]:order-none min-[1440px]:col-start-3 min-[1440px]:row-start-1 min-[1440px]:sticky min-[1440px]:top-[4.5rem] min-[1440px]:max-h-[calc(100vh-5.5rem)] min-[1440px]:overflow-y-auto">
+          <CategoryOverview stats={stats} active={category} onPick={setCategory} />
+        </aside>
       </div>
     </div>
     </CalendarContext.Provider>

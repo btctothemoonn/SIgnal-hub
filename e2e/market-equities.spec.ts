@@ -102,7 +102,13 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   const refreshed = page.waitForResponse(response => response.url().endsWith("/api/market-equities") && response.ok());
   await page.getByRole("button", { name: "刷新行情" }).click();
   await refreshed;
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  for (const viewport of [
+    { width: 2560, height: 1200 },
+    { width: 1920, height: 1080 },
+    { width: 1440, height: 900 },
+    { width: 440, height: 956 },
+    { width: 390, height: 844 },
+  ]) {
     await page.setViewportSize(viewport);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     // Regression: the Asian contract price was hidden below sm, so phones showed no price at all.
@@ -110,14 +116,28 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     const asiaPrice = asiaSection.locator("#equity-asia-SKHYNIXUSDT [data-asia-price]");
     await expect(asiaPrice).toBeVisible();
     await expect(asiaPrice).toContainText("936.01");
-    // Order: Asia AI contracts appear right after Category Overview and before US equity sections.
+
     const categoryBox = await page.getByRole("region", { name: "分类涨跌", exact: true }).boundingBox();
     const asiaBox = await asiaSection.boundingBox();
-    const firstUsSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
-    const usBox = await firstUsSection.boundingBox();
-    expect(categoryBox && asiaBox && usBox).toBeTruthy();
-    expect(asiaBox!.y).toBeGreaterThanOrEqual(categoryBox!.y + categoryBox!.height - 1);
-    expect(asiaBox!.y + asiaBox!.height).toBeLessThanOrEqual(usBox!.y + 1);
+    const gapSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "上一交易日开盘跳空", exact: true });
+    const gapBox = await gapSection.boundingBox();
+    const calendarBox = await calendar.boundingBox();
+    expect(categoryBox && asiaBox && gapBox && calendarBox).toBeTruthy();
+
+    if (viewport.width >= 1440) {
+      // Wide desktop 3-column layout: calendar left rail, Asia + Gaps side-by-side in center, categories right rail.
+      expect(calendarBox!.x + calendarBox!.width).toBeLessThanOrEqual(asiaBox!.x + 1);
+      expect(asiaBox!.x + asiaBox!.width).toBeLessThanOrEqual(gapBox!.x + 1);
+      expect(Math.abs(asiaBox!.y - gapBox!.y)).toBeLessThanOrEqual(2);
+      expect(gapBox!.x + gapBox!.width).toBeLessThanOrEqual(categoryBox!.x + 1);
+    } else {
+      // Mobile/narrow keeps vertical order: Category Overview -> Asia AI contracts -> US sections.
+      const firstUsSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
+      const usBox = await firstUsSection.boundingBox();
+      expect(usBox).toBeTruthy();
+      expect(asiaBox!.y).toBeGreaterThanOrEqual(categoryBox!.y + categoryBox!.height - 1);
+      expect(asiaBox!.y + asiaBox!.height).toBeLessThanOrEqual(usBox!.y + 1);
+    }
   }
   expect(errors).toEqual([]);
 });
