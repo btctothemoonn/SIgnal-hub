@@ -45,7 +45,7 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       state("THINUSDT", 10, { sessionVolume: 100_000 }),
     ] });
     const quote = (symbol: string, price: number) => ({ symbol, price, pct24h: 0, quoteVolume: 5_000_000, updatedAt: new Date(now).toISOString() });
-    store.upsertMarketTickers([quote("MRVLUSDT", 92), quote("MVLLUSDT", 42), quote("OKLOUSDT", 105), quote("BEUSDT", 121), quote("THINUSDT", 5)]);
+    store.upsertMarketTickers([quote("MRVLUSDT", 92), quote("MVLLUSDT", 42), quote("OKLOUSDT", 105), quote("BEUSDT", 121), quote("THINUSDT", 5), quote("SKHYNIXUSDT", 936.01)]);
     // An alert on the 2x product is a move of MRVL in the flow.
     store.insertMarketAlertEvent({
       id: "equity-flow-mvll", symbol: "MVLLUSDT", type: "volatility", side: "SHORT", level: 2, stage: "暴跌升级", trigger: "A趋势·实时",
@@ -105,6 +105,10 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    // Regression: the Asian contract price was hidden below sm, so phones showed no price at all.
+    const asiaPrice = page.getByRole("region", { name: "亚洲 AI 合约 · 24h", exact: true }).locator("#equity-asia-SKHYNIXUSDT [data-asia-price]");
+    await expect(asiaPrice).toBeVisible();
+    await expect(asiaPrice).toContainText("936.01");
   }
   expect(errors).toEqual([]);
 });

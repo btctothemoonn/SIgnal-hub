@@ -309,9 +309,10 @@ function AsiaList({ rows }: { rows: AsiaRow[] }) {
   return (
     <ul>
       {rows.map(row => (
-        <li key={row.symbol} id={`equity-asia-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_100px_90px_90px]">
+        <li key={row.symbol} id={`equity-asia-${row.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2.5 border-t border-line py-2 sm:grid-cols-[minmax(0,1fr)_100px_90px_90px] sm:gap-3">
           <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
-          <span className="hidden text-right font-mono text-[13px] tabular-nums text-foreground sm:block">{price(row.price)}</span>
+          {/* The price stays visible on phones too: it is the reason this list exists (it used to be hidden below sm). */}
+          <span data-asia-price className="text-right"><b className="block font-mono text-[13px] font-extrabold tabular-nums text-foreground">{price(row.price)}</b><small className="text-[11px] text-muted">现价</small></span>
           <Num value={row.pct24h} label="24h" />
           <span className="text-right text-xs tabular-nums text-foreground">{row.quoteVolume !== null ? money(row.quoteVolume) : "—"}<small className="block text-[10.5px] text-muted">24h 成交额</small></span>
         </li>
