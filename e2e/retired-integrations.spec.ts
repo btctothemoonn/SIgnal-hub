@@ -18,15 +18,25 @@ test("retired integrations have no settings, navigation, or active endpoints", a
     await expect(page.getByRole("button", { name: "抖音博主" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Telegram 频道/ })).toBeVisible();
   }
-  const links = page.getByRole("navigation", { name: "Mobile primary navigation" }).getByRole("link");
-  expect(await links.evaluateAll(items => items.map(item => item.getAttribute("href"))))
-    .toEqual(["/", "/alerts", "/news", "/holding"]);
-  await page.getByRole("button", { name: "更多", exact: true }).click();
-  const moreLinks = page.getByRole("navigation", { name: "更多页面" }).getByRole("link");
-  expect(await moreLinks.evaluateAll(items => items.map(item => item.getAttribute("href"))))
-    .toEqual(["/intel", "/watch", "/review", "/settings"]);
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("navigation", { name: "更多页面" })).toHaveCount(0);
+  const mobileNav = page.getByRole("navigation", { name: "Mobile primary navigation" });
+  const links = mobileNav.getByRole("link");
+  for (const width of [360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    expect(await links.evaluateAll(items => items.map(item => item.getAttribute("href"))))
+      .toEqual(["/", "/alerts", "/news", "/intel", "/holding", "/watch", "/review", "/settings"]);
+    await expect(page.getByRole("button", { name: "更多", exact: true })).toHaveCount(0);
+    await expect(mobileNav.locator('a[href="/settings"]')).toHaveAttribute("aria-current", "page");
+    const boxes = await links.evaluateAll(items => items.map(item => {
+      const r = item.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height };
+    }));
+    for (const box of boxes) {
+      expect(box.width).toBeGreaterThan(30);
+      expect(box.height).toBeGreaterThanOrEqual(40);
+      expect(Math.abs(box.y - boxes[0].y)).toBeLessThanOrEqual(2);
+    }
+  }
 
   const settings = await page.request.get("/api/settings");
   expect(settings.ok()).toBe(true);

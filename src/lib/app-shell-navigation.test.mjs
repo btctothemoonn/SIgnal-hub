@@ -14,13 +14,13 @@ const items = [
 
 assert.deepEqual(
   primaryMobileNavItems(items).map((item) => item.key),
-  ["signals", "alerts", "news", "holding"],
+  ["signals", "alerts", "news", "intel", "holding", "watch", "review", "settings"],
 );
 assert.deepEqual(
   overflowMobileNavItems(items).map((item) => item.key),
-  ["intel", "watch", "review", "settings"],
+  [],
 );
-// Every destination stays reachable: bar + sheet cover the full shell list exactly once.
+// Every destination stays reachable directly in the mobile bottom bar.
 assert.deepEqual(
   [...primaryMobileNavItems(items), ...overflowMobileNavItems(items)].map((item) => item.key).sort(),
   items.map((item) => item.key).sort(),
@@ -29,4 +29,4 @@ assert.deepEqual(items.map((item) => item.key), [
   "signals", "alerts", "news", "intel", "holding", "watch", "review", "settings",
 ]);
 
-console.log("ok - app shell mobile navigation splits primary bar and 更多 sheet");
+console.log("ok - app shell mobile navigation shows all destinations directly in bottom bar");

@@ -146,11 +146,9 @@ test("news mobile fits viewport and opens and closes the trading detail sheet", 
   await expect(page.locator("[data-news-chart] canvas").first()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("news-mobile-trade.png"), fullPage: true });
-  await page.getByRole("button", { name: "更多", exact: true }).click();
-  const moreMenu = page.getByRole("navigation", { name: "更多页面" });
-  await expect(moreMenu).toBeVisible();
-  await page.getByRole("button", { name: "关闭更多菜单" }).click({ position: { x: 195, y: 300 }, timeout: 5000 });
-  await expect(moreMenu).toBeHidden();
+  const mobileNav = page.getByRole("navigation", { name: "Mobile primary navigation" });
+  await expect(mobileNav.getByRole("link")).toHaveCount(8);
+  await expect(mobileNav.locator('a[href="/news"]')).toHaveAttribute("aria-current", "page");
   await page.getByRole("button", { name: "返回新闻列表" }).click();
   await expect(page.getByRole("button", { name: feed.items[0].title, exact: true })).toBeVisible();
 });
