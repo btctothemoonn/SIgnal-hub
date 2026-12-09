@@ -31,7 +31,7 @@ export function sgtDayChangePct(input: {
 }) {
   const { price, open, nowMs } = input;
   const dayStart = sgtDayStartMs(nowMs);
-  if (!open || open.dayStartMs !== dayStart) return null;
+  if (!open || open.dayStartMs !== dayStart || open.openTimeMs !== dayStart) return null;
   if (!(typeof price === "number" && Number.isFinite(price) && price > 0)) return null;
   if (!(Number.isFinite(open.open) && open.open > 0)) return null;
   if (input.priceAtMs != null && Number.isFinite(input.priceAtMs) && input.priceAtMs < dayStart) return null;
@@ -39,15 +39,16 @@ export function sgtDayChangePct(input: {
 }
 
 /**
- * Today's open from Binance klines fetched with startTime = today's 00:00 SGT: the first candle at or after
- * midnight (a symbol listed later in the day opens at its first candle). Null when none is in today.
+ * Today's open: only the candle whose open time is exactly today's 00:00 SGT (16:00 UTC) counts. Any other
+ * candle (later in the day, a listing after midnight, yesterday's) is ignored and the change shows "—";
+ * the caller keeps retrying until that candle is in.
  */
 export function dayOpenFromKlines(klines: ReadonlyArray<ReadonlyArray<unknown>> | null | undefined, nowMs: number): DayOpen | null {
   const dayStartMs = sgtDayStartMs(nowMs);
   for (const row of klines ?? []) {
     const openTimeMs = Number(row?.[0]);
     const open = Number(row?.[1]);
-    if (!Number.isFinite(openTimeMs) || openTimeMs < dayStartMs || openTimeMs >= dayStartMs + DAY_MS) continue;
+    if (openTimeMs !== dayStartMs) continue;
     if (!(Number.isFinite(open) && open > 0)) continue;
     return { dayStartMs, open, openTimeMs };
   }

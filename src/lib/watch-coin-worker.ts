@@ -8,7 +8,7 @@ import { buildWatchPushes, type WatchEvent } from "./watch-coin-push.ts";
 import { summarizeUnlocks } from "./watch-coin-unlocks.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
 import type { PushEvent } from "./important-push-types.ts";
-import { dayOpenFromKlines, sgtDayChangePct } from "./sgt-day.ts";
+import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs } from "./sgt-day.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchCoinStore } from "./watch-coin-store.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -50,7 +50,9 @@ const topicAddress = (topic: string) => `0x${topic.slice(26)}`.toLowerCase();
 export type MarketSnapshot = {
   price: number; markPrice: number | null; change24hPct: number | null;
   /** Change since today's 00:00 SGT (src/lib/sgt-day.ts), the one the page shows; null until that candle is in. */
-  changeDayPct?: number | null; high24h: number | null; low24h: number | null;
+  changeDayPct?: number | null;
+  /** The 00:00 SGT that changeDayPct is measured from; the view drops the change once a new day starts. */
+  changeDayStartMs?: number; high24h: number | null; low24h: number | null;
   quoteVolume24h: number | null; funding: number | null; nextFundingAt: number | null;
   oiUsd: number | null; oiContracts: number | null; cmcCirculating: number | null;
   globalLongShort: number | null; globalLongPct: number | null; topLongShort: number | null; takerBuySell: number | null;
@@ -162,6 +164,8 @@ async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promi
   const base = "https://fapi.binance.com";
   const s = encodeURIComponent(coin.perp);
   const settle = <T>(promise: Promise<T>) => promise.catch(() => null);
+  // Taken before the requests: a price fetched just after midnight is then labelled with yesterday's day and dropped.
+  const fetchedMs = Date.now();
   const [premium, ticker, oiHist, globalLs, topLs, taker, klines] = await Promise.all([
     getJson<Record<string, unknown>>(fetchImpl, `${base}/fapi/v1/premiumIndex?symbol=${s}`),
     getJson<Record<string, unknown>>(fetchImpl, `${base}/fapi/v1/ticker/24hr?symbol=${s}`),
@@ -179,7 +183,8 @@ async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promi
     price,
     markPrice: n(premium.markPrice),
     change24hPct: n(ticker.priceChangePercent),
-    changeDayPct: sgtDayChangePct({ price, open: dayOpenFromKlines(Array.isArray(klines) ? klines : null, Date.now()), nowMs: Date.now() }),
+    changeDayPct: sgtDayChangePct({ price, open: dayOpenFromKlines(Array.isArray(klines) ? klines : null, fetchedMs), nowMs: fetchedMs }),
+    changeDayStartMs: sgtDayStartMs(fetchedMs),
     high24h: n(ticker.highPrice),
     low24h: n(ticker.lowPrice),
     quoteVolume24h: n(ticker.quoteVolume),

@@ -1153,10 +1153,13 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     });
   }
 
-  /** Today's SGT-midnight opens, by symbol (yesterday's rows are left out). */
+  /**
+   * Today's SGT-midnight opens, by symbol. Yesterday's rows and any row whose candle is not the 00:00 one are
+   * left out, so the refresher fetches them again and the correct candle overwrites them.
+   */
   function getDayOpens(nowMs = Date.now()) {
     const dayStart = sgtDayStartMs(nowMs);
-    const rows = db.prepare("SELECT symbol, day_start_ms, open, open_time_ms FROM market_day_opens WHERE day_start_ms=?")
+    const rows = db.prepare("SELECT symbol, day_start_ms, open, open_time_ms FROM market_day_opens WHERE day_start_ms=? AND open_time_ms=day_start_ms")
       .all(dayStart) as DbRow[];
     return new Map(rows.map(row => [stringValue(row.symbol), {
       dayStartMs: Number(row.day_start_ms), open: numberValue(row.open), openTimeMs: Number(row.open_time_ms),

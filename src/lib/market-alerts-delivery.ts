@@ -52,7 +52,7 @@ export function formatMarketAlertTelegram(event: MarketAlertEvent) {
   const lines = [
     `${event.symbol} ${event.stage} · L${event.level}`,
     `${time} | ${event.trigger}`,
-    `价格 ${money(event.price)} | 今日 ${signedPercent(metrics.dayPct)}`,
+    `价格 ${money(event.price)} | 今日 ${metrics.dayPct == null || !Number.isFinite(Number(metrics.dayPct)) ? "—" : signedPercent(metrics.dayPct)}`,
   ];
   if (event.type === "short_squeeze") {
     lines.push(

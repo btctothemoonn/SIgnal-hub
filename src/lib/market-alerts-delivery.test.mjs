@@ -30,7 +30,7 @@ const event = {
 assert.match(formatMarketAlertTelegram(event), /BTCUSDT 暴涨升级/);
 // 2026-12-09: the text shows today's change from 00:00 SGT, not the rolling 24h one.
 assert.match(formatMarketAlertTelegram(event), /今日 \+3\.25%/);
-assert.match(formatMarketAlertTelegram({ ...event, metrics: { pct24h: 18.5 } }), /今日 N\/A/);
+assert.match(formatMarketAlertTelegram({ ...event, metrics: { pct24h: 18.5 } }), /今日 —/);
 
 let requests = 0;
 const disabled = createMarketAlertDeliverer({ env: {}, fetchImpl: async () => {

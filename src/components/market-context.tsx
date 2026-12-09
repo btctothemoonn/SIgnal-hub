@@ -113,18 +113,18 @@ export function MarketTemperatureStrip({ temperature, nowMs }: { temperature: Ma
           <Tile data="btc" label="BTC 趋势" value={t.btc ? usd(t.btc.price) : "—"}>
             {t.btc ? <>
               {vsAverage(t.btc.price, t.btc.sma50, TEMPERATURE_RULES.smaDays)} · {vsAverage(t.btc.price, t.btc.sma20, TEMPERATURE_RULES.shortSmaDays)}
-              <br />24h <b className={tone(t.btc.change24hPct)}>{signed(t.btc.change24hPct)}</b> · 7 天 <b className={tone(t.btc.change7dPct)}>{signed(t.btc.change7dPct)}</b>
+              <br /><span title="滚动 24 小时，不按新加坡 0 点">滚动 24h</span> <b className={tone(t.btc.change24hPct)}>{signed(t.btc.change24hPct)}</b> · 7 天 <b className={tone(t.btc.change7dPct)}>{signed(t.btc.change7dPct)}</b>
             </> : "BTC K 线暂缺"}
           </Tile>
           <Tile data="breadth" label="山寨普涨度 · 7 天" value={t.breadth ? `${t.breadth.pct7d.toFixed(0)}%` : "—"}>
             {t.breadth ? <>
               <span title="24h 成交额 ≥500 万 USDT 的永续合约，不含 BTC、ETH 和稳定币">{t.breadth.coins} 个合约中 {t.breadth.up7d} 个高于 7 天前</span>
-              <br />24h 上涨 <b className="text-foreground">{t.breadth.pct24h.toFixed(0)}%</b>（{t.breadth.up24h}/{t.breadth.coins24h}）
+              <br /><span title="滚动 24 小时，不按新加坡 0 点">滚动 24h</span> 上涨 <b className="text-foreground">{t.breadth.pct24h.toFixed(0)}%</b>（{t.breadth.up24h}/{t.breadth.coins24h}）
             </> : `少于 ${TEMPERATURE_RULES.minBreadthCoins} 个合约有 7 天数据`}
           </Tile>
           <Tile data="dominance" label="BTC 市占率" value={t.dominance ? `${t.dominance.btcPct.toFixed(1)}%` : "—"}>
             {t.dominance ? <>
-              24h <b className={tone(t.dominance.btcChange24hPct)}>{signed(t.dominance.btcChange24hPct, 2)}</b>
+              <span title="滚动 24 小时，不按新加坡 0 点">滚动 24h</span> <b className={tone(t.dominance.btcChange24hPct)}>{signed(t.dominance.btcChange24hPct, 2)}</b>
               {t.dominance.ethPct != null ? <> · ETH {t.dominance.ethPct.toFixed(1)}%</> : null}
               <br />CoinMarketCap · {timeFormatter.format(Date.parse(t.dominance.updatedAt))}
             </> : "CoinMarketCap 暂时不可用"}

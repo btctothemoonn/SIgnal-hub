@@ -406,6 +406,16 @@ assert.equal(poolPrice(`0x${"0".repeat(64)}`, coin.pricePool), null);
     assert.equal(view.history.status, "done");
     assert.deepEqual(view.coins, [{ symbol: "BTW", name: coin.name }], "the switcher lists the watched coins");
     assert.equal(getWatchCoinData(env, now + 20 * 60_000, "nope").coin.symbol, "BTW", "an unwatched symbol falls back");
+    // 2026-12-09: today's change belongs to its SGT day; a snapshot from the previous day shows "—" after midnight.
+    {
+      const at = now + 20 * 60_000;
+      const today = Math.floor((at + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000;
+      const base = archiveStore.readSnapshot("BTW", "market").value;
+      archiveStore.writeSnapshot("BTW", "market", { ...base, changeDayPct: 5, changeDayStartMs: today }, at);
+      assert.equal(getWatchCoinData(env, at).market.value.changeDayPct, 5);
+      archiveStore.writeSnapshot("BTW", "market", { ...base, changeDayPct: 5, changeDayStartMs: today - 86_400_000 }, at);
+      assert.equal(getWatchCoinData(env, at).market.value.changeDayPct, null, "yesterday's change is not shown today");
+    }
     // Lockups on the page: claimed + claimable matches the schedule (the admin withdrawal above leaves both unchanged).
     assert.equal(view.lockups.value.length, 4);
     assert.equal(view.unlocks.check.status, "match");

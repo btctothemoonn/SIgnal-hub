@@ -33,7 +33,11 @@ const midnight = at("2026-12-08T16:00:00Z");
 const k = (openMs, open) => [openMs, String(open), "0", "0", "0", "0", openMs + H - 1];
 assert.deepEqual(dayOpenFromKlines([k(midnight, 100)], now), { dayStartMs: midnight, open: 100, openTimeMs: midnight });
 assert.equal(dayOpenFromKlines([k(midnight - H, 99)], now), null, "yesterday's last candle is not today's open");
-assert.deepEqual(dayOpenFromKlines([k(midnight - H, 99), k(midnight + 5 * H, 7)], now)?.open, 7, "listed after midnight: first candle");
+// Only the candle opening exactly at 00:00 SGT counts: a later one (listing after midnight, a gap) is no base.
+assert.equal(dayOpenFromKlines([k(midnight - H, 99), k(midnight + 5 * H, 7)], now), null, "no substitute candle");
+assert.equal(dayOpenFromKlines([k(midnight + H, 7), k(midnight, 100)], now)?.open, 100, "the 00:00 one, wherever it is");
+// A base whose candle is not the 00:00 one is rejected by the change too.
+assert.equal(sgtDayChangePct({ price: 105, open: { dayStartMs: midnight, open: 100, openTimeMs: midnight + H }, nowMs: now }), null);
 assert.equal(dayOpenFromKlines([], now), null);
 assert.equal(dayOpenFromKlines(null, now), null);
 assert.equal(dayOpenFromKlines([k(midnight, 0)], now), null);
@@ -56,32 +60,69 @@ assert.equal(sgtDayChangePct({ price: 105, open: null, nowMs: now }), null);
 assert.equal(sgtDayChangePct({ price: 0, open, nowMs: now }), null);
 assert.equal(sgtDayChangePct({ price: Number.NaN, open, nowMs: now }), null);
 
-// refreshDayOpens + store: fetches only missing symbols, BTC first, within budget; failures are left for the next scan.
+// refreshDayOpens + store: one HTTP request per symbol counted against the budget (failures and 429s too),
+// BTC/ETH first, the rest rotating, 429 stops the round and backs off.
 {
   const dir = mkdtempSync(join(tmpdir(), "sgt-day-"));
   try {
     const store = openMarketAlertsStore(join(dir, "alerts.sqlite"));
     const calls = [];
+    let mode = "ok";
+    const rateLimited = () => Object.assign(new Error("HTTP 429"), { rateLimited: true });
     const client = {
-      async getKlinesSince(symbol, interval, startTime, limit) {
-        calls.push([symbol, interval, startTime, limit]);
-        if (symbol === "BADUSDT") throw new Error("429");
+      async getDayOpenKline(symbol, startTime) {
+        calls.push([symbol, startTime]);
+        if (mode === "429") throw rateLimited();
+        if (mode === "fail" || symbol === "BADUSDT") throw new Error("HTTP 500");
         if (symbol === "NEWUSDT") return [];
+        if (symbol === "LATEUSDT") return [k(startTime + H, 3)];
         return [k(startTime, symbol === "BTCUSDT" ? 90_000 : 10)];
       },
     };
-    const found = await refreshDayOpens({ client, store, symbols: ["AUSDT", "BADUSDT", "NEWUSDT", "BTCUSDT", "AUSDT"], nowMs: now, concurrency: 1 });
-    assert.equal(found, 2);
+    const state = { cursor: 0, backoffUntil: 0, rateLimitStreak: 0 };
+    const r1 = await refreshDayOpens({ client, store, state, symbols: ["AUSDT", "BADUSDT", "NEWUSDT", "LATEUSDT", "BTCUSDT", "AUSDT"], nowMs: now, concurrency: 1 });
+    assert.deepEqual([r1.found, r1.requests], [2, 5], "every attempt is one request; duplicates once");
     assert.equal(calls[0][0], "BTCUSDT", "BTC first");
-    assert.deepEqual(calls[0].slice(1), ["1h", midnight, 1]);
-    assert.equal(calls.length, 4, "duplicates fetched once");
-    assert.deepEqual([...store.getDayOpens(now).keys()].sort(), ["AUSDT", "BTCUSDT"]);
+    assert.equal(calls[0][1], midnight);
+    assert.deepEqual([...store.getDayOpens(now).keys()].sort(), ["AUSDT", "BTCUSDT"], "no base from a later candle");
+    // Budget = requests, and the rest rotate: with budget 2 over [BAD, NEW, LATE] (all failing) every one gets its turn.
+    const turns = [];
+    for (let i = 0; i < 3; i++) {
+      calls.length = 0;
+      const r = await refreshDayOpens({ client, store, state, symbols: ["BADUSDT", "NEWUSDT", "LATEUSDT"], nowMs: now, budget: 2, concurrency: 1 });
+      assert.equal(r.requests, 2, "budget counts requests, failed ones included");
+      turns.push(...calls.map(c => c[0]));
+    }
+    assert.deepEqual(new Set(turns), new Set(["BADUSDT", "NEWUSDT", "LATEUSDT"]), "rotation reaches the tail");
+    assert.notEqual(turns[0], turns[2], "the next round does not restart from the front");
+    // All failing (500): budget still bounds the round and the cursor moves on.
+    mode = "fail"; calls.length = 0;
+    const many = Array.from({ length: 10 }, (_, i) => `X${i}USDT`);
+    const rf = await refreshDayOpens({ client, store, state, symbols: many, nowMs: now, budget: 4, concurrency: 2 });
+    assert.deepEqual([rf.requests, rf.found, calls.length], [4, 0, 4]);
     calls.length = 0;
-    await refreshDayOpens({ client, store, symbols: ["AUSDT", "BADUSDT", "BTCUSDT"], nowMs: now });
-    assert.deepEqual(calls.map(c => c[0]), ["BADUSDT"], "only the missing one is retried");
+    await refreshDayOpens({ client, store, state, symbols: many, nowMs: now, budget: 4, concurrency: 1 });
+    assert.equal(calls.some(c => ["X0USDT", "X1USDT", "X2USDT", "X3USDT"].includes(c[0])), false, "rotated past the first four");
+    // 429: the round stops at once, counts the request, and the next calls back off (doubling).
+    mode = "429"; calls.length = 0;
+    const r429 = await refreshDayOpens({ client, store, state, symbols: many, nowMs: now, budget: 10, concurrency: 1 });
+    assert.deepEqual([r429.rateLimited, r429.requests, calls.length], [true, 1, 1]);
+    assert.equal(state.backoffUntil, now + 60_000);
+    const skipped = await refreshDayOpens({ client, store, state, symbols: many, nowMs: now + 30_000 });
+    assert.deepEqual([skipped.skipped, skipped.requests, calls.length], [true, 0, 1], "no request during backoff");
+    await refreshDayOpens({ client, store, state, symbols: many, nowMs: now + 61_000, concurrency: 1 });
+    assert.equal(state.backoffUntil, now + 61_000 + 120_000, "second 429 doubles the backoff");
+    mode = "ok";
+    await refreshDayOpens({ client, store, state, symbols: ["ETHUSDT"], nowMs: now + 200_000 });
+    assert.equal(state.rateLimitStreak, 0, "a clean round resets the streak");
+
+    // A wrong stored base (not the 00:00 candle) does not count and is overwritten once the right one arrives.
+    store.upsertDayOpens([{ symbol: "WRONGUSDT", dayStartMs: midnight, open: 1, openTimeMs: midnight + 2 * H }]);
+    assert.equal(store.getDayOpens(now).has("WRONGUSDT"), false);
     calls.length = 0;
-    await refreshDayOpens({ client, store, symbols: ["A1", "A2", "A3"], nowMs: now, budget: 2 });
-    assert.equal(calls.length, 2, "budget");
+    await refreshDayOpens({ client, store, state, symbols: ["WRONGUSDT"], nowMs: now + 200_000 });
+    assert.deepEqual(calls.map(c => c[0]), ["WRONGUSDT"]);
+    assert.deepEqual(store.getDayOpens(now).get("WRONGUSDT"), { dayStartMs: midnight, open: 10, openTimeMs: midnight });
 
     // Tickers carry dayPct beside the rolling pct24h; yesterday's opens do not count after midnight.
     store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 99_000, pct24h: -3, quoteVolume: 1, updatedAt: new Date(now).toISOString() }]);
@@ -90,6 +131,7 @@ assert.equal(sgtDayChangePct({ price: Number.NaN, open, nowMs: now }), null);
     assert.equal(btc.dayPct.toFixed(4), "10.0000");
     assert.equal(btc.dayOpen, 90_000);
     const next = at("2026-12-09T16:01:00Z");
+    assert.equal(store.getMarketTickers(next).find(t => t.symbol === "BTCUSDT").dayPct, null, "new day: yesterday's quote and open both dropped");
     store.upsertMarketTickers([{ symbol: "BTCUSDT", price: 99_100, pct24h: -3, quoteVolume: 1, updatedAt: new Date(next).toISOString() }]);
     assert.equal(store.getMarketTickers(next).find(t => t.symbol === "BTCUSDT").dayPct, null, "new day, open not fetched yet");
     // An older day's row never overwrites a newer one.
