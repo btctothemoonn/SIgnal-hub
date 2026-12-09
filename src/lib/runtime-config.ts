@@ -283,6 +283,24 @@ export async function addTwitterAccounts(
   }));
 }
 
+// Compute the delta inside the serialized mutation, including concurrent saves
+// and legacy entries with an @ prefix. Return it only after the rename succeeds.
+export async function addTwitterAccountsWithDelta(usernames: string[]) {
+  const added: string[] = [];
+  const config = await mutate(current => {
+    const key = (name: string) => name.trim().replace(/^@+/, "").toLowerCase();
+    const existing = new Set(current.twitterAccounts.map(item => key(item.ref)));
+    for (const raw of usernames) {
+      const name = raw.trim().replace(/^@+/, "");
+      if (!name || existing.has(key(name))) continue;
+      existing.add(key(name));
+      added.push(name);
+    }
+    return { ...current, twitterAccounts: addItems(current.twitterAccounts, added) };
+  });
+  return { config, added };
+}
+
 export async function removeTwitterAccount(
   username: string,
 ): Promise<RuntimeConfig> {

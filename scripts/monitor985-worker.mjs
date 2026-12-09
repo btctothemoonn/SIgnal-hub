@@ -8,7 +8,7 @@ import {
   resolveMonitor985FullTweet,
   shouldRefreshMonitor985FeedItem,
 } from "../src/lib/monitor985-enrichment.ts";
-import { getXPipelineConfiguredAccounts } from "../src/lib/x-pipeline-accounts.ts";
+import { createLocalAccountReader } from "./monitor985-local-accounts.mjs";
 import { isMonitor985Enabled } from "../src/lib/x-pipeline-config.ts";
 import { record985RawPayload, record985StreamState } from "../src/lib/x-985-audit.ts";
 import {
@@ -41,7 +41,6 @@ import {
 } from "../src/lib/monitor985-account-filter.ts";
 import {
   getMonitor985AccountSyncIntervalMs,
-  shouldRefreshMonitor985Accounts,
 } from "../src/lib/monitor985-sync-policy.ts";
 
 const RUNTIME_CONFIG_PATH = resolve(process.cwd(), ".signal-hub", "runtime-config.json");
@@ -55,7 +54,16 @@ let catchupTimer = null;
 let catchupInFlight = false;
 let translationBackfillInFlight = false;
 let stopRequested = false;
-let accountSyncCache = null;
+// Both REST and an already-open SSE connection retain this Set.
+const allowedAccountKeys = new Set();
+let localAccounts = [];
+const refreshLocalAccounts = createLocalAccountReader(RUNTIME_CONFIG_PATH, (accounts) => {
+  for (const account of accounts) upsertXPipelineAccount(account);
+  disableXPipelineAccountsExcept(accounts.map(account => account.username));
+  allowedAccountKeys.clear();
+  for (const account of accounts) allowedAccountKeys.add(account.username.toLowerCase());
+  localAccounts = accounts;
+});
 
 function log(event, data = {}) {
   console.log(JSON.stringify({ at: new Date().toISOString(), event, ...data }));
@@ -125,40 +133,8 @@ function getXTranslationTarget() {
   );
 }
 
-function normalizeRuntimeConfig(raw) {
-  const items = Array.isArray(raw?.twitterAccounts) ? raw.twitterAccounts : [];
-  return {
-    telegramChannels: [],
-    twitterAccounts: items
-      .map((item) => {
-        if (typeof item === "string") {
-          return { ref: item, tags: [] };
-        }
-        if (item && typeof item.ref === "string") {
-          return {
-            ref: item.ref,
-            tags: Array.isArray(item.tags)
-              ? item.tags.filter((tag) => typeof tag === "string")
-              : [],
-          };
-        }
-        return null;
-      })
-      .filter(Boolean),
-  };
-}
-
-async function readRuntimeConfigFile() {
-  try {
-    return normalizeRuntimeConfig(JSON.parse(await readFile(RUNTIME_CONFIG_PATH, "utf8")));
-  } catch {
-    return { telegramChannels: [], twitterAccounts: [] };
-  }
-}
-
-async function refreshConfiguredAccounts() {
-  const runtimeConfig = await readRuntimeConfigFile();
-  const localAccounts = getXPipelineConfiguredAccounts(runtimeConfig);
+async function syncConfiguredAccounts() {
+  refreshLocalAccounts(true);
   let remoteAccounts = [];
 
   if (describeMonitor985AuthMode() !== "public") {
@@ -175,60 +151,13 @@ async function refreshConfiguredAccounts() {
     }
   }
 
-  const { accounts, allowedAccountKeys, ignoredRemoteAccounts } =
-    resolveMonitor985AcceptedAccounts({
-      localAccounts,
-      remoteAccounts,
-    });
-
-  for (const account of accounts) {
-    upsertXPipelineAccount(account);
-  }
-  disableXPipelineAccountsExcept(accounts.map((account) => account.username));
+  const { ignoredRemoteAccounts } = resolveMonitor985AcceptedAccounts({ localAccounts, remoteAccounts });
   if (ignoredRemoteAccounts.length > 0) {
     log("monitor985_remote_accounts_ignored", {
       count: ignoredRemoteAccounts.length,
       sample: ignoredRemoteAccounts.slice(0, 5).map((account) => account.username),
     });
   }
-  return {
-    count: accounts.length,
-    localCount: localAccounts.length,
-    source: "local-site",
-    ignoredRemoteCount: ignoredRemoteAccounts.length,
-    allowedAccountKeys,
-  };
-}
-
-async function syncConfiguredAccounts(options = {}) {
-  const intervalMs = getAccountSyncIntervalMs();
-  if (
-    accountSyncCache &&
-    !shouldRefreshMonitor985Accounts({
-      force: Boolean(options.force),
-      intervalMs,
-      lastSyncedAtMs: accountSyncCache.syncedAtMs,
-      nowMs: Date.now(),
-    })
-  ) {
-    return {
-      ...accountSyncCache.result,
-      allowedAccountKeys: new Set(accountSyncCache.allowedAccountKeys),
-    };
-  }
-
-  const result = await refreshConfiguredAccounts();
-  accountSyncCache = {
-    allowedAccountKeys: Array.from(result.allowedAccountKeys),
-    result: {
-      count: result.count,
-      localCount: result.localCount,
-      source: result.source,
-      ignoredRemoteCount: result.ignoredRemoteCount,
-    },
-    syncedAtMs: Date.now(),
-  };
-  return result;
 }
 
 function markHealth(status, detail) {
@@ -365,6 +294,11 @@ async function bootstrapRecentEvents(allowedAccountKeys, reason = "bootstrap") {
 }
 
 async function runRestCatchup(reason) {
+  try {
+    refreshLocalAccounts();
+  } catch (error) {
+    log("monitor985_local_accounts_failed", { error: String(error) });
+  }
   if (catchupInFlight) {
     log("monitor985_catchup_skipped", { reason, skipped: "previous catchup running" });
     return;
@@ -372,8 +306,7 @@ async function runRestCatchup(reason) {
 
   catchupInFlight = true;
   try {
-    const synced = await syncConfiguredAccounts();
-    await bootstrapRecentEvents(synced.allowedAccountKeys, reason);
+    await bootstrapRecentEvents(allowedAccountKeys, reason);
   } catch (error) {
     markHealth("error", `985monitor REST catchup failed: ${String(error)}`);
     log("monitor985_catchup_failed", { reason, error: String(error) });
@@ -471,23 +404,22 @@ async function main() {
   }
   record985StreamState("disconnected");
 
-  const synced = await syncConfiguredAccounts({ force: true });
+  await syncConfiguredAccounts();
   markHealth(
     "starting",
-    `985monitor worker starting with ${synced.count} ${synced.source} accounts`,
+    `985monitor worker starting with ${localAccounts.length} local-site accounts`,
   );
 
-  if (getFilterMode() === "configured" && synced.count === 0) {
+  if (getFilterMode() === "configured" && localAccounts.length === 0) {
     markHealth("paused", "985monitor has no configured local X accounts to accept");
     log("monitor985_no_configured_accounts");
-    return;
   }
 
   await runRestCatchup("bootstrap");
   if (once) return;
 
   accountSyncTimer = setInterval(() => {
-    void syncConfiguredAccounts({ force: true }).catch((error) => {
+    void syncConfiguredAccounts().catch((error) => {
       markHealth("error", `985monitor account sync failed: ${String(error)}`);
       log("monitor985_account_sync_failed", { error: String(error) });
     });
@@ -502,8 +434,8 @@ async function main() {
     bootstrapLimit: getBootstrapLimit(),
     filterMode: getFilterMode(),
     authMode: describeMonitor985AuthMode(),
-    accountSource: synced.source,
-    localAccountCount: synced.localCount,
+    accountSource: "local-site",
+    localAccountCount: localAccounts.length,
     reconnectMs: getReconnectMs(),
     catchupIntervalMs: getCatchupIntervalMs(),
     accountSyncIntervalMs: getAccountSyncIntervalMs(),
@@ -511,9 +443,8 @@ async function main() {
 
   while (!stopRequested) {
     try {
-      const current = await syncConfiguredAccounts();
       try {
-        await bootstrapRecentEvents(current.allowedAccountKeys, "before-sse-connect");
+        await bootstrapRecentEvents(allowedAccountKeys, "before-sse-connect");
       } catch (error) {
         markHealth("error", `985monitor pre-SSE catchup failed: ${String(error)}`);
         log("monitor985_catchup_failed", {
@@ -521,7 +452,7 @@ async function main() {
           error: String(error),
         });
       }
-      await connectSse(current.allowedAccountKeys);
+      await connectSse(allowedAccountKeys);
       markHealth("closed", "985monitor SSE ended");
     } catch (error) {
       markHealth("error", `985monitor SSE failed: ${String(error)}`);

@@ -1,9 +1,8 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import {
   addTelegramChannel,
   addTelegramChannels,
-  addTwitterAccount,
-  addTwitterAccounts,
+  addTwitterAccountsWithDelta,
   loadRuntimeConfig,
   removeTelegramChannel,
   removeTwitterAccount,
@@ -12,6 +11,7 @@ import {
   setTwitterAccountTags,
   type RuntimeConfig,
 } from "@/lib/runtime-config";
+import { backfillNewTwitterAccounts } from "@/lib/x-new-account-backfill";
 import { isValidHynixPremiumAlertThresholdPct } from "@/lib/hynix-premium-alert";
 import { reloadTelegramChannels } from "@/lib/telegram-channels";
 import {
@@ -264,7 +264,9 @@ export async function POST(request: Request) {
             { status: 400 },
           );
         }
-        config = await addTwitterAccount(body.username);
+        const saved = await addTwitterAccountsWithDelta([body.username]);
+        config = saved.config;
+        if (saved.added.length) after(() => backfillNewTwitterAccounts(saved.added));
         warning = await syncTwitterWatchAdd(body.username);
         break;
       }
@@ -290,16 +292,11 @@ export async function POST(request: Request) {
             { status: 400 },
           );
         }
-        const before = await loadRuntimeConfig();
-        const existing = new Set(
-          before.twitterAccounts.map((item) => item.ref.toLowerCase()),
-        );
-        const newlyAdded = cleaned.filter(
-          (name) => !existing.has(name.toLowerCase()),
-        );
-        config = await addTwitterAccounts(cleaned);
+        const saved = await addTwitterAccountsWithDelta(cleaned);
+        config = saved.config;
+        if (saved.added.length) after(() => backfillNewTwitterAccounts(saved.added));
         const results: TwitterSyncResult[] = [];
-        for (const username of newlyAdded) {
+        for (const username of saved.added) {
           const sync = await syncTwitterWatchAdd(username);
           results.push({ username, warning: sync });
         }

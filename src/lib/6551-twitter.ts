@@ -47,6 +47,7 @@ type RawWatch = {
 };
 
 type RawTweet = {
+  isQuote?: boolean;
   id?: number | string;
   text?: string;
   fullText?: string;
@@ -794,6 +795,10 @@ function buildRealtimeSummary(
 
 // The persistent collector only accepts real posts with a lossless X ID.
 export function normalize6551PushedTweet(payload: unknown): TwitterRealtimeUpdate | null {
+  return normalize6551CollectorTweet(payload, "6551 WSS");
+}
+
+function normalize6551CollectorTweet(payload: unknown, source: "6551 WSS" | "6551 REST"): TwitterRealtimeUpdate | null {
   if (!isRecord(payload)) return null;
   const params = payload as RawRealtimeEventParams;
   const upstreamType = pickString(params.eventType);
@@ -829,7 +834,7 @@ export function normalize6551PushedTweet(payload: unknown): TwitterRealtimeUpdat
     twUserName: pickString(params.twUserName, account),
     profileUrl: pickString(params.profileUrl, rawTweet.profileUrl),
     createdAt,
-  }, "watch", "6551 WSS / " + getEventTypeLabel(eventType));
+  }, "watch", source + " / " + getEventTypeLabel(eventType));
   if (!feedItem || feedItem.username.toLowerCase() !== account.toLowerCase()) return null;
 
   const needsContext = eventType === "NEW_TWEET_REPLY" || eventType === "NEW_TWEET_QUOTE" || Boolean(feedItem.quotedTweet);
@@ -842,7 +847,7 @@ export function normalize6551PushedTweet(payload: unknown): TwitterRealtimeUpdat
     createdAt,
     profileUrl: feedItem.profileUrl,
     feedItem: { ...feedItem, contentSource: "6551", contentComplete },
-    remark: "6551 WSS",
+    remark: source,
   };
 }
 
@@ -1034,8 +1039,10 @@ function pickShardToRefresh(accountNames: string[]): {
 async function request6551<T>(
   path: string,
   body: JsonRecord,
+  newAccount = false,
 ): Promise<ApiEnvelope<T>> {
-  if (!is6551TwitterConnectorEnabled()) {
+  const onboardingRequest = newAccount && path === "/open/twitter_user_tweets";
+  if (!onboardingRequest && !is6551TwitterConnectorEnabled()) {
     throw new Error("6551 采集已停用。");
   }
   const token = getTwitterToken();
@@ -1045,9 +1052,10 @@ async function request6551<T>(
     );
   }
 
+  const maxRetries = newAccount ? 0 : MAX_RETRIES;
   await acquireSlot();
   try {
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       let response: Response;
       try {
         response = await fetch(`${getTwitterBaseUrl()}${path}`, {
@@ -1057,11 +1065,12 @@ async function request6551<T>(
             "Content-Type": "application/json",
           },
           body: JSON.stringify(body),
+          signal: newAccount ? AbortSignal.timeout(10_000) : undefined,
           cache: "no-store",
         });
       } catch (error) {
         onRateLimited();
-        if (attempt === MAX_RETRIES) {
+        if (attempt === maxRetries) {
           throw new Error(
             `6551 网络错误：${error instanceof Error ? error.message : String(error)}`,
           );
@@ -1072,7 +1081,8 @@ async function request6551<T>(
 
       if (response.status === 429 || response.status === 503) {
         onRateLimited();
-        if (attempt === MAX_RETRIES) {
+        if (newAccount) throw new NewAccountRateLimit(response.headers.get("retry-after"));
+        if (attempt === maxRetries) {
           const errorText = (await response.text()).slice(0, 240);
           throw new Error(
             `6551 限流 (${response.status})：${errorText || response.statusText}`,
@@ -1125,19 +1135,50 @@ export async function delete6551TwitterWatch(
   return request6551("/open/twitter_watch_delete", { id: watchId });
 }
 
-async function getUserTweets(
-  username: string,
-  maxResults: number,
-): Promise<TwitterFeedItem[]> {
+export class NewAccountRateLimit extends Error {
+  readonly retryAt: number;
+  constructor(header: string | null) {
+    super("6551 new account backfill rate limited");
+    const now = Date.now();
+    const retryAt = header && /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header ?? "");
+    this.retryAt = Math.max(now + 60_000, Number.isFinite(retryAt) ? retryAt : 0);
+  }
+}
+
+async function requestUserTweets(username: string, maxResults: number, newAccount = false) {
   const response = await request6551<RawTweet[]>("/open/twitter_user_tweets", {
     username,
     maxResults,
     product: "Latest",
     includeReplies: false,
     includeRetweets: false,
-  });
+  }, newAccount);
+  return Array.isArray(response.data) ? response.data : [];
+}
 
-  const items = Array.isArray(response.data) ? response.data : [];
+// One fixed endpoint and page size for an explicit addition in Settings.
+export async function get6551NewAccountUpdates(username: string) {
+  const items = await requestUserTweets(username, 20, true);
+  const updates: TwitterRealtimeUpdate[] = [];
+  for (const item of items.slice(0, 20)) {
+    if (!isRecord(item)) continue;
+    const author = sanitizeUsername(pickString(item.userScreenName, item.screenName, item.username, item.twAccount));
+    if (author.toLowerCase() !== username.toLowerCase()) continue;
+    const update = normalize6551CollectorTweet({
+      eventType: item.isQuote === true ? "NEW_TWEET_QUOTE" : "NEW_TWEET",
+      twAccount: username,
+      content: item,
+    }, "6551 REST");
+    if (update) updates.push(update);
+  }
+  return updates;
+}
+
+async function getUserTweets(
+  username: string,
+  maxResults: number,
+): Promise<TwitterFeedItem[]> {
+  const items = await requestUserTweets(username, maxResults);
   const feedItems = await Promise.all(
     items.map((item) => enrichFeedItem(normalizeTweet(item, "watch", `@${username}`))),
   );
