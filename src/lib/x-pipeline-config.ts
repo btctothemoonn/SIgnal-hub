@@ -61,6 +61,11 @@ export function isX6551WsEnabled(env: Record<string, string | undefined> = proce
   return ["1", "true", "yes", "on"].includes(raw || "");
 }
 
+export function isNewAccountBackfillEnabled(env = process.env): boolean {
+  const raw = env.X_NEW_ACCOUNT_BACKFILL_ENABLED?.trim().toLowerCase();
+  return !raw || ["1", "true", "yes", "on"].includes(raw);
+}
+
 export function isXPipelineEnabled(env: Record<string, string | undefined> = process.env): boolean {
   const raw = env.TWITTER_CONNECTOR_ENABLED?.trim().toLowerCase();
   return ["1", "true", "yes", "on"].includes(raw || "");

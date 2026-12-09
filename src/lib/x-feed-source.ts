@@ -15,7 +15,7 @@ export function classifyXFeedSource(item: {
     return first;
   }
 
-  if (/^6551 WSS\s*\//i.test(item.queryLabel || "")) {
+  if (/^6551 (?:WSS|REST)\s*\//i.test(item.queryLabel || "")) {
     return "6551";
   }
 

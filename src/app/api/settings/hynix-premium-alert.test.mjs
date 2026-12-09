@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const projectRoot = resolve(fileURLToPath(new URL("../../../../", import.meta.url)));
 const nextServerStubUrl = `data:text/javascript,${encodeURIComponent(
-  "export const NextResponse = { json(body, init) { return Response.json(body, init); } };",
+  "export function after() { throw new Error('unexpected background work'); } export const NextResponse = { json(body, init) { return Response.json(body, init); } };",
 )}`;
 
 registerHooks({
