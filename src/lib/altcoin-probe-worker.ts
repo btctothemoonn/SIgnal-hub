@@ -226,7 +226,7 @@ export function parseAi(content: string) {
 export function buildProbePush(card: ProbeCase, nowMs: number): PushEvent {
   const at = new Date(nowMs).toISOString();
   return {
-    id: `probe:${card.id}:${Math.round(card.amountTokens)}`.slice(0, 200), source: "signals", episodeId: `probe:${card.id}`.slice(0, 200),
+    id: `probe:${card.id}:${card.tag}`.slice(0, 200), source: "signals", episodeId: `probe:${card.id}`.slice(0, 200),
     stage: "altcoin_probe", priority: 1, title: `${card.symbol} 尽调：${card.tag}`, body: `${card.headline}\n${card.verdict}`,
     target: "/alerts", occurredAt: at, expiresAt: new Date(nowMs + 6 * 3600_000).toISOString(), sourcePublishedAt: at,
     ruleVersion: PROBE_RULES.ruleVersion, evidence: card.path.slice(0, 5).map(p => `${p.from}->${p.to}:${p.amountText}`),
@@ -239,6 +239,7 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
   const nowMs = input.nowMs ?? Date.now();
   const store = input.store ?? openProbeStore();
   const errors: string[] = [];
+  const pushEnabled = !["0", "false", "off", "no"].includes(env.ALTCOIN_PROBE_PUSH?.trim().toLowerCase() ?? "");
   let opened = 0, carded = 0, pushed = 0;
   try {
     const signals = openMarketSignalsStore(marketSignalsDbPath(env));
@@ -255,7 +256,6 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
       opened++;
     }
     const labelDb = openProbeLabelDb();
-    const pushes: PushEvent[] = [];
     try {
       const lookup = createLabelLookup(labelDb);
       for (const row of store.openCases(nowMs).slice(0, PROBE_RULES.maxCasesPerCycle)) {
@@ -268,16 +268,18 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
               ? { ...card, verdict: row.card.verdict, why: row.card.why, next: row.card.next, verdictSource: "minimax" }
               : await aiRewrite(card, env, fetchImpl);
             carded++;
-            if (shouldPush(card) && !row.pushed.includes(card.tag)) { pushes.push(buildProbePush(card, nowMs)); row.pushed.push(card.tag); }
           }
           store.saveCard(row.id, card, row.pushed);
+          if (pushEnabled && card && shouldPush(card) && !row.pushed.includes(card.tag)) {
+            const signals = openMarketSignalsStore(marketSignalsDbPath(env));
+            try { signals.queueWatchCoinPush(buildProbePush(card, nowMs)); } finally { signals.close(); }
+            row.pushed.push(card.tag);
+            store.saveCard(row.id, card, row.pushed);
+            pushed++;
+          }
         } catch (error) { errors.push(`${row.symbol}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200)); }
       }
     } finally { labelDb.close(); }
-    if (pushes.length && !["0", "false", "off", "no"].includes(env.ALTCOIN_PROBE_PUSH?.trim().toLowerCase() ?? "")) {
-      const s = openMarketSignalsStore(marketSignalsDbPath(env));
-      try { for (const p of pushes) s.queueWatchCoinPush(p); pushed = pushes.length; } finally { s.close(); }
-    }
     store.setMeta("generatedAt", String(nowMs));
     store.setMeta("errors", JSON.stringify(errors.slice(0, 5)));
   } finally { if (!input.store) store.close(); }
