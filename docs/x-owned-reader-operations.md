@@ -79,7 +79,12 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 
 迁移名单位于生产SQLite，跨重启和部署保留，不改Cookie或env作者列表，不自动反复切回985。迟到的985事件仍按原始ID合并。覆盖API逐作者audit包含最后尝试、完整检查、状态、具体缺帖ID、迁移时间。若985收到但本站没入库，记local_processing，不把作者错误转入VPS。运维可调用 `request985PostRecheck` 提交已核实的公开帖子 ID，下一次常规轮转优先检查一次。人工报告不计为独立确认，也不增加每轮请求预算。
 
-6551 分两部分看：启用 `X_6551_WS_ENABLED` 时，6551 WSS（`signal-hub-x-pipeline`，`scripts/x-pipeline-worker.mjs`）是 X 实时主通道，985 和本自有读者负责核对补漏，三路按推文 ID 合并并保留首采来源。6551 REST、付费补全和前台积分/授权/补漏控件仍然关闭。旧的 6551 补缺服务 `signal-hub-x-hybrid` 已退役，代码已删除（2026-12），部署会停用并禁用残留的 unit；它留下的推文抓取工具改名为 `tweet-quality.ts`、`tweet-cache.ts`、`tweet-fetch.ts`，供 6551 WSS 和 985 补全继续使用。历史数据不删除，已有缓存仍参与引用合并和翻译。
+6551 分两部分看：启用 `X_6551_WS_ENABLED` 时，6551 WSS（`signal-hub-x-pipeline`，`scripts/x-pipeline-worker.mjs`）是 X 实时主通道，985 和本自有读者负责核对补漏，三路按推文 ID 合并并保留首采来源。全名单 REST 快照、付费补全和前台积分/授权/补漏控件仍然关闭。旧的 6551 补缺服务 `signal-hub-x-hybrid` 已退役，代码已删除（2026-12），部署会停用并禁用残留的 unit；它留下的推文抓取工具改名为 `tweet-quality.ts`、`tweet-cache.ts`、`tweet-fetch.ts`，供 6551 WSS 和 985 补全继续使用。历史数据不删除，已有缓存仍参与引用合并和翻译。
+
+从设置页保存新增账号会触发一次 6551 REST 历史回补，每号最多 20 条。该功能默认开启，可设置 `X_NEW_ACCOUNT_BACKFILL_ENABLED=false` 关闭。每次保存最多安排 10 个账号，每个 Web 进程最多保留 20 个待处理账号，超出的账号仍会保存，设置页会提示数量。429/503 冷却和待处理队列存在进程内，重启会清除两者。
+
+每次回补请求前，SQLite 在同一事务中预留一份 `user_tweets` 估算积分及一个当日回补名额。失败的请求也占用名额。`X_NEW_ACCOUNT_BACKFILL_DAILY_ACCOUNTS` 默认每天 20 个，以积分账本时区计日。全局 `X_DAILY_POINT_LIMIT` 留空时照常记账，无积分上限。需要恢复每日 500 积分时，在 VPS 环境设置 `X_DAILY_POINT_LIMIT=500` 并重启读取这项配置的服务；当日已记积分计入上限。
+
 
 ## 暂停诊断（2026-12-01）
 

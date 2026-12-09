@@ -9,15 +9,15 @@ const source = readFileSync(new URL("./monitor985-worker.mjs", import.meta.url),
 const ast = ts.createSourceFile("worker.mjs", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const names = ["ingestRawEvent", "parseSseBlock", "readSseStream", "connectSse"];
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text)).map(node => node.getText(ast)).join("\n");
-function worker({ chunks = [], accepted = true, fetchFails = false } = {}) {
+function worker({ chunks = [], accepted = true, fetchFails = false, translate } = {}) {
   const observations = [], states = [], health = [], phases = [];
   const create = new Function("fetch", "record985RawPayload", "record985StreamState", "normalizeMonitor985Event", "shouldAcceptUpdate", "translateMonitor985Update", "refreshMonitor985Update", "upsertXPipelineRealtimeUpdate", "markHealth", "requestUrl", "requestHeaders", "SSE_EVENT_TYPES", "log", `${functions}\nreturn { ingestRawEvent, connectSse };`);
   const api = create(
     async () => { if (fetchFails) throw new Error("upstream failed"); return new Response(new ReadableStream({ start(controller) { for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk)); controller.close(); } })); },
     payload => { observations.push(payload.content.id); phases.push("raw"); },
     state => states.push(state), normalizeMonitor985Event,
-    () => { phases.push("filter"); return accepted; },
-    async update => { phases.push("translate"); return update; },
+    (update, keys) => { phases.push("filter"); return accepted ?? keys.has(update.account); },
+    async update => { phases.push("translate"); if (translate) await translate(); return update; },
     async update => update,
     () => phases.push("write"),
     state => health.push(state), path => `https://985.example${path}`, () => ({}), new Set(["twitter", "truth"]), () => {},
@@ -35,7 +35,17 @@ assert.deepEqual(filtered.observations, ["2106520000000000001"], "985 receipt ev
 assert.deepEqual(filtered.phases, ["raw", "filter"]);
 const accepted = worker();
 assert.equal((await accepted.ingestRawEvent(event, new Set())).accepted, true);
-assert.deepEqual(accepted.phases, ["raw", "filter", "translate", "write"], "raw arrival must be recorded before translation can stall");
+assert.deepEqual(accepted.phases, ["raw", "filter", "translate", "filter", "write"], "raw arrival must be recorded before translation can stall");
+const translating = Promise.withResolvers();
+const resume = Promise.withResolvers();
+const liveKeys = new Set(["research"]);
+const removed = worker({ accepted: null, translate: () => { translating.resolve(); return resume.promise; } });
+const inFlight = removed.ingestRawEvent(event, liveKeys);
+await translating.promise;
+liveKeys.delete("research");
+resume.resolve();
+assert.equal((await inFlight).accepted, false);
+assert.deepEqual(removed.phases, ["raw", "filter", "translate", "filter"], "removal during translation prevents writes and account reactivation");
 const noReady = worker({ chunks: [": heartbeat\n\n"] });
 await noReady.connectSse(new Set());
 assert.deepEqual(noReady.states, ["disconnected", "heartbeat", "disconnected"]);
