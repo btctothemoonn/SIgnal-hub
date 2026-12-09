@@ -180,7 +180,8 @@ export function buildPath(transfers: readonly ProbeTransfer[], nodes: ReadonlyMa
     const nextDeposits = [...next].filter((a) => deposits.has(a)).length;
     const layerName = (h: number) => (h === 0 ? "中转" : `${["", "二", "三", "四", "五"][h] ?? h + 1}层中转`);
     const fromName = cur.size === 1 ? `${layerName(hop)} ${short([...cur][0])}` : `${cur.size} 个${layerName(hop)}`;
-    const toName = nextDeposits === next.size ? `${next.size} 个充值地址`
+    const toName = next.size === 1 ? `${nextDeposits ? "充值地址" : layerName(hop + 1)} ${short([...next][0])}`
+      : nextDeposits === next.size ? `${next.size} 个充值地址`
       : nextDeposits === 0 ? `${next.size} 个${layerName(hop + 1)}` : `${next.size} 个地址（${nextDeposits} 个为充值地址）`;
     group(pick, sends.length > 1 && cur.size === 1 ? `${fromName} 拆成 ${sends.length} 笔` : fromName, toName, false, true);
     layer = new Set([...next].filter((a) => !deposits.has(a)));

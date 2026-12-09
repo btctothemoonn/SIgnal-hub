@@ -765,7 +765,8 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
     readAfter: outbox.readAfter,
     getBaseline: () => ({ lastSequence: outbox.getBaseline().lastSequence }),
     revalidate(event: PushEvent, nowMs: number) {
-      if (event.source === "signals" && (event.stage === "watch_coin" || event.stage === "altcoin_probe")) return Date.parse(event.expiresAt) > nowMs;
+      if (event.source === "signals" && event.stage === "watch_coin") return Date.parse(event.expiresAt) > nowMs;
+      if (event.source === "signals" && event.stage === "altcoin_probe") return Date.parse(event.expiresAt) > nowMs;
       // A scorecard push still goes out only while that signal's light is red.
       if (event.source === "signals" && event.stage === "scorecard_status" && event.episodeId.startsWith("scorecard:")) {
         const key = event.episodeId.split(":")[1];
