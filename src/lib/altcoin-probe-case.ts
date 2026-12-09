@@ -1,7 +1,7 @@
 // 山寨尽调: turn one coin's trace + market data into a ProbeCase card (pure; the AI only rewrites verdict/why/next).
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 import type { ProbeCase, ProbeChain, ProbeTag } from "./altcoin-probe-types.ts";
-import { short, wan, type TraceResult } from "./altcoin-probe-trace.ts";
+import { short, wan, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
 
 export const CASE_RULES = {
   /** A flow into an exchange, or a withdrawal batch, must be worth this much to make a card. */
@@ -22,6 +22,7 @@ export type CaseInput = {
   totalSupply: number | null;
   closes: [number, number][];
   trace: TraceResult;
+  activeReceipts?: ProbeTransfer[];
   positioning: { oiChange24hPct: number | null; retailLongShort: number | null; retailLongShortBefore: number | null; topLongShort: number | null };
   hlPosition: string | null;
 };
@@ -100,9 +101,33 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
   }
 
   // Withdrawals: coins leaving exchanges to unlabelled addresses (accumulation or OTC delivery).
-  const big = trace.withdrawals.filter(w => w.amount * price >= CASE_RULES.minUsd / 2 && !trace.nodes.get(w.to)?.entity);
+  const receipts = input.activeReceipts ?? [];
+  const activeAddress = receipts[0]?.to;
+  const big = trace.withdrawals.filter(w => w.amount * price >= CASE_RULES.minUsd / 2 && !trace.nodes.get(w.to)?.entity && w.to !== activeAddress);
   const total = big.reduce((s, w) => s + w.amount, 0);
-  if (!big.length || total * price < CASE_RULES.minUsd) return null;
+  if (!big.length || total * price < CASE_RULES.minUsd) {
+    const amountTokens = receipts.reduce((sum, t) => sum + t.amount, 0);
+    const amountUsd = amountTokens * price;
+    if (!activeAddress || amountUsd < CASE_RULES.minUsd) return null;
+    const receiver = `未识别地址（高活跃） ${short(activeAddress)}`;
+    const headline = `${receiver} 收到 ${wan(amountTokens)}枚`;
+    return {
+      ...common, tag: "大额转入", headline, detail: `${receipts.length} 笔 · 约 ${usdWan(amountUsd)}`,
+      amountTokens, amountUsd, amountTone: "neutral",
+      stats: [
+        { label: "转入数量", value: wan(amountTokens) + "枚", sub: receipts.length + " 笔转账", tone: "info" },
+        { label: "收款地址", value: short(activeAddress), sub: "高活跃 · 归属待核实", tone: "info" },
+        priceCard, oiCard,
+      ],
+      path: receipts.map(t => ({
+        fromMs: t.atMs, toMs: t.atMs, from: trace.nodes.get(t.from)?.entity?.label ?? short(t.from),
+        to: receiver, amount: t.amount, amountText: wan(t.amount), highlight: true,
+        transfers: [{...t, creditedAmount: t.amount}],
+      })),
+      markers: [], why: ["收款地址有较多历史交易，归属待核实"], next: ["观察收款地址后续转出路径"],
+      verdict: headline, sources: [`${chainName(input.chain)} 链上转账`, "链上交易计数"],
+    };
+  }
   const exs = [...new Set(big.map(w => w.exchange))];
   const addrs = [...new Set(big.map(w => w.to))];
   const amountUsd = total * price;

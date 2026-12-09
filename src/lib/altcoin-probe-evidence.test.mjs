@@ -5,9 +5,9 @@ import { DatabaseSync } from "node:sqlite";
 import { createLabelLookup } from "./altcoin-probe-labels.ts";
 import { ChainReader } from "./altcoin-probe-chain.ts";
 import { traceTransfers } from "./altcoin-probe-trace.ts";
-import { openProbeStore, readProbeSnapshot } from "./altcoin-probe-worker.ts";
+import { activeReceipts, openProbeStore, readProbeSnapshot } from "./altcoin-probe-worker.ts";
 import { openMarketSignalsStore } from "./market-signals.ts";
-import { buildProbeCase } from "./altcoin-probe-case.ts";
+import { buildProbeCase, shouldPush } from "./altcoin-probe-case.ts";
 
 const lookup = (chain, address) =>
   address === "ex"
@@ -55,6 +55,26 @@ test("nonce-only exchange labels create neither a deposit nor a withdrawal", () 
 });
 
 const fixture = JSON.parse(readFileSync(new URL("./altcoin-probe-receipts.json", import.meta.url), "utf8"));
+test("high nonce annotates a large receipt without exchange attribution or push", async () => {
+  const transfers = [t("sender", "unknown", 2e6, 1000, 0)];
+  const trace = traceTransfers("base", transfers, lookup);
+  const reader = { rpc: async (method, params) => {
+    assert.equal(method, "eth_getTransactionCount");
+    assert.deepEqual(params, ["unknown", "0x1"]);
+    return "0x30d40";
+  } };
+  const receipts = await activeReceipts(reader, trace, transfers, 1);
+  const input = { symbol: "TEST", chain: "base", contract: "token", trigger: "exit",
+    nowMs: 1000, openedAtMs: 1000, change24hPct: 0, price: 1, totalSupply: null, closes: [],
+    trace, positioning: { oiChange24hPct: null, retailLongShort: null, topLongShort: null }, hlPosition: null };
+  const card = buildProbeCase({ ...input, activeReceipts: receipts });
+  assert.match(card.headline, /未识别地址（高活跃）/);
+  assert.doesNotMatch(JSON.stringify(card), /交易所|充值|提币/);
+  assert.equal(card.path[0].transfers[0].tx, transfers[0].tx);
+  assert.equal(shouldPush(card), false);
+  assert.deepEqual(await activeReceipts({ rpc: async () => "0x1" }, trace, transfers, 1), []);
+  assert.equal(buildProbeCase(input), null);
+});
 for (const symbol of ["ZETA", "STRK"])
   test(symbol + " RPC logs survive exact timestamp lookup, attribution and SQLite roundtrip", async () => {
     const logs = fixture.filter((r) => r.symbol === symbol);
@@ -144,6 +164,7 @@ for (const symbol of ["ZETA", "STRK"])
         symbol === "STRK" ? 9054296 : Number(5435713130593424373729895n) / 1e18,
       );
       const evidence = saved.path.flatMap((row) => row.transfers);
+      assert.ok(evidence.every(t => t.chain === "ethereum"));
       assert.deepEqual(
         evidence.map((r) => [r.tx, r.blockNumber, r.transactionIndex, r.logIndex, r.atMs, r.rawAmount]),
         logs.map((r) => [r.tx, r.blockNumber, r.transactionIndex, r.logIndex, r.atMs, r.rawAmount]),

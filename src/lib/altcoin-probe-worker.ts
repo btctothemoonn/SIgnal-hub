@@ -6,11 +6,11 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { runWithAiProviderFallback } from "./ai-provider-fallback.ts";
 import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
-import { buildProbeCase, shouldPush } from "./altcoin-probe-case.ts";
+import { buildProbeCase, CASE_RULES, shouldPush } from "./altcoin-probe-case.ts";
 import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike } from "./altcoin-probe-chain.ts";
 import { createLabelLookup, openProbeLabelDb } from "./altcoin-probe-labels.ts";
 import { probeSafe, sharedOwners, type SafeInfo } from "./altcoin-probe-safe.ts";
-import { traceTransfers } from "./altcoin-probe-trace.ts";
+import { traceTransfers, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
 import type { LabelLookup, ProbeCase, ProbeChain, ProbeEntity, ProbeSnapshot } from "./altcoin-probe-types.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
@@ -129,6 +129,24 @@ async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: st
   };
 }
 
+/** Activity can annotate a large receipt only after the exchange trace has found no qualifying deposit. */
+export async function activeReceipts(reader: ChainReader, trace: TraceResult, transfers: ProbeTransfer[], price: number) {
+  if (trace.flows.some(flow => flow.amount * price >= CASE_RULES.minUsd)) return [];
+  const candidates = [...trace.nodes.values()]
+    .filter(n => n.kind === "sink" && !n.entity && n.inflow * price >= CASE_RULES.minUsd)
+    .sort((a, b) => b.inflow - a.inflow).slice(0, 6);
+  for (const candidate of candidates) {
+    const receipts = transfers.filter(t => !t.inventoryOnly && t.to === candidate.address);
+    if (receipts.reduce((sum, t) => sum + t.amount, 0) * price < CASE_RULES.minUsd) continue;
+    try {
+      const block = receipts.reduce((latest, t) => Math.max(latest, t.blockNumber), 0);
+      const count = await reader.rpc<string>("eth_getTransactionCount", [candidate.address, `0x${block.toString(16)}`]);
+      if (Number(count) >= 200_000) return receipts.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+    } catch { /* Activity is optional. */ }
+  }
+  return [];
+}
+
 async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number> }) {
   const { asset } = perpBase(row.perp);
   let contracts = ctx.store.contracts(asset, ctx.nowMs);
@@ -161,14 +179,20 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
     const card = buildProbeCase({
       symbol: asset, chain, contract: address, trigger: row.trigger, nowMs: ctx.nowMs, openedAtMs: row.openedAtMs, price,
       change24hPct: ctx.change24h.get(row.perp) ?? 0, totalSupply, closes: tokenCloses, trace, positioning, hlPosition: hl,
+      activeReceipts: await activeReceipts(reader, trace, transfers, price),
     });
-    if (card && (!best || card.amountUsd > best.amountUsd)) best = card;
+    if (!card) continue;
+    if (!best) best = card;
+    else if ((card.tag === "大额转入") === (best.tag === "大额转入")) {
+      if (card.amountUsd > best.amountUsd) best = card;
+    } else if (best.tag === "大额转入") best = card;
   }
   return best;
 }
 
 /** MiniMax rewrites verdict / why / next from the card's own facts; on any failure the rule text stays. */
 export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchLike): Promise<ProbeCase> {
+  if (card.tag === "大额转入") return card;
   const providers = getAlphaSummaryProviderCandidates(env);
   if (!providers.length) return card;
   const facts = { symbol: card.symbol, tag: card.tag, headline: card.headline, detail: card.detail, change24hPct: card.change24hPct,

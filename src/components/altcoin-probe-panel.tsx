@@ -54,6 +54,7 @@ function tokenUnits(raw: string, decimals: number) {
 }
 
 const TAG_STYLE: Record<ProbeTag, string> = {
+  大额转入: "border border-line bg-workspace-surface-raised text-foreground",
   项目方充值: "border border-danger/25 bg-danger-soft text-danger",
   大户充值: "border border-danger/25 bg-danger-soft text-danger",
   名人买入: "border border-success/25 bg-success-soft text-success",
@@ -529,7 +530,8 @@ function CaseCard({
                                   <time dateTime={new Date(t.atMs).toISOString()}>{new Date(t.atMs).toISOString().replace("T", " ").slice(0, 19)} UTC</time>
                                   {" · "}{tokenUnits(t.rawAmount, t.decimals)} {item.symbol}
                                   {t.creditedAmount < t.amount && <> · 其中按路径归因约 {t.creditedAmount.toLocaleString("zh-CN", {maximumSignificantDigits: 12})} 枚</>}
-                                  {" · "}<a href={`${EXPLORERS[item.chain]}/tx/${t.tx}#eventlog`} className="underline" target="_blank" rel="noreferrer">{t.tx}</a>
+                                  {" · 区块 "}{t.blockNumber}
+                                  {" · "}<a href={`${EXPLORERS[t.chain ?? item.chain]}/tx/${t.tx}#eventlog`} className="underline" target="_blank" rel="noreferrer">{t.tx}</a>
                                   {" · 日志 "}{t.logIndex}
                                 </li>
                               ))}

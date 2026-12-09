@@ -63,7 +63,7 @@ try {
   const snapshot = structuredClone(ALTCOIN_PROBE_FIXTURE);
   const tx = "0x" + "a".repeat(64);
   snapshot.cases[0].path[0].transfers = [{ tx, atMs: Date.parse("2026-12-08T19:16:23Z"), rawAmount: "100050000000000000000",
-    decimals: 18, amount: 100.05, creditedAmount: 99, logIndex: 483 }];
+    decimals: 18, amount: 100.05, creditedAmount: 99, blockNumber: 26587499, logIndex: 483 }];
   const section = await render(snapshot);
   const fullText = text(section);
   assert.match(fullText, /山寨尽调/);
@@ -109,6 +109,7 @@ try {
   const pathBlock = edenDetail.findByProps({ "data-probe-path": true });
   const receipt = pathBlock.findByProps({href: `https://etherscan.io/tx/${tx}#eventlog`});
   assert.ok(receipt);
+  assert.match(text(pathBlock), /区块 26587499/);
   assert.match(text(pathBlock), /19:16:23 UTC/);
   assert.match(text(pathBlock), /100\.05 EDEN/);
   assert.match(text(pathBlock), /归因约 99 枚/);
@@ -174,6 +175,17 @@ try {
   assert.match(extraTagsSection.findByProps({ "data-probe-tag": "量化空军" }).props.className, /text-warning/);
 
   // 6. Empty state, hidden dayVerdict when null, and errors notice when non-empty.
+  for (const [chain, host] of [["base", "basescan.org"], ["bsc", "bscscan.com"]]) {
+    const card = structuredClone(snapshot.cases[0]);
+    card.chain = chain;
+    card.id = chain + "-1";
+    card.path[0].transfers[0].chain = chain;
+    const view = await render({ ...snapshot, cases: [card] });
+    const entry = view.findByProps({ "data-probe-case": card.id });
+    await act(async () => { entry.findByType("button").props.onClick(); });
+    assert.ok(entry.findByProps({href: `https://${host}/tx/${tx}#eventlog`}));
+  }
+
   const emptySection = await render({
     generatedAtMs: ALTCOIN_PROBE_FIXTURE.generatedAtMs,
     dayVerdict: null,

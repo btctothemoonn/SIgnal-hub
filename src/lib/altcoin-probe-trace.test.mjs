@@ -13,6 +13,16 @@ const lookup = (chain, a) => {
   return null;
 };
 
+test("a later receipt cannot fund an earlier sweep", () => {
+  const legs = [
+    { from: "source", to: "relay", atMs: 2000, blockNumber: 12, amount: 100, tx: "in" },
+    { from: "relay", to: KUCOIN, atMs: 1000, blockNumber: 11, amount: 100, tx: "out" },
+  ];
+  const trace = traceTransfers("ethereum", legs, lookup);
+  assert.deepEqual(trace.flows, []);
+  assert.deepEqual(trace.path, []);
+});
+
 test("EDEN: two multisigs → one relay → split → KuCoin, credited ~4720 万", () => {
   const r = traceTransfers("ethereum", eden, lookup);
   assert.equal(r.flows.length, 1);
