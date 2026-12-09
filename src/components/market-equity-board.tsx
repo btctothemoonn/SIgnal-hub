@@ -275,7 +275,7 @@ function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; ac
         <span className="text-xs text-muted">美股相对最近一个常规收盘（按其常规时段成交额加权，09:00–10:00 那根 K 线按时间折半）· 亚洲合约另计 24h · 点分类筛选下面各板块</span>
         {active ? <button type="button" onClick={() => onPick(null)} className="ml-auto rounded-full border border-line px-2.5 py-0.5 text-xs font-semibold text-foreground hover:border-accent">显示全部</button> : null}
       </header>
-      <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 min-[1440px]:grid-cols-1 min-[1440px]:gap-1.5">
+      <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 min-[1440px]:!grid-cols-1 min-[1440px]:!gap-1.5">
         {stats.map(stat => {
           const on = active === stat.category;
           return (

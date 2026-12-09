@@ -130,6 +130,8 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       expect(asiaBox!.x + asiaBox!.width).toBeLessThanOrEqual(gapBox!.x + 1);
       expect(Math.abs(asiaBox!.y - gapBox!.y)).toBeLessThanOrEqual(2);
       expect(gapBox!.x + gapBox!.width).toBeLessThanOrEqual(categoryBox!.x + 1);
+      const catItemBoxes = await page.getByRole("region", { name: "分类涨跌", exact: true }).locator("li").evaluateAll(items => items.map(el => el.getBoundingClientRect().width));
+      for (const w of catItemBoxes) expect(w).toBeGreaterThanOrEqual(250);
     } else {
       // Mobile/narrow keeps vertical order: Category Overview -> Asia AI contracts -> US sections.
       const firstUsSection = page.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
