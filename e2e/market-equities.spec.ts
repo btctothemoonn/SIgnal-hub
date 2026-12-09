@@ -81,17 +81,17 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     await expect(page.getByRole("region", { name: "盘外异动" })).toHaveCount(0);
   } else {
     const off = page.getByRole("region", { name: "盘外异动", exact: true });
-    const mrvl = off.locator("#equity-MRVLUSDT");
+    const mrvl = off.locator('[data-symbol="MRVLUSDT"]');
     await expect(mrvl).toContainText("-8.0%");
     await expect(mrvl).toContainText("MVLL 2x");
     await expect(mrvl.locator("[data-holding-tag]")).toContainText("持仓 MVLL 2x 多");
     await expect(mrvl.getByRole("img", { name: /MRVL 近 3 个交易日收盘价，现价 92/ })).toBeVisible();
-    await expect(off.locator("#equity-MVLLUSDT, #equity-THINUSDT")).toHaveCount(0);
-    await expect(page.getByRole("region", { name: "上一交易日开盘跳空", exact: true }).locator("#equity-gap-MRVLUSDT")).toContainText("+9.0%");
+    await expect(off.locator('[data-symbol="MVLLUSDT"], [data-symbol="THINUSDT"]')).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "上一交易日开盘跳空", exact: true }).locator('[data-symbol="MRVLUSDT"]')).toContainText("+9.0%");
   }
   const breakdowns = page.getByRole("region", { name: "大涨后破位", exact: true });
-  await expect(breakdowns.locator("#equity-OKLOUSDT")).toContainText("大涨后破位 · 强");
-  await expect(breakdowns.locator("#equity-OKLOUSDT")).toContainText("距高点 -25.0%");
+  await expect(breakdowns.locator('[data-symbol="OKLOUSDT"]')).toContainText("大涨后破位 · 强");
+  await expect(breakdowns.locator('[data-symbol="OKLOUSDT"]')).toContainText("距高点 -25.0%");
   await expect(page.getByRole("region", { name: "强势榜", exact: true })).toContainText("BE");
 
   const flow = page.getByRole("region", { name: "实时异动流", exact: true });
@@ -145,11 +145,31 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       expect(gapBox!.x + gapBox!.width).toBeLessThanOrEqual(categoryBox!.x + 1);
       const catItemBoxes = await scope.getByRole("region", { name: "分类涨跌", exact: true }).locator("li").evaluateAll(items => items.map(el => el.getBoundingClientRect().width));
       for (const w of catItemBoxes) expect(w).toBeGreaterThanOrEqual(230);
-      // 1440px Asia symbol link itself must not be ellipsized.
+      // 1440px Asia symbol link, off-hours symbol link, and gap reference line must not be clipped.
       const symLink = asiaSection.locator('[data-symbol="SKHYNIXUSDT"] a').first();
       const symMetrics = await symLink.evaluate(el => ({ w: el.getBoundingClientRect().width, clipped: el.scrollWidth > el.clientWidth + 1 }));
       expect(symMetrics.w).toBeGreaterThanOrEqual(50);
       expect(symMetrics.clipped).toBe(false);
+      const gapRefMetrics = await gapSection.locator('[data-symbol="MRVLUSDT"] [data-gap-ref]').evaluate(el => ({ w: el.getBoundingClientRect().width, clipped: el.scrollWidth > el.clientWidth + 1 }));
+      expect(gapRefMetrics.w).toBeGreaterThanOrEqual(140);
+      expect(gapRefMetrics.clipped).toBe(false);
+      if (market.phase !== "open") {
+        const offLink = scope.getByRole("region", { name: "盘外异动", exact: true }).locator('[data-symbol="MRVLUSDT"] a').first();
+        const offMetrics = await offLink.evaluate(el => ({ w: el.getBoundingClientRect().width, clipped: el.scrollWidth > el.clientWidth + 1 }));
+        expect(offMetrics.w).toBeGreaterThanOrEqual(35);
+        expect(offMetrics.clipped).toBe(false);
+      }
+      // No duplicate DOM ids on the page.
+      const dupIds = await page.evaluate(() => {
+        const seen = new Set<string>();
+        const dups: string[] = [];
+        for (const el of document.querySelectorAll("[id]")) {
+          if (seen.has(el.id)) dups.push(el.id);
+          seen.add(el.id);
+        }
+        return dups;
+      });
+      expect(dupIds).toEqual([]);
     } else {
       const firstUsSection = scope.getByRole("region", { name: market.phase === "open" ? "今日开盘跳空" : "盘外异动", exact: true });
       const usBox = await firstUsSection.boundingBox();
@@ -159,11 +179,14 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       await expect(scope.getByRole("region", { name: "强势榜", exact: true }).locator("details")).toHaveCount(0);
     }
   }
-  // Cold-start 1920px check: SSR first paint must already be 3-column (no hydration layout jump).
+  // Pre-hydration SSR 1920px check: block client JS bundles so hydration never runs; SSR HTML+CSS must already be 3-column.
   await page.setViewportSize({ width: 1920, height: 1080 });
-  await page.goto("/alerts/equities", { waitUntil: "domcontentloaded" });
+  await page.route("**/*.js", route => route.abort());
+  await page.goto("/alerts/equities", { waitUntil: "load" });
   const coldAsiaBox = await page.locator("[data-wide-layout]").getByRole("region", { name: "亚洲 AI 合约 · 24h", exact: true }).boundingBox();
   expect(coldAsiaBox).toBeTruthy();
   expect(coldAsiaBox!.y).toBeLessThan(500);
+  await expect(page.locator("[data-narrow-layout]")).toBeHidden();
+  await page.unroute("**/*.js");
   expect(errors).toEqual([]);
 });
