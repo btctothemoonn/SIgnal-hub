@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { StatementSync } from "node:sqlite";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
+import { sgtDayChangePct, sgtDayStartMs, type DayOpen } from "./sgt-day.ts";
 import {
   MARKET_TICKER_FRESH_MS,
   MARKET_TICKER_RETENTION_MS,
@@ -354,6 +355,14 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     );
     CREATE INDEX IF NOT EXISTS idx_market_alert_tickers_updated
       ON market_alert_tickers (updated_at DESC);
+    -- Today's 00:00 SGT (UTC+8) open per symbol, the base of every displayed "today" change (src/lib/sgt-day.ts).
+    CREATE TABLE IF NOT EXISTS market_day_opens (
+      symbol TEXT PRIMARY KEY,
+      day_start_ms INTEGER NOT NULL,
+      open REAL NOT NULL,
+      open_time_ms INTEGER NOT NULL,
+      updated_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS market_alert_charts (
       symbol TEXT PRIMARY KEY,
       event_id TEXT NOT NULL,
@@ -1128,6 +1137,31 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
   const tickerDeleteStale = db.prepare(
     "DELETE FROM market_alert_tickers WHERE updated_at < ?",
   );
+
+  const dayOpenUpsert = db.prepare(`
+    INSERT INTO market_day_opens (symbol, day_start_ms, open, open_time_ms, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(symbol) DO UPDATE SET
+      day_start_ms=excluded.day_start_ms, open=excluded.open,
+      open_time_ms=excluded.open_time_ms, updated_at=excluded.updated_at
+    WHERE excluded.day_start_ms >= market_day_opens.day_start_ms
+  `);
+
+  function upsertDayOpens(rows: Array<{ symbol: string } & DayOpen>, nowIso = new Date().toISOString()) {
+    transaction(() => {
+      for (const row of rows) run(dayOpenUpsert, row.symbol, row.dayStartMs, row.open, row.openTimeMs, nowIso);
+    });
+  }
+
+  /** Today's SGT-midnight opens, by symbol (yesterday's rows are left out). */
+  function getDayOpens(nowMs = Date.now()) {
+    const dayStart = sgtDayStartMs(nowMs);
+    const rows = db.prepare("SELECT symbol, day_start_ms, open, open_time_ms FROM market_day_opens WHERE day_start_ms=?")
+      .all(dayStart) as DbRow[];
+    return new Map(rows.map(row => [stringValue(row.symbol), {
+      dayStartMs: Number(row.day_start_ms), open: numberValue(row.open), openTimeMs: Number(row.open_time_ms),
+    } satisfies DayOpen]));
+  }
 
   function upsertMarketTickers(tickers: MarketTickerInput[]) {
     let newestMs = Number.NEGATIVE_INFINITY;
@@ -2071,7 +2105,14 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     getMarketAlertsSnapshot,
     getMarketAlertsLatestUpdatedAt,
     getMarketAlertsRevision,
-    getMarketTickers() {
+    upsertDayOpens,
+    getDayOpens,
+    /**
+     * Latest quotes. `pct24h` is Binance's rolling 24h change, kept for rules; `dayPct` is the displayed
+     * change since today's 00:00 SGT (null until today's open is known, see src/lib/sgt-day.ts).
+     */
+    getMarketTickers(nowMs = Date.now()) {
+      const opens = getDayOpens(nowMs);
       return db
         .prepare("SELECT symbol, price, pct_24h, quote_volume, market_cap_usd, fdv_usd, updated_at FROM market_alert_tickers")
         .all()
@@ -2079,6 +2120,13 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
           symbol: stringValue((row as DbRow).symbol),
           price: numberValue((row as DbRow).price),
           pct24h: numberValue((row as DbRow).pct_24h),
+          dayPct: sgtDayChangePct({
+            price: numberValue((row as DbRow).price),
+            priceAtMs: Date.parse(stringValue((row as DbRow).updated_at)),
+            open: opens.get(stringValue((row as DbRow).symbol)),
+            nowMs,
+          }),
+          dayOpen: opens.get(stringValue((row as DbRow).symbol))?.open ?? null,
           quoteVolume: numberValue((row as DbRow).quote_volume),
           marketCapUsd: nullableNumber((row as DbRow).market_cap_usd),
           fdvUsd: nullableNumber((row as DbRow).fdv_usd),

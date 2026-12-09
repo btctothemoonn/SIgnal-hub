@@ -28,7 +28,7 @@ export function getMarketRunnerBoardData(nowMs = Date.now()) {
   const coins = (snapshot?.coins ?? []).filter(coin => boardSymbols.has(coin.symbol));
   const waves = buildAlertFlow(events.filter(event => boardSymbols.has(event.symbol)));
   const shown = new Set([...coins.map(coin => coin.symbol), ...waves.slice(0, FLOW_LIMIT).map(wave => wave.symbol)]);
-  const tickers = store.getMarketTickers().filter(ticker => {
+  const tickers = store.getMarketTickers(nowMs).filter(ticker => {
     const age = nowMs - Date.parse(ticker.updatedAt);
     return shown.has(ticker.symbol) && age >= 0 && age <= MARKET_TICKER_FRESH_MS;
   });

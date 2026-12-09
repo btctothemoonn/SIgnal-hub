@@ -188,7 +188,7 @@ export function WatchCoinPage({ initialData }: { initialData: WatchCoinView }) {
           </div>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-          <Stat label="Binance 永续" value={price(m?.price)} sub={<>24h <b className={tone(m?.change24hPct)}>{pct(m?.change24hPct)}</b> · 成交 {usd(m?.quoteVolume24h)}</>} />
+          <Stat label="Binance 永续" value={price(m?.price)} sub={<><span title="从新加坡时间（UTC+8）0 点起算">今日</span> <b className={tone(m?.changeDayPct)}>{pct(m?.changeDayPct)}</b> · 成交 {usd(m?.quoteVolume24h)}</>} />
           <Stat label="未平仓量 OI" value={usd(m?.oiUsd)} sub={m?.cmcCirculating ? `CMC 流通 ${compact(m.cmcCirculating)}` : undefined} />
           <Stat label="资金费率" value={m?.funding == null ? "—" : `${(m.funding * 100).toFixed(4)}%`} valueClass={tone(m?.funding == null ? null : -m.funding)}
             sub={m?.nextFundingAt ? `下次结算 ${dateTime.format(m.nextFundingAt)}` : undefined} />

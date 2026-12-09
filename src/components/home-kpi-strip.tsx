@@ -16,7 +16,7 @@ function priceText(value: number | null | undefined) {
 function readMarket(nowMs: number) {
   try {
     const store = getMarketAlertsStore();
-    const tickers = store.getMarketTickers();
+    const tickers = store.getMarketTickers(nowMs);
     const alerts = store.getBoardAlerts(new Date(nowMs - 3_600_000).toISOString(), new Date(nowMs).toISOString());
     return {
       btc: freshTicker(tickers, "BTCUSDT", nowMs, MARKET_TICKER_FRESH_MS),
@@ -61,10 +61,10 @@ export function HomeKpiStrip({ data }: { data: HomeKpis }) {
   const holdingLabel = holdingStatusLabel(holding.status);
   return (
     <KpiStrip data-home-kpis label="今日概览" className="mb-3 lg:mb-4">
-      <Tile label="BTC" value={priceText(market.btc?.price)} hint={market.btc ? `24h ${signed(market.btc.pct24h)}` : "行情暂不可用"}
-        hintTone={pctTone(market.btc?.pct24h)} />
-      <Tile label="ETH" value={priceText(market.eth?.price)} hint={market.eth ? `24h ${signed(market.eth.pct24h)}` : "行情暂不可用"}
-        hintTone={pctTone(market.eth?.pct24h)} />
+      <Tile label="BTC" value={priceText(market.btc?.price)} hint={market.btc ? `今日 ${signed(market.btc.dayPct)}` : "行情暂不可用"}
+        hintTone={pctTone(market.btc?.dayPct)} />
+      <Tile label="ETH" value={priceText(market.eth?.price)} hint={market.eth ? `今日 ${signed(market.eth.dayPct)}` : "行情暂不可用"}
+        hintTone={pctTone(market.eth?.dayPct)} />
       <Tile label="近 1 小时信号" value={String(tg + x)} hint={`X ${x} · TG ${tg}`} />
       <Tile label="近 1 小时异动" value={market.alerts1h == null ? "—" : String(market.alerts1h)} hint="查看异动 →" href="/alerts" />
       <Tile label="持仓监控" value={holding.positions == null ? "—" : `${holding.positions} 个仓位`}

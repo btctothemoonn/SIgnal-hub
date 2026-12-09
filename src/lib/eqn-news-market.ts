@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs, type DayOpen } from "./sgt-day.ts";
 import { DatabaseSync } from "node:sqlite";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 import { eqnArray, eqnNumber, eqnObject, eqnText, isEqnSymbol } from "./eqn-news-core.ts";
@@ -306,12 +307,17 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
       };
       const candles = view === "stats" ? Promise.resolve() : capture("Candles", () => getCandles(request), (value) => { result.candles = value; if (!value.length) errors.push("Candles empty"); });
       if (request.venue === "binance") {
+        let dayOpen: DayOpen | null = null;
         await Promise.all([
           candles,
           optional(() => cached(`ticker:${mapping.pair}`, 15000, () => binance(`ticker/24hr?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => {
             const ticker = eqnObject(value);
             result.price = eqnNumber(ticker.lastPrice);
-            result.change24h = eqnNumber(ticker.priceChangePercent); result.volume24h = eqnNumber(ticker.quoteVolume);
+            result.volume24h = eqnNumber(ticker.quoteVolume);
+          }),
+          // Today's 00:00 SGT open (src/lib/sgt-day.ts): the displayed change is measured from it, not 24h back.
+          optional(() => cached(`dayopen:${mapping.pair}:${sgtDayStartMs(now())}`, 3600000, () => binance(`klines?symbol=${encodeURIComponent(mapping.pair)}&interval=1h&startTime=${sgtDayStartMs(now())}&limit=1`, view === "stats")), (value) => {
+            dayOpen = dayOpenFromKlines(Array.isArray(value) ? value as unknown[][] : null, now());
           }),
           optional(() => cached(`funding:${mapping.pair}`, 30000, () => binance(`premiumIndex?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => { result.fundingRate = eqnNumber(eqnObject(value).lastFundingRate); }),
           optional(() => cached(`oi:${mapping.pair}`, 30000, () => binance(`openInterest?symbol=${encodeURIComponent(mapping.pair)}`, view === "stats")), (value) => { result.openInterest = eqnNumber(eqnObject(value).openInterest); }),
@@ -319,9 +325,8 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
         settled = true;
         // The current candle close is live; the market-alert snapshot fills 24h stats while the ticker cache warms.
         result.price ??= result.candles.at(-1)?.close ?? (valuation.ticker && now() - valuation.ticker.updatedAt < 180000 ? valuation.ticker.price : null);
-        if (result.change24h === null && valuation.ticker && now() - valuation.ticker.updatedAt < 180000) {
-          result.change24h = valuation.ticker.change24h; result.volume24h = valuation.ticker.volume24h;
-        }
+        result.change24h = sgtDayChangePct({ price: result.price, open: dayOpen, nowMs: now() });
+        if (result.volume24h === null && valuation.ticker && now() - valuation.ticker.updatedAt < 180000) result.volume24h = valuation.ticker.volume24h;
         if (result.price === null) errors.push("Ticker price missing");
       } else {
         const index = meta.rows.findIndex((row) => eqnObject(row).name === mapping.pair);

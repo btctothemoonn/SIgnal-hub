@@ -197,7 +197,8 @@ try {
   assert.ok(Date.now() - started < 1500, "slow ticker/funding/OI do not block the chart");
   assert.equal(quick.error, null);
   assert.equal(quick.price, 0.0163, "live candle close is the fallback price");
-  assert.equal(quick.change24h, 18.7, "fresh market-alert snapshot fills 24h stats");
+  // 2026-12-09: the change is from today's 00:00 SGT open (the mock K-line), not the rolling 24h snapshot.
+  assert.equal(quick.change24h.toFixed(4), (100 * (0.0163 / 0.01 - 1)).toFixed(4), "change from the 00:00 SGT open");
   assert.equal(quick.candles.length, 1);
   assert.ok(urls.some((url) => url.includes("symbol=龙虾USDT") && url.includes("limit=500")), "recent window requests exactly 500 bars");
   releaseSlow();

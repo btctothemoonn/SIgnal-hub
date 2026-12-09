@@ -272,7 +272,7 @@ function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; ac
     <section aria-label="分类涨跌" className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <header className="mb-2 flex flex-wrap items-baseline gap-x-2">
         <h2 className="text-base font-bold text-foreground">分类涨跌</h2>
-        <span className="text-xs text-muted">美股相对最近一个常规收盘（按其常规时段成交额加权，09:00–10:00 那根 K 线按时间折半）· 亚洲合约另计 24h · 点分类筛选下面各板块</span>
+        <span className="text-xs text-muted">今日涨跌，从新加坡时间（UTC+8）0 点起算；美股按常规时段成交额加权（09:00–10:00 那根 K 线按时间折半），亚洲合约另计 · 点分类筛选下面各板块</span>
         {active ? <button type="button" onClick={() => onPick(null)} className="ml-auto rounded-full border border-line px-2.5 py-0.5 text-xs font-semibold text-foreground hover:border-accent">显示全部</button> : null}
       </header>
       <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
@@ -289,7 +289,7 @@ function CategoryOverview({ stats, active, onPick }: { stats: CategoryStat[]; ac
                 <b className={`block text-lg font-extrabold tabular-nums ${tone(stat.changePct)}`}>{pct(stat.changePct, 2)}</b>
                 <span className="block truncate text-[10.5px] text-muted">
                   <span className="text-success">↑{stat.up}</span> <span className="text-danger">↓{stat.down}</span>
-                  {stat.asiaPct !== null ? <> · 亚洲 24h <span className={tone(stat.asiaPct)}>{pct(stat.asiaPct)}</span></> : null}
+                  {stat.asiaPct !== null ? <> · 亚洲今日 <span className={tone(stat.asiaPct)}>{pct(stat.asiaPct)}</span></> : null}
                 </span>
                 {stat.leader || stat.laggard ? <span className="block truncate text-[10.5px] text-muted">
                   {stat.leader ? <>领涨 {base(stat.leader.symbol)} <span className={tone(stat.leader.changePct)}>{pct(stat.leader.changePct)}</span></> : null}
@@ -313,7 +313,7 @@ function AsiaList({ rows }: { rows: AsiaRow[] }) {
           <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
           {/* The price stays visible on phones too: it is the reason this list exists (it used to be hidden below sm). */}
           <span data-asia-price className="text-right"><b className="block font-mono text-[13px] font-extrabold tabular-nums text-foreground">{price(row.price)}</b><small className="text-[11px] text-muted">现价</small></span>
-          <Num value={row.pct24h} label="24h" />
+          <Num value={row.dayPct} label="今日" />
           <span className="text-right text-xs tabular-nums text-foreground">{row.quoteVolume !== null ? money(row.quoteVolume) : "—"}<small className="block text-[10.5px] text-muted">24h 成交额</small></span>
         </li>
       ))}
@@ -466,7 +466,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
       <CategoryOverview stats={stats} active={category} onPick={setCategory} />
 
       <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个${holdings.length ? " · 持仓在前" : " · 按成交额排序"}`}
-        rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为 24 小时口径。"
+        rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为今日口径（新加坡时间 0 点起算）。"
         empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
         {view.asia.length ? <AsiaList rows={view.asia} /> : null}
       </Section>

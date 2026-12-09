@@ -42,7 +42,9 @@ assert.equal(stats.error, null);
 assert.deepEqual(stats.candles, [], "statistics never re-fetch candle history");
 assert.equal(stats.openInterest, 12 * 102);
 assert.equal(stats.marketCap, 42);
-assert.equal(requests.slice(count).some((url) => url.pathname.endsWith("klines")), false);
+// The only K-line request in statistics is the single 00:00 SGT candle for today's change.
+assert.equal(requests.slice(count).some((url) => url.pathname.endsWith("klines") && url.searchParams.get("limit") !== "1"), false);
+assert.ok(requests.slice(count).some((url) => url.pathname.endsWith("klines") && url.searchParams.get("interval") === "1h" && url.searchParams.get("limit") === "1"));
 now += 20_000;
 const sameBar = await market.getMarket(request, "chart");
 assert.equal(sameBar.candles.length, 500);

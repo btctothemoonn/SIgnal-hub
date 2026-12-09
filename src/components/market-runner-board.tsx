@@ -191,7 +191,7 @@ function CardHeader({ coin, ticker, pill, pillClass, tags }: { coin: RunnerCoin;
       </div>
       <div className="shrink-0 text-right">
         <span className="block font-mono text-base font-extrabold tabular-nums text-foreground">{price(live)}</span>
-        {ticker ? <span className={`text-xs font-bold tabular-nums ${tone(ticker.pct24h)}`}>24h {pct(ticker.pct24h)}</span> : null}
+        {ticker ? <span className={`text-xs font-bold tabular-nums ${tone(ticker.dayPct)}`} title="从新加坡时间（UTC+8）0 点起算">今日 {pct(ticker.dayPct)}</span> : null}
       </div>
     </header>
   );

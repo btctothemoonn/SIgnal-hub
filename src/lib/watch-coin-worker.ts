@@ -8,6 +8,7 @@ import { buildWatchPushes, type WatchEvent } from "./watch-coin-push.ts";
 import { summarizeUnlocks } from "./watch-coin-unlocks.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
 import type { PushEvent } from "./important-push-types.ts";
+import { dayOpenFromKlines, sgtDayChangePct } from "./sgt-day.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchCoinStore } from "./watch-coin-store.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -47,7 +48,9 @@ const hex = (value: number) => `0x${value.toString(16)}`;
 const topicAddress = (topic: string) => `0x${topic.slice(26)}`.toLowerCase();
 
 export type MarketSnapshot = {
-  price: number; markPrice: number | null; change24hPct: number | null; high24h: number | null; low24h: number | null;
+  price: number; markPrice: number | null; change24hPct: number | null;
+  /** Change since today's 00:00 SGT (src/lib/sgt-day.ts), the one the page shows; null until that candle is in. */
+  changeDayPct?: number | null; high24h: number | null; low24h: number | null;
   quoteVolume24h: number | null; funding: number | null; nextFundingAt: number | null;
   oiUsd: number | null; oiContracts: number | null; cmcCirculating: number | null;
   globalLongShort: number | null; globalLongPct: number | null; topLongShort: number | null; takerBuySell: number | null;
@@ -176,6 +179,7 @@ async function refreshMarket(coin: WatchCoinConfig, fetchImpl: FetchLike): Promi
     price,
     markPrice: n(premium.markPrice),
     change24hPct: n(ticker.priceChangePercent),
+    changeDayPct: sgtDayChangePct({ price, open: dayOpenFromKlines(Array.isArray(klines) ? klines : null, Date.now()), nowMs: Date.now() }),
     high24h: n(ticker.highPrice),
     low24h: n(ticker.lowPrice),
     quoteVolume24h: n(ticker.quoteVolume),

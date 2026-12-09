@@ -24,6 +24,7 @@ import { CARD_CANDLE_MS, CARD_WINDOW_MS } from "./market-card-window.ts";
 import { closedCardMinute } from "./market-volume-observations.ts";
 import type { MarketCardMinute } from "./market-volume-observations.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
+import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs, type DayOpen } from "./sgt-day.ts";
 
 type Store = ReturnType<typeof openMarketAlertsStore>;
 type JsonRecord = Record<string, unknown>;
@@ -606,6 +607,54 @@ export function acceptTickerFrame(lastEventAt: Map<string, number>, symbol: stri
   return at;
 }
 
+export const DAY_OPEN_FETCH_BUDGET = 150;
+
+/** The change since today's 00:00 SGT at alert time, for the alert text; null when the open is unknown. */
+function dayPctAt(store: { getDayOpens?(nowMs?: number): Map<string, DayOpen> }, symbol: string, price: number, nowMs: number) {
+  try {
+    return sgtDayChangePct({ price, open: store.getDayOpens?.(nowMs).get(symbol), nowMs });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fills today's 00:00 SGT open (src/lib/sgt-day.ts) for symbols that lack one: one 1h K-line from
+ * startTime = 16:00 UTC per symbol, in list order (BTC/ETH and the board's names first), at most
+ * `budget` requests per scan, so the whole list is covered a few minutes after midnight.
+ */
+export async function refreshDayOpens(input: {
+  client: Pick<BinanceMarketClient, "getKlinesSince">;
+  store: { getDayOpens(nowMs?: number): Map<string, DayOpen>; upsertDayOpens(rows: Array<{ symbol: string } & DayOpen>): void };
+  symbols: readonly string[];
+  nowMs: number;
+  budget?: number;
+  concurrency?: number;
+}) {
+  const getKlinesSince = input.client.getKlinesSince;
+  if (!getKlinesSince) return 0;
+  const have = input.store.getDayOpens(input.nowMs);
+  const priority = new Set(["BTCUSDT", "ETHUSDT"]);
+  const missing = [...new Set(input.symbols)].filter(symbol => !have.has(symbol))
+    .sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)))
+    .slice(0, input.budget ?? DAY_OPEN_FETCH_BUDGET);
+  const dayStart = sgtDayStartMs(input.nowMs);
+  const found: Array<{ symbol: string } & DayOpen> = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < missing.length) {
+      const symbol = missing[next++];
+      try {
+        const open = dayOpenFromKlines(await getKlinesSince(symbol, "1h", dayStart, 1), input.nowMs);
+        if (open) found.push({ symbol, ...open });
+      } catch { /* left for the next scan */ }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(input.concurrency ?? 8, missing.length) }, worker));
+  if (found.length) input.store.upsertDayOpens(found);
+  return found.length;
+}
+
 function tickerInputs(markets: SelectedMarket[], updatedAt: string) {
   return markets.map((market) => ({
     symbol: market.symbol,
@@ -805,6 +854,7 @@ async function persistVolatilitySignal(input: {
       metrics: {
         strengthPct: input.signal.strengthPct,
         pct24h: input.market.pct24h,
+        dayPct: dayPctAt(input.store, input.signal.symbol, input.signal.price, input.nowMs),
         quoteVolume: input.market.quoteVolume,
         statusText: input.signal.statusText,
         ...(input.equityBoardOnly ? { equityBoardOnly: true } : {}),
@@ -938,6 +988,14 @@ export async function runVolatilityRestScan(input: {
       equityBoardScanned(market.symbol, typeOf(market), heldStocks));
     // All equity quotes are already in ticker/24hr. Only liquid additions need K-line requests.
     store.upsertMarketTickers(tickerInputs([...rankedAndTracked, ...additionalEquities], scanIso));
+    // Today's 00:00 SGT opens for the displayed "today" change; a fetch failure never fails the scan.
+    try {
+      await refreshDayOpens({ client, store, symbols: [
+        ...[...rankedAndTracked, ...additionalEquities].map(m => m.symbol),
+        // Quotes the squeeze and WebSocket scans wrote too, so every shown ticker gets a base.
+        ...(store.getMarketTickers?.(nowMs) ?? []).filter(t => nowMs - Date.parse(t.updatedAt) < 3_600_000).map(t => t.symbol),
+      ], nowMs });
+    } catch { /* retried next scan */ }
     const liquidEquities = additionalEquities.filter(market => market.quoteVolume >= config.minQuoteVolumeUsd);
     const markets = [...rankedAndTracked, ...liquidEquities];
     const valuationRefreshes = await refreshTriggeredMarketValuations({
@@ -1345,6 +1403,7 @@ export async function runSqueezeScan(input: {
             sourceTimes: item.metrics.sourceTimes,
             candleWindow: item.metrics.candleWindow,
             pct24h: item.market.pct24h,
+            dayPct: dayPctAt(store, item.market.symbol, item.metrics.price, nowMs),
             quoteVolume: item.market.quoteVolume,
           },
           reasons: item.result.reasons,

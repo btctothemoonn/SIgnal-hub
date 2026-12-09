@@ -1304,7 +1304,7 @@ export function NewsTerminal({
               </strong>
             </div>
             <div className={styles.kpiMetric}>
-              <span>24h 涨跌</span>
+              <span title="从新加坡时间（UTC+8）0 点起算">今日涨跌</span>
               <strong
                 className={
                   (matchingMarket?.change24h || 0) >= 0

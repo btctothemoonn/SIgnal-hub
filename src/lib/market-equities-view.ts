@@ -29,7 +29,7 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
   }
   const store = getMarketAlertsStore();
   const now = new Date(nowMs).toISOString();
-  const fresh = store.getMarketTickers().filter(ticker => {
+  const fresh = store.getMarketTickers(nowMs).filter(ticker => {
     const age = nowMs - Date.parse(ticker.updatedAt);
     return age >= 0 && age <= MARKET_TICKER_FRESH_MS;
   });
@@ -57,9 +57,9 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
     flow: { total: waves.length, alerts: flowEvents.length, waves },
     health,
     latestUpdatedAt,
-    // Every listed US name against its last regular close, for the category overview.
-    movers: equityMovers(states, quotes, lists.market.lastClosed.key),
-    // Asian AI contracts: 24h markets, quotes only (no NYSE session rules). Leveraged ones fold into their stock.
+    // Every listed US name's change today (from 00:00 SGT), for the category overview.
+    movers: equityMovers(states, new Map(tickers.map(t => [t.symbol, { price: t.price, dayPct: t.dayPct }]))),
+    // Asian AI contracts: 24h markets, quotes and today's change (from 00:00 SGT). Leveraged ones fold into their stock.
     asia: asiaRows(asiaSymbols, fresh),
     // Macro calendar plus earnings of the board's names.
     context,
@@ -68,7 +68,7 @@ export function getMarketEquityBoardData(nowMs = Date.now()) {
   };
 }
 
-type Ticker = { symbol: string; price: number; pct24h: number; quoteVolume: number; updatedAt: string };
+type Ticker = { symbol: string; price: number; dayPct: number | null; quoteVolume: number; updatedAt: string };
 
 function asiaRows(symbols: ReadonlySet<string>, tickers: readonly Ticker[]) {
   const bySymbol = new Map(tickers.filter(t => symbols.has(t.symbol)).map(t => [t.symbol, t]));
@@ -79,7 +79,7 @@ function asiaRows(symbols: ReadonlySet<string>, tickers: readonly Ticker[]) {
   return [...symbols].filter(symbol => !(symbol in ASIA_LEVERAGED && symbols.has(ASIA_LEVERAGED[symbol].base))).map(symbol => {
     const t = bySymbol.get(symbol);
     return {
-      symbol, price: t?.price ?? null, pct24h: t ? t.pct24h : null, quoteVolume: t?.quoteVolume ?? null,
+      symbol, price: t?.price ?? null, dayPct: t ? t.dayPct : null, quoteVolume: t?.quoteVolume ?? null,
       updatedAt: t?.updatedAt ?? null, leveraged: leveragedOf.get(symbol) ?? [],
     };
   }).sort((a, b) => (b.quoteVolume ?? -1) - (a.quoteVolume ?? -1));
