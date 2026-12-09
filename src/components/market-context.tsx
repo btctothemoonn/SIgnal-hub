@@ -96,7 +96,7 @@ function vsAverage(price: number, average: number | null, days: number) {
 }
 
 /** BTC trend, breadth and dominance. Background only; no "risk-on/off" verdict (see REGIME_RESEARCH). */
-export function MarketTemperatureStrip({ temperature, nowMs }: { temperature: MarketContextView["temperature"]; nowMs: number }) {
+export function MarketTemperatureStrip({ temperature, nowMs, rail }: { temperature: MarketContextView["temperature"]; nowMs: number; rail?: boolean }) {
   const t = temperature?.value ?? null;
   const R = REGIME_RESEARCH;
   return (
@@ -109,7 +109,7 @@ export function MarketTemperatureStrip({ temperature, nowMs }: { temperature: Ma
         </span>
       </header>
       {t ? (
-        <div className="grid gap-2 sm:grid-cols-3">
+        <div className={`grid gap-2 ${rail ? "grid-cols-1" : "sm:grid-cols-3"}`}>
           <Tile data="btc" label="BTC 趋势" value={t.btc ? usd(t.btc.price) : "—"}>
             {t.btc ? <>
               {vsAverage(t.btc.price, t.btc.sma50, TEMPERATURE_RULES.smaDays)} · {vsAverage(t.btc.price, t.btc.sma20, TEMPERATURE_RULES.shortSmaDays)}

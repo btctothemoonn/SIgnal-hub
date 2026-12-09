@@ -120,21 +120,50 @@ test("the crypto board shows each coin once in its run stage, with merged minute
   await expect(riser.getByText(cardDate.format(last + H - 18 * H), { exact: true })).toBeVisible();
   await expect(riser).toContainText(`高点 1.9000 ${cardDate.format(last + H)}`);
   await expect(riser.getByText(cardDate.format(last + H), { exact: true })).toBeVisible();
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  for (const viewport of [
+    { width: 2560, height: 1200 },
+    { width: 1920, height: 1080 },
+    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ]) {
     await page.setViewportSize(viewport);
-    await expect(runner.getByText(`见顶迹象 · 上升 2 天 · 见顶 ${sincePeakHours} 小时`, { exact: true })).toBeVisible();
-    await expect(riser.getByText("主升中 · 上升 18 小时", { exact: true })).toBeVisible();
-    const [left, top, below] = await Promise.all([running.boundingBox(), watch.boundingBox(), exits.boundingBox()]);
+    const scope = page.locator(viewport.width >= 1440 ? "[data-wide-layout]" : "[data-narrow-layout]");
+    const sRunning = scope.getByRole("region", { name: "主升中", exact: true });
+    const sWatch = scope.getByRole("region", { name: "启动观察", exact: true });
+    const sExits = scope.getByRole("region", { name: "庄撤退", exact: true });
+    const sRunner = sRunning.locator('[data-symbol="RUNNERUSDT"]');
+    const sRiser = sRunning.locator('[data-symbol="RISERUSDT"]');
+    await expect(sRunner.getByText(`见顶迹象 · 上升 2 天 · 见顶 ${sincePeakHours} 小时`, { exact: true })).toBeVisible();
+    await expect(sRiser.getByText("主升中 · 上升 18 小时", { exact: true })).toBeVisible();
+    const [left, top, below] = await Promise.all([sRunning.boundingBox(), sWatch.boundingBox(), sExits.boundingBox()]);
     expect(below!.y).toBeGreaterThanOrEqual(top!.y + top!.height - 1);
-    if (viewport.width === 1440) {
+    if (viewport.width >= 1440) {
+      await expect(scope.locator("[data-wide-compact-bar]")).toBeVisible();
+      const sCal = scope.getByRole("region", { name: "事件日历", exact: true });
+      const sTemp = scope.getByRole("region", { name: "市场温度", exact: true });
+      await expect(sCal.locator("[data-calendar-grid]")).toHaveCount(0);
+      const [calBox, tempBox] = await Promise.all([sCal.boundingBox(), sTemp.boundingBox()]);
+      expect(calBox!.x + calBox!.width).toBeLessThanOrEqual(left!.x + 1);
       expect(top!.x).toBeGreaterThanOrEqual(left!.x + left!.width - 1);
-      expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(1);
-      expect(Math.abs(top!.x - below!.x)).toBeLessThanOrEqual(1);
+      expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(2);
+      expect(Math.abs(top!.x - below!.x)).toBeLessThanOrEqual(2);
+      expect(below!.x + below!.width).toBeLessThanOrEqual(tempBox!.x + 1);
+    } else if (viewport.width >= 1024) {
+      expect(top!.x).toBeGreaterThanOrEqual(left!.x + left!.width - 1);
+      expect(Math.abs(top!.y - left!.y)).toBeLessThanOrEqual(2);
     } else {
       expect(top!.y).toBeGreaterThanOrEqual(left!.y + left!.height - 1);
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
+  // Cold-start 1920px check: SSR first paint must already be 3-column (no hydration jump).
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto("/alerts", { waitUntil: "domcontentloaded" });
+  const coldRunBox = await page.locator("[data-wide-layout]").getByRole("region", { name: "主升中", exact: true }).boundingBox();
+  expect(coldRunBox).toBeTruthy();
+  expect(coldRunBox!.y).toBeLessThan(350);
+  await page.setViewportSize({ width: 1280, height: 800 });
 
   // Older snapshots may omit the peak time or encode it as null.
   for (const coin of board.runners.coins) {

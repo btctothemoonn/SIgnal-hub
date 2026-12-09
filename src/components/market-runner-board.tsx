@@ -202,8 +202,8 @@ function stageSpan(ms: number) {
   return ms >= 24 * HOUR_MS ? `${Math.round(ms / (24 * HOUR_MS))} 天` : `${Math.max(1, Math.round(ms / HOUR_MS))} 小时`;
 }
 
-function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs }: {
-  coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[]; nowMs: number;
+function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs, idPrefix = "" }: {
+  coin: RunnerRunning; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[]; nowMs: number; idPrefix?: string;
 }) {
   const live = ticker?.price ?? coin.price;
   const hasPeakTime = hasMarketTime(coin.peakAt);
@@ -218,7 +218,7 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
   const room = 100 * (1 - coin.trail / live);
   const position = Math.max(0, Math.min(100, 100 * (live - coin.trail) / (Math.max(coin.peak, live) - coin.trail || 1)));
   return (
-    <li id={`coin-${coin.symbol}`} className="min-w-0 rounded-xl bg-workspace-surface p-4">
+    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={pill}
         pillClass={topping ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}
         tags={<>
@@ -260,13 +260,13 @@ function RunCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, nowMs
   );
 }
 
-function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS }: {
-  coin: RunnerExit; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[];
+function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS, idPrefix = "" }: {
+  coin: RunnerExit; ticker?: Ticker; minutes?: MinuteClose[]; liquidation?: Liquidation | null; events?: readonly CalendarEvent[]; idPrefix?: string;
 }) {
   const live = ticker?.price ?? coin.price;
   const since = 100 * (live / coin.triggerPrice - 1);
   return (
-    <li id={`coin-${coin.symbol}`} className="min-w-0 rounded-xl border border-danger/25 bg-workspace-surface p-4">
+    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="min-w-0 rounded-xl border border-danger/25 bg-workspace-surface p-4">
       <CardHeader coin={coin} ticker={ticker} pill={`庄撤退 · ${coin.strength === "strong" ? "强" : "中"}`} pillClass="bg-danger-soft text-danger"
         tags={<MacroEventTag events={events} atMs={coin.triggeredAt} />} />
       <p className="mt-1.5 text-[13px] text-muted">
@@ -287,9 +287,9 @@ function ExitCard({ coin, ticker, minutes, liquidation, events = NO_EVENTS }: {
   );
 }
 
-function WatchRow({ coin, ticker }: { coin: RunnerWatch; ticker?: Ticker }) {
+function WatchRow({ coin, ticker, idPrefix = "" }: { coin: RunnerWatch; ticker?: Ticker; idPrefix?: string }) {
   return (
-    <li id={`coin-${coin.symbol}`} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 py-2 text-sm">
+    <li id={`${idPrefix}coin-${coin.symbol}`} data-symbol={coin.symbol} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 py-2 text-sm">
       <SymbolLink symbol={coin.symbol} />
       <span className="text-xs text-muted">3 天 <b className="text-success">{pct(coin.gain3dPct, 0)}</b> · 连涨 3 天</span>
       <span className="font-mono tabular-nums text-foreground">{price(ticker?.price ?? coin.price)}</span>
@@ -398,6 +398,55 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   const events = data.context?.calendar.events ?? NO_EVENTS;
   const liquidationOf = (symbol: string) => (data.liquidations === undefined ? undefined : data.liquidations === null ? null : data.liquidations[symbol]);
 
+  const renderRunColumn = (idPrefix = "") => (
+    <Column label="主升中" dot="bg-success" count={`${running.length} 个 · 按涨幅排序`}
+      rule={`跟住，直到 15 分钟收盘跌破离场线（最高小时收盘价回撤 ${R.trailPct}%）。距高点回撤 ≥${R.toppingDrawdownPct}% 变为「见顶迹象」。`}
+      empty="当前没有处于主升段的币"
+      more={running.length > RUN_CARD_LIMIT ? <button type="button" aria-expanded={showAllRuns} onClick={() => setShowAllRuns(value => !value)}
+        className="mt-3 w-full rounded-lg border border-line bg-workspace-surface px-3 py-2 text-xs font-medium text-muted hover:text-foreground">
+        {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
+      </button> : null}
+      note={<>{B.coins} 个合约的回测里，此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}：扣费后基本打平，新上线的币上为负。只作观察，不是买点；离场线是纪律，不是预测。</>}>
+      {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} nowMs={nowMs} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
+    </Column>
+  );
+  const renderWatchSection = (idPrefix = "", compactEmpty = false) => compactEmpty && !watch.length ? (
+    <section aria-label="启动观察" className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-workspace-surface px-4 py-2.5 text-xs">
+      <span className="font-bold text-foreground">启动观察 <span className="ml-1 font-normal text-muted">· 0 个（当前没有连续 3 天收高且 3 天涨幅 ≥{R.watchGainPct}% 的币）</span></span>
+      <span className="text-muted">还没到主升，先放进观察</span>
+    </section>
+  ) : (
+    <section aria-label="启动观察" className="min-w-0 rounded-xl bg-workspace-surface p-4">
+      <header className="mb-1 flex items-baseline justify-between gap-2">
+        <h2 className="text-sm font-bold text-foreground">启动观察</h2>
+        <span className="text-xs text-muted">还没到主升，先放进观察</span>
+      </header>
+      {watch.length ? <ul className="divide-y divide-line">{watch.map(coin => <WatchRow key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} idPrefix={idPrefix} />)}</ul>
+        : <p className="py-6 text-center text-xs text-muted">当前没有连续 3 天收高且 3 天涨幅 ≥{R.watchGainPct}% 的币</p>}
+    </section>
+  );
+  const renderExitColumn = (idPrefix = "") => (
+    <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
+      rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
+      empty="当前没有大涨后破位的币"
+      note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向，盈亏比 {B.exitStrong.profitFactor}）。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
+      {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
+    </Column>
+  );
+  const flowSection = (
+    <section aria-label="实时异动流" className="min-w-0">
+      <details className="group rounded-xl bg-workspace-surface p-4">
+        <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
+          <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
+          <span className="text-xs text-muted">24h {data.flow.total} 波 · 原始 {data.flow.alerts} 条预警</span>
+        </summary>
+        <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌与轧空预警，同一波升级合并为一条。它们是原始信号，不是买卖点。</p>
+        {data.flow.waves.length ? <ol className="mt-1 divide-y divide-line">{data.flow.waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
+          : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
+      </details>
+    </section>
+  );
+
   return (
     <div className="grid min-w-0 gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -417,61 +466,74 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
       </button>
       </div>
 
-      {data.context ? (
-        <div className="grid min-w-0 items-start gap-3 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-          <MarketTemperatureStrip temperature={data.context.temperature} nowMs={nowMs} />
-          <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="crypto" />
+      <div data-wide-layout className="hidden min-w-0 grid-cols-[280px_minmax(0,1fr)_300px] items-start gap-3 min-[1440px]:!grid">
+        {data.context ? (
+          <aside className="sticky top-[4.5rem] max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto">
+            <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="crypto" rail />
+          </aside>
+        ) : null}
+
+        <div className="grid min-w-0 gap-3">
+          <div data-wide-compact-bar className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-workspace-surface px-4 py-2.5 text-xs tabular-nums">
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="text-muted">主升中 <b className="ml-0.5 text-sm text-success">{running.length}</b></span>
+              <span className="text-muted">庄撤退 <b className="ml-0.5 text-sm text-danger">{exits.length}</b></span>
+              <span className="text-muted">启动观察 <b className="ml-0.5 text-sm text-foreground">{watch.length}</b></span>
+            </div>
+            <div className="flex flex-wrap items-center gap-4">
+              <Link href="/review" className="text-muted hover:text-foreground">
+                主升胜率 <b className="ml-0.5 text-foreground">{B.run.winRatePct}%/{liveWinRate(data.scorecard?.run)}</b>
+              </Link>
+              <Link href="/review" className="text-muted hover:text-foreground">
+                强撤退胜率 <b className="ml-0.5 text-foreground">{B.exitStrong.winRatePct}%/{liveWinRate(data.scorecard?.exitStrong)}</b>
+              </Link>
+            </div>
+          </div>
+
+          {!watch.length ? renderWatchSection("wide-", true) : null}
+
+          <div className="grid min-w-0 grid-cols-2 items-start gap-3">
+            {renderRunColumn("wide-")}
+            <div className="grid min-w-0 gap-3">
+              {watch.length ? renderWatchSection("wide-", false) : null}
+              {renderExitColumn("wide-")}
+              {flowSection}
+            </div>
+          </div>
         </div>
-      ) : null}
 
-      <KpiStrip label="妖币雷达概览">
-        <KpiTile label="主升中" value={running.length} valueClassName="text-success" hint={`7 天 ≥+${R.runGainPct}% 且贴近高点`} />
-        <KpiTile label="庄撤退" value={exits.length} valueClassName="text-danger" hint={`涨 ≥${R.exitPumpPct}% 后回撤 ≥${R.exitDrawdownPct}% 破位`} />
-        <KpiTile label="启动观察" value={watch.length} hint={`连续 3 天收高 · 3 天 ≥+${R.watchGainPct}%`} />
-        <KpiTile label="主升 · 胜率 回测/实盘" href="/review" value={<>{B.run.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.run)}</>}
-          hint={liveHint(data.scorecard?.run, B.run.profitFactor)} />
-        <KpiTile label="强撤退 · 胜率 回测/实盘" href="/review" value={<>{B.exitStrong.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.exitStrong)}</>}
-          hint={liveHint(data.scorecard?.exitStrong, B.exitStrong.profitFactor)} />
-      </KpiStrip>
+        {data.context ? (
+          <aside className="sticky top-[4.5rem] max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto">
+            <MarketTemperatureStrip temperature={data.context.temperature} nowMs={nowMs} rail />
+          </aside>
+        ) : null}
+      </div>
 
-      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
-        <Column label="主升中" dot="bg-success" count={`${running.length} 个 · 按涨幅排序`}
-          rule={`跟住，直到 15 分钟收盘跌破离场线（最高小时收盘价回撤 ${R.trailPct}%）。距高点回撤 ≥${R.toppingDrawdownPct}% 变为「见顶迹象」。`}
-          empty="当前没有处于主升段的币"
-          more={running.length > RUN_CARD_LIMIT ? <button type="button" aria-expanded={showAllRuns} onClick={() => setShowAllRuns(value => !value)}
-            className="mt-3 w-full rounded-lg border border-line bg-workspace-surface px-3 py-2 text-xs font-medium text-muted hover:text-foreground">
-            {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
-          </button> : null}
-          note={<>{B.coins} 个合约的回测里，此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}：扣费后基本打平，新上线的币上为负。只作观察，不是买点；离场线是纪律，不是预测。</>}>
-          {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} nowMs={nowMs} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
-        </Column>
-        <div className="grid min-w-0 gap-4">
-          {/* The watch list is a few rows: on top of the right column so it is seen without scrolling past the exits. */}
-          <section aria-label="启动观察" className="min-w-0 rounded-xl bg-workspace-surface p-4">
-            <header className="mb-1 flex items-baseline justify-between gap-2">
-              <h2 className="text-sm font-bold text-foreground">启动观察</h2>
-              <span className="text-xs text-muted">还没到主升，先放进观察</span>
-            </header>
-            {watch.length ? <ul className="divide-y divide-line">{watch.map(coin => <WatchRow key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} />)}</ul>
-              : <p className="py-6 text-center text-xs text-muted">当前没有连续 3 天收高且 3 天涨幅 ≥{R.watchGainPct}% 的币</p>}
-          </section>
-          <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
-            rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
-            empty="当前没有大涨后破位的币"
-            note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向），盈亏比 {B.exitStrong.profitFactor}。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
-            {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} />)}
-          </Column>
-          <section aria-label="实时异动流" className="min-w-0">
-            <details className="group rounded-xl bg-workspace-surface p-4">
-              <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
-                <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
-                <span className="text-xs text-muted">24h {data.flow.total} 波 · 原始 {data.flow.alerts} 条预警</span>
-              </summary>
-              <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌与轧空预警，同一波升级合并为一条。它们是原始信号，不是买卖点。</p>
-              {data.flow.waves.length ? <ol className="mt-1 divide-y divide-line">{data.flow.waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
-                : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
-            </details>
-          </section>
+      <div data-narrow-layout className="grid min-w-0 gap-3 min-[1440px]:!hidden">
+        {data.context ? (
+          <div className="grid min-w-0 items-start gap-3 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+            <MarketTemperatureStrip temperature={data.context.temperature} nowMs={nowMs} />
+            <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="crypto" />
+          </div>
+        ) : null}
+
+        <KpiStrip label="妖币雷达概览">
+          <KpiTile label="主升中" value={running.length} valueClassName="text-success" hint={`7 天 ≥+${R.runGainPct}% 且贴近高点`} />
+          <KpiTile label="庄撤退" value={exits.length} valueClassName="text-danger" hint={`涨 ≥${R.exitPumpPct}% 后回撤 ≥${R.exitDrawdownPct}% 破位`} />
+          <KpiTile label="启动观察" value={watch.length} hint={`连续 3 天收高 · 3 天 ≥+${R.watchGainPct}%`} />
+          <KpiTile label="主升 · 胜率 回测/实盘" href="/review" value={<>{B.run.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.run)}</>}
+            hint={liveHint(data.scorecard?.run, B.run.profitFactor)} />
+          <KpiTile label="强撤退 · 胜率 回测/实盘" href="/review" value={<>{B.exitStrong.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.exitStrong)}</>}
+            hint={liveHint(data.scorecard?.exitStrong, B.exitStrong.profitFactor)} />
+        </KpiStrip>
+
+        <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
+          {renderRunColumn()}
+          <div className="grid min-w-0 gap-4">
+            {renderWatchSection()}
+            {renderExitColumn()}
+            {flowSection}
+          </div>
         </div>
       </div>
     </div>

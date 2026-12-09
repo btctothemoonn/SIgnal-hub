@@ -22,7 +22,7 @@ export function MarketFocusPage({ market }: { market: MarketBoardMarket }) {
     <AppShell
       activeNav="alerts"
       subtitle={equities ? "美股合约 · 重点观察" : "异动 · 妖币雷达 · 重点观察"}
-      mainClassName={equities ? "mx-auto min-h-0 w-full max-w-[2400px] px-3 py-3 sm:px-5 lg:py-4" : "mx-auto min-h-0 w-full max-w-[1680px] px-3 py-3 sm:px-5 lg:py-4"}
+      mainClassName="mx-auto min-h-0 w-full max-w-[2400px] px-3 py-3 sm:px-5 lg:py-4"
       statusPills={[{
         label: "异动",
         children: "实时行情",
