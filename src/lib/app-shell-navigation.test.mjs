@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { overflowMobileNavItems, primaryMobileNavItems } from "./app-shell-navigation.ts";
+import { primaryMobileNavItems } from "./app-shell-navigation.ts";
 
 const items = [
   { key: "signals", label: "信号" },
@@ -15,15 +15,6 @@ const items = [
 assert.deepEqual(
   primaryMobileNavItems(items).map((item) => item.key),
   ["signals", "alerts", "news", "intel", "holding", "watch", "review", "settings"],
-);
-assert.deepEqual(
-  overflowMobileNavItems(items).map((item) => item.key),
-  [],
-);
-// Every destination stays reachable directly in the mobile bottom bar.
-assert.deepEqual(
-  [...primaryMobileNavItems(items), ...overflowMobileNavItems(items)].map((item) => item.key).sort(),
-  items.map((item) => item.key).sort(),
 );
 assert.deepEqual(items.map((item) => item.key), [
   "signals", "alerts", "news", "intel", "holding", "watch", "review", "settings",
