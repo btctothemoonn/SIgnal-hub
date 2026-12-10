@@ -21,6 +21,23 @@ export const HOLDING_HEALTH_PUSH_COOLDOWN_MS = 2 * 60 * 60_000;
 const emptyState = ():State => ({account:null,updatedAt:null,lastSuccessAt:null,error:null,failures:0,outage:null,positions:[]});
 const finite = (value:unknown):value is number => typeof value === 'number' && Number.isFinite(value);
 
+function summarizeHoldingState(state: Pick<State, 'updatedAt' | 'lastSuccessAt' | 'error'>, nowMs: number) {
+  const stale = !state.lastSuccessAt || nowMs - Date.parse(state.lastSuccessAt) > freshMs;
+  const status = state.error ? 'error' : !state.updatedAt ? 'waiting' : stale ? 'stale' : 'live';
+  return { status, stale, updatedAt: state.updatedAt, lastSuccessAt: state.lastSuccessAt, error: state.error } as const;
+}
+
+export function readHoldingMonitorHealth(path: string, nowMs: number) {
+  if (!existsSync(path)) return summarizeHoldingState(emptyState(), nowMs);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const row = db.prepare('SELECT json FROM holding_monitor_state WHERE id=1').get();
+    return summarizeHoldingState(row ? JSON.parse(String(row.json)) : emptyState(), nowMs);
+  } finally {
+    db.close();
+  }
+}
+
 export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'holding-monitor.sqlite')) {
   if(path!==':memory:') mkdirSync(dirname(path),{recursive:true});
   const db = new DatabaseSync(path);
@@ -141,9 +158,8 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
     readRiskStats():{computedAt:number;stats:unknown}|null {const row=db.prepare('SELECT computed_at,json FROM holding_risk_stats WHERE id=1').get();return row?{computedAt:Number(row.computed_at),stats:JSON.parse(String(row.json))}:null;},
     snapshot(nowMs=Date.now()) {
       const state=read();
-      const stale=!state.lastSuccessAt || nowMs-Date.parse(state.lastSuccessAt)>freshMs;
-      const status=state.error?'error':!state.updatedAt?'waiting':stale?'stale':'live';
-      return {status,updatedAt:state.updatedAt,lastSuccessAt:state.lastSuccessAt,error:state.error,positions:state.positions.map(({epoch,missing,...p})=>{void epoch;return {...p,pendingClose:missing>0};}),events:db.prepare('SELECT json FROM holding_monitor_events ORDER BY at DESC,id DESC LIMIT 30').all().map(r=>JSON.parse(String(r.json)))};
+      const { status, updatedAt, lastSuccessAt, error } = summarizeHoldingState(state, nowMs);
+      return {status,updatedAt,lastSuccessAt,error,positions:state.positions.map(({epoch,missing,...p})=>{void epoch;return {...p,pendingClose:missing>0};}),events:db.prepare('SELECT json FROM holding_monitor_events ORDER BY at DESC,id DESC LIMIT 30').all().map(r=>JSON.parse(String(r.json)))};
     },
     readAfter(sequence:number,limit:number):SequencedPushEvent[] {return db.prepare('SELECT sequence,json FROM holding_monitor_outbox WHERE sequence>? ORDER BY sequence LIMIT ?').all(sequence,Math.max(1,Math.min(1000,limit))).map(r=>({sequence:Number(r.sequence),event:JSON.parse(String(r.json))}));},
     getBaseline() {return {lastSequence:Number(db.prepare("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='holding_monitor_outbox'),0) AS seq").get()?.seq??0)};},

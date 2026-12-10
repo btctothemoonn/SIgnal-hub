@@ -1,0 +1,43 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { evaluateWatchdog } from './ops-watchdog.ts';
+
+const minute = 60000;
+const item = (id, status = 'error', meta) => ({ id, status, label: id, detail: '原因', meta });
+const round = (state, time, items, deploying = false) =>
+  evaluateWatchdog({ state, nowMs: time * minute, items, deploying });
+
+test('first run merges, reminds at six hours and reports recovery', () => {
+  const bad = [item('storage'), item('publishing', 'warning')];
+  const first = round(null, 1, bad);
+  assert.deepEqual(first.alerts.map(x => x.id), ['storage', 'publishing']);
+  assert.equal(round(first.state, 360, bad).alerts.length, 0);
+  assert.equal(round(first.state, 361, bad).alerts.length, 2);
+  assert.deepEqual(round(first.state, 2, [item('storage','ok'), item('publishing','ok')]).recovered.map(x => x.id), ['storage','publishing']);
+});
+test('errors require three consecutive samples and warnings require thirty minutes', () => {
+  const bad = [item('disk'), item('news','warning')];
+  let state = round(null, 1, []).state;
+  for (const time of [2, 3]) {
+    const next = round(state, time, bad);
+    assert.equal(next.alerts.length, 0);
+    state = next.state;
+  }
+  let next = round(state, 4, bad);
+  assert.deepEqual(next.alerts.map(x => x.id), ['disk']);
+  next = round(next.state, 32, bad);
+  assert.deepEqual(next.alerts.map(x => x.id), ['news']);
+  state = round(null, 1, []).state;
+  state = round(state, 2, bad).state;
+  state = round(state, 3, []).state;
+  assert.equal(round(round(state, 4, bad).state, 5, bad).alerts.length, 0);
+});
+test('suppresses service exits during deployment but keeps other errors and long deployments', () => {
+  const exited = item('service-web', 'error', { service: 'web' });
+  const disk = item('disk');
+  const long = item('ops-deploy-duration');
+  const r = round(null, 1, [exited, disk], true);
+  assert.deepEqual(r.alerts.map(x => x.id), ['disk']);
+  assert.deepEqual(round(r.state, 32, [exited, disk, long], true).alerts.map(x => x.id), ['ops-deploy-duration']);
+  assert.equal(round(r.state, 33, [exited], false).alerts.length, 0);
+});

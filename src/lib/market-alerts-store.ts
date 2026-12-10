@@ -2113,6 +2113,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     listAlertEvents,
     listFocusAlertCandidates,
     getMarketAlertsSnapshot,
+    readMarketHealth,
     getMarketAlertsLatestUpdatedAt,
     getMarketAlertsRevision,
     upsertDayOpens,

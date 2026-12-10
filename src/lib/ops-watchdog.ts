@@ -1,0 +1,56 @@
+import type { SystemHealthItem } from "./system-health.ts";
+
+const WARNING_MS = 30 * 60_000;
+const REMINDER_MS = 6 * 60 * 60_000;
+type Issue = Pick<SystemHealthItem, "id" | "label" | "detail">;
+type Observation = Issue & {
+  status: "warning" | "error";
+  since: number;
+  rounds: number;
+  lastAlert: number | null;
+};
+
+export type WatchdogState = { observations: Observation[] };
+
+export function evaluateWatchdog({ state, items, nowMs, deploying }: {
+  state: WatchdogState | null;
+  items: ReadonlyArray<SystemHealthItem>;
+  nowMs: number;
+  deploying: boolean;
+}) {
+  const observations = new Map((state?.observations ?? []).map(item => [item.id, item]));
+  const alerts: Issue[] = [];
+  const recovered: Issue[] = [];
+  const seen = new Set(items.map(item => item.id));
+  for (const id of observations.keys()) {
+    // A disabled check is neither an outage nor a confirmed recovery.
+    if (!seen.has(id)) observations.delete(id);
+  }
+  for (const item of items) {
+    const { id, label, detail, status } = item;
+    const previous = observations.get(id);
+    if (deploying && item.meta?.service && status !== "ok") {
+      if (previous && previous.lastAlert === null) observations.delete(id);
+      continue;
+    }
+    if (status === "unknown") {
+      if (previous) observations.set(id, { ...previous, since: nowMs, rounds: 0 });
+      continue;
+    }
+    if (status === "ok") {
+      if (previous && previous.lastAlert !== null) recovered.push({ id, label, detail: "已恢复正常" });
+      observations.delete(id);
+      continue;
+    }
+    const sameStatus = previous?.status === status;
+    const since = sameStatus ? previous.since : nowMs;
+    const rounds = sameStatus ? previous.rounds + 1 : 1;
+    const lastAlert = previous?.lastAlert ?? null;
+    const ready = id === "ops-deploy-duration" ||
+      (status === "error" ? rounds >= 3 : nowMs - since >= WARNING_MS);
+    const notify = lastAlert === null ? state === null || ready : nowMs - lastAlert >= REMINDER_MS;
+    if (notify) alerts.push({ id, label, detail });
+    observations.set(id, { id, label, detail, status, since, rounds, lastAlert: notify ? nowMs : lastAlert });
+  }
+  return { state: { observations: [...observations.values()] }, alerts, recovered };
+}

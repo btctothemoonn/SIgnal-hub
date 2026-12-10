@@ -19,6 +19,7 @@ for (const [failure, pushEnabled, oldPush, wssEnabled = "0"] of [["none", "1", f
     const current = join(root, "current");
     for (const dir of [join(app, "scripts"), join(app, ".signal-hub"), bin, old]) mkdirSync(dir, { recursive: true });
     writeFileSync(join(app, "scripts/deploy-vps.sh"), source);
+    writeFileSync(join(app, "scripts/ops-watchdog-worker.mjs"), "// fixture watchdog");
     writeFileSync(join(app, "scripts/web-push-worker.mjs"), "// fixture worker");
     mkdirSync(join(old, "scripts"));
     writeFileSync(join(old, "scripts/x-pipeline-worker.mjs"), "// historical worker exists but is inactive");
@@ -95,6 +96,10 @@ esac`);
       assert.equal(realpathSync(join(current, ".signal-hub")), join(app, ".signal-hub"));
       const services = readFileSync(join(root,"services.log"),"utf8");
       const units = readFileSync(join(root,"units.log"),"utf8");
+      assert.match(services, /^restart .*signal-hub-watchdog/m);
+      assert.match(units, /scripts\/ops-watchdog-worker\.mjs/);
+      assert.match(units, /MemoryMax=192M\nCPUQuota=10%/);
+      assert.equal(readFileSync(join(root, 'enabled/signal-hub-watchdog'), 'utf8'), '1');
       for (const service of retired) {
         assert.ok(!services.split("\n").some(line => /^(enable|restart) /.test(line) && line.includes(service)));
         assert.ok(!units.includes(`scripts/${service.replace("signal-hub-", "")}`));
@@ -116,6 +121,9 @@ esac`);
         const services = readFileSync(join(root, "services.log"), "utf8");
         const restarts = services.split('\n').filter(line => line.startsWith('restart '));
         assert.equal(restarts.at(-1).includes('signal-hub-web-push'), oldPush && pushEnabled === '1');
+        assert.match(services, /^disable --now signal-hub-watchdog$/m);
+        assert.ok(!restarts.at(-1).includes('signal-hub-watchdog'));
+        assert.equal(readFileSync(join(root, 'enabled/signal-hub-watchdog'), 'utf8'), '0');
         if (wssEnabled === "1") {
           assert.match(services, /^stop signal-hub-x-pipeline$/m);
           assert.ok(!restarts.at(-1).includes('signal-hub-x-pipeline'));
