@@ -10,7 +10,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 
 自有读者未设置 `X_OWNED_READER_INTERVAL_MS` 时默认 10 分钟，代码下限仍是 5 分钟。生产环境自 2026-11-12 起设为 960000（16 分钟）：X 的 UserTweets 配额约每 15 分钟 50 次，28 位作者每轮约 28 次，10 分钟间隔会让两轮落进同一窗口而被限流，详见 docs/x-owned-reader-operations.md。不要为了通过发布检查关掉读者或放宽 readiness。
 
-生产环境开启 `X_OWNED_READER_ACTIVITY_TIERS=true`：低频作者每 2 或 3 轮查一次，用来在 80 次单轮预算内容纳更多 VPS 作者。不要用多个 X 账号或并发来扩容。VPS 的 SSH 只开 22022 端口，用 `.private-handoffs/signal-hub-grokbot-2026-10-30/private-access` 下的 `SSH_CONFIG` 连接（`ssh -F ./SSH_CONFIG signal-hub-vps-grokbot`），直接 `ssh ubuntu@43.128.146.48` 会连到已关闭的 22 端口。
+生产环境开启 `X_OWNED_READER_ACTIVITY_TIERS=true`：低频作者每 2 或 3 轮查一次，用来在 80 次单轮预算内容纳更多 VPS 作者。不要用多个 X 账号或并发来扩容。VPS 的 SSH 只开 22022 端口，用 `.private-handoffs/signal-hub-grokbot-2026-10-30/private-access` 下的 `SSH_CONFIG` 连接（`ssh -F ./SSH_CONFIG signal-hub-vps-grokbot`），直接 `ssh ubuntu@43.128.146.48` 会连到已关闭的 22 端口。本机 Orca 环境用 `ssh -F ~/.ssh/signal-hub-orca/ssh_config signal-hub-vps`。
 
 ## 完成汇报
 
