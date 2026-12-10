@@ -152,6 +152,20 @@ export function runnerLedgerCandidates(snapshot: RunnerSnapshot, input: {
   return out;
 }
 
+/**
+ * Drop candidates the ledger should not record again: a 启动观察 within 72h of the coin's last recorded watch.
+ * `latestSignalAt` returns the newest recorded signal time for that kind and coin, or null.
+ */
+export function freshLedgerEntries(entries: readonly LedgerEntry[],
+  latestSignalAt: (kind: LedgerKind, symbol: string) => number | null): LedgerEntry[] {
+  return entries.filter(entry => {
+    const repeatMs = entry.kind === "runner_watch" ? LEDGER_RULES.watchRepeatMs : 0;
+    if (!repeatMs) return true;
+    const last = latestSignalAt(entry.kind, entry.symbol);
+    return last === null || last === entry.signalAt || entry.signalAt - last >= repeatMs;
+  });
+}
+
 type SessionPoint = { key: string; openMs: number; closeMs: number; close: number | null; pre: number | null; open30: number | null };
 
 /** Regular sessions closed in [fromMs, toMs] with the hourly closes around them, oldest first. */
