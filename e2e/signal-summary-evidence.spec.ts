@@ -14,11 +14,11 @@ const telegramFeed = {
 
 const snapshot = {
   success: false, status: "error", configured: true,
-  period: { key: "fixture", scope: "7d", audience: "signals", inputBudgetVersion: 4, signalContentVersion: 1,
-    label: "近 7 天", startAt: "2026-09-25T04:00:00.000Z", endAt: "2026-10-02T04:00:00.000Z", timeZone: "Asia/Shanghai" },
+  period: { key: "fixture", scope: "3d", audience: "signals", inputBudgetVersion: 4, signalContentVersion: 1,
+    label: "近 3 天", startAt: "2026-09-29T04:00:00.000Z", endAt: "2026-10-02T04:00:00.000Z", timeZone: "Asia/Shanghai" },
   generatedAt: "2026-10-02T03:00:00.000Z", lastAttemptAt: "2026-10-02T03:30:00.000Z",
   model: "fixture", itemCount: 110, sourceCounts: { telegram: 40, x: 70, stocks: 0 },
-  coverage: { candidateCount: 2100, selectedCount: 110, startAt: "2026-09-25T05:00:00.000Z", endAt: "2026-10-02T03:00:00.000Z" },
+  coverage: { candidateCount: 2100, selectedCount: 110, startAt: "2026-09-29T05:00:00.000Z", endAt: "2026-10-02T03:00:00.000Z" },
   error: "测试：更新超时",
   summary: {
     headline: "算力需求与加密资产观点继续分化。",
@@ -43,7 +43,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     // Verify the UI flow without generating a billable summary or calling sources.
     await page.route("**/api/signal-summary**", (route) => {
       const scope = new URL(route.request().url()).searchParams.get("scope") ?? "12h";
-      return route.fulfill({ json: { ...snapshot, period: { ...snapshot.period, scope, label: scope === "7d" ? "近 7 天" : "最近 12 小时" } } });
+      return route.fulfill({ json: { ...snapshot, period: { ...snapshot.period, scope, label: scope === "3d" ? snapshot.period.label : "最近 12 小时" } } });
     });
     await page.route("**/api/alpha-summary**", (route) => route.fulfill({ json: snapshot }));
     await page.route("**/api/stocks-hynix-premium**", (route) => route.fulfill({ json: { success: false, status: "empty", points: [], error: null } }));
@@ -64,14 +64,26 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
       await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
     }
     const pane = page.locator("[data-signal-summary-pane]");
-    await pane.getByRole("button", { name: "7天", exact: true }).click();
-    await expect(pane.getByRole("button", { name: "7天", exact: true })).toHaveAttribute("aria-pressed", "true");
-    await expect(pane.locator("[data-alpha-summary-period]")).toHaveText("周期近 7 天");
+    const threeDayScope = pane.getByRole("button", { name: "3天", exact: true });
+    await expect(pane.getByRole("button", { name: "7天", exact: true })).toHaveCount(0);
+    const scopeLayout = await threeDayScope.evaluate((button) => {
+      const bar = button.parentElement!;
+      const buttons = Array.from(bar.querySelectorAll("button"));
+      return {
+        columns: getComputedStyle(bar).gridTemplateColumns.split(" ").length,
+        buttonCount: buttons.length,
+        sameRow: buttons.every((item) => item.offsetTop === buttons[0].offsetTop),
+      };
+    });
+    expect(scopeLayout).toEqual({ columns: 3, buttonCount: 3, sameRow: true });
+    await threeDayScope.click();
+    await expect(threeDayScope).toHaveAttribute("aria-pressed", "true");
+    await expect(pane.locator("[data-alpha-summary-period]")).toHaveText("周期近 3 天");
     await expect(pane.getByRole("button", { name: "重新生成", exact: true })).toBeVisible();
     await expect(pane.getByText("更新失败，正在显示上次总结", { exact: true })).toBeVisible();
     await expect(pane.getByText("上次成功生成：2026/10/02 11:00", { exact: true })).toBeVisible();
     await expect(pane.getByText("本次尝试：2026/10/02 11:30", { exact: true })).toBeVisible();
-    await expect(pane.getByText("样本时间：2026/09/25 13:00 至 2026/10/02 11:00", { exact: true })).toBeVisible();
+    await expect(pane.getByText("样本时间：2026/09/29 13:00 至 2026/10/02 11:00", { exact: true })).toBeVisible();
     await expect(pane.getByText("实际纳入：110 条 / 候选 2100 条", { exact: true })).toBeVisible();
     await expect(pane.getByRole("heading", { name: snapshot.summary.headline, exact: true })).toHaveCount(1);
     const stocks = pane.getByRole("region", { name: "股票", exact: true });

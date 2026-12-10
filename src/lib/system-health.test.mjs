@@ -88,6 +88,10 @@ try {
         "2026-05-21T03:50:00.000Z", scope === "12h" ? "2026-05-21T03:50:00.000Z" : "2026-05-21T03:55:00.000Z");
   }
   const input = { audience: "signals", label: "signals", now, env: { SIGNAL_SUMMARY_DB: summaryDbPath } };
+  const weeklyInput = {
+    ...input,
+    env: { ...input.env, AI_SUMMARY_PREWARM_SCOPES: "12h,today,3d,7d" },
+  };
   assert.equal(typeof summaryHealthItem, "function", "health must inspect all current summary scopes");
   const errored = summaryHealthItem(input);
   assert.equal(errored.status, "error");
@@ -97,20 +101,39 @@ try {
   const weeklyKey = getAlphaSummaryPeriod({ now, audience: "signals", scope: "7d" }).key;
   summaryDb.prepare("update alpha_summary_cache set updated_at = ?, generated_at = ? where period_key = ?")
     .run(new Date(now.getTime() - 14 * 60 * 60_000).toISOString(), new Date(now.getTime() - 14 * 60 * 60_000).toISOString(), weeklyKey);
-  assert.equal(summaryHealthItem(input).status, "ok", "a weekly summary refreshed daily must not use the 12h-scope freshness limit");
+  assert.equal(summaryHealthItem(weeklyInput).status, "ok", "a weekly summary refreshed daily must not use the 12h-scope freshness limit");
   summaryDb.prepare("update alpha_summary_cache set updated_at = ?, generated_at = ? where period_key = ?")
     .run(new Date(now.getTime() - 30 * 60 * 60_000).toISOString(), new Date(now.getTime() - 30 * 60 * 60_000).toISOString(), weeklyKey);
-  assert.equal(summaryHealthItem(input).status, "warning", "an overdue daily refresh must still be detected");
+  assert.equal(summaryHealthItem(weeklyInput).status, "warning", "an overdue daily refresh must still be detected");
   summaryDb.prepare("update alpha_summary_cache set period_key = ?, updated_at = ?, generated_at = ? where period_key = ?")
     .run(getAlphaSummaryPeriod({ now: new Date(now.getTime() - 24 * 60 * 60_000), audience: "signals", scope: "7d" }).key,
       new Date(now.getTime() - 2 * 60 * 60_000).toISOString(), new Date(now.getTime() - 2 * 60 * 60_000).toISOString(), weeklyKey);
-  assert.equal(summaryHealthItem(input).status, "ok", "fresh prior-period summaries must remain healthy across a calendar rollover");
+  assert.equal(summaryHealthItem(weeklyInput).status, "ok", "fresh prior-period summaries must remain healthy across a calendar rollover");
   summaryDb.prepare("update alpha_summary_cache set period_key = ? where period_key = ?")
     .run(weeklyKey, getAlphaSummaryPeriod({ now: new Date(now.getTime() - 24 * 60 * 60_000), audience: "signals", scope: "7d" }).key);
   summaryDb.prepare("delete from alpha_summary_cache where period_key = ?")
     .run(getAlphaSummaryPeriod({ now, audience: "signals", scope: "7d" }).key);
-  assert.equal(summaryHealthItem(input).status, "warning");
-  assert.match(summaryHealthItem(input).detail, /7d.*missing/);
+  const weeklyHealth = summaryHealthItem(weeklyInput);
+  assert.equal(weeklyHealth.status, "warning");
+  assert.match(weeklyHealth.detail, /7d.*missing/);
+
+  const defaultHealth = summaryHealthItem(input);
+  assert.equal(defaultHealth.status, "ok", "an absent weekly cache must not affect default health");
+  assert.equal(defaultHealth.meta.requiredScopes, 3);
+  assert.doesNotMatch(defaultHealth.detail, /7d:/);
+
+  summaryDb.prepare("delete from alpha_summary_cache where period_key = ?")
+    .run(getAlphaSummaryPeriod({ now, audience: "signals", scope: "3d" }).key);
+  assert.equal(summaryHealthItem(input).status, "warning", "a missing default 3d cache must still be detected");
+  assert.match(summaryHealthItem(input).detail, /3d.*missing/);
+
+  const configuredHealth = summaryHealthItem({
+    ...input,
+    env: { ...input.env, AI_SUMMARY_PREWARM_SCOPES: "today" },
+  });
+  assert.equal(configuredHealth.status, "ok");
+  assert.equal(configuredHealth.meta.requiredScopes, 1);
+  assert.match(configuredHealth.detail, /^today: generated/);
 } finally {
   summaryDb.close();
   rmSync(summaryDir, { recursive: true, force: true });

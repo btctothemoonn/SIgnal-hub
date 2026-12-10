@@ -20,7 +20,7 @@ import { readWebPushDiagnostics } from "./web-push-diagnostics.ts";
 import { getWebPushConfig } from "./web-push-config.ts";
 import type { WorkerHealth } from "./web-push-store.ts";
 import { getAlphaSummaryPeriod, getAlphaSummaryRefreshIntervalMs } from "./alpha-summary.ts";
-import { getAlphaSummaryPrewarmIntervalMs } from "./alpha-summary-prewarm.ts";
+import { getAlphaSummaryPrewarmIntervalMs, getAlphaSummaryPrewarmScopes } from "./alpha-summary-prewarm.ts";
 import { ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
 
 type EnvLike = Record<string, string | undefined>;
@@ -395,7 +395,7 @@ export function summaryHealthItem({
   env: EnvLike;
   now: Date;
 }): SystemHealthItem {
-  const scopes = ["12h", "today", "3d", "7d"] as const;
+  const scopes = getAlphaSummaryPrewarmScopes(env);
   const periods = scopes.map((scope) => getAlphaSummaryPeriod({ scope, audience, now, env }));
   let rows: Record<string, unknown>[];
   try {

@@ -401,7 +401,7 @@ export function AlphaSummaryCard({
   }, [activeScope.pollMs, loadSummary, scope]);
 
   const scopeTabs = (
-    <div className="grid w-full grid-cols-4 gap-0.5 rounded-lg border border-line/70 bg-workspace-canvas p-0.5 sm:max-w-sm">
+    <div className="grid w-full grid-cols-3 gap-0.5 rounded-lg border border-line/70 bg-workspace-canvas p-0.5 sm:max-w-sm">
       {SUMMARY_SCOPES.map((item) => {
         const selected = item.id === scope;
         return (
