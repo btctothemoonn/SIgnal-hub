@@ -19,14 +19,19 @@
 VPS私有 `.env.local` 使用以下非凭据配置：
 
 ```dotenv
+X_6551_WS_ENABLED=true
+MONITOR985_ENABLED=true
 X_OWNED_READER_ENABLED=true
+X_OWNED_READER_INTERVAL_MS=960000
+X_OWNED_READER_ACTIVITY_TIERS=true
 X_985_AUDIT_ENABLED=true
 TWITTER_CONNECTOR_ENABLED=false
 X_HYBRID_ENABLED=false
 X_OWNED_READER_PYTHON=/home/ubuntu/signal-hub-owned-reader-pilot/venv/bin/python
 X_OWNED_READER_SESSION_DB=/home/ubuntu/signal-hub-owned-reader-pilot/accounts.db
 X_OWNED_READER_COOLDOWN_FILE=/home/ubuntu/signal-hub-owned-reader-pilot/cooldown.json
-X_OWNED_READER_USERNAMES=Hzzzz666,PhotonCap,woody168888,fi56622380,chaoxiangooo,1kbxx,fffffiyes_yu
+# 种子名单（逗号分隔）；实际作者数量和路由以生产库和 /api/x/coverage 为准
+X_OWNED_READER_USERNAMES=...
 ```
 
 会话数据库留在仓库外，目录权限700、文件600；源码和协议不包含Cookie。依赖固定 `twscrape==0.20.1`，复用已验证的隔离虚拟环境。默认功能关闭；`X_OWNED_READER_ENABLED=false` 后下一次正常部署停用该服务。不要同时运行临时probe和正式服务。
@@ -39,7 +44,7 @@ systemctl is-active signal-hub-x-owned-reader
 journalctl -u signal-hub-x-owned-reader -n 30 --no-pager
 ```
 
-doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不打印会话值。已登录网站管理员可读取 `/api/x/coverage`，核对49位路由、补采完整检查、回复覆盖和逐作者audit状态。来源标签为“VPS 采集”和“985 采集”，同ID多来源只显示一条。
+doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不打印会话值。已登录网站管理员可读取 `/api/x/coverage`，核对作者路由（作者人数以生产库和 `/api/x/coverage` 为准）、补采完整检查、回复覆盖和逐作者audit状态。现行生产以 6551 WSS（`X_6551_WS_ENABLED=true`）为 X 实时主通道，985 与 VPS 自有读者负责核对补漏；三路按推文 ID 合并并保留首采来源，同 ID 多来源只显示一条。
 
 原文先入库，翻译异步补齐；翻译模型失败不会阻塞主帖采集。未设置 `X_OWNED_READER_INTERVAL_MS` 时按开始到开始每 10 分钟调度；显式更小的值不会低于 5 分钟。生产环境自 2026-11-12 起设为 960000（16 分钟），不要再改回 5 或 10 分钟。原因：X 按接口、每 15 分钟一个固定窗口计配额，UserTweets 约 50 次/窗口；每轮对每位作者至少请求一次主帖，作者数为 N 时，间隔短于 15 分钟会让两轮落进同一窗口，需要 2N 次。11-11 至 11-12 在 10 分钟间隔、28 位作者下，132 轮中有 65 轮在第 25–29 次请求时被限流。间隔不少于 15 分钟时每个窗口只有一轮，主帖和回复（UserTweetsAndReplies，另一个配额）都能在 80 次预算内跑完，软冷却也会自动关闭。作者数接近 50 时需要重新评估（要么把部分作者交回 985，要么继续拉长间隔），不能靠并发或换账号绕过。twscrape 0.20.1 在响应头显示配额剩余 0 时会自己丢弃该页并锁定账号，所以桥接层同样在这时停止，不尝试保留该页。实际网络请求至少间隔 2 秒，最多 80 次/轮、180 秒截止、每作者最多 5 页。首次只回补最近 48 小时；后续从已覆盖上界前 15 分钟重叠，不做全历史抓取。
 
