@@ -8,6 +8,8 @@ type Observation = Issue & {
   since: number;
   rounds: number;
   lastAlert: number | null;
+  /** Status the last alert reported, so a warning that turns into an error is reported again. */
+  alertedStatus?: "warning" | "error";
 };
 
 export type WatchdogState = { observations: Observation[] };
@@ -48,9 +50,13 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     const lastAlert = previous?.lastAlert ?? null;
     const ready = id === "ops-deploy-duration" ||
       (status === "error" ? rounds >= 3 : nowMs - since >= WARNING_MS);
-    const notify = lastAlert === null ? state === null || ready : nowMs - lastAlert >= REMINDER_MS;
+    // A warning that was already reported and has now become a confirmed error is reported again right away.
+    const escalated = status === "error" && lastAlert !== null && previous?.alertedStatus === "warning";
+    const notify = lastAlert === null ? state === null || ready
+      : escalated ? ready : nowMs - lastAlert >= REMINDER_MS;
     if (notify) alerts.push({ id, label, detail });
-    observations.set(id, { id, label, detail, status, since, rounds, lastAlert: notify ? nowMs : lastAlert });
+    observations.set(id, { id, label, detail, status, since, rounds, lastAlert: notify ? nowMs : lastAlert,
+      alertedStatus: notify ? status : previous?.alertedStatus });
   }
   return { state: { observations: [...observations.values()] }, alerts, recovered };
 }

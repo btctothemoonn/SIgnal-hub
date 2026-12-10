@@ -41,3 +41,20 @@ test('suppresses service exits during deployment but keeps other errors and long
   assert.deepEqual(round(r.state, 32, [exited, disk, long], true).alerts.map(x => x.id), ['ops-deploy-duration']);
   assert.equal(round(r.state, 33, [exited], false).alerts.length, 0);
 });
+test('a reported warning that becomes a confirmed error is reported again', () => {
+  let state = round(null, 1, []).state;
+  state = round(state, 2, [item('disk', 'warning')]).state;
+  const warned = round(state, 32, [item('disk', 'warning')]);
+  assert.deepEqual(warned.alerts.map(x => x.id), ['disk']);
+  state = warned.state;
+  for (const time of [33, 34]) {
+    const next = round(state, time, [item('disk')]);
+    assert.equal(next.alerts.length, 0);
+    state = next.state;
+  }
+  const escalated = round(state, 35, [item('disk')]);
+  assert.deepEqual(escalated.alerts.map(x => x.id), ['disk']);
+  assert.equal(round(escalated.state, 36, [item('disk')]).alerts.length, 0);
+  // Back to a warning: no new alert until the reminder is due.
+  assert.equal(round(escalated.state, 37, [item('disk', 'warning')]).alerts.length, 0);
+});
