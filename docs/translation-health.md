@@ -31,7 +31,7 @@ MiniMax-M3 默认先推理再输出。长文本会把 `max_tokens` 全部用在�
 
 ## 4 小时巡检
 
-`scripts/check-translation-health.mjs` 由 `signal-hub-translation-watch.timer` 每 4 小时运行，单元文件在 `deploy/systemd/`（部署脚本不管理它，需手动安装，命令见 service 文件开头注释）。脚本从活动 release 运行，逻辑会随正常发布更新。
+`scripts/check-translation-health.mjs` 对应 `signal-hub-translation-watch.timer`（每 4 小时巡检），单元文件在 `deploy/systemd/`。部署脚本不管理该 timer，需手动安装并启用（命令见 service 文件开头注释）；生产环境目前为 `disabled`。启用后脚本从活动 release 运行，逻辑会随正常发布更新。
 
 检查内容：985、x-pipeline、telegram 三个 worker 是否运行，凭据，全局冷却，985 最近 15 分钟是否有活动，以及最近 4 小时各 worker 的成功数、按原因分类的失败数和退避中的文本数。
 

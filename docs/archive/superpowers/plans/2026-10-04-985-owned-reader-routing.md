@@ -8,7 +8,7 @@
 
 **Tech Stack:** Next16.2.12, Node>=22.5, node:sqlite, Python3.12, isolated twscrape0.20.1, Linux systemd.
 
-**Spec:** `docs/superpowers/specs/2026-10-04-985-owned-reader-routing-design.md`.
+**Spec:** `docs/archive/superpowers/specs/2026-10-04-985-owned-reader-routing-design.md`.
 
 ## Global Constraints
 

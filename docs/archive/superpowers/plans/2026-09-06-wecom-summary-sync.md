@@ -17,7 +17,7 @@
 - Signature: HMAC-SHA256 with the UTF-8 secret over `POST\n/api/wecom/ingest\n{device}\n{timestamp}\n{nonce}\n{sha256(rawBody)}`.
 - Timestamp tolerance: 300 seconds; receiver persists nonces to reject replay. Retries create a new nonce, reports remain idempotent by id/revision.
 - Body: schemaVersion=2; report includes briefing/scope/sourceReferences/caCoverage, ca_alert has independent episode semantics, heartbeat has eight fields. Full strict definitions are in the cross-repository contract.
-- Contract authority for this handoff: `docs/integrations/wecom-summary/README.md` and its synthetic JSON examples. Local uncommitted TypeScript drafts are not a published interface.
+- Contract authority for this handoff: `docs/archive/integrations/wecom-summary/README.md` and its synthetic JSON examples. Local uncommitted TypeScript drafts are not a published interface.
 - Acknowledgment: `{ok:true,id,revision,disposition:"stored"|"duplicate"|"stale"}`. Only a matching acknowledgment advances Mac delivery progress.
 - Mac configuration: private JSON outside Git; target HTTPS URL, device ID, secret. Never reuse the website login or MiniMax credentials.
 - Server configuration: WECOM_SYNC_DEVICE_ID, WECOM_SYNC_SECRET; optional WECOM_RECEIVER_PORT (default 3041).
