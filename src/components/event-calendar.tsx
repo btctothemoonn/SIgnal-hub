@@ -56,7 +56,7 @@ function itemSub(item: CalendarItem) {
   return [when, mine].filter(Boolean).join(" · ");
 }
 
-/** One release as a compact row (grid cell and timeline). */
+/** One release as a row: compact grid cells show the time inline; the timeline shows it in its gutter. */
 function ItemRow({ item, nowMs, compact, showCountdown }: { item: CalendarItem; nowMs: number; compact?: boolean; showCountdown?: boolean }) {
   const sub = itemSub(item);
   const past = item.untilMs < nowMs;
@@ -64,7 +64,7 @@ function ItemRow({ item, nowMs, compact, showCountdown }: { item: CalendarItem; 
     <div data-calendar-event={item.kind} data-mine={item.mine ?? undefined}
       className={`min-w-0 ${compact ? "rounded px-1 py-0.5 text-[11px] leading-tight" : "rounded-md px-1.5 py-1 text-[12px] leading-snug"} ${KIND_STYLE[item.kind]} ${mineStyle(item)} ${past ? "opacity-50" : ""}`}>
       <div className={`flex min-w-0 items-baseline ${compact ? "gap-1" : "gap-1.5"}`}>
-        <span className={`shrink-0 font-mono tabular-nums opacity-80 ${compact ? "text-[10px]" : "text-[11px]"}`}>{item.time}</span>
+        {compact ? <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-80">{item.time}</span> : null}
         <span className={`min-w-0 font-bold ${compact ? "truncate" : ""}`}>
           {item.kind === "earnings" ? <><Tickers tickers={item.tickers} /><span className="ml-1 font-normal text-muted">财报</span></> : item.title}
         </span>
@@ -198,7 +198,7 @@ function Timeline({ items, nowMs, rail }: { items: readonly CalendarItem[]; nowM
         );
         return (
           <li key={key}>
-            <div className={`-ml-[4.6rem] mt-2 text-[11px] font-extrabold ${key === today ? "text-accent" : "text-muted"}`}>{key === today ? "今天 " : ""}{date} {weekday}</div>
+            <div className={`-ml-[4.45rem] mt-2 text-[11px] font-extrabold ${key === today ? "text-accent" : "text-muted"}`}>{key === today ? "今天 " : ""}{date} {weekday}</div>
             <ol>
               {key !== today ? dayItems.map(row) : (() => {
                 const cut = dayItems.findIndex(item => item.atMs > nowMs);
