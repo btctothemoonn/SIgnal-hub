@@ -57,7 +57,7 @@ function itemSub(item: CalendarItem) {
 }
 
 /** One release as a compact row (grid cell and timeline). */
-function ItemRow({ item, nowMs, compact }: { item: CalendarItem; nowMs: number; compact?: boolean }) {
+function ItemRow({ item, nowMs, compact, showCountdown }: { item: CalendarItem; nowMs: number; compact?: boolean; showCountdown?: boolean }) {
   const sub = itemSub(item);
   const past = item.untilMs < nowMs;
   return (
@@ -70,6 +70,7 @@ function ItemRow({ item, nowMs, compact }: { item: CalendarItem; nowMs: number; 
         </span>
       </div>
       {sub ? <span className={`block text-muted ${compact ? "truncate text-[9.5px] leading-tight" : "text-[10.5px]"}`} title={sub}>{sub}</span> : null}
+      {showCountdown ? <span data-countdown className={`block text-[10.5px] font-bold ${item.atMs - nowMs <= DAY_MS ? "text-warning" : "text-muted"}`}>{countdown(item.atMs - nowMs)}</span> : null}
     </div>
   );
 }
@@ -111,11 +112,12 @@ function HoldingsStrip({ holdings, items, nowMs, railOnWide, hideOnWide }: { hol
   );
 }
 
-function NextUp({ items, nowMs, rail }: { items: readonly CalendarItem[]; nowMs: number; rail?: boolean }) {
+/** Countdown cards above the wide-screen grid; phones and the rail get the countdown inline in the timeline. */
+function NextUp({ items, nowMs }: { items: readonly CalendarItem[]; nowMs: number }) {
   const next = nextUp(items, nowMs);
   if (!next.length) return null;
   return (
-    <ol aria-label="接下来" className={`mb-2 grid gap-1.5 ${rail ? "grid-cols-1" : "grid-cols-2 lg:grid-cols-4"}`}>
+    <ol aria-label="接下来" className={"mb-2 hidden gap-1.5 lg:grid lg:grid-cols-4"}>
       {next.map(item => {
         const { date, weekday } = dayLabel(item.day);
         const soon = item.atMs - nowMs <= DAY_MS;
@@ -175,6 +177,7 @@ function MonthGrid({ items, nowMs, untilMs, railOnWide }: { items: readonly Cale
 
 function Timeline({ items, nowMs, rail }: { items: readonly CalendarItem[]; nowMs: number; rail?: boolean }) {
   const today = dayKey(nowMs);
+  const soonIds = new Set(nextUp(items, nowMs).map(item => item.id));
   const days = new Map<string, CalendarItem[]>([[today, []]]);
   for (const item of upcomingItems(items, nowMs)) days.set(item.day, [...(days.get(item.day) ?? []), item]);
   return (
@@ -185,7 +188,7 @@ function Timeline({ items, nowMs, rail }: { items: readonly CalendarItem[]; nowM
           <li key={item.id} className="relative my-1.5">
             <span className="absolute -left-[4.1rem] top-1 w-11 text-right font-mono text-[11px] tabular-nums text-muted">{item.time}</span>
             <span aria-hidden className={`absolute -left-[1.1rem] top-1.5 size-2 rounded-full ${item.mine ? "bg-warning" : item.kind === "fomc" ? "bg-danger" : item.kind === "macro" ? "bg-info" : "bg-muted"}`} />
-            <ItemRow item={item} nowMs={nowMs} />
+            <ItemRow item={item} nowMs={nowMs} showCountdown={soonIds.has(item.id)} />
           </li>
         );
         const nowLine = (
@@ -250,7 +253,7 @@ export function EventCalendarStrip({ calendar, nowMs, market, holdings, rail }: 
       </header>
       {positions.length && !rail ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} /> : null}
       {anyAhead ? <>
-        <NextUp items={items} nowMs={nowMs} rail={rail} />
+        {rail ? null : <NextUp items={items} nowMs={nowMs} />}
         {rail ? null : <MonthGrid items={items} nowMs={nowMs} untilMs={nowMs + aheadMs} />}
         <Timeline items={items} nowMs={nowMs} rail={rail} />
       </> : <p className="py-3 text-center text-xs text-muted">未来 {aheadMs / DAY_MS} 天没有已公布的重要事件</p>}
