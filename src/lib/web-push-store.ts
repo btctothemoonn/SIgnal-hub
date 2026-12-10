@@ -7,7 +7,7 @@ import { initializeTriggerReceipts } from './market-trigger-snapshots.ts';
 import { decodePushKey, validatePushSubscription, type ValidatedPushSubscription } from './web-push-config.ts';
 import type { MarketPushStage, PushEvent, SequencedPushEvent } from './important-push-types.ts';
 
-export type PushSourceKind = "market" | "news" | "hynix" | "signals" | "holding";
+export type PushSourceKind = "market" | "news" | "hynix" | "signals" | "holding" | "ops";
 export type DeviceBaseline = { sources: { market: number; news: number; hynix?: number; signals?: number; holding?: number }; marketEpisodes: Array<{ episodeId: string; highestStage: MarketPushStage }>; enabledAt: string };
 export type ClaimedDelivery = { deliveryId: number; deviceId: string; epoch: number; leaseOwner: string; subscription: ValidatedPushSubscription; event: PushEvent; attempts: number };
 export type WorkerHealth = { status: 'disabled' | 'starting' | 'live' | 'error'; updatedAt: string; errorCode: string | null; counts: Record<string, number> };
@@ -91,8 +91,8 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
           latest = sequence;
           for (const device of devices) {
             const baseline = JSON.parse(device.baseline_json) as DeviceBaseline;
-            const baselineSequence = baseline.sources[source] ?? 0;
-            if (source === 'holding' && (!event.sourcePublishedAt || !Number.isFinite(Date.parse(event.sourcePublishedAt)) || Date.parse(event.sourcePublishedAt) <= device.enabled_at)) continue;
+            const baselineSequence = source === "ops" ? 0 : baseline.sources[source] ?? 0;
+            if ((source === 'holding' || source === 'ops') && (!event.sourcePublishedAt || !Number.isFinite(Date.parse(event.sourcePublishedAt)) || Date.parse(event.sourcePublishedAt) <= device.enabled_at)) continue;
             if (sequence <= baselineSequence || occurred < device.enabled_at || ((source === 'news' || source === 'hynix' || source === 'signals') && (!event.sourcePublishedAt || Date.parse(event.sourcePublishedAt) <= device.enabled_at))) continue;
             const rank = stageRank(event.stage);
             const previous = db.prepare('SELECT rank FROM push_episode_stages WHERE device_id=? AND epoch=? AND episode_id=?').get(device.device_id, device.epoch, event.episodeId) as { rank: number } | undefined;
@@ -117,7 +117,7 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
         db.prepare("UPDATE push_deliveries SET state='expired',error_code='event_expired',lease_owner=NULL,lease_until=NULL WHERE state IN ('pending','retry','sending') AND expires_at<=?").run(input.nowMs);
         db.prepare("UPDATE push_deliveries SET state='retry',lease_owner=NULL,lease_until=NULL WHERE state='sending' AND lease_until<=?").run(input.nowMs);
         const active = Number((db.prepare("SELECT COUNT(*) AS n FROM push_deliveries WHERE kind=? AND state='sending' AND lease_until>?").get(input.kind, input.nowMs) as { n: number }).n);
-        const available = Math.max(0, Math.min(input.limit, (input.kind === 'market' ? 3 : 1) - active));
+        const available = Math.max(0, Math.min(input.limit, (input.kind === 'market' || input.kind === 'ops' ? 3 : 1) - active));
         const rows = db.prepare(`SELECT j.*,d.subscription_json FROM push_deliveries j JOIN push_devices d ON d.device_id=j.device_id AND d.epoch=j.epoch AND d.enabled=1 WHERE j.kind=? AND j.state IN ('pending','retry') AND j.next_attempt_at<=? AND j.expires_at>? ORDER BY j.id LIMIT ?`).all(input.kind, input.nowMs, input.nowMs, available) as DeliveryRow[];
         return rows.map(row => {
           db.prepare("UPDATE push_deliveries SET state='sending',attempts=attempts+1,lease_owner=?,lease_until=? WHERE id=?").run(input.leaseOwner, input.nowMs + Math.min(30000, Math.max(1, input.leaseMs)), row.id);

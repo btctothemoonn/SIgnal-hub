@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { openOpsPushOutbox } from '../src/lib/ops-watchdog-push.ts';
 import { getWebPushConfig } from '../src/lib/web-push-config.ts';
 import { openWebPushStore } from '../src/lib/web-push-store.ts';
 import { openMarketAlertsStore } from '../src/lib/market-alerts-store.ts';
@@ -15,6 +16,7 @@ let market;
 let hynix;
 let signals;
 let holding;
+let ops;
 try {
   if (!config.enabled || !config.configured) {
     pushStore.setWorkerHealth({ status: config.enabled ? 'error' : 'disabled', updatedAt: new Date().toISOString(), errorCode: config.enabled ? config.errorCode : null, counts: pushStore.readDeliveryCounts() });
@@ -26,18 +28,19 @@ try {
     signals = openMarketSignalsStore();
     const { openHoldingMonitorStore } = await import('../src/lib/holding-monitor-store.ts');
     holding = openHoldingMonitorStore();
+    ops = openOpsPushOutbox();
     const marketSource = createMarketPushSource(market, signals), newsSource = createNewsPushSource(), hynixSource = createHynixPushSource(hynix), signalsSource = createSignalsPushSource(signals), holdingSource = createHoldingPushSource(holding); const sender = createWebPushSender(config);
     let nextNewsAt = 0;
     do {
       const nowMs = Date.now();
       try {
         const readNews = nowMs >= nextNewsAt; if (readNews) nextNewsAt = nowMs + 60000;
-        const counts = await runWebPushCycle({ pushStore, marketSource, newsSource, hynixSource, signalsSource, holdingSource, sender, nowMs, now: Date.now, owner, readNews, signal: controller.signal });
-        if (counts.marketSent || counts.newsSent || counts.hynixSent || counts.signalsSent || counts.holdingSent || counts.failed) logWorker('web.push.cycle', counts);
+        const counts = await runWebPushCycle({ pushStore, marketSource, newsSource, hynixSource, signalsSource, holdingSource, opsSource: ops, sender, nowMs, now: Date.now, owner, readNews, signal: controller.signal });
+        if (counts.marketSent || counts.newsSent || counts.hynixSent || counts.signalsSent || counts.holdingSent || counts.opsSent || counts.failed) logWorker('web.push.cycle', counts);
       } catch {
         pushStore.setWorkerHealth({ status: 'error', updatedAt: new Date().toISOString(), errorCode: 'push_cycle_failed', counts: pushStore.readDeliveryCounts() }); logWorker('web.push.cycle_failed'); if (once) process.exitCode = 1;
       }
       if (!once && !controller.signal.aborted) await waitFor(nextWorkerDelay(5000, nowMs), controller.signal);
     } while (!once && !controller.signal.aborted);
   }
-} finally { market?.close(); hynix?.close(); signals?.close(); holding?.close(); pushStore.close(); }
+} finally { market?.close(); hynix?.close(); signals?.close(); holding?.close(); ops?.close(); pushStore.close(); }

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { getMarketAlertsSnapshot } from "./market-alerts-store.ts";
+import { getMarketAlertsStore } from "./market-alerts-store.ts";
 import {
   getMarketAlertWorkerView,
   type MarketAlertHeartbeat,
@@ -21,6 +21,10 @@ import { getWebPushConfig } from "./web-push-config.ts";
 import type { WorkerHealth } from "./web-push-store.ts";
 import { getAlphaSummaryPeriod, getAlphaSummaryRefreshIntervalMs } from "./alpha-summary.ts";
 import { getAlphaSummaryPrewarmIntervalMs, getAlphaSummaryPrewarmScopes } from "./alpha-summary-prewarm.ts";
+import { readHoldingMonitorHealth } from "./holding-monitor-store.ts";
+import { HOLDING_NEWS_STALE_MS, holdingNewsSourceError } from "./holding-news-health.ts";
+import { AUTO_UPDATE_UNIT, EQN_NEWS_UNIT } from "./system-health-systemd.ts";
+import { summarizeOpsHealth } from "./system-health-ops.ts";
 import { ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
 
 type EnvLike = Record<string, string | undefined>;
@@ -48,6 +52,8 @@ export type SystemdServiceState = {
   name: string;
   label?: string;
   activeState: string;
+  enabled?: boolean;
+  changedAt?: string | null;
   detail?: string;
 };
 
@@ -512,6 +518,42 @@ export function webPushHealthItem(env: EnvLike = process.env, now = new Date()):
   finally { db?.close(); }
 }
 
+function holdingMonitorHealthItem(env: EnvLike, now: Date): SystemHealthItem {
+  const id = "holding-monitor";
+  const label = "合约持仓监控心跳";
+  try {
+    const health = readHoldingMonitorHealth(getRuntimeDataPath(env, "holding-monitor.sqlite"), now.getTime());
+    return { id, label, status: health.status === "error" || health.status === "stale" ? "error" :
+      health.status === "waiting" ? "warning" : "ok", detail: health.error ||
+      (health.stale ? "持仓扫描成功时间已过期" : "持仓扫描正常"), updatedAt: health.updatedAt, stale: health.stale };
+  } catch (error) {
+    return healthErrorItem(id, label, error);
+  }
+}
+
+function eqnNewsHealthItem(env: EnvLike, now: Date): SystemHealthItem {
+  const id = "eqn-news";
+  const label = "EquationNews 心跳";
+  const path = env.EQN_NEWS_DB?.trim() || getRuntimeDataPath(env, "eqn-news", "news.sqlite");
+  let db: DatabaseSync | undefined;
+  try {
+    const entry = existsSync(path)
+      ? (db = new DatabaseSync(path, { readOnly: true })).prepare("SELECT json FROM eqn_news_state WHERE key='status'").get()
+      : undefined;
+    const status = entry ? JSON.parse(String(entry.json)) : null;
+    const timestamp = Number.isFinite(status?.updatedAt) ? new Date(status.updatedAt).toISOString() : null;
+    const stale = isStale(timestamp, now, HOLDING_NEWS_STALE_MS);
+    const offline = status && holdingNewsSourceError(status, now.getTime());
+    return { id, label, status: !status ? "warning" : stale || offline ? "error" : status.error ? "warning" : "ok",
+      detail: !status ? "等待新闻采集心跳" : stale ? "新闻采集心跳已过期" :
+        offline || (status.error ? "部分新闻来源出现错误" : "新闻采集正常"), updatedAt: timestamp, stale };
+  } catch (error) {
+    return healthErrorItem(id, label, error);
+  } finally {
+    db?.close();
+  }
+}
+
 export async function getSystemHealthSnapshot({
   env = process.env,
   now = new Date(),
@@ -524,33 +566,34 @@ export async function getSystemHealthSnapshot({
   const ownedReader = await ownedReaderHealthItem(env, now);
   let marketAlertItems: SystemHealthItem[];
   try {
-    const marketAlerts = getMarketAlertsSnapshot({
-      limit: 1,
-      now: now.toISOString(),
-    });
+    const marketHealth = getMarketAlertsStore().readMarketHealth();
     marketAlertItems = [
       summarizeMarketAlertsHeartbeat({
         id: "market-volatility-ws",
         label: "暴涨暴跌实时流",
-        heartbeat: marketAlerts.health.volatilityWs,
+        heartbeat: marketHealth.volatilityWs,
         now,
       }),
       summarizeMarketAlertsHeartbeat({
         id: "market-volatility-rest",
         label: "暴涨暴跌 REST",
-        heartbeat: marketAlerts.health.volatilityRest,
+        heartbeat: marketHealth.volatilityRest,
         now,
       }),
+      summarizeMarketAlertsHeartbeat({ id: "market-opportunity", label: "做单决策心跳",
+        heartbeat: marketHealth.opportunity, now }),
       summarizeMarketAlertsHeartbeat({
         id: "market-squeeze",
         label: "轧空监控",
-        heartbeat: marketAlerts.health.squeeze,
+        heartbeat: marketHealth.squeeze,
         now,
       }),
     ];
   } catch (error) {
     marketAlertItems = [healthErrorItem("market-alerts", "异动监控", error)];
   }
+  const eqn = serviceStates.find(service => service.name === EQN_NEWS_UNIT);
+  const autoUpdate = serviceStates.find(service => service.name === AUTO_UPDATE_UNIT);
   const items: SystemHealthItem[] = [
     telegramHealthItem(now),
     xHealthItem(now),
@@ -559,7 +602,11 @@ export async function getSystemHealthSnapshot({
     tigerHealthItem(env, now),
     ...marketAlertItems,
     webPushHealthItem(env, now),
-    ...serviceStates.filter(service => isSignalHubServiceEnabled(service.name, env)).map(summarizeServiceState),
+    holdingMonitorHealthItem(env, now),
+    ...(eqn && (eqn.activeState === "active" || eqn.enabled) ? [eqnNewsHealthItem(env, now), summarizeServiceState(eqn)] : []),
+    ...(autoUpdate ? summarizeOpsHealth(env, now, autoUpdate) : []),
+    ...serviceStates.filter(service => service.name !== EQN_NEWS_UNIT && service.name !== AUTO_UPDATE_UNIT &&
+      isSignalHubServiceEnabled(service.name, env)).map(summarizeServiceState),
   ];
 
   return buildSystemHealthSnapshot({

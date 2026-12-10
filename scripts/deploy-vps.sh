@@ -63,13 +63,13 @@ services=(
   signal-hub-daily-brief signal-hub-telegram
   signal-hub-monitor985 signal-hub-tiger-holdings signal-hub-holding-monitor
   signal-hub-market-volatility-rest signal-hub-market-volatility-ws
-  signal-hub-market-squeeze signal-hub-market-opportunity
+  signal-hub-market-squeeze signal-hub-market-opportunity signal-hub-watchdog
 )
 scripts=(
   "" stocks-cache-worker.mjs alpha-summary-worker.mjs daily-brief-worker.mjs
   telegram-pipeline-worker.mjs monitor985-worker.mjs
   tiger-holdings-worker.mjs holding-monitor-worker.mjs market-volatility-rest-worker.mjs
-  market-volatility-ws-worker.mjs market-squeeze-worker.mjs market-opportunity-worker.mjs
+  market-volatility-ws-worker.mjs market-squeeze-worker.mjs market-opportunity-worker.mjs ops-watchdog-worker.mjs
 )
 
 push_enabled=0
@@ -199,10 +199,19 @@ EOF
 WorkingDirectory=$CURRENT_LINK
 Environment=NODE_ENV=production
 Environment=SIGNAL_HUB_RUNTIME_DIR=$APP_DIR/.signal-hub
+Environment=SIGNAL_HUB_APP_DIR=$APP_DIR
+Environment=SIGNAL_HUB_CURRENT_LINK=$CURRENT_LINK
 EnvironmentFile=-$APP_DIR/.env.local
 ExecStart=
 ExecStart=$command
 EOF
+  if [[ "$service" == "signal-hub-watchdog" ]]; then
+    sudo tee "/etc/systemd/system/$service.service.d/resources.conf" >/dev/null <<EOF
+[Service]
+MemoryMax=192M
+CPUQuota=10%
+EOF
+  fi
   if [[ "$service" == "signal-hub-x-owned-reader" ]]; then
     owned_private_dir="$("$NODE_BIN" --env-file-if-exists="$APP_DIR/.env.local" -e 'const p=require("node:path"); process.stdout.write(p.dirname(process.env.X_OWNED_READER_SESSION_DB || "/home/ubuntu/signal-hub-owned-reader-pilot/accounts.db"));')"
     sudo tee "/etc/systemd/system/$service.service.d/resources.conf" >/dev/null <<EOF
