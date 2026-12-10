@@ -1,11 +1,11 @@
 import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketClient } from "./market-alerts-binance.ts";
-import { isStableOrFiatBase } from "./market-alerts-core.ts";
 import { EQUITY_RULES, buildEquitySnapshot } from "./market-equities.ts";
 import { readHeldEquitySymbols } from "./equity-holdings-reader.ts";
 import { usWatchSymbols } from "./equity-watchlist.ts";
-import { RUNNER_RULES, buildRunnerSnapshot, quarterTriggers, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
+import { RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, isPositioningSymbol, isRunnerSymbol, quarterTriggers, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
 import {
   LEDGER_RULES,
+  freshLedgerEntries,
   fundingCostPct,
   needsFunding,
   buildScorecardSnapshot,
@@ -48,9 +48,7 @@ const ALERT_OUTCOME_FINAL_MS = 24 * HOUR_MS;
 // Positioning is read a few minutes after each hour so the 1h bar and OI point have settled.
 const POSITIONING_SETTLE_MS = 3 * 60_000;
 // Run lifecycle: classify from 30 days of stored closes; a coin new to the universe gets 14 days once.
-const RUNNER_HISTORY_MS = 30 * 24 * HOUR_MS;
 const RUNNER_BACKFILL_HOURS = 336;
-const RUNNER_EXCLUDED = new Set(["PAXGUSDT", "XAUTUSDT"]);
 // A 15-minute bar is read one minute after it closes; checks stop if the hourly snapshot is over 2h old.
 const QUARTER_SETTLE_MS = 60_000;
 const QUARTER_STALE_MS = 2 * HOUR_MS;
@@ -117,12 +115,6 @@ async function runOutcomes(input: {
       }
     }
   }
-}
-
-function excludedSymbol(symbol: string) {
-  if (!symbol.endsWith("USDT")) return true;
-  const base = symbol.slice(0, -4);
-  return isStableOrFiatBase(base) || base === "BTC" || base === "ETH";
 }
 
 function exchangeNumber(value: unknown) {
@@ -231,7 +223,7 @@ async function runPositioning(input: {
   const universe = tickers
     .filter((row) => Number(row.quoteVolume) >= rules.positioningMinQuoteVolume)
     .map((row) => String(row.symbol))
-    .filter((symbol) => coinSymbols.has(symbol) && !excludedSymbol(symbol));
+    .filter((symbol) => coinSymbols.has(symbol) && isPositioningSymbol(symbol));
 
   let volatile = 0, stored = 0;
   for (const symbol of universe) {
@@ -298,12 +290,7 @@ async function runPositioning(input: {
 
 // Watches and strong names repeat for days; record a coin again only after the repeat window.
 function recordLedger(signals: MarketSignalsStore, entries: LedgerEntry[], nowMs: number, result: MarketSignalsCycleResult) {
-  const fresh = entries.filter(entry => {
-    const repeatMs = entry.kind === "runner_watch" ? LEDGER_RULES.watchRepeatMs : 0;
-    if (!repeatMs) return true;
-    const last = signals.ledger.latestSignalAt(entry.kind, entry.symbol);
-    return last === null || last === entry.signalAt || entry.signalAt - last >= repeatMs;
-  });
+  const fresh = freshLedgerEntries(entries, (kind, symbol) => signals.ledger.latestSignalAt(kind, symbol));
   result.ledger.recorded += signals.ledger.record(fresh, nowMs);
 }
 
@@ -321,7 +308,7 @@ function recordRunnerLedger(input: {
 }
 
 function classifyRunners(signals: MarketSignalsStore, latest: number, nowMs: number, coinSymbols: Set<string>) {
-  const eligible = new Set([...coinSymbols].filter(symbol => !excludedSymbol(symbol) && !RUNNER_EXCLUDED.has(symbol)));
+  const eligible = new Set([...coinSymbols].filter(isRunnerSymbol));
   return buildRunnerSnapshot(signals.readPositioningSeries(latest - RUNNER_HISTORY_MS, eligible), nowMs,
     signals.listRunnerEvents(latest - RUNNER_HISTORY_MS));
 }

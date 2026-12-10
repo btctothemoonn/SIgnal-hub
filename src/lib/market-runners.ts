@@ -2,7 +2,27 @@
 // (a "妖币" run) until its structure breaks, and flag the exit once a very large pump starts to unwind.
 // Thresholds come from a 2026-05..2026-11 replay over 517 Binance USDT perpetuals; see docs/market-runners.md.
 
+import { isStableOrFiatBase } from "./market-alerts-core.ts";
+
 const HOUR_MS = 3_600_000;
+
+/** Hourly history the board reads for each classification (the worker prunes 15-minute events to the same window). */
+export const RUNNER_HISTORY_MS = 30 * 24 * HOUR_MS;
+
+/** Gold tokens move like a commodity, not a run. */
+export const RUNNER_EXCLUDED: ReadonlySet<string> = new Set(["PAXGUSDT", "XAUTUSDT"]);
+
+/** USDT perpetuals other than BTC, ETH, stablecoins and fiat: the coins whose hourly positioning is stored. */
+export function isPositioningSymbol(symbol: string) {
+  if (!symbol.endsWith("USDT")) return false;
+  const base = symbol.slice(0, -4);
+  return !isStableOrFiatBase(base) && base !== "BTC" && base !== "ETH";
+}
+
+/** Coins the board classifies: the positioning universe without the excluded gold tokens. */
+export function isRunnerSymbol(symbol: string) {
+  return isPositioningSymbol(symbol) && !RUNNER_EXCLUDED.has(symbol);
+}
 
 export const RUNNER_RULES = {
   // Run: at least +50% above the 7-day lowest close and within 5% of the 72h highest close.

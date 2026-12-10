@@ -12,6 +12,10 @@ This version has breaking changes — APIs, conventions, and file structure may 
 
 生产环境开启 `X_OWNED_READER_ACTIVITY_TIERS=true`：低频作者每 2 或 3 轮查一次，用来在 80 次单轮预算内容纳更多 VPS 作者。不要用多个 X 账号或并发来扩容。VPS 的 SSH 只开 22022 端口，用 `.private-handoffs/signal-hub-grokbot-2026-10-30/private-access` 下的 `SSH_CONFIG` 连接（`ssh -F ./SSH_CONFIG signal-hub-vps-grokbot`），直接 `ssh ubuntu@43.128.146.48` 会连到已关闭的 22 端口。本机 Orca 环境用 `ssh -F ~/.ssh/signal-hub-orca/ssh_config signal-hub-vps`。
 
+## 改规则先回放
+
+改妖币雷达或记分卡规则（`RUNNER_RULES`、`LEDGER_RULES` 及 `market-runners.ts`、`signal-ledger.ts` 的判定/结算函数）前，先用 `scripts/replay-rules.mjs --base origin/main` 在全量导出数据上回放，把对比表写进提交说明；确认改动有意后才运行 `--update-golden`。做法见 docs/rule-replay.md。
+
 ## 完成汇报
 
 每次完成工作时，主动明确说明验证结果、GitHub 推送状态和 VPS 部署状态。仅本地完成、仅推送仓库、部署进行中与已验证上线应分别说明；未核对 VPS 实际运行版本和服务健康时，不宣称部署完成。发布受阻时说明原因和下一步，不等用户追问。
