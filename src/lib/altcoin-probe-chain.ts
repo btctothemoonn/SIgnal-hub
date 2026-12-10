@@ -3,6 +3,7 @@
 import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { ProbeTransfer } from "./altcoin-probe-trace.ts";
 import type { EnvLike } from "./important-push-types.ts";
+import { probeMarketData } from "./altcoin-probe-market-data.ts";
 
 export type FetchLike = typeof fetch;
 
@@ -183,11 +184,7 @@ export type ContractInfo = { coingeckoId: string; contracts: { chain: ProbeChain
  * tickers can map to the wrong coin, so the caller also checks that the token's decimals and supply look sane.
  */
 export async function lookupContracts(symbol: string, fetchImpl: FetchLike): Promise<ContractInfo | null> {
-  const get = async (path: string) => {
-    const res = await fetchImpl(`https://api.coingecko.com/api/v3${path}`, { signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } });
-    if (!res.ok) throw new Error(`coingecko ${res.status}`);
-    return res.json() as Promise<Record<string, unknown>>;
-  };
+  const { coinGecko: get } = probeMarketData(fetchImpl);
   const search = await get(`/search?query=${encodeURIComponent(symbol)}`);
   const coins = (search.coins as { id: string; symbol: string; market_cap_rank: number | null }[] | undefined) ?? [];
   const hit = coins.filter(c => c.symbol.toUpperCase() === symbol.toUpperCase())
@@ -211,10 +208,12 @@ export function perpBase(perp: string) {
 const FAPI = "https://fapi.binance.com";
 
 export async function binanceCloses(perp: string, fetchImpl: FetchLike, hours = 48): Promise<[number, number][]> {
-  const res = await fetchImpl(`${FAPI}/fapi/v1/klines?symbol=${perp}&interval=1h&limit=${hours}`, { signal: AbortSignal.timeout(15_000) });
-  if (!res.ok) throw new Error(`klines ${res.status}`);
-  const rows = await res.json() as [number, string, string, string, string][];
-  return rows.map(r => [r[0] + 3600_000, Number(r[4])]);
+  return probeMarketData(fetchImpl).closes(perp, hours, async () => {
+    const res = await fetchImpl(`${FAPI}/fapi/v1/klines?symbol=${perp}&interval=1h&limit=${hours}`, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`klines ${res.status}`);
+    const rows = await res.json() as [number, string, string, string, string][];
+    return rows.map(r => [r[0] + 3600_000, Number(r[4])]);
+  });
 }
 
 export async function binancePositioning(perp: string, fetchImpl: FetchLike) {
