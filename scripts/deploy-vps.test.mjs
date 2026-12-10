@@ -53,7 +53,7 @@ assert.match(source, /market-opportunity-worker\.mjs/);
 assert.match(serviceRegistry, /signal-hub-watchdog/);
 assert.match(source, /signal-hub-market-opportunity signal-hub-watchdog/);
 assert.match(source, /market-opportunity-worker\.mjs ops-watchdog-worker\.mjs/);
-assert.match(source, /signal-hub-watchdog" \]\][\s\S]*?resources\.conf[\s\S]*?MemoryMax=192M\nCPUQuota=10%/);
+assert.match(source, /signal-hub-watchdog" \]\][\s\S]*?resources\.conf[\s\S]*?MemoryMax=192M\nCPUQuota=25%/);
 assert.match(source, /signal-hub-wecom-receiver/);
 assert.doesNotMatch(source, /wecom-receiver\.mjs|douyin-worker\.mjs|WECOM_SYNC_ENABLED/);
 assert.match(source, /systemctl disable --now "\$service"/);

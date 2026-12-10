@@ -1,6 +1,6 @@
 # Signal Hub 运行看门狗
 
-`signal-hub-watchdog` 每 60 秒读取系统健康快照。设置页健康面板和看门狗使用相同的 `getSystemHealthSnapshot` 与 systemd 读数。部署脚本管理该单元，资源上限为 192 MiB 内存与 10% CPU。
+`signal-hub-watchdog` 每 60 秒读取系统健康快照。设置页健康面板和看门狗使用相同的 `getSystemHealthSnapshot` 与 systemd 读数。部署脚本管理该单元，资源上限为 192 MiB 内存与 25% CPU（10% 时一轮健康快照要算好几秒，会把期间写入的推送心跳误判为超前）。
 
 ## 检查项
 

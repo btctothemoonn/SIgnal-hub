@@ -98,7 +98,7 @@ esac`);
       const units = readFileSync(join(root,"units.log"),"utf8");
       assert.match(services, /^restart .*signal-hub-watchdog/m);
       assert.match(units, /scripts\/ops-watchdog-worker\.mjs/);
-      assert.match(units, /MemoryMax=192M\nCPUQuota=10%/);
+      assert.match(units, /MemoryMax=192M\nCPUQuota=25%/);
       assert.equal(readFileSync(join(root, 'enabled/signal-hub-watchdog'), 'utf8'), '1');
       for (const service of retired) {
         assert.ok(!services.split("\n").some(line => /^(enable|restart) /.test(line) && line.includes(service)));

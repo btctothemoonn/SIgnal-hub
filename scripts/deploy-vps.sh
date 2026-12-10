@@ -209,7 +209,7 @@ EOF
     sudo tee "/etc/systemd/system/$service.service.d/resources.conf" >/dev/null <<EOF
 [Service]
 MemoryMax=192M
-CPUQuota=10%
+CPUQuota=25%
 EOF
   fi
   if [[ "$service" == "signal-hub-x-owned-reader" ]]; then

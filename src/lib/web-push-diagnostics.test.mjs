@@ -75,3 +75,17 @@ try {
 }
 
 console.log("ok - web push diagnostics");
+
+{
+  // The watchdog takes `now` before a snapshot that can run for seconds under its CPU quota; a heartbeat the
+  // worker writes during that time is fresh, not "from the future".
+  const { isPushHeartbeatStale } = await import('./web-push-diagnostics.ts');
+  const now = new Date('2026-12-10T18:05:00.000Z');
+  const at = (seconds) => now.getTime() + seconds * 1000;
+  assert.equal(isPushHeartbeatStale(at(6), now, at(8)), false);
+  assert.equal(isPushHeartbeatStale(at(-29), now, at(8)), false);
+  assert.equal(isPushHeartbeatStale(at(-31), now, at(0)), true);
+  // Ahead of the read time itself: the clocks disagree.
+  assert.equal(isPushHeartbeatStale(at(10), now, at(8)), true);
+  assert.equal(isPushHeartbeatStale(Number.NaN, now, at(0)), true);
+}

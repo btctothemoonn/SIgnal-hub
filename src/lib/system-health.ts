@@ -16,7 +16,7 @@ import {
   getXPipelineSnapshot,
 } from "./x-pipeline-store.ts";
 import { getSignalHubSystemdServiceLabel, isSignalHubServiceEnabled } from "./signal-hub-services.ts";
-import { readWebPushDiagnostics } from "./web-push-diagnostics.ts";
+import { isPushHeartbeatStale, readWebPushDiagnostics } from "./web-push-diagnostics.ts";
 import { getWebPushConfig } from "./web-push-config.ts";
 import type { WorkerHealth } from "./web-push-store.ts";
 import { getAlphaSummaryPeriod, getAlphaSummaryRefreshIntervalMs } from "./alpha-summary.ts";
@@ -502,7 +502,7 @@ export function webPushHealthItem(env: EnvLike = process.env, now = new Date()):
     const row = db.prepare("SELECT health_json FROM push_worker_health WHERE id=1").get() as { health_json: string } | undefined;
     const health = row ? JSON.parse(row.health_json) as WorkerHealth : null;
     if (!health) return { ...base, status: "warning", stale: true, detail: "等待通知进程心跳" };
-    const time = Date.parse(health.updatedAt); const stale = !Number.isFinite(time) || now.getTime() - time > 30000 || time > now.getTime() + 1000;
+    const stale = isPushHeartbeatStale(Date.parse(health.updatedAt), now);
     const meta: Record<string, string | number | boolean | null> = { enabled: true };
     for (const key of ['pending', 'sending', 'retry', 'sent', 'expired']) if (Number.isFinite(health.counts[key])) meta[key] = health.counts[key];
     const errorCode = health.errorCode && /^push_[a-z_]+$/.test(health.errorCode) ? health.errorCode : null;

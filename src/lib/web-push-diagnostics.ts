@@ -83,6 +83,16 @@ function readOutbox(path: string, limit = 8): PushDiagnosticEvent[] {
   }, []);
 }
 
+/**
+ * The push worker writes its heartbeat every 5 seconds: older than 30s is stale. A heartbeat more than 1s ahead of
+ * the clock means the clocks disagree. That is judged against the time of the read, not `now`: a health snapshot can
+ * take several seconds after its `now` (the watchdog runs under a CPU quota), and a heartbeat written meanwhile is fresh.
+ */
+export function isPushHeartbeatStale(updatedMs: number, now: Date, readAtMs = Date.now()) {
+  return !Number.isFinite(updatedMs) || now.getTime() - updatedMs > 30_000 ||
+    updatedMs > Math.max(now.getTime(), readAtMs) + 1000;
+}
+
 export function readWebPushDiagnostics(env: EnvLike = process.env, now = new Date()): PushDiagnostics {
   const config = getWebPushConfig(env);
   const pushPath = getRuntimeDataPath(env, "web-push.sqlite");
@@ -129,7 +139,7 @@ export function readWebPushDiagnostics(env: EnvLike = process.env, now = new Dat
       worker: health ? {
         status: text(health.status, 24) || "unknown",
         updatedAt,
-        stale: !Number.isFinite(updatedMs) || now.getTime() - updatedMs > 30_000 || updatedMs > now.getTime() + 1000,
+        stale: isPushHeartbeatStale(updatedMs, now),
         errorCode: health.errorCode && /^push_[a-z0-9_]+$/i.test(health.errorCode) ? health.errorCode : null,
         counts: health.counts && typeof health.counts === "object" ? health.counts : {},
       } : null,
