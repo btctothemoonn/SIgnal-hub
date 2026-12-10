@@ -16,6 +16,37 @@ function mockClient(responses) {
 }
 const limited = header => new Response(null, { status: 429, headers: header ? { "Retry-After": header } : {} });
 
+for (const [name, header] of Object.entries({
+  negative: "-5", fractional: "1.5", exponential: "1e30", infinity: "Infinity",
+  overflow: "9".repeat(400), isoDate: "2026-12-09T00:00:10Z", invalidDay: "Tue, 31 Feb 2026 00:00:00 GMT",
+})) {
+  test(`malformed Retry-After (${name}) preserves exponential backoff`, async () => {
+    const { client, calls } = mockClient([limited(), limited(header), Response.json({ok: true})]);
+    await client.coinGecko("/coins/a");
+    assert.deepEqual(calls.map(([, ms]) => ms), [0, 2000, 6000]);
+  });
+}
+
+for (const header of ["9".repeat(307), "Fri, 01 Jan 2100 00:00:00 GMT"]) {
+  test(`oversized Retry-After (${header.slice(0, 12)}) releases the queue after 15 minutes`, async () => {
+    const { client, calls, advance } = mockClient([limited(header), Response.json({ok: true})]);
+    await assert.rejects(client.coinGecko("/coins/a"), /cooldown/);
+    advance(899999);
+    await assert.rejects(client.coinGecko("/coins/b"), /cooldown/);
+    advance(1);
+    await client.coinGecko("/coins/b");
+    assert.deepEqual(calls.map(([, ms]) => ms), [0, 900000]);
+  });
+}
+
+test("obsolete HTTP-date forms are interpreted as UTC", async () => {
+  for (const header of ["Wednesday, 09-Dec-26 00:00:08 GMT", "Wed Dec  9 00:00:08 2026"]) {
+    const { client, calls } = mockClient([limited(header), Response.json({ok: true})]);
+    await client.coinGecko("/coins/a");
+    assert.deepEqual(calls.map(([, ms]) => ms), [0, 8000]);
+  }
+});
+
 test("CoinGecko honors Retry-After seconds and HTTP dates and spaces queued coins", async () => {
   const ok = () => Response.json({ ok: true });
   const deadline = new Date(Date.UTC(2026, 11, 9, 0, 0, 8)).toUTCString();
