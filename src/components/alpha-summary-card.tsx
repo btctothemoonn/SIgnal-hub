@@ -40,13 +40,6 @@ const SUMMARY_SCOPES: {
     emptyWindow: "近 3 天",
     pollMs: 30 * 60 * 1000,
   },
-  {
-    id: "7d",
-    label: "7天",
-    title: "近 7 天趋势总结",
-    emptyWindow: "近 7 天",
-    pollMs: 60 * 60 * 1000,
-  },
 ];
 
 type AlphaSummaryCardProps = {

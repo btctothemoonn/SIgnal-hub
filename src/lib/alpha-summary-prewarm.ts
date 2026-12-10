@@ -64,7 +64,8 @@ export function getAlphaSummaryPrewarmScopes(
   const configured = parseList(env.AI_SUMMARY_PREWARM_SCOPES)
     .map(normalizeAlphaSummaryScope)
     .filter((scope, index, scopes) => scopes.indexOf(scope) === index);
-  return configured.length > 0 ? configured : [...ALPHA_SUMMARY_SCOPES];
+  // 7 天总结已从页面撤下（2026-12-10），默认不再预热。
+  return configured.length > 0 ? configured : ALPHA_SUMMARY_SCOPES.filter((scope) => scope !== "7d");
 }
 
 export function getAlphaSummaryPrewarmAudiences(

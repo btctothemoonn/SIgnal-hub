@@ -200,7 +200,7 @@ try {
     /Binance OI 请求超时；Arkham 标签限流/,
   );
 
-  // 7. Page wiring check: /alerts crypto tab mounts AltcoinProbePanel below MarketRunnerBoard.
+  // 7. Page wiring check: /alerts/probe is its own tab that mounts AltcoinProbePanel.
   const focusSource = readFileSync(join(directory, "market-focus-page.tsx"), "utf8");
   assert.match(focusSource, /AltcoinProbePanel/);
   assert.match(focusSource, /readProbeSnapshot/);

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 assert.match(read("./page.tsx"), /MarketFocusPage market="crypto"/);
 assert.match(read("./equities/page.tsx"), /MarketFocusPage market="equities"/);
+assert.match(read("./probe/page.tsx"), /MarketFocusPage market="probe"/);
 const source = read("../../components/market-focus-page.tsx");
 
 assert.match(source, /activeNav="alerts"/);

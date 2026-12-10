@@ -28,7 +28,6 @@ assert.deepEqual(getAlphaSummaryPrewarmScopes({}), [
   "12h",
   "today",
   "3d",
-  "7d",
 ]);
 assert.deepEqual(getAlphaSummaryPrewarmAudiences({}), ["signals"]);
 assert.equal(getAlphaSummaryPrewarmIntervalMs({}), 35 * 60 * 1000);
@@ -79,10 +78,10 @@ const results = await prewarmAlphaSummaryCaches({
 
 assert.deepEqual(
   calls.map((call) => `${call.audience}:${call.scope}`),
-  ["signals:12h", "signals:today", "signals:3d", "signals:7d"],
+  ["signals:12h", "signals:today", "signals:3d"],
 );
 assert.equal(calls.every((call) => call.force === false), true);
-assert.equal(results.length, 4);
+assert.equal(results.length, 3);
 assert.equal(results.every((result) => result.success), true);
 
 const startScript = readFileSync(startScriptUrl, "utf8");
