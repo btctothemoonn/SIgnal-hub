@@ -2,6 +2,8 @@ import type { SystemHealthItem } from "./system-health.ts";
 
 const WARNING_MS = 30 * 60_000;
 const REMINDER_MS = 6 * 60 * 60_000;
+/** A check that failed again soon after a reported recovery must stay down 30 minutes before it is reported. */
+const FLAP_MS = 2 * 60 * 60_000;
 type Issue = Pick<SystemHealthItem, "id" | "label" | "detail">;
 type Observation = Issue & {
   status: "warning" | "error";
@@ -12,7 +14,8 @@ type Observation = Issue & {
   alertedStatus?: "warning" | "error";
 };
 
-export type WatchdogState = { observations: Observation[] };
+type Recovery = { id: string; at: number };
+export type WatchdogState = { observations: Observation[]; recoveries?: Recovery[] };
 
 export function evaluateWatchdog({ state, items, nowMs, deploying }: {
   state: WatchdogState | null;
@@ -21,6 +24,7 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
   deploying: boolean;
 }) {
   const observations = new Map((state?.observations ?? []).map(item => [item.id, item]));
+  const recoveries = new Map((state?.recoveries ?? []).filter(item => nowMs - item.at < FLAP_MS).map(item => [item.id, item.at]));
   const alerts: Issue[] = [];
   const recovered: Issue[] = [];
   const seen = new Set(items.map(item => item.id));
@@ -40,7 +44,10 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
       continue;
     }
     if (status === "ok") {
-      if (previous && previous.lastAlert !== null) recovered.push({ id, label, detail: "已恢复正常" });
+      if (previous && previous.lastAlert !== null) {
+        recovered.push({ id, label, detail: "已恢复正常" });
+        recoveries.set(id, nowMs);
+      }
       observations.delete(id);
       continue;
     }
@@ -49,7 +56,7 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     const rounds = sameStatus ? previous.rounds + 1 : 1;
     const lastAlert = previous?.lastAlert ?? null;
     const ready = id === "ops-deploy-duration" ||
-      (status === "error" ? rounds >= 3 : nowMs - since >= WARNING_MS);
+      (status === "error" && !recoveries.has(id) ? rounds >= 3 : nowMs - since >= WARNING_MS);
     // A warning that was already reported and has now become a confirmed error is reported again right away.
     const escalated = status === "error" && lastAlert !== null && previous?.alertedStatus === "warning";
     const notify = lastAlert === null ? state === null || ready
@@ -58,5 +65,9 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     observations.set(id, { id, label, detail, status, since, rounds, lastAlert: notify ? nowMs : lastAlert,
       alertedStatus: notify ? status : previous?.alertedStatus });
   }
-  return { state: { observations: [...observations.values()] }, alerts, recovered };
+  return {
+    state: { observations: [...observations.values()], recoveries: [...recoveries].map(([id, at]) => ({ id, at })) },
+    alerts,
+    recovered,
+  };
 }

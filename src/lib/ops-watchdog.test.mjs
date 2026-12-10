@@ -58,3 +58,23 @@ test('a reported warning that becomes a confirmed error is reported again', () =
   // Back to a warning: no new alert until the reminder is due.
   assert.equal(round(escalated.state, 37, [item('disk', 'warning')]).alerts.length, 0);
 });
+test('a check that flaps after a reported recovery must stay down thirty minutes before it is reported again', () => {
+  // Production 12-10: holding-monitor failed 3 minutes every half hour and sent an alert plus a recovery each time.
+  const down = [item('holding')];
+  const up = [item('holding', 'ok')];
+  let state = round(null, 0, []).state;
+  const sent = [];
+  for (let time = 1; time <= 150; time += 1) {
+    // Fails 3 minutes every half hour until minute 120, then stays down.
+    const result = round(state, time, time >= 120 || time % 30 < 3 ? down : up);
+    sent.push(...result.alerts.map(() => `alert@${time}`), ...result.recovered.map(() => `recovered@${time}`));
+    state = result.state;
+  }
+  assert.deepEqual(sent, ['alert@32', 'recovered@33', 'alert@150'],
+    'later flaps stay silent; a failure that lasts thirty minutes is still reported');
+  // Two hours after the last recovery a new failure is again reported after three samples.
+  state = round(round(null, 0, []).state, 1, up).state;
+  state = { ...state, recoveries: [{ id: 'holding', at: 0 }] };
+  for (const time of [121, 122]) state = round(state, time, down).state;
+  assert.deepEqual(round(state, 123, down).alerts.map(x => x.id), ['holding']);
+});

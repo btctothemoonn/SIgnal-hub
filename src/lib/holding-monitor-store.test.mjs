@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openHoldingMonitorStore } from './holding-monitor-store.ts';
+import { openHoldingMonitorStore, readHoldingMonitorHealth } from './holding-monitor-store.ts';
 const store = openHoldingMonitorStore(':memory:');
 const now = Date.parse('2026-11-30T12:00:00Z');
 const position = {symbol:'BTCUSDT',side:'LONG',amount:1,markPrice:90000};
@@ -125,5 +125,21 @@ try {
   s4.writeRiskStats({pairs:[]},now);
   assert.deepEqual(s4.readRiskStats(),{computedAt:now,stats:{pairs:[]}});
  } finally {s4.close();}
+}
+{
+ // The system-health check (and so the ops watchdog) must agree with the store on what is critical.
+ const dir=mkdtempSync(join(tmpdir(),'holding-health-'));const path=join(dir,'monitor.sqlite');
+ const s5=openHoldingMonitorStore(path);
+ try {
+  const up=(t,sourceError=null,sourceCritical=false)=>s5.applyScan({account:'a',positions:[position],observedAt:new Date(t).toISOString(),observations:[],nowMs:t,sourceError,sourceCritical});
+  up(now,'部分行情数据暂不可用');
+  assert.deepEqual([readHoldingMonitorHealth(path,now).status,readHoldingMonitorHealth(path,now).critical],['error',false],'funding/OI gap is shown but not critical');
+  up(now+60000,'部分持仓价格扫描暂不可用',true);
+  assert.equal(readHoldingMonitorHealth(path,now+60000).critical,true,'a price-scan gap is critical');
+  s5.fail('持仓读取失败，已保留上次持仓',now+120000);
+  assert.equal(readHoldingMonitorHealth(path,now+120000).critical,true,'a failed read is critical');
+  up(now+180000);
+  assert.deepEqual([readHoldingMonitorHealth(path,now+180000).status,readHoldingMonitorHealth(path,now+180000).critical],['live',false]);
+ } finally {s5.close();rmSync(dir,{recursive:true,force:true});}
 }
 console.log('ok - holding health only pages for price-scan gaps, with cooldown; alert cooldown per direction; risk observations by side');
