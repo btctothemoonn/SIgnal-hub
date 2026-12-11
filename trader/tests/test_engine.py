@@ -145,6 +145,15 @@ class EngineTests(unittest.TestCase):
                 self.engine.place(req)
         self.assertEqual(self.a.sent, [])
 
+    def test_leverage_ceiling_is_ten(self):
+        path = Path(self.tmp.name) / 'ceiling.sqlite'
+        engine = Engine(path, {}, limits=dict(maxLeverage=10))
+        engine.close()
+        with self.assertRaises(TradeError):
+            Engine(Path(self.tmp.name) / 'over.sqlite', {}, limits=dict(maxLeverage=11))
+        with self.assertRaises(TradeError):
+            Engine(Path(self.tmp.name) / 'slip.sqlite', {}, limits=dict(slippagePct=1.5))
+
     def test_duplicate_and_rate_limits(self):
         self.engine.place(self.request())
         req = self.request()

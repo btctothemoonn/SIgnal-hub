@@ -84,7 +84,7 @@ Defaults (USD nominal, USDT/USDC treated 1:1): 500/order, 1000/asset across venu
 10s same-asset/direction duplicate guard; 10 opening requests/minute. Override
 via trader-only `TRADER_MAX_ORDER_NOTIONAL`, `TRADER_MAX_SYMBOL_NOTIONAL`,
 `TRADER_MAX_TOTAL_NOTIONAL`, `TRADER_MAX_LEVERAGE`, `TRADER_MAX_DAILY_LOSS`,
-`TRADER_SLIPPAGE_PCT`. Leverage/slippage cannot exceed 5x/1%.
+`TRADER_SLIPPAGE_PCT`. Leverage/slippage cannot exceed 10x/1% (`MAX_LEVERAGE_CEILING` in trader/core.py).
 Positions and pending opening orders on **both** accounts reserve exposure.
 Status snapshots cache for 10s, invalidated on writes/day rollover; execution uses
 fresh account data. Reductions/close-all do not depend on income-history reads.

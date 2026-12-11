@@ -189,7 +189,7 @@ export function NewsTradePanel({
               setDraft({ ...draft, leverage: Number(event.target.value) })
             }
           >
-            {[1, 2, 3, 4, 5]
+            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
               .filter((v) => v <= (status?.limits.maxLeverage || 5))
               .map((value) => (
                 <option key={value} value={value}>

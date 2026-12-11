@@ -42,6 +42,7 @@ class Metadata:
     max_qty: str = '1000000000000'
 
 
+MAX_LEVERAGE_CEILING = 10  # hard ceiling; per-market exchange maximums are checked separately
 LIMITS = dict(maxOrderNotional=500, maxSymbolNotional=1000, maxTotalNotional=3000,
               maxLeverage=5, maxDailyLoss=200, slippagePct=1)
 ACTIVE = ('uncertain', 'open', 'partial')
@@ -66,7 +67,7 @@ class Engine:
         self.limits = {**LIMITS, **(limits or {})}
         for key, value in self.limits.items():
             number(value, key)
-        if self.limits['maxLeverage'] > 5 or self.limits['slippagePct'] > 1:
+        if self.limits['maxLeverage'] > MAX_LEVERAGE_CEILING or self.limits['slippagePct'] > 1:
             raise TradeError('Leverage/slippage hard ceiling exceeded')
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 from decimal import Decimal
 
-from .core import Metadata, TradeError, rounded
+from .core import MAX_LEVERAGE_CEILING, Metadata, TradeError, rounded
 
 
 def truth(value):
@@ -102,7 +102,7 @@ class Binance:
         filters = {f['filterType']: f for f in row['filters']}
         lot, tick = filters['LOT_SIZE'], filters['PRICE_FILTER']
         return Metadata(pair[:-4], lot['stepSize'], tick['tickSize'], lot['minQty'],
-                        filters['MIN_NOTIONAL']['notional'], 5, lot['maxQty'])
+                        filters['MIN_NOTIONAL']['notional'], MAX_LEVERAGE_CEILING, lot['maxQty'])
 
     def price(self, symbol):
         return float(self.public('/fapi/v1/premiumIndex', {'symbol': symbol + 'USDT'})['markPrice'])
@@ -391,7 +391,7 @@ class Hyperliquid:
         symbol = matches[0]
         row = self.universe[symbol]
         step = str(Decimal(1).scaleb(-row['szDecimals']))
-        return Metadata(symbol, step, hl_tick(self.price(symbol), row['szDecimals']), step, '10', min(5, row['maxLeverage']))
+        return Metadata(symbol, step, hl_tick(self.price(symbol), row['szDecimals']), step, '10', min(MAX_LEVERAGE_CEILING, row['maxLeverage']))
 
     def price(self, symbol):
         return float(self.info.all_mids()[symbol])
