@@ -72,6 +72,12 @@ export const ASIA_AI_WATCHLIST: readonly (readonly [ticker: string, name: string
   ["MOONSHOT", "月之暗面", "AI 软件"], ["ZHIPU", "智谱", "AI 软件"], ["MINIMAX", "MiniMax", "AI 软件"],
   ["CSOPSKHYNIX2L", "海力士 2x", "存储 HBM/DRAM"], ["CSOPSAMSUNG2L", "三星 2x", "存储 HBM/DRAM"],
 ];
+/**
+ * Leveraged and inverse products on the watchlist that are not folded into a name (no correlation study, or an
+ * index/basket underlying). They still list for moves, but stay off the day-change ranking and category tiles.
+ */
+export const UNFOLDED_LEVERAGED: ReadonlySet<string> = new Set(["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT"]);
+
 /** Asian leveraged products folded into their stock on the 24h block. */
 export const ASIA_LEVERAGED: Record<string, { base: string; multiple: number }> = {
   CSOPSKHYNIX2LUSDT: { base: "SKHYNIXUSDT", multiple: 2 },

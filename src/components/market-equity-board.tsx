@@ -493,10 +493,16 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const flowAlerts = isFiltered ? view.allWaves.reduce((sum, wave) => sum + wave.count, 0) : data.flow.alerts;
   const matchedTotal = (open ? 0 : view.offHours.length) + view.gaps.length + view.breakdowns.length + view.strong.length + view.asia.length + view.movers.length + view.allWaves.length;
   const holdingQuotes = useMemo(() => {
-    const quotes = new Map<string, { price: number | null; changePct: number | null }>();
+    // A held name's price: its own contract (SKHYNIXUSDT), never a same-company alias (the SKHY ADR) when the
+    // own one is quoted. Rank 0 = the held instrument, 1 = the ticker's contract, 2 = an alias via holdingsFor.
+    const quotes = new Map<string, { price: number | null; changePct: number | null; rank: number }>();
     const rows = [...(data.movers ?? []).map(m => ({ symbol: m.symbol, price: m.price, changePct: m.changePct })),
       ...(data.asia ?? []).map(a => ({ symbol: a.symbol, price: a.price, changePct: a.dayPct }))];
-    for (const row of rows) for (const h of holdingsFor(row.symbol, holdings)) if (!quotes.has(h.ticker)) quotes.set(h.ticker, row);
+    for (const row of rows) for (const h of holdingsFor(row.symbol, holdings)) {
+      const rank = row.symbol === h.instrument ? 0 : row.symbol === `${h.ticker}USDT` ? 1 : 2;
+      const prev = quotes.get(h.ticker);
+      if (!prev || rank < prev.rank) quotes.set(h.ticker, { price: row.price, changePct: row.changePct, rank });
+    }
     return quotes;
   }, [data.movers, data.asia, holdings]);
   const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs, holdings }), [data.context, nowMs, holdings]);

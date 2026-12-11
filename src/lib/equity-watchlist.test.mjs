@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   ASIA_WATCH_SYMBOLS, US_TOP20_BY_MARKET_CAP, US_WATCH_SYMBOLS, US_WATCHLIST, WATCH_CATEGORIES,
-  asiaWatchSymbols, usWatchSymbols, watchInfo,
+  ASIA_LEVERAGED, UNFOLDED_LEVERAGED, asiaWatchSymbols, usWatchSymbols, watchInfo,
 } from "./equity-watchlist.ts";
 import { LEVERAGED } from "./market-equities.ts";
 
@@ -33,3 +33,11 @@ assert.ok(ASIA_WATCH_SYMBOLS.has("ANTHROPICUSDT"));
 assert.deepEqual(asiaWatchSymbols(["SKHYNIXUSDT", "TENCENTUSDT", "XIAOMIUSDT"], new Set(["XIAOMIUSDT"])), ["SKHYNIXUSDT", "XIAOMIUSDT"]);
 
 console.log("ok - equity watchlist");
+
+// Every watchlist name labelled as leveraged or inverse is either folded or listed as unfolded, so none shows up
+// as its own row on the day-change ranking.
+for (const category of WATCH_CATEGORIES) for (const [ticker, name] of US_WATCHLIST[category]) {
+  if (!/\d+(\.\d+)?x|反向|杠杆/.test(name)) continue;
+  const symbol = `${ticker}USDT`;
+  assert.ok(symbol in LEVERAGED || symbol in ASIA_LEVERAGED || UNFOLDED_LEVERAGED.has(symbol), `${symbol} (${name}) must be folded or unfolded-leveraged`);
+}

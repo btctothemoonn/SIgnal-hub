@@ -15,7 +15,7 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   const market = usMarketState(now);
   const last = market.lastClosed.key;
   try {
-    const symbols = ["MRVLUSDT", "MVLLUSDT", "OKLOUSDT", "BEUSDT", "THINUSDT"];
+    const symbols = ["MRVLUSDT", "MVLLUSDT", "OKLOUSDT", "BEUSDT", "THINUSDT", "SKHYUSDT", "NVDUSDT"];
     signals.replaceSymbolClasses([
       ...symbols.map(symbol => ({ symbol, underlyingType: "EQUITY", activeUsdtPerpetual: true })),
       { symbol: "SKHYNIXUSDT", underlyingType: "KR_EQUITY", activeUsdtPerpetual: true },
@@ -43,9 +43,12 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       state("OKLOUSDT", 115, { breakdown: { pumpPct: 40, peak: 140, peakSession: last, base: 100, triggerSession: last, triggerPrice: 100, strong: true, lowSince: 100 } }),
       state("BEUSDT", 120, { strong: { gainPct: 20, high: 120 } }),
       state("THINUSDT", 10, { sessionVolume: 100_000 }),
+      // The SK hynix ADR (same company as the held SKHYNIX contract) and an unfolded inverse ETF.
+      state("SKHYUSDT", 128),
+      state("NVDUSDT", 10),
     ] });
     const quote = (symbol: string, price: number) => ({ symbol, price, pct24h: 0, quoteVolume: 5_000_000, updatedAt: new Date(now).toISOString(), quotedAt: new Date(now).toISOString() });
-    store.upsertMarketTickers([quote("MRVLUSDT", 92), quote("MVLLUSDT", 42), quote("OKLOUSDT", 105), quote("BEUSDT", 121), quote("THINUSDT", 5), quote("SKHYNIXUSDT", 936.01)]);
+    store.upsertMarketTickers([quote("MRVLUSDT", 92), quote("MVLLUSDT", 42), quote("OKLOUSDT", 105), quote("BEUSDT", 121), quote("THINUSDT", 5), quote("SKHYNIXUSDT", 936.01), quote("SKHYUSDT", 128.05), quote("NVDUSDT", 10)]);
     // PM #34: today's change from the 00:00 SGT open (900 → 936.01 = +4.0%).
     const dayStart = Math.floor((now + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000;
     store.upsertDayOpens([{ symbol: "SKHYNIXUSDT", dayStartMs: dayStart, open: 900, openTimeMs: dayStart }]);
@@ -76,7 +79,7 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   await expect(calendar.locator("[data-holding]")).toHaveCount(2);
   await expect(calendar.locator('[data-holding="MRVL"]')).toContainText("MVLL 2x 多");
   await expect(calendar.locator('[data-holding="SKHYNIX"]')).toContainText("SK海力士");
-  // Each holding card shows the held name's price and today's change.
+  // Each holding card shows the held contract's own price and today's change, not the same-company ADR's.
   await expect(calendar.locator('[data-holding="SKHYNIX"] [data-holding-quote]')).toContainText("936.01");
   await expect(calendar.locator('[data-holding="SKHYNIX"] [data-holding-quote]')).toContainText("+4.0%");
   await expect(calendar).not.toContainText("BTC");
@@ -131,6 +134,10 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     const moverSection = scope.getByRole("region", { name: "美股涨跌排行 · 今日", exact: true });
     await expect(moverSection.locator("[data-since-header]")).toContainText("涨跌起算");
     await expect(moverSection.locator('[data-symbol="MRVLUSDT"]')).toBeVisible();
+    await expect(moverSection.locator('[data-symbol="SKHYUSDT"]')).toBeVisible();
+    // Leveraged products never get their own ranking row, folded or not.
+    await expect(moverSection.locator('[data-symbol="NVDUSDT"]')).toHaveCount(0);
+    await expect(moverSection.locator('[data-symbol="MVLLUSDT"]')).toHaveCount(0);
 
     const categoryBox = await scope.getByRole("region", { name: "分类涨跌", exact: true }).boundingBox();
     const asiaBox = await asiaSection.boundingBox();

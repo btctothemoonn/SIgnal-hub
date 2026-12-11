@@ -72,3 +72,6 @@ const mover = (symbol, changePct, sessionVolume) => ({ symbol, price: 1, changeP
 }
 
 console.log("ok - equity categories and reference closes");
+
+// Unfolded leveraged products (NVD, KORU…) never enter the movers either.
+assert.deepEqual(equityMovers([{ symbol: "NVDUSDT", lastClose: 10, sessionVolume: 1 }, { symbol: "KORUUSDT", lastClose: 10, sessionVolume: 1 }], new Map()), []);

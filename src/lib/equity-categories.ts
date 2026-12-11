@@ -1,6 +1,6 @@
 // The board's 「分类涨跌」 tiles, from the view's movers and Asian rows (all changes from 00:00 SGT). Pure and browser-safe.
 import { LEVERAGED } from "./market-equities.ts";
-import { WATCH_CATEGORIES, watchInfo, type WatchCategory } from "./equity-watchlist.ts";
+import { UNFOLDED_LEVERAGED, WATCH_CATEGORIES, watchInfo, type WatchCategory } from "./equity-watchlist.ts";
 
 type Mover = { symbol: string; price: number; changePct: number | null; sessionVolume: number };
 type AsiaRow = { symbol: string; dayPct: number | null };
@@ -46,7 +46,7 @@ export function categoryStats(movers: readonly Mover[], asia: readonly AsiaRow[]
 export function equityMovers(states: ReadonlyArray<{ symbol: string; lastClose: number; sessionVolume: number; regularVolume?: number }>,
   quotes: ReadonlyMap<string, { price: number; dayPct: number | null }>) {
   return states.flatMap(s => {
-    if (s.symbol in LEVERAGED) return [];
+    if (s.symbol in LEVERAGED || UNFOLDED_LEVERAGED.has(s.symbol)) return [];
     const quote = quotes.get(s.symbol);
     const live = quote && Number.isFinite(quote.price) && quote.price > 0 ? quote : null;
     return [{ symbol: s.symbol, price: live?.price ?? s.lastClose, changePct: live?.dayPct ?? null,
