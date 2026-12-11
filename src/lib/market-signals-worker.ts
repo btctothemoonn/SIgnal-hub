@@ -2,7 +2,7 @@ import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketCl
 import { EQUITY_RULES, buildEquitySnapshot } from "./market-equities.ts";
 import { readHeldEquitySymbols } from "./equity-holdings-reader.ts";
 import { usWatchSymbols } from "./equity-watchlist.ts";
-import { RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, classifyRunnerEarly, isPositioningSymbol, isRunnerSymbol, quarterTriggers, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
+import { RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, classifyRunnerEarly, isPositioningSymbol, isRunnerSymbol, quarterTriggers, type RunnerEarlyState, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
 import {
   LEDGER_RULES,
   freshLedgerEntries,
@@ -51,7 +51,7 @@ const ALERT_OUTCOME_FINAL_MS = 24 * HOUR_MS;
 const POSITIONING_SETTLE_MS = 3 * 60_000;
 // Run lifecycle: classify from 30 days of stored closes; a coin new to the universe gets 14 days once.
 const RUNNER_BACKFILL_HOURS = 336;
-// At most 12 sequential requests per cycle. A 720-bar request weighs 5 before client retries.
+// At most 12 sequential requests per cycle. A 721-bar request weighs 5 before client retries.
 const EARLY_VOLUME_REQUESTS_PER_CYCLE = 12;
 let earlyVolumeCursor = "";
 // A 15-minute bar is read one minute after it closes; checks stop if the hourly snapshot is over 2h old.
@@ -138,7 +138,7 @@ async function backfillRunnerVolume(signals: MarketSignalsStore, client: Binance
   result: MarketSignalsCycleResult) {
   if (!client.getKlinesSince) return;
   const last = Math.floor(nowMs / HOUR_MS) * HOUR_MS - HOUR_MS;
-  const hours = RUNNER_RULES.early.highHours;
+  const hours = RUNNER_RULES.early.highHours + 1;
   const first = last - (hours - 1) * HOUR_MS;
   const missing = signals.missingRunnerVolume(first, last).filter(isRunnerSymbol);
   const start = missing.findIndex(symbol => symbol > earlyVolumeCursor);
@@ -519,20 +519,31 @@ function runRunnerEarly(input: {
   let rows = signals.ledger.listEarly();
   if (latest !== null && latest > (meta.runnerEarlyHourMs ?? -Infinity) &&
       latest + HOUR_MS >= signals.ledger.startedAt() && signals.readRunnerSnapshot()?.hourMs === latest) {
-    const signalAt = latest + HOUR_MS;
-    const cooling = new Set(rows.filter(row => {
-      const trade = row.outcome?.trade;
-      return trade ? trade.exitAt >= signalAt : row.status === "open";
-    }).map(row => row.symbol));
     const eligible = new Set([...coinSymbols].filter(isRunnerSymbol));
     const series = signals.readRunnerEarlySeries(latest - rule.highHours * HOUR_MS, latest, eligible);
-    const candidates = [...series].flatMap(([symbol, bars]) => {
-      const signal = classifyRunnerEarly(symbol, bars, cooling.has(symbol));
-      return signal ? [runnerEarlyLedgerEntry(signal, nowMs, marks?.get(symbol))] : [];
+    const recorded = signals.recordRunnerEarlyHour(latest, nowMs, previous => {
+      const states = new Map<string, RunnerEarlyState>();
+      const candidates: LedgerEntry[] = [];
+      for (const [symbol, bars] of series) {
+        const prior = previous.get(symbol);
+        // Bootstrap only once the available contiguous E0 volume history has been backfilled.
+        if (!prior) {
+          let incomplete = false;
+          for (let i = bars.length - 1; i >= 0 && bars[i].hourMs === latest - (bars.length - 1 - i) * HOUR_MS; i--) {
+            if (bars[i].quoteVolume === null) {
+              incomplete = true;
+              break;
+            }
+          }
+          if (incomplete) continue;
+        }
+        const { signal, state } = classifyRunnerEarly(symbol, bars, bars.length - 1, prior);
+        if (state) states.set(symbol, state);
+        if (signal) candidates.push(runnerEarlyLedgerEntry(signal, nowMs, marks?.get(symbol)));
+      }
+      return { states, candidates };
     });
-    const recorded = signals.ledger.record(candidates, nowMs);
     result.ledger.recorded += recorded;
-    signals.markRunnerEarlyHour(latest);
     if (recorded) rows = signals.ledger.listEarly();
   }
   const status = runnerEarlyPushStatus(env, meta.runnerEarlyBrakedAt);

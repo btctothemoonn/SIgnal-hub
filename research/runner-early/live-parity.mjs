@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { classifyRunnerEarly, isRunnerSymbol, RUNNER_RULES, runnerEarlySetup } from "../../src/lib/market-runners.ts";
+import { classifyRunnerEarly, isRunnerSymbol } from "../../src/lib/market-runners.ts";
 import { LEDGER_RULES, runnerEarlyLedgerEntry, simulateLong } from "../../src/lib/signal-ledger.ts";
 
 const root = process.argv[2];
@@ -14,12 +14,11 @@ const key = (symbol, time) => `${symbol} ${at(time)}`;
 const expected = new Map(study.filter(row => frozen.every(({ indicator, threshold }) => row[indicator] >= threshold))
   .map(row => [key(row.symbol, row.time), row]));
 const reproduced = new Map();
-const actual = new Map();
+const rolling = new Set();
 const differences = [];
 const H = 3_600_000;
 const start = Date.parse("2026-05-01T00:00:00Z");
 const end = Date.parse("2026-12-01T00:00:00Z");
-const warmup = RUNNER_RULES.early.minHours - 1;
 const hold = LEDGER_RULES.long.maxHours;
 
 for (const symbol of symbols.filter(isRunnerSymbol)) {
@@ -29,44 +28,39 @@ for (const symbol of symbols.filter(isRunnerSymbol)) {
     .map(([hourMs, , high, low, close, quoteVolume, takerBuyQuote]) => ({ hourMs, high, low, close, quoteVolume, takerBuyQuote }));
   const first = bars.findIndex(bar => bar.hourMs >= start);
   if (first < 0) continue;
-  let studyPosition = null, livePosition = null;
-  for (let i = first + warmup; i < bars.length && bars[i].hourMs + H < end; i++) {
-    if (bars[i].hourMs - bars[i - warmup].hourMs !== warmup * H) continue;
-    const setup = runnerEarlySetup(symbol, bars, i);
-    if (!setup) continue;
-    const { signalAt } = setup;
+  let liveState, studyState;
+  for (let i = first; i < bars.length && bars[i].hourMs + H < end; i++) {
+    const signalAt = bars[i].hourMs + H;
     const id = key(symbol, signalAt);
-    const candidate = classifyRunnerEarly(symbol, bars, false, i);
+    const studyShadow = studyState?.shadow;
+    const liveShadow = liveState?.shadow;
+    const full = classifyRunnerEarly(symbol, bars, i, studyState, start);
+    const live = classifyRunnerEarly(symbol, bars, i, liveState);
+    studyState = full.state;
+    liveState = live.state;
+    if (!full.signal && !live.signal && !expected.has(id)) continue;
+
     const future = bars.slice(i + 1, i + 1 + hold);
-    const entry = runnerEarlyLedgerEntry(setup, signalAt);
-    if (!studyPosition || signalAt > studyPosition.through) {
-      // The published study skips E0 entries until exit, then filters completed trades by F5/F7.
-      const gap = future.findIndex((bar, k) => bar.hourMs !== signalAt + k * H);
-      const contiguous = gap === -1 ? future : future.slice(0, gap);
-      const trade = simulateLong(entry, contiguous).trade;
-      studyPosition = { signalAt, eligible: Boolean(candidate), trade, gap: gap !== -1,
-        through: trade?.exitAt ?? (contiguous.at(-1)?.hourMs ?? bars[i].hourMs) + H };
-      if (candidate && trade) reproduced.set(id, trade);
+    const gap = future.findIndex((bar, k) => bar.hourMs !== signalAt + k * H);
+    const contiguous = gap === -1 ? future : future.slice(0, gap);
+    const signal = full.signal ?? live.signal;
+    const trade = signal && simulateLong(runnerEarlyLedgerEntry(signal, signalAt), contiguous).trade;
+    if (full.signal && trade) reproduced.set(id, trade);
+    if (live.signal) rolling.add(id);
+
+    if (live.signal && !expected.has(id)) {
+      const why = studyShadow
+        ? `样本完整 E0 链被 ${at(studyShadow.entryAt)} 的影子持仓占用，线上样本起点重建的影子链不同`
+        : full.signal && !trade
+          ? gap === -1 ? "研究样本截止时仍持仓，线上会在收盘时记账" : "研究因后续缺 K 线而剔除，线上会在收盘时记账"
+          : "研究起始日期限制了 E0 预热，滚动窗口允许样本前的小时线参与预热";
+      differences.push([symbol, at(signalAt), "多发", why]);
     }
-    if (!candidate) continue;
-    if (livePosition && signalAt <= livePosition.through) {
-      if (expected.has(id)) differences.push({ symbol, signalAt, reason:
-        `线上 ${at(livePosition.signalAt)} 入场，持仓至 ${at(livePosition.through)}` });
-      continue;
-    }
-    const trade = simulateLong(entry, future).trade;
-    livePosition = { signalAt, through: trade?.exitAt ?? end };
-    actual.set(id, trade);
-    if (!expected.has(id)) {
-      const position = studyPosition;
-      let reason;
-      if (position.signalAt === signalAt) {
-        reason = position.gap ? "研究因结算期间缺 K 线剔除" : "研究因样本截止未平仓剔除";
-      } else {
-        const state = position.trade ? position.eligible ? "E0 通过 F5/F7" : "E0 未过 F5/F7" : position.gap ? "E0 后续缺 K 线" : "E0 样本截止未平仓";
-        reason = `研究 ${at(position.signalAt)} ${state}，冷却至 ${at(position.through)}`;
-      }
-      differences.push({ symbol, signalAt, reason });
+    if (!live.signal && expected.has(id)) {
+      const why = liveShadow
+        ? `滚动窗口重建的影子持仓于 ${at(liveShadow.entryAt)} 入场，该根收盘仍被占用`
+        : "滚动窗口缺少足够的判定历史";
+      differences.push([symbol, at(signalAt), "少发", why]);
     }
   }
 }
@@ -78,11 +72,12 @@ const grossMismatch = [...reproduced].filter(([id, trade]) => expected.has(id) &
 console.log(JSON.stringify({
   expected: expected.size,
   studyCooldownMatched: expected.size - lost.length, lost, unexpected, grossMismatch,
-  onlineCooldownMatched: [...expected.keys()].filter(id => actual.has(id)).length,
-  onlineSignals: actual.size, onlineClosed: [...actual.values()].filter(Boolean).length,
-  missing: [...expected.keys()].filter(id => !actual.has(id)),
+  rollingMatched: [...expected.keys()].filter(id => rolling.has(id)).length,
+  rollingSignals: rolling.size,
+  extra: [...rolling].filter(id => !expected.has(id)).length,
+  missing: [...expected.keys()].filter(id => !rolling.has(id)).length,
 }, null, 2));
-for (const { symbol, signalAt, reason } of differences.sort((a, b) => a.signalAt - b.signalAt || a.symbol.localeCompare(b.symbol))) {
-  console.log(`| ${symbol} | ${at(signalAt)} | ${expected.has(key(symbol, signalAt)) ? "仅研究" : "仅线上规则"} | ${reason} |`);
+for (const row of differences.sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0]))) {
+  console.log(`| ${row.join(" | ")} |`);
 }
 if (lost.length || unexpected.length || grossMismatch.length) process.exitCode = 1;

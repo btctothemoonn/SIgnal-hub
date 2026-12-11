@@ -61,7 +61,7 @@ export const RUNNER_RULES = {
     minVolumeMultiple: 3, maxLowRatio: 1.25, minQuoteVolume24h: 5_000_000,
     highHours: 720, minF7: -0.08642113203761953, minF5: 0.5549657989921465,
     showHours: 72, pushFreshMs: 15 * 60_000, brakeMinTrades: 15, brakeProfitFactor: 0.8,
-    feePct: 0.2,
+    feePct: 0.2, stopPct: 15, maxHoldHours: 336,
   },
 } as const;
 
@@ -92,52 +92,99 @@ export type RunnerEarlySignal = {
   change1hPct: number; volumeMultiple: number | null; f5: number; f7: number;
 };
 
-/** Evaluate an hourly close in an ascending series. Replay can pass an index without copying history. */
-export function classifyRunnerEarly(symbol: string, bars: readonly RunnerEarlyBar[], priorOpen: boolean, i = bars.length - 1): RunnerEarlySignal | null {
-  if (priorOpen || !isRunnerSymbol(symbol)) return null;
-  const setup = runnerEarlySetup(symbol, bars, i);
-  return setup && setup.f5 >= RUNNER_RULES.early.minF5 && setup.f7 >= RUNNER_RULES.early.minF7 ? setup : null;
+export type RunnerEarlyState = {
+  hourMs: number;
+  shadow: { entryAt: number; price: number; peak: number } | null;
+};
+
+/** Advance the research E0 chain through the requested close, emitting only for that close. */
+export function classifyRunnerEarly(symbol: string, bars: readonly RunnerEarlyBar[], i = bars.length - 1,
+  previous?: RunnerEarlyState, warmupFrom = -Infinity): {
+  signal: RunnerEarlySignal | null; state: RunnerEarlyState | undefined;
+} {
+  const rule = RUNNER_RULES.early;
+  const current = bars[i];
+  if (!isRunnerSymbol(symbol) || !current || current.hourMs <= (previous?.hourMs ?? -Infinity)) {
+    return { signal: null, state: previous };
+  }
+
+  let shadow = previous?.shadow ?? null;
+  const minHour = current.hourMs - rule.highHours * HOUR_MS;
+  let first = i;
+  while (first > 0 && bars[first - 1].hourMs >= minHour && bars[first - 1].hourMs > (previous?.hourMs ?? -Infinity)) first--;
+  let lastHour = previous?.hourMs ?? -Infinity;
+  let signal: RunnerEarlySignal | null = null;
+  for (let j = first; j <= i; j++) {
+    const bar = bars[j];
+    if (bar.hourMs !== lastHour + HOUR_MS) shadow = null;
+    lastHour = bar.hourMs;
+    if (shadow) {
+      const peak = Math.max(shadow.peak, bar.close);
+      const closed = (bar.low ?? bar.close) <= shadow.price * (1 - rule.stopPct / 100) ||
+        bar.close < peak * (1 - RUNNER_RULES.trailPct / 100) ||
+        bar.hourMs + HOUR_MS - shadow.entryAt >= rule.maxHoldHours * HOUR_MS;
+      shadow = closed ? null : { ...shadow, peak };
+      // The research skips the exit bar as a new entry.
+      continue;
+    }
+
+    const warmup = j - rule.minHours + 1;
+    if (warmup < 0 || bars[warmup].hourMs < Math.max(minHour, warmupFrom) ||
+        bars[warmup].hourMs !== bar.hourMs - (rule.minHours - 1) * HOUR_MS) continue;
+    const setup = runnerEarlySetup(bars, j);
+    if (!setup) continue;
+    shadow = { entryAt: bar.hourMs + HOUR_MS, price: bar.close, peak: bar.close };
+    if (j !== i) continue;
+
+    const buy = bar.takerBuyQuote;
+    if (buy === null || !Number.isFinite(buy) || buy < 0 || setup.quote <= 0) continue;
+    const f5 = buy / setup.quote;
+    if (f5 < rule.minF5) continue;
+    let high = -Infinity;
+    for (let k = i - 1; k >= 0 && bars[k].hourMs >= minHour; k--) {
+      const past = bars[k];
+      if (past.hourMs !== bars[k + 1].hourMs - HOUR_MS) break;
+      if (past.high === null || !(past.high > 0)) {
+        high = Infinity;
+        break;
+      }
+      high = Math.max(high, past.high);
+    }
+    const f7 = bar.close / high - 1;
+    if (f7 >= rule.minF7) signal = { symbol, signalAt: shadow.entryAt, entryPrice: bar.close,
+      change1hPct: setup.change1hPct, volumeMultiple: setup.volumeMultiple, f5, f7 };
+  }
+  return { signal, state: { hourMs: current.hourMs, shadow } };
 }
 
-/** Base setup and its F5/F7 measurements, before applying the frozen filters. */
-export function runnerEarlySetup(symbol: string, bars: readonly RunnerEarlyBar[], i: number): RunnerEarlySignal | null {
+/** E0 conditions 2–6. The caller supplies the 336-hour contiguous warm-up (condition 1). */
+function runnerEarlySetup(bars: readonly RunnerEarlyBar[], i: number) {
   const rule = RUNNER_RULES.early;
-  if (i < rule.minHours - 1) return null;
   const current = bars[i];
-  const previous = bars[i - 1];
-  if (!current || !previous || !(current.close / previous.close >= rule.minCloseRatio)) return null;
-  let count = 0, high = -Infinity, low = Infinity, quote24h = 0;
+  const ratio = current.close / bars[i - 1].close;
+  if (!(ratio >= rule.minCloseRatio)) return null;
+  let low = Infinity, quote24h = 0;
   const baseline: number[] = [];
-  for (let offset = 0; offset <= rule.highHours && offset <= i; offset++) {
+  for (let offset = 0; offset <= rule.volumeHours; offset++) {
     const bar = bars[i - offset];
-    if (bar.hourMs !== current.hourMs - offset * HOUR_MS) break;
-    count++;
-    if (offset > 0) {
-      if (bar.high === null || !(bar.high > 0)) return null;
-      if (offset <= rule.breakoutHours && current.close <= bar.high) return null;
-      high = Math.max(high, bar.high);
-    }
+    if (bar.hourMs !== current.hourMs - offset * HOUR_MS) return null;
+    if (offset > 0 && offset <= rule.breakoutHours &&
+        (bar.high === null || !(bar.high > 0) || current.close <= bar.high)) return null;
     if (offset < rule.volumeHours) {
       if (bar.low === null || !(bar.low > 0)) return null;
       low = Math.min(low, bar.low);
     }
-    if (offset <= rule.volumeHours) {
-      if (bar.quoteVolume === null || !Number.isFinite(bar.quoteVolume) || bar.quoteVolume < 0 ||
-          bar.takerBuyQuote === null || !Number.isFinite(bar.takerBuyQuote) || bar.takerBuyQuote < 0) return null;
-      if (offset < rule.breakoutHours) quote24h += bar.quoteVolume;
-      if (offset > 0) baseline.push(bar.quoteVolume);
-    }
+    if (bar.quoteVolume === null || !Number.isFinite(bar.quoteVolume) || bar.quoteVolume < 0) return null;
+    if (offset < rule.breakoutHours) quote24h += bar.quoteVolume;
+    if (offset > 0) baseline.push(bar.quoteVolume);
   }
-  if (count < rule.minHours || current.close >= low * rule.maxLowRatio || quote24h < rule.minQuoteVolume24h) return null;
+  if (current.close >= low * rule.maxLowRatio || quote24h < rule.minQuoteVolume24h) return null;
   baseline.sort((a, b) => a - b);
   const mid = baseline.length / 2;
   const median = (baseline[mid - 1] + baseline[mid]) / 2;
   const quote = current.quoteVolume!;
-  if (quote <= 0 || quote < median * rule.minVolumeMultiple) return null;
-  const f5 = current.takerBuyQuote! / quote;
-  const f7 = current.close / high - 1;
-  return { symbol, signalAt: current.hourMs + HOUR_MS, entryPrice: current.close,
-    change1hPct: 100 * (current.close / previous.close - 1), volumeMultiple: median > 0 ? quote / median : null, f5, f7 };
+  if (quote < median * rule.minVolumeMultiple) return null;
+  return { quote, change1hPct: 100 * (ratio - 1), volumeMultiple: median > 0 ? quote / median : null };
 }
 
 type RunnerBase = {

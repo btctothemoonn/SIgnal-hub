@@ -4,7 +4,7 @@
 
 2026-12 起，妖币雷达和美股面板上的每个信号都会记进账本，到期后按回测同一套规则自动结算，再和回测对比。目的是回答一个问题：**这些信号上线后还有没有用**。页面在顶部导航「复盘」（手机在「更多」里）。
 
-规则和计算都在 `src/lib/signal-ledger.ts`。阈值集中在 `LEDGER_RULES`，修改判定或结算口径时同时升级 `LEDGER_RULE_VERSION`（当前 `ledger-v2`）。
+规则和计算都在 `src/lib/signal-ledger.ts`。阈值集中在 `LEDGER_RULES`，修改判定或结算口径时同时升级 `LEDGER_RULE_VERSION`（当前 `ledger-v3`）。
 
 ## 页面布局（2026-12-08 改版）
 
@@ -27,7 +27,7 @@
 | `runner_run` 主升 | 雷达快照里新进入主升中的币 | `runner:run:币:起涨时间` | 起涨那根 1h 收盘价 |
 | `runner_exit` 庄撤退（强／中） | 整点或 15 分钟确认的撤退事件 | `runner:exit:币:触发时间` | 触发收盘价，做空 |
 | `runner_watch` 启动观察 | 上一份快照没有、这一份新出现的币；同一币 72 小时内只记一次 | `runner:watch:币:快照时间` | 快照收盘价 |
-| `runner_early` 起涨点（试运行） | 整点小时线，前一笔模拟交易平仓后才可再次触发 | `runner:early:币:信号时间` | 信号收盘价，做多 |
+| `runner_early` 起涨点（试运行） | 整点小时线，E0 影子持仓平仓后才可再次触发 | `runner:early:币:信号时间` | 信号收盘价，做多 |
 | `equity_breakdown` 大涨后破位 | 美股快照里的破位，按触发交易日 | `equity:breakdown:代码:交易日` | 触发日收盘，做空 |
 | `equity_gap` 开盘跳空 | 跳空 ≥4%（面板阈值），开盘 30 分钟定价 | `equity:gap:代码:交易日` | 开盘 30 分钟价 |
 | `equity_offhours` 休市异动 | 开盘前 30 分钟相对上一收盘 ≥3% | `equity:offhours:代码:交易日` | 开盘前 30 分钟价 |

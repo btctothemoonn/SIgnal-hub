@@ -6,7 +6,7 @@
 // hourly recomputes. Hourly bars cannot reproduce those. Pass the recorded events (`events`) to check the replay
 // against the live ledger; leave them out to compare two rule versions, since they were fixed by the live rules.
 import {
-  RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, classifyRunnerEarly, isRunnerSymbol, type RunnerEarlyBar, type RunnerBar, type RunnerEvent, type RunnerSnapshot,
+  RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, classifyRunnerEarly, isRunnerSymbol, type RunnerEarlyBar, type RunnerEarlyState, type RunnerBar, type RunnerEvent, type RunnerSnapshot,
 } from "./market-runners.ts";
 import {
   freshLedgerEntries, runnerEarlyLedgerEntry, runnerLedgerCandidates, settleCryptoEntry, summarizeLedger,
@@ -106,7 +106,7 @@ export function replayRunners(fixture: RunnerReplayFixture, options: {
   const recorded = new Map<string, LedgerEntry>();
   const latestSignal = new Map<string, number>();
   const latestSignalAt = (kind: LedgerKind, symbol: string) => latestSignal.get(`${kind}|${symbol}`) ?? null;
-  const previousEarly = new Map<string, LedgerEntry>();
+  const shadowStates = new Map<string, RunnerEarlyState>();
   let previous: RunnerSnapshot | null = null;
   let snapshots = 0;
   const events = [...(options.events ?? [])].sort((a, b) => a.at - b.at);
@@ -139,16 +139,11 @@ export function replayRunners(fixture: RunnerReplayFixture, options: {
       for (const [symbol, bars] of earlyBars) {
         if (!window.has(symbol)) continue;
         const index = hi.get(symbol)! - 1;
-        const candidate = rules.early.classify(symbol, bars, false, index);
-        if (!candidate) continue;
-        const prior = previousEarly.get(symbol);
-        if (prior) {
-          const { outcome, done } = rules.settleCryptoEntry(prior, bars, candidate.signalAt);
-          if (outcome.trade ? outcome.trade.exitAt >= candidate.signalAt : !done) continue;
-        }
-        const entry = rules.early.entry(candidate, seenAt);
+        const { signal, state } = rules.early.classify(symbol, bars, index, shadowStates.get(symbol));
+        if (state) shadowStates.set(symbol, state);
+        if (!signal) continue;
+        const entry = rules.early.entry(signal, seenAt);
         recorded.set(entry.id, entry);
-        previousEarly.set(symbol, entry);
       }
     }
     previous = snapshot;

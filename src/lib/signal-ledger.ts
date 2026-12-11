@@ -12,7 +12,7 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const M30 = 30 * 60_000;
 
-export const LEDGER_RULE_VERSION = "ledger-v2";
+export const LEDGER_RULE_VERSION = "ledger-v3";
 
 export const LEDGER_RULES = {
   // Two taker fills on a Binance USDT perpetual (0.05% each).
@@ -823,19 +823,15 @@ export function createSignalLedgerRepo(db: DatabaseSync, recordTrigger?: Trigger
       return row?.at === null || row?.at === undefined ? null : Number(row.at);
     },
     /** Inserts new entries (with their trigger snapshot) in one transaction; returns how many were new. */
-    record(entries: readonly LedgerEntry[], nowMs: number) {
-      if (!entries.length) return 0;
+    record(entries: readonly LedgerEntry[] | (() => readonly LedgerEntry[]), nowMs: number) {
+      if (typeof entries !== "function" && !entries.length) return 0;
       const insert = db.prepare(`INSERT OR IGNORE INTO signal_ledger
         (id,kind,market,symbol,direction,variant,rule_version,signal_at,seen_at,entry_at,entry_price,seen_price,late,detail_json,status,outcome_json,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',NULL,?)`);
       db.exec("BEGIN IMMEDIATE;");
       try {
         let added = 0;
-        const earlyConflict = db.prepare(`SELECT 1 FROM signal_ledger WHERE kind = 'runner_early' AND symbol = ?
-          AND (signal_at >= ? OR (status = 'open' AND json_extract(outcome_json, '$.trade.exitAt') IS NULL)
-            OR json_extract(outcome_json, '$.trade.exitAt') >= ?) LIMIT 1`);
-        for (const e of entries) {
-          if (e.kind === "runner_early" && earlyConflict.get(e.symbol, e.signalAt, e.signalAt)) continue;
+        for (const e of typeof entries === "function" ? entries() : entries) {
           const result = insert.run(e.id, e.kind, e.market, e.symbol, e.direction, e.variant, LEDGER_RULE_VERSION, e.signalAt, e.seenAt,
             e.entryAt, e.entryPrice, e.seenPrice, e.late ? 1 : 0, JSON.stringify(e.detail), nowMs);
           if (!Number(result.changes)) continue;

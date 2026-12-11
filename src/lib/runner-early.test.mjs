@@ -23,18 +23,60 @@ const seenAt = signalAt + 3 * 60_000;
 const on = { RUNNER_EARLY_PUSH_ENABLED: "true" };
 
 test("真实 NEARUSDT 触发，缺数据、不突破及冷却时跳过", () => {
-  const signal = classifyRunnerEarly(symbol, bars, false);
+  const signal = classifyRunnerEarly(symbol, bars).signal;
   assert.equal(signal.signalAt, signalAt);
   assert.equal(signal.entryPrice, last.close);
   assert.equal(signal.f5, 0.570981874018642);
   assert.equal(signal.f7, 0.008379888268156277);
-  assert.equal(classifyRunnerEarly(symbol, bars, true), null);
-  assert.equal(classifyRunnerEarly(symbol, bars.slice(-335), false), null);
-  assert.equal(classifyRunnerEarly(symbol, bars, false, bars.length - 2), null);
-  assert.equal(classifyRunnerEarly(symbol, [...bars.slice(0, -1), { ...last, takerBuyQuote: null }], false), null);
-  assert.equal(classifyRunnerEarly(symbol, [...bars.slice(0, -2), { ...bars.at(-2), quoteVolume: null }, last], false), null);
-  assert.equal(classifyRunnerEarly(symbol, [...bars.slice(0, -200), ...bars.slice(-199)], false), null);
-  assert.equal(classifyRunnerEarly("PAXGUSDT", bars, false), null);
+  assert.equal(classifyRunnerEarly(symbol, bars.slice(-335)).signal, null);
+  assert.equal(classifyRunnerEarly(symbol, bars, bars.length - 2).signal, null);
+  assert.equal(classifyRunnerEarly(symbol, [...bars.slice(0, -1), { ...last, takerBuyQuote: null }]).signal, null);
+  assert.equal(classifyRunnerEarly(symbol, [...bars.slice(0, -2), { ...bars.at(-2), quoteVolume: null }, last]).signal, null);
+  assert.equal(classifyRunnerEarly(symbol, [...bars.slice(0, -200), ...bars.slice(-199)]).signal, null);
+  assert.equal(classifyRunnerEarly("PAXGUSDT", bars).signal, null);
+});
+
+test("未过 F5 的影子持仓跨重启延续，止损同一根也跳过", async () => {
+  const base = Array.from({ length: 335 }, (_, i) => ({
+    hourMs: i * H, close: 1, high: 1.01, low: 0.99, quoteVolume: 300_000, takerBuyQuote: 150_000,
+  }));
+  const entry = { hourMs: 335 * H, close: 1.05, high: 1.05, low: 0.99, quoteVolume: 1_000_000, takerBuyQuote: 490_000 };
+  const next = { hourMs: 336 * H, close: 1.1, high: 1.1, low: 0.89, quoteVolume: 1_000_000, takerBuyQuote: 600_000 };
+  const first = classifyRunnerEarly(symbol, [...base, entry]);
+  assert.equal(first.signal, null);
+  assert.equal(first.state.shadow.entryAt, 336 * H);
+  const second = classifyRunnerEarly(symbol, [...base, entry, next], 336, first.state);
+  assert.equal(second.signal, null);
+  assert.equal(second.state.shadow, null);
+  const noE0 = { ...entry, quoteVolume: 300_000 };
+  assert.equal(classifyRunnerEarly(symbol, [...base, noE0, next]).signal.signalAt, 337 * H);
+
+  const dir = mkdtempSync(join(tmpdir(), "early-shadow-"));
+  const path = join(dir, "signals.sqlite");
+  const alerts = openMarketAlertsStore(":memory:");
+  let signals = openMarketSignalsStore(path);
+  try {
+    signals.ledger.setStartedAt(0);
+    signals.replaceSymbolClasses([{ symbol, underlyingType: "COIN", activeUsdtPerpetual: true }], entry.hourMs);
+    signals.upsertPositioning([...base, entry].map(bar => ({ ...bar, symbol, oiValue: null, funding: null })));
+    signals.markPositioning(entry.hourMs, first.state.shadow.entryAt);
+    const cycle = () => runMarketSignalsCycle({ signals, alerts, env: on, client: {},
+      nowMs: signals.readMeta().lastPositioningHourMs + H + 3 * 60_000 });
+    assert.deepEqual((await cycle()).errors, []);
+    assert.deepEqual(signals.ledger.listEarly(), []);
+    signals.close();
+    signals = openMarketSignalsStore(path);
+    signals.upsertPositioning([{ ...next, symbol, oiValue: null, funding: null }]);
+    signals.markPositioning(next.hourMs, next.hourMs + H);
+    assert.deepEqual((await cycle()).errors, []);
+    assert.deepEqual(signals.ledger.listEarly(), []);
+    assert.deepEqual(signals.readAfter(0, 10), []);
+  } finally {
+    signals.close();
+    alerts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
 });
 
 function stores(missing = false) {
@@ -43,7 +85,7 @@ function stores(missing = false) {
   signals.ledger.setStartedAt(signalAt - H);
   signals.replaceSymbolClasses([{ symbol, underlyingType: "COIN", activeUsdtPerpetual: true }], last.hourMs);
   signals.upsertPositioning(bars.map((bar, i) => ({ ...bar, symbol, oiValue: null, funding: null,
-    takerBuyQuote: missing && i === bars.length - 2 ? null : bar.takerBuyQuote })));
+    quoteVolume: missing && i === bars.length - 2 ? null : bar.quoteVolume })));
   signals.markPositioning(last.hourMs, seenAt);
   return { signals, alerts };
 }
@@ -72,8 +114,7 @@ test("worker 默认仅记账，开启后发布一次，过期或关闭时拦截"
       assert.equal(event.target, "/alerts");
       assert.equal(event.title, "NEARUSDT 起涨点（试运行）");
       assert.equal(runnerEarlyPush(row, signalAt + RUNNER_RULES.early.pushFreshMs), null);
-      const blocked = { ...row, id: row.id + ":next", signalAt: signalAt + H };
-      assert.equal(signals.ledger.record([blocked], seenAt), 0);
+      assert.equal(signals.ledger.record([row], seenAt), 0);
     } finally {
       alerts.close();
       signals.close();
@@ -86,9 +127,9 @@ test("老记录回补失败可重试，补数据时保留原行情和 OI", async
   try {
     const bar = bars.at(-2);
     const input = { signals, alerts, nowMs: seenAt, client: { getKlinesSince: async (requested, interval, start, limit) => {
-      assert.deepEqual([requested, interval, limit], [symbol, "1h", 720]);
+      assert.deepEqual([requested, interval, limit], [symbol, "1h", 721]);
       assert.ok(start < bar.hourMs);
-      return [[bar.hourMs, 100, 100, 100, 100, 0, 0, bar.quoteVolume * 2, 0, 0, bar.takerBuyQuote]];
+      return [[bar.hourMs, 100, 100, 100, 100, 0, 0, bar.quoteVolume, 0, 0, bar.takerBuyQuote * 2]];
     } } };
     const failed = await runMarketSignalsCycle({ ...input, client: { getKlinesSince: async () => { throw new Error("unavailable"); } } });
     assert.ok(failed.errors.some(error => error.includes("unavailable")));
@@ -107,7 +148,7 @@ test("模拟交易止损扣费，恰好 0.8 不刹车，达到 15 笔后只推�
   try {
     assert.equal(shouldBrakeRunnerEarly({ closedTrades: 14, profitFactor: 0.79 }), false);
     assert.equal(shouldBrakeRunnerEarly({ closedTrades: 15, profitFactor: 0.8 }), false);
-    const signal = classifyRunnerEarly(symbol, bars, false);
+    const signal = classifyRunnerEarly(symbol, bars).signal;
     for (let i = 0; i < 15; i++) {
       const row = runnerEarlyLedgerEntry({ ...signal, symbol: `TEST${i}USDT`, signalAt: signalAt - H }, seenAt);
       signals.ledger.record([row], seenAt);

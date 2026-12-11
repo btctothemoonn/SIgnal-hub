@@ -4,7 +4,7 @@
 
 回放直接调用 worker 用的同一批函数：`buildRunnerSnapshot` → `runnerLedgerCandidates` → `freshLedgerEntries`（72 小时内不重复记启动观察）→ `settleCryptoEntry` → `summarizeLedger`。回测和线上用的是同一份代码，不会出现两套实现各改各的。引擎在 `src/lib/runner-replay.ts`。
 
-新导出的小时线会带上 `quoteVolume` 和 `takerBuyQuote`。有这两列时，回放也运行起涨点判定并按上一笔起涨点交易的出场时间冷却。旧导出仍可用于比较既有规则。阶段二研究数据的逐笔对照见 [起涨点回放](../research/runner-early/live-parity.md)。
+新导出的小时线会带上 `quoteVolume` 和 `takerBuyQuote`。有这两列时，回放也运行起涨点判定并沿用上一轮 E0 影子持仓计算冷却。旧导出仍可用于比较既有规则。阶段二研究数据的逐笔对照见 [起涨点回放](../research/runner-early/live-parity.md)。
 
 ## 三样东西
 

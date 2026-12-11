@@ -4,13 +4,13 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import { createTriggerRecorder } from "./market-trigger-snapshots.ts";
-import { SCORECARD_PUSH_KEYS, createSignalLedgerRepo, type LedgerHourBar } from "./signal-ledger.ts";
+import { SCORECARD_PUSH_KEYS, createSignalLedgerRepo, type LedgerEntry, type LedgerHourBar } from "./signal-ledger.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
 import type { EquityBar, EquitySnapshot, EquitySymbolState } from "./market-equities.ts";
 import { runnerEarlyPushStatus } from "./runner-early.ts";
-import type { RunnerBar, RunnerEarlyBar, RunnerCheck, RunnerCoin, RunnerEvent, RunnerSnapshot } from "./market-runners.ts";
+import type { RunnerBar, RunnerEarlyBar, RunnerEarlyState, RunnerCheck, RunnerCoin, RunnerEvent, RunnerSnapshot } from "./market-runners.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
 // Rules come from the 2026-08-31..11-11 backtest documented in docs/market-signals.md.
@@ -410,6 +410,10 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       last_error_at TEXT
     );
     INSERT OR IGNORE INTO market_signal_meta(id) VALUES (1);
+    CREATE TABLE IF NOT EXISTS market_runner_early_state (
+      symbol TEXT PRIMARY KEY,
+      state_json TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS market_runner_snapshot (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       hour_ms INTEGER NOT NULL,
@@ -808,9 +812,22 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       }
       return out;
     },
-    markRunnerEarlyHour(hourMs: number) {
-      db.prepare(`UPDATE market_signal_meta SET runner_early_hour_ms=?
-        WHERE id=1 AND (runner_early_hour_ms IS NULL OR runner_early_hour_ms < ?)`).run(hourMs, hourMs);
+    recordRunnerEarlyHour(hourMs: number, nowMs: number,
+      advance: (previous: ReadonlyMap<string, RunnerEarlyState>) => {
+        states: ReadonlyMap<string, RunnerEarlyState>; candidates: readonly LedgerEntry[];
+      }) {
+      return ledger.record(() => {
+        const cursor = db.prepare("SELECT runner_early_hour_ms FROM market_signal_meta WHERE id=1").get()?.runner_early_hour_ms;
+        if (typeof cursor === "number" && cursor >= hourMs) return [];
+        const previous = new Map(db.prepare("SELECT symbol, state_json FROM market_runner_early_state").all()
+          .map(row => [String(row.symbol), JSON.parse(String(row.state_json)) as RunnerEarlyState]));
+        const { states, candidates } = advance(previous);
+        const save = db.prepare(`INSERT INTO market_runner_early_state(symbol, state_json) VALUES (?, ?)
+          ON CONFLICT(symbol) DO UPDATE SET state_json=excluded.state_json`);
+        for (const [symbol, state] of states) save.run(symbol, JSON.stringify(state));
+        db.prepare("UPDATE market_signal_meta SET runner_early_hour_ms=? WHERE id=1").run(hourMs);
+        return candidates;
+      }, nowMs);
     },
     brakeRunnerEarly(nowMs: number, notice: PushEvent | null) {
       return transaction(() => {
