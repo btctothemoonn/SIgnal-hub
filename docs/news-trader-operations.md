@@ -43,6 +43,10 @@ Create the virtual environment under the stable checkout at
 `/home/ubuntu/signal-hub/trader/.venv`. The systemd unit imports the code from
 `/home/ubuntu/signal-hub-current`. Restart the optional service after activating
 a release containing trader changes.
+Production (2026-12-12): release dirs are mode 700, so the unit runs a root-owned copy
+at `/opt/signal-hub-trader/trader` with system `python3` (Binance needs no SDK) via
+`/etc/systemd/system/signal-hub-trader.service.d/override.conf`. After a release that
+changes `trader/*.py`, reinstall the copy and restart the service.
 It binds only 127.0.0.1:8766; do not expose/forward this port. For local inspection,
 run `python -m trader.server` with only the trader environment in that process.
 
