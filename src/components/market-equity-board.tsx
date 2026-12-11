@@ -25,11 +25,13 @@ type GapRow = MarketEquityBoardData["gaps"][number];
 type BreakdownRow = MarketEquityBoardData["breakdowns"][number];
 type StrongRow = MarketEquityBoardData["strong"][number];
 type AsiaRow = MarketEquityBoardData["asia"][number];
+type MoverRow = MarketEquityBoardData["movers"][number];
 
 const HOUR_MS = 3_600_000;
 const REFRESH_MIN_GAP_MS = 15_000;
 const OFF_HOURS_LIMIT = 12;
 const GAP_LIMIT = 8;
+const MOVER_LIMIT = 10;
 const FLOW_LIMIT = 40;
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Singapore" });
@@ -336,6 +338,48 @@ function AsiaList({ rows, idPrefix = "" }: { rows: AsiaRow[]; idPrefix?: string 
   );
 }
 
+/** Header above a day-change list: what the % is measured from (SGT midnight of today). */
+function SinceHeader({ nowMs, extra }: { nowMs: number; extra?: string }) {
+  return (
+    <div data-since-header className="flex items-baseline justify-between gap-2 rounded-md bg-workspace-surface-raised px-2 py-1 text-[11px] text-muted">
+      <span>涨跌起算 <b className="font-mono text-foreground">{dayKey(nowMs).slice(5).replace("-", "/")} 00:00</b> {CALENDAR_ZONE_LABEL}</span>
+      {extra ? <span>{extra}</span> : null}
+    </div>
+  );
+}
+
+function MoverList({ rows, idPrefix = "" }: { rows: MoverRow[]; idPrefix?: string }) {
+  return (
+    <ul>
+      {rows.map(row => (
+        <li key={row.symbol} id={`${idPrefix}equity-mover-${row.symbol}`} data-symbol={row.symbol} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 border-t border-line py-2 sm:gap-2.5">
+          <SymbolCell symbol={row.symbol} leveraged={[]} />
+          <span data-mover-price className="shrink-0 text-right"><b className="block font-mono text-[12.5px] font-extrabold tabular-nums text-foreground">{price(row.price)}</b><small className="text-[10.5px] text-muted">现价</small></span>
+          <Num value={row.changePct} label="今日" />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function SortToggle({ label, value, onChange }: { label: string; value: "gainers" | "losers"; onChange: (v: "gainers" | "losers") => void }) {
+  const item = (v: "gainers" | "losers", text: string) => (
+    <button type="button" aria-pressed={value === v} onClick={() => onChange(v)}
+      className={`rounded-full px-2 py-0.5 font-semibold transition-colors ${value === v ? "bg-workspace-surface text-foreground" : "text-muted hover:text-foreground"}`}>{text}</button>
+  );
+  return (
+    <div role="group" aria-label={label} className="inline-flex gap-0.5 rounded-full border border-workspace-line-strong bg-workspace-surface-raised p-0.5 text-[11px]">
+      {item("gainers", "涨幅榜")}{item("losers", "跌幅榜")}
+    </div>
+  );
+}
+
+function bySort<T>(rows: T[], sort: "gainers" | "losers", value: (row: T) => number | null) {
+  return rows.sort((a, b) => sort === "gainers"
+    ? (value(b) ?? -Infinity) - (value(a) ?? -Infinity)
+    : (value(a) ?? Infinity) - (value(b) ?? Infinity));
+}
+
 function MoreButton({ total, limit, open, onToggle }: { total: number; limit: number; open: boolean; onToggle: () => void }) {
   if (total <= limit) return null;
   return (
@@ -373,6 +417,8 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const [allGaps, setAllGaps] = useState(false);
   const [category, setCategory] = useState<WatchCategory | null>(null);
   const [asiaSort, setAsiaSort] = useState<"gainers" | "losers">("gainers");
+  const [moverSort, setMoverSort] = useState<"gainers" | "losers">("gainers");
+  const [allMovers, setAllMovers] = useState(false);
   const [flowOpen, setFlowOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -436,9 +482,8 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const view = {
     offHours: inCategory(data.offHours), gaps: inCategory(data.gaps), breakdowns: inCategory(data.breakdowns),
     strong: inCategory(data.strong), allWaves: inCategory(data.flow.waves),
-    asia: inCategory(data.asia ?? []).sort((a, b) => asiaSort === "gainers"
-      ? (b.dayPct ?? -Infinity) - (a.dayPct ?? -Infinity)
-      : (a.dayPct ?? Infinity) - (b.dayPct ?? Infinity)),
+    asia: bySort(inCategory(data.asia ?? []), asiaSort, row => row.dayPct),
+    movers: bySort(inCategory(data.movers ?? []), moverSort, row => row.changePct),
   };
   // Filter first, then cut: the server sends every wave of the last 24 hours (capped), so a quiet category
   // is not hidden behind 40 waves of another one.
@@ -446,7 +491,14 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const isFiltered = Boolean(category || hasSearch);
   const flowTotal = isFiltered ? view.allWaves.length : data.flow.total;
   const flowAlerts = isFiltered ? view.allWaves.reduce((sum, wave) => sum + wave.count, 0) : data.flow.alerts;
-  const matchedTotal = (open ? 0 : view.offHours.length) + view.gaps.length + view.breakdowns.length + view.strong.length + view.asia.length + view.allWaves.length;
+  const matchedTotal = (open ? 0 : view.offHours.length) + view.gaps.length + view.breakdowns.length + view.strong.length + view.asia.length + view.movers.length + view.allWaves.length;
+  const holdingQuotes = useMemo(() => {
+    const quotes = new Map<string, { price: number | null; changePct: number | null }>();
+    const rows = [...(data.movers ?? []).map(m => ({ symbol: m.symbol, price: m.price, changePct: m.changePct })),
+      ...(data.asia ?? []).map(a => ({ symbol: a.symbol, price: a.price, changePct: a.dayPct }))];
+    for (const row of rows) for (const h of holdingsFor(row.symbol, holdings)) if (!quotes.has(h.ticker)) quotes.set(h.ticker, row);
+    return quotes;
+  }, [data.movers, data.asia, holdings]);
   const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs, holdings }), [data.context, nowMs, holdings]);
   const offHoursRows = heldFirst(view.offHours, holdings), gapRows = heldFirst(view.gaps, holdings);
   const renderOffHours = (idPrefix = "", wide = false) => (
@@ -475,17 +527,22 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
 
   const renderAsia = (idPrefix = "") => (
     <Section label="亚洲 AI 合约 · 24h" dot="bg-info" count={`${view.asia.length} 个`}
-      action={(
-        <div role="group" aria-label="亚洲合约排序" className="inline-flex gap-0.5 rounded-full border border-workspace-line-strong bg-workspace-surface-raised p-0.5 text-[11px]">
-          <button type="button" aria-pressed={asiaSort === "gainers"} onClick={() => setAsiaSort("gainers")}
-            className={`rounded-full px-2 py-0.5 font-semibold transition-colors ${asiaSort === "gainers" ? "bg-workspace-surface text-foreground" : "text-muted hover:text-foreground"}`}>涨幅榜</button>
-          <button type="button" aria-pressed={asiaSort === "losers"} onClick={() => setAsiaSort("losers")}
-            className={`rounded-full px-2 py-0.5 font-semibold transition-colors ${asiaSort === "losers" ? "bg-workspace-surface text-foreground" : "text-muted hover:text-foreground"}`}>跌幅榜</button>
-        </div>
-      )}
+      action={<SortToggle label="亚洲合约排序" value={asiaSort} onChange={setAsiaSort} />}
       rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为今日口径（新加坡时间 0 点起算）。"
       empty={hasSearch ? `没有匹配「${trimmedQuery}」的亚洲合约` : category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
-      {view.asia.length ? <AsiaList rows={view.asia} idPrefix={idPrefix} /> : null}
+      {view.asia.length ? <><SinceHeader nowMs={nowMs} extra="成交额为近 24h" /><AsiaList rows={view.asia} idPrefix={idPrefix} /></> : null}
+    </Section>
+  );
+  const renderMovers = (idPrefix = "") => (
+    <Section label="美股涨跌排行 · 今日" dot="bg-success" count={`${view.movers.length} 个`}
+      action={<SortToggle label="美股排行排序" value={moverSort} onChange={setMoverSort} />}
+      rule="监控名单和持仓里的美股、ETF 合约，按今日涨跌排序（新加坡时间 0 点起算，含盘外）；杠杆 ETF 不单列。"
+      empty={hasSearch ? `没有匹配「${trimmedQuery}」的美股` : category ? "这个分类没有美股合约" : "暂无美股行情"}>
+      {view.movers.length ? <>
+        <SinceHeader nowMs={nowMs} extra="含盘外" />
+        <MoverList rows={hasSearch || allMovers ? view.movers : view.movers.slice(0, MOVER_LIMIT)} idPrefix={idPrefix} />
+        {hasSearch ? null : <MoreButton total={view.movers.length} limit={MOVER_LIMIT} open={allMovers} onToggle={() => setAllMovers(value => !value)} />}
+      </> : null}
     </Section>
   );
   const renderBreakdowns = (idPrefix = "") => (
@@ -565,13 +622,15 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
 
           {data.context && holdings.length ? (
             <div data-wide-holdings className="min-w-0">
-              <CalendarHoldingsStrip calendar={data.context.calendar} nowMs={nowMs} holdings={data.holdings} />
+              <CalendarHoldingsStrip calendar={data.context.calendar} nowMs={nowMs} holdings={data.holdings} quotes={holdingQuotes} />
             </div>
           ) : null}
 
-          <div className="grid min-w-0 grid-cols-2 items-start gap-3">
-            {renderAsia("wide-")}
+          {/* Three columns where there is room (US gainers, gaps, Asia on the right); below 1720px Asia drops under the two. */}
+          <div className="grid min-w-0 grid-cols-2 items-start gap-3 min-[1720px]:grid-cols-3">
+            {renderMovers("wide-")}
             {renderGaps("wide-")}
+            <div className="col-span-2 grid min-w-0 min-[1720px]:col-span-1">{renderAsia("wide-")}</div>
           </div>
 
           <div className="grid min-w-0 grid-cols-2 items-start gap-3">
@@ -608,7 +667,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
 
       <div data-narrow-layout className="grid min-w-0 gap-3 min-[1440px]:!hidden">
         <SessionBar nowMs={nowMs} />
-        {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} /> : null}
+        {data.context ? <EventCalendarStrip calendar={data.context.calendar} nowMs={nowMs} market="equities" holdings={data.holdings} quotes={holdingQuotes} /> : null}
         <KpiStrip label="美股异动概览" columns="xl:grid-cols-4">
           <KpiTile label={open ? "今日跳空" : "盘外异动"} value={open ? data.gaps.length : data.offHours.length} hint={open ? `开盘 ±${R.gapPct}% 以上` : `相对上一常规收盘 ±${R.offHoursMovePct}% 以上`} />
           <KpiTile label={open ? "盘外异动" : "上一交易日跳空"} value={open ? "—" : data.gaps.length} hint={open ? "常规时段不统计" : `开盘跳空 ±${R.gapPct}% 以上`} />
@@ -617,6 +676,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </KpiStrip>
         <CategoryOverview stats={stats} active={category} onPick={setCategory} />
         {renderAsia()}
+        {renderMovers()}
         <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
           <div className="grid min-w-0 gap-4">{open ? renderGaps() : renderOffHours()}</div>
           <div className="grid min-w-0 gap-4">

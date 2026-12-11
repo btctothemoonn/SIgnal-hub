@@ -76,6 +76,9 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   await expect(calendar.locator("[data-holding]")).toHaveCount(2);
   await expect(calendar.locator('[data-holding="MRVL"]')).toContainText("MVLL 2x 多");
   await expect(calendar.locator('[data-holding="SKHYNIX"]')).toContainText("SK海力士");
+  // Each holding card shows the held name's price and today's change.
+  await expect(calendar.locator('[data-holding="SKHYNIX"] [data-holding-quote]')).toContainText("936.01");
+  await expect(calendar.locator('[data-holding="SKHYNIX"] [data-holding-quote]')).toContainText("+4.0%");
   await expect(calendar).not.toContainText("BTC");
   if (market.phase === "open") {
     // In session, today's gap leads with the live price against the last close until the open+30m bar arrives.
@@ -123,6 +126,11 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     await expect(asiaPrice).toContainText("936.01");
     // Both layouts show the SGT-midnight change, labelled 今日.
     await expect(asiaSection.locator('[data-symbol="SKHYNIXUSDT"]')).toContainText("+4.0%今日");
+    // Both day-change lists say at the top when the change starts (SGT midnight).
+    await expect(asiaSection.locator("[data-since-header]")).toContainText("00:00");
+    const moverSection = scope.getByRole("region", { name: "美股涨跌排行 · 今日", exact: true });
+    await expect(moverSection.locator("[data-since-header]")).toContainText("涨跌起算");
+    await expect(moverSection.locator('[data-symbol="MRVLUSDT"]')).toBeVisible();
 
     const categoryBox = await scope.getByRole("region", { name: "分类涨跌", exact: true }).boundingBox();
     const asiaBox = await asiaSection.boundingBox();
@@ -144,10 +152,19 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       const wideCal = scope.getByRole("region", { name: "事件日历", exact: true });
       await expect(wideCal.locator("[data-calendar-grid]")).toHaveCount(0);
       await expect(wideCal.locator("[data-holdings-strip]")).toHaveCount(0);
-      expect(calBox!.x + calBox!.width).toBeLessThanOrEqual(asiaBox!.x + 1);
-      expect(asiaBox!.x + asiaBox!.width).toBeLessThanOrEqual(gapBox!.x + 1);
-      expect(Math.abs(asiaBox!.y - gapBox!.y)).toBeLessThanOrEqual(2);
-      expect(gapBox!.x + gapBox!.width).toBeLessThanOrEqual(categoryBox!.x + 1);
+      // US ranking | gaps | Asia (rightmost) in one row from 1720px; below that Asia drops under the other two.
+      const moverBox = await scope.getByRole("region", { name: "美股涨跌排行 · 今日", exact: true }).boundingBox();
+      expect(moverBox).toBeTruthy();
+      expect(calBox!.x + calBox!.width).toBeLessThanOrEqual(moverBox!.x + 1);
+      expect(moverBox!.x + moverBox!.width).toBeLessThanOrEqual(gapBox!.x + 1);
+      expect(Math.abs(moverBox!.y - gapBox!.y)).toBeLessThanOrEqual(2);
+      if (viewport.width >= 1720) {
+        expect(gapBox!.x + gapBox!.width).toBeLessThanOrEqual(asiaBox!.x + 1);
+        expect(Math.abs(asiaBox!.y - gapBox!.y)).toBeLessThanOrEqual(2);
+      } else {
+        expect(asiaBox!.y).toBeGreaterThanOrEqual(Math.max(moverBox!.y + moverBox!.height, gapBox!.y + gapBox!.height) - 1);
+      }
+      expect(Math.max(gapBox!.x + gapBox!.width, asiaBox!.x + asiaBox!.width)).toBeLessThanOrEqual(categoryBox!.x + 1);
       const catItemBoxes = await scope.getByRole("region", { name: "分类涨跌", exact: true }).locator("li").evaluateAll(items => items.map(el => el.getBoundingClientRect().width));
       for (const w of catItemBoxes) expect(w).toBeGreaterThanOrEqual(230);
       // 1440px Asia symbol link, off-hours symbol link, and gap reference line must not be clipped.

@@ -75,7 +75,26 @@ function ItemRow({ item, nowMs, compact, showCountdown }: { item: CalendarItem; 
   );
 }
 
-function HoldingsStrip({ holdings, items, nowMs, railOnWide, hideOnWide }: { holdings: EquityHoldings; items: readonly CalendarItem[]; nowMs: number; railOnWide?: boolean; hideOnWide?: boolean }) {
+export type HoldingQuotes = ReadonlyMap<string, { price: number | null; changePct: number | null }>;
+
+function quotePrice(value: number) {
+  return value >= 100 ? value.toFixed(2) : value >= 1 ? value.toFixed(3) : Number(value.toPrecision(4)).toString();
+}
+
+/** Price and today's change of the held name (the underlying for a leveraged product), right of its name. */
+function HoldingQuote({ quote }: { quote?: { price: number | null; changePct: number | null } }) {
+  if (!quote || quote.price == null || !(quote.price > 0)) return null;
+  const pct = quote.changePct;
+  const tone = pct == null || pct === 0 ? "text-muted" : pct > 0 ? "text-success" : "text-danger";
+  return (
+    <span data-holding-quote className="ml-auto flex items-baseline gap-1.5 tabular-nums">
+      <b className="font-mono text-[12.5px] text-foreground">{quotePrice(quote.price)}</b>
+      {pct != null && Number.isFinite(pct) ? <b className={`text-[12px] ${tone}`}>{pct >= 0 ? "+" : ""}{pct.toFixed(1)}%</b> : null}
+    </span>
+  );
+}
+
+function HoldingsStrip({ holdings, items, nowMs, railOnWide, hideOnWide, quotes }: { holdings: EquityHoldings; items: readonly CalendarItem[]; nowMs: number; railOnWide?: boolean; hideOnWide?: boolean; quotes?: HoldingQuotes }) {
   const byTicker = new Map<string, EquityHolding[]>();
   for (const h of holdings.positions) byTicker.set(h.ticker, [...(byTicker.get(h.ticker) ?? []), h]);
   const ahead = upcomingItems(items, nowMs);
@@ -93,6 +112,7 @@ function HoldingsStrip({ holdings, items, nowMs, railOnWide, hideOnWide }: { hol
               {held.map(h => (
                 <span key={h.instrument} className={`rounded-full px-1.5 text-[10.5px] font-bold ${h.side === "LONG" ? "bg-success-soft text-success" : "bg-danger-soft text-danger"}`}>{holdingLabel(h)}</span>
               ))}
+              <HoldingQuote quote={quotes?.get(ticker)} />
             </div>
             <div className="mt-0.5 text-[11px] text-muted">
               {own.length ? <>财报 <b className="text-warning">{own.map(item => `${dayLabel(item.day).date} ${item.time}`).join("、")}</b></>
@@ -217,19 +237,19 @@ function Timeline({ items, nowMs, rail }: { items: readonly CalendarItem[]; nowM
  * Upcoming releases in UTC+8: a two-to-three-week calendar on wide screens, a timeline on phones, a
  * countdown row for the next few, and (equities) the user's stock holdings with their earnings.
  */
-export function CalendarHoldingsStrip({ calendar, nowMs, holdings }: {
-  calendar: MarketContextView["calendar"]; nowMs: number; holdings?: EquityHoldings | null;
+export function CalendarHoldingsStrip({ calendar, nowMs, holdings, quotes }: {
+  calendar: MarketContextView["calendar"]; nowMs: number; holdings?: EquityHoldings | null; quotes?: HoldingQuotes;
 }) {
   const positions = holdings?.positions ?? [];
   if (!positions.length) return null;
   const aheadMs = CALENDAR_RULES.earningsAheadDays * DAY_MS;
   const events = calendar.events.filter(event => event.atMs >= nowMs - 7 * DAY_MS && event.atMs <= nowMs + aheadMs);
   const items = calendarItems(events, positions);
-  return <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} />;
+  return <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} quotes={quotes} />;
 }
 
-export function EventCalendarStrip({ calendar, nowMs, market, holdings, rail }: {
-  calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities"; holdings?: EquityHoldings | null; rail?: boolean;
+export function EventCalendarStrip({ calendar, nowMs, market, holdings, rail, quotes }: {
+  calendar: MarketContextView["calendar"]; nowMs: number; market: "crypto" | "equities"; holdings?: EquityHoldings | null; rail?: boolean; quotes?: HoldingQuotes;
 }) {
   const aheadMs = (market === "equities" ? CALENDAR_RULES.earningsAheadDays : 7) * DAY_MS;
   const events = calendar.events.filter(event => event.atMs >= nowMs - 7 * DAY_MS && event.atMs <= nowMs + aheadMs &&
@@ -251,7 +271,7 @@ export function EventCalendarStrip({ calendar, nowMs, market, holdings, rail }: 
           {market === "equities" && holdings ? <FreshnessBadge label="持仓" atMs={holdingsAt} nowMs={nowMs} warnMs={HOLDINGS_LATE_MS} staleMs={HOLDINGS_STALE_MS} empty="未读到" /> : null}
         </span>
       </header>
-      {positions.length && !rail ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} /> : null}
+      {positions.length && !rail ? <HoldingsStrip holdings={holdings!} items={items} nowMs={nowMs} quotes={quotes} /> : null}
       {anyAhead ? <>
         {rail ? null : <NextUp items={items} nowMs={nowMs} />}
         {rail ? null : <MonthGrid items={items} nowMs={nowMs} untilMs={nowMs + aheadMs} />}
