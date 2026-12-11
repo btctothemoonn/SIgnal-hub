@@ -12,6 +12,8 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { ProbeCase, ProbeChain, ProbeSnapshot, ProbeTag } from "@/lib/altcoin-probe-types";
+import { SymbolSearchInput } from "@/components/symbol-search-input";
+import { matchesSymbolQuery } from "@/lib/symbol-search";
 
 const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -626,12 +628,24 @@ function CaseCard({
 
 export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
   const [expandedIds, setExpandedIds] = useState<string[]>([]);
+  const [searchQuery, setSearchQuery] = useState("");
 
   const toggleCase = (id: string) => {
     setExpandedIds((current) =>
       current.includes(id) ? current.filter((item) => item !== id) : [...current, id],
     );
   };
+
+  const trimmedQuery = searchQuery.trim();
+  const hasSearch = trimmedQuery.length > 0;
+  const filteredCases = hasSearch
+    ? snapshot.cases.filter((item) =>
+        matchesSymbolQuery(searchQuery, [item.symbol, item.contract, CHAIN_LABELS[item.chain]]),
+      )
+    : snapshot.cases;
+  const filteredCalendar = hasSearch
+    ? snapshot.calendar.filter((entry) => matchesSymbolQuery(searchQuery, [entry.text]))
+    : snapshot.calendar;
 
   const dayVerdict = snapshot.dayVerdict?.trim() || null;
 
@@ -641,21 +655,30 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
       data-altcoin-probe
       className="mt-6 grid min-w-0 gap-3 border-t border-line pt-5"
     >
-      <header className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <div className="flex flex-wrap items-baseline gap-2">
           <span aria-hidden className="size-2 shrink-0 self-center rounded-full bg-accent" />
           <h2 className="text-base font-bold text-foreground">山寨尽调</h2>
           <span className="text-xs font-semibold text-muted">
-            {snapshot.cases.length} 个案例
+            {hasSearch ? `${filteredCases.length} / ${snapshot.cases.length} 个案例` : `${snapshot.cases.length} 个案例`}
           </span>
           <span className="text-xs text-muted">链上资金流与筹码异动追踪，点击展开详情</span>
         </div>
-        <time
-          dateTime={new Date(snapshot.generatedAtMs).toISOString()}
-          className="font-mono text-[11px] tabular-nums text-muted"
-        >
-          更新 {dateTimeFormatter.format(snapshot.generatedAtMs)} UTC+8
-        </time>
+        <div className="flex flex-wrap items-center gap-3">
+          <SymbolSearchInput
+            value={searchQuery}
+            onChange={setSearchQuery}
+            placeholder="搜索币种，如 EDEN、STRK"
+            ariaLabel="搜索山寨尽调币种"
+            matchSummary={hasSearch ? (filteredCases.length ? `匹配 ${filteredCases.length} 个案例` : "无匹配案例") : null}
+          />
+          <time
+            dateTime={new Date(snapshot.generatedAtMs).toISOString()}
+            className="font-mono text-[11px] tabular-nums text-muted"
+          >
+            更新 {dateTimeFormatter.format(snapshot.generatedAtMs)} UTC+8
+          </time>
+        </div>
       </header>
 
       {snapshot.errors.length > 0 ? (
@@ -674,9 +697,9 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
         </div>
       ) : null}
 
-      {snapshot.cases.length > 0 ? (
+      {filteredCases.length > 0 ? (
         <ul className="grid min-w-0 gap-2.5">
-          {snapshot.cases.map((item) => (
+          {filteredCases.map((item) => (
             <CaseCard
               key={item.id}
               item={item}
@@ -690,7 +713,7 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
           data-probe-empty
           className="rounded-xl border border-dashed border-line bg-workspace-surface px-4 py-10 text-center text-sm text-muted"
         >
-          暂无尽调
+          {hasSearch ? `没有匹配「${trimmedQuery}」的尽调案例` : "暂无尽调"}
         </p>
       )}
 
@@ -704,9 +727,9 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
             <h3 className="text-sm font-bold text-foreground">合约面</h3>
             <span className="text-[11px] text-muted">OI 24h · 散户/大户多空 · Hyperliquid</span>
           </div>
-          {snapshot.cases.length > 0 ? (
+          {filteredCases.length > 0 ? (
             <ul className="divide-y divide-line">
-              {snapshot.cases.map((item) => {
+              {filteredCases.map((item) => {
                 const d = item.derivatives;
                 return (
                   <li
@@ -736,7 +759,9 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
               })}
             </ul>
           ) : (
-            <p className="py-4 text-center text-xs text-muted">暂无合约数据</p>
+            <p className="py-4 text-center text-xs text-muted">
+              {hasSearch ? `没有匹配「${trimmedQuery}」的合约数据` : "暂无合约数据"}
+            </p>
           )}
         </div>
 
@@ -748,9 +773,9 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
             <h3 className="text-sm font-bold text-foreground">接下来看</h3>
             <span className="text-[11px] text-muted">宏观日程与代币解锁 · UTC+8</span>
           </div>
-          {snapshot.calendar.length > 0 ? (
+          {filteredCalendar.length > 0 ? (
             <ul className="divide-y divide-line">
-              {snapshot.calendar.map((entry, index) => (
+              {filteredCalendar.map((entry, index) => (
                 <li
                   key={`${entry.atMs}-${index}`}
                   className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-3 py-2 text-xs"
@@ -766,7 +791,9 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
               ))}
             </ul>
           ) : (
-            <p className="py-4 text-center text-xs text-muted">暂无近期节点</p>
+            <p className="py-4 text-center text-xs text-muted">
+              {hasSearch ? `没有匹配「${trimmedQuery}」的近期节点` : "暂无近期节点"}
+            </p>
           )}
         </div>
       </div>
