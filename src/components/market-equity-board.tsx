@@ -419,7 +419,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const stats = useMemo(() => categoryStats(data.movers ?? [], data.asia ?? []), [data.movers, data.asia]);
   const trimmedQuery = searchQuery.trim();
   const hasSearch = trimmedQuery.length > 0;
-  const filterRows = <T extends { symbol: string; leveraged?: Leveraged }>(rows: readonly T[]) =>
+  const inCategory = <T extends { symbol: string; leveraged?: Leveraged }>(rows: readonly T[]) =>
     rows.filter(row => {
       const info = watchInfo(row.symbol);
       if (category && info.category !== category) return false;
@@ -434,9 +434,9 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
       return matchesSymbolQuery(searchQuery, candidates);
     });
   const view = {
-    offHours: filterRows(data.offHours), gaps: filterRows(data.gaps), breakdowns: filterRows(data.breakdowns),
-    strong: filterRows(data.strong), allWaves: filterRows(data.flow.waves),
-    asia: filterRows(data.asia ?? []).sort((a, b) => asiaSort === "gainers"
+    offHours: inCategory(data.offHours), gaps: inCategory(data.gaps), breakdowns: inCategory(data.breakdowns),
+    strong: inCategory(data.strong), allWaves: inCategory(data.flow.waves),
+    asia: inCategory(data.asia ?? []).sort((a, b) => asiaSort === "gainers"
       ? (b.dayPct ?? -Infinity) - (a.dayPct ?? -Infinity)
       : (a.dayPct ?? Infinity) - (b.dayPct ?? Infinity)),
   };
