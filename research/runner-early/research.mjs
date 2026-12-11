@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const [root, mode] = process.argv.slice(2);
-if (!root || !["need", "run"].includes(mode)) {
-  throw new Error("Usage: node research.mjs <data-directory> need|run");
+const study = ["study-train", "study-validation"].includes(mode);
+if (!root || (!["need", "run"].includes(mode) && !study)) {
+  throw new Error("Usage: node research.mjs <data-directory> need|run|study-train|study-validation");
 }
 
 const H = 3_600_000;
@@ -88,7 +89,8 @@ const referenceDropped = { gap: 0, end: 0 };
 let covered = 0;
 
 for (const symbol of symbols) {
-  const bars = readJson(`${root}/bars/${symbol}.json`)?.filter(bar => bar[0] >= START && bar[0] < END);
+  const history = readJson(`${root}/bars/${symbol}.json`);
+  const bars = history?.filter(bar => bar[0] >= START && bar[0] < END);
   if (!bars?.length) continue;
   covered++;
   const consecutive = [];
@@ -96,10 +98,12 @@ for (const symbol of symbols) {
     consecutive[i] = bars[i][0] === bars[i - 1]?.[0] + H ? consecutive[i - 1] + 1 : 1;
   }
 
-  const deriv = mode === "run" ? readJson(`${root}/deriv/${symbol}.json`) : null;
+  const deriv = mode === "need" ? null : readJson(`${root}/deriv/${symbol}.json`);
+  const historyOffset = study ? history.findIndex(bar => bar[0] === bars[0][0]) : 0;
   const dates = new Set();
   for (let i = 335; i < bars.length; i++) {
     const time = bars[i][0] + H;
+    if (mode === "study-train" && time >= SPLIT) break;
     if (time >= END || consecutive[i] < 336 || !isEarly(bars, i)) continue;
     const main = trade(bars, i, MAIN);
     if (main.missing) {
@@ -110,6 +114,30 @@ for (const symbol of symbols) {
 
     dates.add(date(time));
     dates.add(date(time - 4 * H));
+    if (study && (mode === "study-train" || time >= SPLIT)) {
+      const recent = bars.slice(i - 168, i);
+      const [, , , , close, qv, tbq] = bars[i];
+      const baseline = median(recent.map(bar => bar[5]));
+      let high = -Infinity;
+      const index = i + historyOffset;
+      for (let j = index - 1; j >= Math.max(0, index - 720); j--) {
+        if (history[j + 1][0] - history[j][0] !== H) break;
+        high = Math.max(high, history[j][2]);
+      }
+      const now = deriv?.oi[time];
+      const previous = deriv?.oi[time - 4 * H];
+      rows.push({
+        symbol, time, main: main.gross, oiNow: now ?? null,
+        F1: Number.isFinite(now) && previous > 0 ? now / previous - 1 : null,
+        F3: fundingBefore(deriv?.fr ?? [], time),
+        F4: baseline > 0 ? qv / baseline : null,
+        F5: qv > 0 ? tbq / qv : null,
+        F6: Math.max(...recent.map(bar => bar[2])) / Math.min(...recent.map(bar => bar[3])) - 1,
+        F7: high > 0 ? close / high - 1 : null,
+        F9: close / bars[i - 1][4] - 1,
+        F10: old.has(symbol) ? "老币" : "新币",
+      });
+    }
     if (mode === "run") {
       const reference = trade(bars, i, REFERENCE);
       if (reference.missing) referenceDropped[reference.missing]++;
@@ -125,6 +153,11 @@ for (const symbol of symbols) {
     i = main.exit;
   }
   if (dates.size) need[symbol] = [...dates].sort();
+}
+
+if (study) {
+  console.log(JSON.stringify(rows));
+  process.exit(0);
 }
 
 const filesNeeded = Object.entries(need).flatMap(([symbol, days]) =>
