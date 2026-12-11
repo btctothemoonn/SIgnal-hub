@@ -63,6 +63,7 @@ class Binance:
     def __init__(self, key, secret, testnet=False):
         self.key, self.secret = key, secret
         self.base = 'https://demo-fapi.binance.com' if testnet else 'https://fapi.binance.com'
+        self.signed_base = self.base
         self.offset = 0
         self.synced_at = 0
         self.metadata_at = 0
@@ -81,7 +82,7 @@ class Binance:
         params = {**(params or {}), 'timestamp': int(time.time() * 1000 + self.offset), 'recvWindow': 5000}
         query = urllib.parse.urlencode(params)
         query += '&signature=' + hmac.new(self.secret.encode(), query.encode(), hashlib.sha256).hexdigest()
-        return http_json(self.base + path + '?' + query, headers={'X-MBX-APIKEY': self.key}, method=method)
+        return http_json(self.signed_base + path + '?' + query, headers={'X-MBX-APIKEY': self.key}, method=method)
 
     def metadata(self, symbol):
         if not isinstance(symbol, str):
@@ -145,25 +146,7 @@ class Binance:
                                   notional=abs(qty * float(row['markPrice'])), entryPrice=float(row['entryPrice']),
                                   markPrice=float(row['markPrice']), unrealizedPnl=float(row['unRealizedProfit']),
                                   liquidationPrice=float(row['liquidationPrice']) or None, leverage=int(row['leverage'])))
-        regular = self.call('GET', '/fapi/v1/openOrders')
-        algos = self.call('GET', '/fapi/v1/openAlgoOrders')
-        if isinstance(algos, dict):
-            if not isinstance(algos.get('orders'), list):
-                raise TradeError('Cannot confirm conditional open orders')
-            algos = algos['orders']
-        orders = []
-        for row, algo in [(r, False) for r in regular] + [(r, True) for r in algos]:
-            pair = row['symbol']
-            if not pair.endswith('USDT'):
-                raise TradeError('Unsupported pending contract')
-            orders.append(dict(id=('algo:' + str(row['algoId'])) if algo else str(row['orderId']),
-                               symbol=pair[:-4], side=row['side'].lower(), type=row.get('orderType', row.get('type', 'limit')),
-                               price=float(row.get('price') or row.get('triggerPrice') or row.get('stopPrice') or 0) or None,
-                               size=max(0, float(row.get('quantity') or row.get('origQty') or 0) - float(row.get('executedQty') or 0)),
-                               reduceOnly=truth(row.get('reduceOnly')) or truth(row.get('closePosition')),
-                               markPrice=marks.get(pair) or self.price(pair[:-4]),
-                               clientOrderId=row.get('clientAlgoId') if algo else row.get('clientOrderId'),
-                               status='open', createdAt=int(row.get('time') or row.get('createTime') or 0)))
+        orders = self.open_orders(self.call('GET', '/fapi/v1/openOrders'), self.call('GET', '/fapi/v1/openAlgoOrders'), marks)
         realized = Decimal(0)
         for kind in (('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') if include_pnl else ()):
             for page in range(1, 101):
@@ -177,6 +160,26 @@ class Binance:
                 raise TradeError('Daily PnL history incomplete')
         return dict(equity=float(account['totalMarginBalance']), availableBalance=float(account['availableBalance']),
                     positions=positions, orders=orders, realized=float(realized))
+
+    def open_orders(self, regular, algos, marks):
+        if isinstance(algos, dict):
+            if not isinstance(algos.get('orders'), list):
+                raise TradeError('Cannot confirm conditional open orders')
+            algos = algos['orders']
+        orders = []
+        for row, algo in [(r, False) for r in regular] + [(r, True) for r in algos]:
+            pair = row['symbol']
+            if not pair.endswith('USDT'):
+                raise TradeError('Unsupported pending contract')
+            orders.append(dict(id=('algo:' + str(row['algoId'])) if algo else str(row['orderId']),
+                               symbol=pair[:-4], side=row['side'].lower(), type=row.get('orderType', row.get('type', 'limit')),
+                               price=next((float(v) for v in (row.get('price'), row.get('triggerPrice'), row.get('stopPrice')) if v and float(v)), None),
+                               size=max(0, float(row.get('quantity') or row.get('origQty') or 0) - float(row.get('executedQty') or 0)),
+                               reduceOnly=truth(row.get('reduceOnly')) or truth(row.get('closePosition')),
+                               markPrice=marks.get(pair) or self.price(pair[:-4]),
+                               clientOrderId=row.get('clientAlgoId') if algo else row.get('clientOrderId'),
+                               status='open', createdAt=int(row.get('time') or row.get('createTime') or 0)))
+        return orders
 
     def submit(self, order):
         params = dict(symbol=order['symbol'] + 'USDT', side=order['side'].upper(), quantity=order['qty'], reduceOnly=str(order['reduceOnly']).lower())
@@ -228,6 +231,131 @@ class Binance:
             self.call('DELETE', '/fapi/v1/algoOrder', {'algoId': order_id[5:]})
         else:
             self.call('DELETE', '/fapi/v1/order', {'symbol': symbol + 'USDT', 'orderId': order_id})
+        return dict(id=order_id, status='cancel_requested')
+
+
+class BinancePortfolio(Binance):
+    """Portfolio Margin (unified) account: signed UM calls on papi; market data stays on fapi.
+
+    Field names follow binance-connector-python's portfolio-margin models. PM UM positions are
+    always cross-margined against the unified account, so the isolated-margin step is skipped;
+    one-way mode, leverage and every engine risk limit still apply. Equity is the unified
+    account equity in USD, so keep only USDT/USDC in this account.
+    """
+
+    def __init__(self, key, secret):
+        super().__init__(key, secret, False)
+        self.signed_base = 'https://papi.binance.com'
+
+    def prepare(self, symbol, leverage):
+        if truth(self.call('GET', '/papi/v1/um/positionSide/dual')['dualSidePosition']):
+            raise TradeError('Binance hedge mode is unsupported; configure one-way mode', 409)
+        pair = symbol + 'USDT'
+        brackets = self.call('GET', '/papi/v1/um/leverageBracket', {'symbol': pair})
+        if not brackets or leverage > max(int(b['initialLeverage']) for b in brackets[0]['brackets']):
+            raise TradeError('Leverage exceeds exchange market maximum', 409)
+        result = self.call('POST', '/papi/v1/um/leverage', {'symbol': pair, 'leverage': leverage})
+        verify = self.call('GET', '/papi/v1/um/positionRisk', {'symbol': pair})
+        if int(result['leverage']) != leverage or any(p.get('positionSide', 'BOTH') != 'BOTH' or int(p['leverage']) != leverage for p in verify):
+            raise TradeError('Cannot confirm one-way leverage', 409)
+
+    def income(self, kind, since):
+        # /papi/v1/um/income has no page parameter: walk startTime (inclusive), dedupe by tranId.
+        seen, total, start = set(), Decimal(0), int(since * 1000)
+        for _ in range(100):
+            rows = self.call('GET', '/papi/v1/um/income', {'incomeType': kind, 'startTime': start, 'limit': 1000})
+            if any(r.get('asset', 'USDT') != 'USDT' for r in rows):
+                raise TradeError('Non-USDT fee/PnL history unsupported; disable fee-token discount')
+            for r in rows:
+                if r['tranId'] not in seen:
+                    seen.add(r['tranId'])
+                    total += Decimal(r['income'])
+            if len(rows) < 1000:
+                return total
+            last = max(int(r['time']) for r in rows)
+            if last <= start:
+                break
+            start = last
+        raise TradeError('Daily PnL history incomplete')
+
+    def snapshot(self, since, *, include_pnl=True):
+        account = self.call('GET', '/papi/v1/account')
+        if truth(self.call('GET', '/papi/v1/um/positionSide/dual')['dualSidePosition']):
+            raise TradeError('One-way mode required')
+        risks = self.call('GET', '/papi/v1/um/positionRisk')
+        marks = {r['symbol']: float(r['markPrice']) for r in risks}
+        positions = []
+        for row in risks:
+            qty = float(row['positionAmt'])
+            if qty == 0:
+                continue
+            if row.get('positionSide', 'BOTH') != 'BOTH' or not row['symbol'].endswith('USDT'):
+                raise TradeError('Unsupported account positions; USDT one-way account required')
+            positions.append(dict(symbol=row['symbol'][:-4], side='long' if qty > 0 else 'short', size=abs(qty),
+                                  notional=abs(qty * float(row['markPrice'])), entryPrice=float(row['entryPrice']),
+                                  markPrice=float(row['markPrice']), unrealizedPnl=float(row['unRealizedProfit']),
+                                  liquidationPrice=float(row.get('liquidationPrice') or 0) or None, leverage=int(row['leverage'])))
+        orders = self.open_orders(self.call('GET', '/papi/v1/um/openOrders'), self.call('GET', '/papi/v1/um/algo/openAlgoOrders'), marks)
+        realized = sum((self.income(kind, since) for kind in (('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') if include_pnl else ())), Decimal(0))
+        return dict(equity=float(account['accountEquity']), availableBalance=float(account['totalAvailableBalance']),
+                    positions=positions, orders=orders, realized=float(realized))
+
+    def submit(self, order):
+        pair = order['symbol'] + 'USDT'
+        params = dict(symbol=pair, side=order['side'].upper(), quantity=order['qty'], reduceOnly=str(order['reduceOnly']).lower())
+        trigger = order.get('trigger')
+        if trigger:
+            params.update(algoType='CONDITIONAL', type='STOP_MARKET' if trigger == 'sl' else 'TAKE_PROFIT_MARKET',
+                          triggerPrice=order['price'], workingType='MARK_PRICE', clientAlgoId=order['cid'])
+            path = '/papi/v1/um/algo/order'
+        else:
+            params.update(type='LIMIT', price=order['price'], timeInForce=order['tif'],
+                          newClientOrderId=order['cid'], newOrderRespType='RESULT', positionSide='BOTH')
+            path = '/papi/v1/um/order'
+        try:
+            response = self.call('POST', path, params)
+        except ExchangeFailure as exc:
+            if exc.code is not None and exc.code not in (-1006, -1007):
+                return dict(id='', status='rejected', filled=0, price=0, warning=str(exc))
+            raise
+        if trigger:
+            return dict(id='algo:' + str(response['algoId']), status='open', filled=0, price=0)
+        result = normalized_binance(response)
+        if result['filled'] and not result['price']:
+            # The PM new-order response carries no avgPrice; read it back. If that read fails the
+            # engine sees filled>0 with price 0, keeps the intent uncertain and reconciles by query.
+            try:
+                result = normalized_binance(self.call('GET', '/papi/v1/um/order', {'symbol': pair, 'orderId': response['orderId']}))
+            except ExchangeFailure:
+                pass
+        return result
+
+    def query(self, symbol, cid, trigger=False):
+        pair = symbol + 'USDT'
+        try:
+            if trigger:
+                row = self.call('GET', '/papi/v1/um/algo/algoOrder', {'clientAlgoId': cid})
+                actual = row.get('actualOrderId')
+                if actual and str(actual) != '0':
+                    result = normalized_binance(self.call('GET', '/papi/v1/um/order', {'symbol': pair, 'orderId': actual}))
+                    result['id'] = 'algo:' + str(row['algoId'])
+                    return result
+                result = normalized_binance(row, True)
+                result.update(filled=0, price=0)
+                if result['status'] == 'filled':
+                    result['status'] = 'uncertain'
+                return result
+            return normalized_binance(self.call('GET', '/papi/v1/um/order', {'symbol': pair, 'origClientOrderId': cid}))
+        except ExchangeFailure as exc:
+            if exc.code in (-2013, -2011):
+                return None  # Absence is NOT permission to resubmit.
+            raise
+
+    def cancel(self, symbol, order_id):
+        if order_id.startswith('algo:'):
+            self.call('DELETE', '/papi/v1/um/algo/order', {'algoId': order_id[5:]})
+        else:
+            self.call('DELETE', '/papi/v1/um/order', {'symbol': symbol + 'USDT', 'orderId': order_id})
         return dict(id=order_id, status='cancel_requested')
 
 
@@ -376,7 +504,11 @@ class Hyperliquid:
 
 def configured_adapters(env):
     adapters = {}
-    if env.get('BINANCE_TRADE_API_KEY') and env.get('BINANCE_TRADE_API_SECRET'):
+    if env.get('BINANCE_TRADE_API_KEY') and env.get('BINANCE_TRADE_API_SECRET') and env.get('BINANCE_TRADE_ACCOUNT', 'standard') == 'portfolio':
+        if env.get('BINANCE_TRADE_TESTNET', 'true').lower() == 'true':
+            raise TradeError('Binance portfolio margin has no testnet; set BINANCE_TRADE_TESTNET=false')
+        adapters['binance'] = BinancePortfolio(env['BINANCE_TRADE_API_KEY'], env['BINANCE_TRADE_API_SECRET'])
+    elif env.get('BINANCE_TRADE_API_KEY') and env.get('BINANCE_TRADE_API_SECRET'):
         adapters['binance'] = Binance(env['BINANCE_TRADE_API_KEY'], env['BINANCE_TRADE_API_SECRET'], env.get('BINANCE_TRADE_TESTNET', 'true').lower() == 'true')
     if env.get('HL_ACCOUNT_ADDRESS') and env.get('HL_AGENT_PRIVATE_KEY'):
         adapters['hyperliquid'] = Hyperliquid(env['HL_ACCOUNT_ADDRESS'], env['HL_AGENT_PRIVATE_KEY'], env.get('HL_TRADE_TESTNET', 'true').lower() == 'true')

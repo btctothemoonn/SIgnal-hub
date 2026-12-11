@@ -2,7 +2,7 @@
 // TEMPORARY: one-shot Binance trader key entry. Delete after setup.
 import { useState, type FormEvent } from 'react';
 
-type Result = { ok: true; keyTail: string; usdtBalance: number | null; usdtAvailable: number | null; warnings: string[] } | { ok: false; error: string };
+type Result = { ok: true; keyTail: string; accountMode: 'standard' | 'portfolio'; usdtBalance: number | null; usdtAvailable: number | null; warnings: string[] } | { ok: false; error: string };
 const input = 'h-11 rounded-md border border-workspace-line-strong bg-workspace-surface-raised px-3 font-mono text-sm text-foreground outline-none focus:border-accent/60';
 
 export function KeySetupForm() {
@@ -28,7 +28,7 @@ export function KeySetupForm() {
     return (
       <div className="mt-5 space-y-2 rounded-md border border-workspace-line-strong p-4 text-sm">
         <p className="font-bold text-success">验证通过，已保存（Key 尾号 {result.keyTail}）</p>
-        <p>合约 USDT 余额 {result.usdtBalance ?? '—'}，可用 {result.usdtAvailable ?? '—'}</p>
+        <p>{result.accountMode === 'portfolio' ? '统一账户权益（USD）' : '合约 USDT 余额'} {result.usdtBalance ?? '—'}，可用 {result.usdtAvailable ?? '—'}</p>
         {result.warnings.map(w => <p key={w} className="text-danger">⚠ {w}</p>)}
         <p className="text-muted">告诉 Claude「填好了」，它会把密钥移进交易服务并关闭这个入口。</p>
       </div>

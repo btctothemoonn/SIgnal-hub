@@ -55,6 +55,11 @@ run `python -m trader.server` with only the trader environment in that process.
 Binance: dedicated USDM subaccount, USDT collateral, one-way mode, IP allowlist,
 read/futures only. No withdrawals/transfers/spot. Existing cross positions are
 rejected for opening; the service sets and verifies isolated leverage.
+Binance Portfolio Margin (unified) account: set `BINANCE_TRADE_ACCOUNT=portfolio` (mainnet only).
+Signed UM calls go to `papi.binance.com` (`/papi/v1/um/*`, SL/TP via `/papi/v1/um/algo/*`);
+market data stays on fapi. PM positions are always cross-margined, so the isolated step is
+skipped; one-way mode, leverage and every engine limit still apply. Equity/daily loss use
+the unified account equity, so keep only USDT/USDC in that account.
 Hyperliquid: authorized API/agent wallet private key plus the **trading account**
 address, not the agent address. Mainnet/testnet authorizations are separate.
 Only native perpetual symbols are supported (e.g. `1000PEPE` on Binance, `kPEPE`

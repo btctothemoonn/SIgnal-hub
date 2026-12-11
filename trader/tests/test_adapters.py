@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from trader.adapters import Binance, Hyperliquid, ExchangeFailure, hl_tick, configured_adapters
+from trader.adapters import Binance, BinancePortfolio, Hyperliquid, ExchangeFailure, hl_tick, configured_adapters
 from trader.core import TradeError
 
 
@@ -107,6 +107,120 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result['filled'], 2)
         self.assertEqual(result['id'], 'algo:12')
         self.assertEqual(calls[-1][1]['orderId'], '123')
+
+
+    def test_portfolio_routes_signed_calls_to_papi(self):
+        a = BinancePortfolio('fake', 'fake')
+        self.assertEqual(a.base, 'https://fapi.binance.com')
+        self.assertEqual(a.signed_base, 'https://papi.binance.com')
+        calls = []
+        def call(method, path, params):
+            calls.append((method, path, params))
+            if 'algo' in path:
+                return dict(algoId=77, algoStatus='NEW')
+            if method == 'GET':
+                return dict(orderId=5, status='FILLED', executedQty='2', avgPrice='100.5')
+            return dict(orderId=5, status='FILLED', executedQty='2', cumQty='2', price='101')  # PM: no avgPrice
+        a.call = call
+        plan = dict(cid='sh9', symbol='BTC', side='buy', qty='2', price='101', reduceOnly=False, tif='IOC')
+        r = a.submit(plan)
+        self.assertEqual((r['filled'], r['price']), (2, 100.5))
+        self.assertEqual(calls[0][1], '/papi/v1/um/order')
+        self.assertEqual(calls[0][2]['newOrderRespType'], 'RESULT')
+        self.assertEqual(calls[1][:2], ('GET', '/papi/v1/um/order'))
+        self.assertEqual(calls[1][2], {'symbol': 'BTCUSDT', 'orderId': 5})
+        plan.update(trigger='sl', reduceOnly=True, side='sell')
+        self.assertEqual(a.submit(plan)['id'], 'algo:77')
+        self.assertEqual(calls[2][1], '/papi/v1/um/algo/order')
+        self.assertEqual((calls[2][2]['algoType'], calls[2][2]['type'], calls[2][2]['triggerPrice'], calls[2][2]['reduceOnly']),
+                         ('CONDITIONAL', 'STOP_MARKET', '101', 'true'))
+        a.cancel('BTC', 'algo:77')
+        self.assertEqual(calls[3], ('DELETE', '/papi/v1/um/algo/order', {'algoId': '77'}))
+        a.cancel('BTC', '5')
+        self.assertEqual(calls[4], ('DELETE', '/papi/v1/um/order', {'symbol': 'BTCUSDT', 'orderId': '5'}))
+
+    def test_portfolio_fill_without_price_stays_unpriced_when_readback_fails(self):
+        a = BinancePortfolio('fake', 'fake')
+        def call(method, path, params):
+            if method == 'GET':
+                raise ExchangeFailure(-1007)
+            return dict(orderId=5, status='FILLED', executedQty='2')
+        a.call = call
+        r = a.submit(dict(cid='sh9', symbol='BTC', side='buy', qty='2', price='101', reduceOnly=False, tif='IOC'))
+        self.assertEqual((r['filled'], r['price']), (2, 0))  # engine treats this as uncertain
+
+    def test_portfolio_prepare_skips_isolated_but_checks_mode_and_leverage(self):
+        a = BinancePortfolio('fake', 'fake')
+        paths = []
+        def call(method, path, params=None):
+            paths.append(path)
+            if path.endswith('/dual'):
+                return dict(dualSidePosition=False)
+            if path.endswith('/leverageBracket'):
+                return [dict(brackets=[dict(initialLeverage=20)])]
+            if path.endswith('/leverage'):
+                return dict(leverage=3)
+            return [dict(symbol='BTCUSDT', positionAmt='0', leverage='3', positionSide='BOTH')]
+        a.call = call
+        a.prepare('BTC', 3)
+        self.assertTrue(all(p.startswith('/papi/') for p in paths))
+        self.assertFalse(any('marginType' in p for p in paths))
+        a.call = lambda *args: {'dualSidePosition': True}
+        with self.assertRaises(TradeError):
+            a.prepare('BTC', 3)
+
+    def test_portfolio_snapshot_income_paging_and_algo_query(self):
+        a = BinancePortfolio('fake', 'fake')
+        income_calls = []
+        def call(method, path, params=None):
+            if path == '/papi/v1/account':
+                return dict(accountEquity='1200', totalAvailableBalance='800')
+            if path.endswith('/dual'):
+                return dict(dualSidePosition=False)
+            if path.endswith('/positionRisk'):
+                return [dict(symbol='ETHUSDT', positionAmt='-1', markPrice='2000', entryPrice='2100', unRealizedProfit='100',
+                             liquidationPrice='0', leverage='3', positionSide='BOTH')]
+            if path == '/papi/v1/um/openOrders':
+                return []
+            if path == '/papi/v1/um/algo/openAlgoOrders':
+                return [dict(symbol='ETHUSDT', algoId=8, side='BUY', triggerPrice='2200', price='0', quantity='1', reduceOnly=True,
+                             orderType='STOP_MARKET', clientAlgoId='shx', createTime=1)]
+            if path.endswith('/income'):
+                income_calls.append(params)
+                if params['incomeType'] != 'REALIZED_PNL':
+                    return []
+                if params['startTime'] == 0:  # full page, last row repeats at the boundary
+                    return [dict(tranId=i, income='-1', asset='USDT', time=i // 2) for i in range(1000)]
+                return [dict(tranId=999, income='-1', asset='USDT', time=499), dict(tranId=1000, income='-1', asset='USDT', time=500)]
+            raise AssertionError(path)
+        a.call = call
+        s = a.snapshot(0)
+        self.assertEqual((s['equity'], s['availableBalance'], s['realized']), (1200, 800, -1001))
+        self.assertEqual(income_calls[1]['startTime'], 499)
+        self.assertNotIn('page', income_calls[0])
+        self.assertEqual(s['positions'][0]['side'], 'short')
+        self.assertEqual((s['orders'][0]['id'], s['orders'][0]['price']), ('algo:8', 2200))
+        self.assertTrue(s['orders'][0]['reduceOnly'])
+
+        calls = []
+        def triggered(method, path, params=None):
+            calls.append((path, params))
+            if path.endswith('/algo/algoOrder'):
+                return dict(algoId=8, algoStatus='FINISHED', actualOrderId='99', actualPrice='2200')
+            return dict(orderId=99, status='FILLED', executedQty='1', avgPrice='2200')
+        a.call = triggered
+        r = a.query('ETH', 'shx', trigger=True)
+        self.assertEqual((r['id'], r['status'], r['filled']), ('algo:8', 'filled', 1))
+        self.assertEqual(calls[0][1], {'clientAlgoId': 'shx'})
+        self.assertEqual(calls[1][1], {'symbol': 'ETHUSDT', 'orderId': '99'})
+        a.call = lambda *args: (_ for _ in ()).throw(ExchangeFailure(-2013))
+        self.assertIsNone(a.query('ETH', 'shx', trigger=True))
+
+    def test_portfolio_config_requires_mainnet(self):
+        env = dict(BINANCE_TRADE_API_KEY='k', BINANCE_TRADE_API_SECRET='s', BINANCE_TRADE_ACCOUNT='portfolio')
+        with self.assertRaises(TradeError):
+            configured_adapters(env)
+        self.assertIsInstance(configured_adapters({**env, 'BINANCE_TRADE_TESTNET': 'false'})['binance'], BinancePortfolio)
 
 
 if __name__ == '__main__':

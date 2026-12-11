@@ -31,7 +31,7 @@ await assert.rejects(handleKeySetup(req(good), { env, fetch: async () => Respons
 
 const file = dir();
 const ok = await handleKeySetup(req(good), { env, fetch: fake(), file });
-assert.deepEqual(ok, { ok: true, keyTail: 'KKKK', usdtBalance: 100, usdtAvailable: 90, warnings: [] });
+assert.deepEqual(ok, { ok: true, keyTail: 'KKKK', accountMode: 'standard', usdtBalance: 100, usdtAvailable: 90, warnings: [] });
 const saved = JSON.parse(readFileSync(file, 'utf8'));
 assert.equal(saved.apiKey, key); assert.equal(saved.apiSecret, secret);
 assert.match(saved.pinHash, /^scrypt\$[a-f0-9]{32}\$[a-f0-9]{64}$/);
@@ -46,3 +46,16 @@ const diag = async url => {
 };
 await assert.rejects(handleKeySetup(req(good), { env, fetch: diag, file: dir() }), e => /现货账户：通过/.test(e.message) && /合约 关/.test(e.message) && /统一账户（papi）：币安拒绝/.test(e.message) && !e.message.includes(secret));
 console.log('diagnose ok');
+
+const pm = async url => {
+  if (url.includes('/fapi/')) return Response.json({ code: -2015, msg: 'Invalid API-key, IP, or permissions for action' }, { status: 401 });
+  if (url.includes('/papi/v1/account')) return Response.json({ accountEquity: '1500.5', totalAvailableBalance: '1200' });
+  if (url.includes('/papi/v1/um/positionSide/dual')) return Response.json({ dualSidePosition: false });
+  if (url.includes('apiRestrictions')) return Response.json({ ipRestrict: true, enableFutures: false, enablePortfolioMarginTrading: true });
+  throw new Error(url);
+};
+const pmFile = dir();
+const pmOk = await handleKeySetup(req(good), { env, fetch: pm, file: pmFile });
+assert.deepEqual(pmOk, { ok: true, keyTail: 'KKKK', accountMode: 'portfolio', usdtBalance: 1500.5, usdtAvailable: 1200, warnings: [] });
+assert.equal(JSON.parse(readFileSync(pmFile, 'utf8')).accountMode, 'portfolio');
+console.log('portfolio ok');

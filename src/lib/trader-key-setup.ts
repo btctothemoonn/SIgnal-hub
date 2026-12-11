@@ -44,17 +44,26 @@ async function signedGet(fetcher: Fetch, base: string, path: string, key: string
   return data;
 }
 
-export type SetupResult = { ok: true; keyTail: string; usdtBalance: number | null; usdtAvailable: number | null; warnings: string[] };
+export type AccountMode = 'standard' | 'portfolio';
+export type SetupResult = { ok: true; keyTail: string; accountMode: AccountMode; usdtBalance: number | null; usdtAvailable: number | null; warnings: string[] };
 
 export async function verifyKey(key: string, secret: string, fetcher: Fetch = fetch): Promise<Omit<SetupResult, 'ok' | 'keyTail'>> {
-  let balances: unknown;
-  try { balances = await signedGet(fetcher, 'https://fapi.binance.com', '/fapi/v2/balance', key, secret); }
-  catch (error) {
+  const num = (v: unknown) => (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+  let accountMode: AccountMode = 'standard', usdtBalance: number | null = null, usdtAvailable: number | null = null;
+  try {
+    const balances = await signedGet(fetcher, 'https://fapi.binance.com', '/fapi/v2/balance', key, secret) as unknown;
+    const usdt = Array.isArray(balances) ? balances.find(b => b?.asset === 'USDT') : null;
+    usdtBalance = num(usdt?.balance); usdtAvailable = num(usdt?.availableBalance);
+  } catch (error) {
     if (!(error instanceof SetupError) || error.status !== 400) throw error;
-    throw new SetupError(`${error.message}\n诊断（服务器 IP 43.128.146.48 发出）：\n${await diagnose(key, secret, fetcher)}`);
+    // Portfolio Margin (unified) accounts reject fapi; their UM endpoints live on papi.
+    try {
+      const account = await signedGet(fetcher, 'https://papi.binance.com', '/papi/v1/account', key, secret);
+      accountMode = 'portfolio'; usdtBalance = num(account?.accountEquity); usdtAvailable = num(account?.totalAvailableBalance);
+    } catch {
+      throw new SetupError(`${error.message}\n诊断（服务器 IP 43.128.146.48 发出）：\n${await diagnose(key, secret, fetcher)}`);
+    }
   }
-  const usdt = Array.isArray(balances) ? balances.find(b => b?.asset === 'USDT') : null;
-  const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : null);
   const warnings: string[] = [];
   let r: Record<string, unknown> | null = null;
   try { r = await signedGet(fetcher, 'https://api.binance.com', '/sapi/v1/account/apiRestrictions', key, secret); }
@@ -66,14 +75,19 @@ export async function verifyKey(key: string, secret: string, fetcher: Fetch = fe
     if (r.permitsUniversalTransfer) bad.push('万向划转');
     if (r.enableSpotAndMarginTrading) bad.push('现货/杠杆交易');
     if (bad.length) throw new SetupError(`这个 key 开了「${bad.join('、')}」权限，请关掉后再提交`);
-    if (!r.enableFutures) throw new SetupError('这个 key 没开「合约」权限');
     if (!r.ipRestrict) throw new SetupError('这个 key 没设 IP 白名单，请只允许 43.128.146.48');
+    if (accountMode === 'standard' && !r.enableFutures) throw new SetupError('这个 key 没开「合约」权限');
+    if (accountMode === 'portfolio' && r.enablePortfolioMarginTrading === false) {
+      warnings.push('这个 key 没开「统一账户交易」权限：只读能用，下单会被币安拒绝');
+    }
   }
   try {
-    const dual = await signedGet(fetcher, 'https://fapi.binance.com', '/fapi/v1/positionSide/dual', key, secret);
-    if (dual?.dualSidePosition === true) warnings.push('合约账户现在是「双向持仓」，交易服务要求「单向持仓」，请在币安合约设置里改掉');
-  } catch { warnings.push('读不到持仓模式，请确认合约账户是「单向持仓」'); }
-  return { usdtBalance: num(usdt?.balance), usdtAvailable: num(usdt?.availableBalance), warnings };
+    const dual = accountMode === 'portfolio'
+      ? await signedGet(fetcher, 'https://papi.binance.com', '/papi/v1/um/positionSide/dual', key, secret)
+      : await signedGet(fetcher, 'https://fapi.binance.com', '/fapi/v1/positionSide/dual', key, secret);
+    if (dual?.dualSidePosition === true) warnings.push('合约现在是「双向持仓」，交易服务要求「单向持仓」，请在币安合约设置里改掉');
+  } catch { warnings.push('读不到持仓模式，请确认合约是「单向持仓」'); }
+  return { accountMode, usdtBalance, usdtAvailable, warnings };
 }
 
 async function diagnose(key: string, secret: string, fetcher: Fetch): Promise<string> {
@@ -111,7 +125,7 @@ export async function handleKeySetup(request: Request, options: { env?: Env; fet
   if (!/^\d{6,12}$/.test(pin)) throw new SetupError('下单 PIN 要 6–12 位数字');
   if (await access(file).then(() => true, () => false)) throw new SetupError('已经提交过一次，等 Claude 处理完再说', 409);
   const checked = await verifyKey(key, secret, options.fetch);
-  const record = JSON.stringify({ apiKey: key, apiSecret: secret, pinHash: await hashPin(pin), savedAt: new Date().toISOString() });
+  const record = JSON.stringify({ apiKey: key, apiSecret: secret, accountMode: checked.accountMode, pinHash: await hashPin(pin), savedAt: new Date().toISOString() });
   await mkdir(dirname(file), { recursive: true });
   try { await writeFile(file, record, { flag: 'wx', mode: 0o600 }); }
   catch { throw new SetupError('已经提交过一次，等 Claude 处理完再说', 409); }
