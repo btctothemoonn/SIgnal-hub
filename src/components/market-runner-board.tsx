@@ -15,6 +15,8 @@ import { liveHint, liveWinRate } from "@/lib/scorecard-format";
 
 type Ticker = MarketRunnerBoardData["tickers"][number];
 type Liquidation = { longUsdt: number; shortUsdt: number };
+type EarlyData = MarketRunnerBoardData["early"];
+type RunnerBoardPayload = Omit<MarketRunnerBoardData, "early"> & { early?: EarlyData };
 
 const HOUR_MS = 3_600_000;
 const REFRESH_MIN_GAP_MS = 15_000;
@@ -313,15 +315,16 @@ function FlowRow({ wave }: { wave: AlertWave }) {
   );
 }
 
-function Column({ label, dot, count, rule, note, empty, more, children }: {
-  label: string; dot: string; count: string; rule: string; note: ReactNode; empty: string; more?: ReactNode; children: ReactNode[];
+function Column({ label, dot, count, badge, rule, note, empty, more, children }: {
+  label: string; dot: string; count: string; badge?: ReactNode; rule: string; note: ReactNode; empty: string; more?: ReactNode; children: ReactNode[];
 }) {
   return (
     <section aria-label={label} className="min-w-0">
-      <header className="mb-1 flex items-baseline gap-2">
+      <header className={`mb-1 flex items-baseline gap-2 ${badge ? "flex-wrap" : ""}`}>
         <span aria-hidden className={`size-2 shrink-0 self-center rounded-full ${dot}`} />
         <h2 className="text-base font-bold text-foreground">{label}</h2>
         <span className="text-xs font-semibold text-muted">{count}</span>
+        {badge}
       </header>
       <p className="mb-2.5 text-xs text-muted">{rule}</p>
       {children.length ? <ul className="grid min-w-0 gap-3">{children}</ul>
@@ -332,7 +335,60 @@ function Column({ label, dot, count, rule, note, empty, more, children }: {
   );
 }
 
-export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBoardData }) {
+const earlyTradeLabels = { open: "持仓中", closed: "已平仓", incomplete: "数据不足" };
+
+function EarlySignalRow({ signal }: { signal: EarlyData["signals"][number] }) {
+  const { symbol, signalAt, entryPrice, change1hPct, volumeMultiple, f5, f7, currentPct, status } = signal;
+  const metrics = [
+    { label: "进场价", value: price(entryPrice), className: "font-mono" },
+    { label: "1h 涨幅", value: pct(change1hPct), className: tone(change1hPct) },
+    { label: "放量", value: volumeMultiple == null ? "—" : `${volumeMultiple.toFixed(1)} 倍` },
+    { label: "主动买入", value: f5 == null ? "—" : `${(f5 * 100).toFixed(1)}%` },
+    { label: "距30天高点", value: f7 == null ? "—" : pct(f7 * 100) },
+    { label: "当前涨跌", value: pct(currentPct), className: tone(currentPct) },
+    { label: "状态", value: earlyTradeLabels[status] },
+  ];
+  return (
+    <li className="min-w-0 rounded-xl bg-workspace-surface px-3 py-2">
+      <dl className="grid grid-cols-5 items-start gap-x-1.5 gap-y-2 text-[11px] leading-tight text-muted [overflow-wrap:anywhere] min-[1440px]:grid-cols-[1fr_1.25fr_repeat(7,minmax(0,1fr))]">
+        <div className="min-w-0">
+          <dt className="sr-only">币</dt>
+          <dd><SymbolLink symbol={symbol} /></dd>
+        </div>
+        <div className="col-span-2 min-w-0 min-[1440px]:col-span-1">
+          <dt className="sr-only">信号时间</dt>
+          <dd><time className="tabular-nums" dateTime={new Date(signalAt).toISOString()}>{dateTimeFormatter.format(signalAt)}</time></dd>
+        </div>
+        {metrics.map(({ label, value, className }) => (
+          <div key={label} className="min-w-0">
+            <dt>{label}</dt>
+            <dd className={`font-semibold tabular-nums ${className ?? "text-foreground"}`}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </li>
+  );
+}
+
+function EarlyColumn({ early }: { early: EarlyData }) {
+  const { signals, stats, pushStatus, backtest } = early;
+  const badge = pushStatus === "braked" ? { label: "已自动停推", tone: "bg-warning-soft text-warning" }
+    : pushStatus === "on" ? { label: "推送中", tone: "bg-success-soft text-success" }
+      : { label: "未推送", tone: "bg-workspace-surface text-muted" };
+  return (
+    <Column label="起涨点 · 试运行" dot="bg-accent" count={`近 72 小时 ${signals.length} 个`}
+      badge={<span className={`ml-auto shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${badge.tone}`}>{badge.label}</span>}
+      rule="突破 24 小时高点、1 小时涨 ≥3%、放量 ≥3 倍，且离 30 天高点 ≤8.6%、主动买入 ≥55.5%。"
+      empty="近 72 小时没有起涨点信号"
+      note={<>回测 5–11 月：验证段 {backtest.validation.trades} 笔、盈亏比 {backtest.validation.profitFactor.toFixed(2)}，全样本 {backtest.full.trades} 笔、{backtest.full.profitFactor.toFixed(2)}。胜率约 4 成，靠少数大涨盈利；止损 −15%，从最高收盘回撤 25% 离场。实盘：已平仓 {stats.closedTrades} 笔、盈亏比 {stats.profitFactor?.toFixed(2) ?? "—"}，持仓中 {stats.openTrades} 笔。</>}>
+      {[...signals].sort((a, b) => b.signalAt - a.signalAt).map(signal => (
+        <EarlySignalRow key={`${signal.symbol}:${signal.signalAt}`} signal={signal} />
+      ))}
+    </Column>
+  );
+}
+
+export function MarketRunnerBoard({ initialData }: { initialData: RunnerBoardPayload }) {
   const [data, setData] = useState(initialData);
   const [nowMs, setNowMs] = useState(() => Date.parse(initialData.generatedAt));
   const [connection, setConnection] = useState<"live" | "retrying">("live");
@@ -344,7 +400,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
     try {
       const response = await fetch("/api/market-runners", { cache: "no-store" });
       if (!response.ok) throw new Error(String(response.status));
-      const next = (await response.json()) as MarketRunnerBoardData;
+      const next = (await response.json()) as RunnerBoardPayload;
       setData(next);
       setNowMs(Date.parse(next.generatedAt));
       setConnection("live");
@@ -419,6 +475,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   // quotes leaves it unchanged.
   const quoteAt = data.tickers.reduce((latest, ticker) => Math.max(latest, Date.parse(ticker.updatedAt) || 0), 0);
   const coins = data.runners?.coins ?? [];
+  const early = data.early;
   const running = coins.filter((coin): coin is RunnerRunning => coin.stage === "running" || coin.stage === "topping");
   const exits = coins.filter((coin): coin is RunnerExit => coin.stage === "exit");
   const watch = coins.filter((coin): coin is RunnerWatch => coin.stage === "watch");
@@ -511,6 +568,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
               <span className="text-muted">主升中 <b className="ml-0.5 text-sm text-success">{running.length}</b></span>
               <span className="text-muted">庄撤退 <b className="ml-0.5 text-sm text-danger">{exits.length}</b></span>
               <span className="text-muted">启动观察 <b className="ml-0.5 text-sm text-foreground">{watch.length}</b></span>
+              {early ? <span className="text-muted">起涨点 <b className="ml-0.5 text-sm text-accent">{early.signals.length}</b></span> : null}
             </div>
             <div className="flex flex-wrap items-center gap-4">
               <Link href="/review" className="text-muted hover:text-foreground">
@@ -522,11 +580,13 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
             </div>
           </div>
 
-          {!watch.length ? renderWatchSection("wide-", true) : null}
+          {!early && !watch.length ? renderWatchSection("wide-", true) : null}
 
           <div className="grid min-w-0 grid-cols-2 items-start gap-3">
             {renderRunColumn("wide-")}
             <div className="grid min-w-0 gap-3">
+              {early ? <EarlyColumn early={early} /> : null}
+              {early && !watch.length ? renderWatchSection("wide-", true) : null}
               {watch.length ? renderWatchSection("wide-", false) : null}
               {renderExitColumn("wide-")}
               {flowSection}
@@ -549,7 +609,8 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
           </div>
         ) : null}
 
-        <KpiStrip label="妖币雷达概览">
+        <KpiStrip label="妖币雷达概览" columns={early ? "xl:grid-cols-6" : undefined}>
+          {early ? <KpiTile label="起涨点" value={early.signals.length} valueClassName="text-accent" hint="近 72 小时" /> : null}
           <KpiTile label="主升中" value={running.length} valueClassName="text-success" hint={`7 天 ≥+${R.runGainPct}% 且贴近高点`} />
           <KpiTile label="庄撤退" value={exits.length} valueClassName="text-danger" hint={`涨 ≥${R.exitPumpPct}% 后回撤 ≥${R.exitDrawdownPct}% 破位`} />
           <KpiTile label="启动观察" value={watch.length} hint={`连续 3 天收高 · 3 天 ≥+${R.watchGainPct}%`} />
@@ -558,6 +619,8 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
           <KpiTile label="强撤退 · 胜率 回测/实盘" href="/review" value={<>{B.exitStrong.winRatePct}%<span className="px-1 text-muted">/</span>{liveWinRate(data.scorecard?.exitStrong)}</>}
             hint={liveHint(data.scorecard?.exitStrong, B.exitStrong.profitFactor)} />
         </KpiStrip>
+
+        {early ? <EarlyColumn early={early} /> : null}
 
         <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
           {renderRunColumn()}
