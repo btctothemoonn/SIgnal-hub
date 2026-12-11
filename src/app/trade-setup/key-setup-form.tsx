@@ -44,7 +44,7 @@ export function KeySetupForm() {
         <input name="pin" type="password" inputMode="numeric" pattern="\d{6,12}" required autoComplete="new-password" className={input} /></label>
       <label className="flex flex-col gap-1 text-xs font-semibold text-muted">再输一次 PIN
         <input name="pin2" type="password" inputMode="numeric" pattern="\d{6,12}" required autoComplete="new-password" className={input} /></label>
-      {result && !result.ok ? <p className="rounded-md border border-danger/25 bg-danger-soft px-3 py-2 text-sm text-danger">{result.error}</p> : null}
+      {result && !result.ok ? <p className="rounded-md border border-danger/25 bg-danger-soft px-3 py-2 text-sm whitespace-pre-line text-danger">{result.error}</p> : null}
       <button type="submit" disabled={busy} className="mt-1 h-11 rounded-full bg-brand text-sm font-extrabold text-brand-contrast disabled:opacity-60">
         {busy ? '正在向币安验证…' : '验证并保存'}
       </button>

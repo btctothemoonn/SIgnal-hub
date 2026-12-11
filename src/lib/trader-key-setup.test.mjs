@@ -38,3 +38,11 @@ assert.match(saved.pinHash, /^scrypt\$[a-f0-9]{32}\$[a-f0-9]{64}$/);
 assert.equal(statSync(file).mode & 0o777, 0o600);
 await assert.rejects(handleKeySetup(req(good), { env, fetch: fake(), file }), { status: 409 });
 console.log('trader-key-setup ok');
+const diag = async url => {
+  if (url.includes('/fapi/')) return Response.json({ code: -2015, msg: 'Invalid API-key, IP, or permissions for action' }, { status: 401 });
+  if (url.includes('/api/v3/account')) return Response.json({ accountType: 'SPOT' });
+  if (url.includes('apiRestrictions')) return Response.json({ ipRestrict: true, enableFutures: false, enableReading: true });
+  return Response.json({ code: -2015, msg: 'Invalid API-key, IP, or permissions for action' }, { status: 401 });
+};
+await assert.rejects(handleKeySetup(req(good), { env, fetch: diag, file: dir() }), e => /现货账户：通过/.test(e.message) && /合约 关/.test(e.message) && /统一账户（papi）：币安拒绝/.test(e.message) && !e.message.includes(secret));
+console.log('diagnose ok');

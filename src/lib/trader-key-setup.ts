@@ -47,7 +47,12 @@ async function signedGet(fetcher: Fetch, base: string, path: string, key: string
 export type SetupResult = { ok: true; keyTail: string; usdtBalance: number | null; usdtAvailable: number | null; warnings: string[] };
 
 export async function verifyKey(key: string, secret: string, fetcher: Fetch = fetch): Promise<Omit<SetupResult, 'ok' | 'keyTail'>> {
-  const balances = await signedGet(fetcher, 'https://fapi.binance.com', '/fapi/v2/balance', key, secret) as unknown;
+  let balances: unknown;
+  try { balances = await signedGet(fetcher, 'https://fapi.binance.com', '/fapi/v2/balance', key, secret); }
+  catch (error) {
+    if (!(error instanceof SetupError) || error.status !== 400) throw error;
+    throw new SetupError(`${error.message}\n诊断（服务器 IP 43.128.146.48 发出）：\n${await diagnose(key, secret, fetcher)}`);
+  }
   const usdt = Array.isArray(balances) ? balances.find(b => b?.asset === 'USDT') : null;
   const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : null);
   const warnings: string[] = [];
@@ -69,6 +74,20 @@ export async function verifyKey(key: string, secret: string, fetcher: Fetch = fe
     if (dual?.dualSidePosition === true) warnings.push('合约账户现在是「双向持仓」，交易服务要求「单向持仓」，请在币安合约设置里改掉');
   } catch { warnings.push('读不到持仓模式，请确认合约账户是「单向持仓」'); }
   return { usdtBalance: num(usdt?.balance), usdtAvailable: num(usdt?.availableBalance), warnings };
+}
+
+async function diagnose(key: string, secret: string, fetcher: Fetch): Promise<string> {
+  const probe = async (label: string, base: string, path: string, show?: (d: Record<string, unknown> | null) => string) => {
+    try { const d = await signedGet(fetcher, base, path, key, secret); return `· ${label}：通过${show ? '，' + show(d) : ''}`; }
+    catch (error) { return `· ${label}：${error instanceof Error ? error.message : '失败'}`; }
+  };
+  const yes = (v: unknown) => (v ? '开' : '关');
+  return (await Promise.all([
+    probe('现货账户', 'https://api.binance.com', '/api/v3/account', d => `账户类型 ${String(d?.accountType ?? '?')}`),
+    probe('Key 权限', 'https://api.binance.com', '/sapi/v1/account/apiRestrictions', d =>
+      `IP 白名单 ${yes(d?.ipRestrict)}、合约 ${yes(d?.enableFutures)}、统一账户交易 ${yes(d?.enablePortfolioMarginTrading)}、读取 ${yes(d?.enableReading)}`),
+    probe('统一账户（papi）', 'https://papi.binance.com', '/papi/v1/balance'),
+  ])).join('\n');
 }
 
 function hashPin(pin: string): Promise<string> {
