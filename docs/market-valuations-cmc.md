@@ -1,17 +1,25 @@
-# Market valuation fallback
+# Market valuation sources
 
-Set `COINMARKETCAP_API_KEY` in the server-only `.env.local` and restart the
-market workers to enable the optional CoinMarketCap fallback. Never place this
-key in a `NEXT_PUBLIC_` variable or commit it.
+Market cap / FDV for the alert tickers come from three sources, each filling only
+the gaps left by the one before:
 
-The existing valuation refresh schedule and SQLite cache are retained. Each
-refresh batches missing market cap / FDV fields into one v3 quotes request
-(at most 50 markets), only after CoinGecko. Complete records require no CMC
-request. This consumes the configured CMC account's API allowance.
+1. CoinGecko `coins/markets?symbols=` (no key).
+2. Binance Alpha token list (`bapi/defi/.../alpha/all/token/list`, no key): one
+   request covers ~700 tokens, including perpetual-only coins CoinGecko lacks
+   (2026-12-11: BLUAI, AGT, AVAAI, PHAROS).
+3. CoinMarketCap v3 quotes (optional): set `COINMARKETCAP_API_KEY` in the
+   server-only `.env.local` and restart the market workers. Never place this key
+   in a `NEXT_PUBLIC_` variable or commit it. Each refresh with gaps left costs
+   one request (at most 50 markets).
 
-Duplicate symbols and quotes differing by more than 20% from the current
-futures price are rejected. Missing values remain unavailable rather than
-being guessed. Contract multipliers / renamed assets need an explicit verified
-asset mapping before support; a symbol match is not proof of token identity.
+Identity check, same for all three: a candidate must be priced within 20% of the
+futures price (per token, so `1000PEPEUSDT` compares with PEPE / 1000). Several
+such candidates (bridged copies) resolve only to one whose market cap is at least
+10x every other's; otherwise the value stays empty rather than guessed.
+
+Refresh: hourly per symbol, at most 50 per scan, for symbols alerted in the last
+24h plus every coin on the run board (`readRunnerBoardSymbols`). Run-board coins
+outside the REST scan get a quote row from the same `ticker/24hr` response, so
+their cards show 24h volume and market cap without extra requests.
 
 Reference: https://coinmarketcap.com/api/documentation/guides/get-latest-crypto-prices

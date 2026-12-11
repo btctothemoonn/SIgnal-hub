@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { readHoldingMonitoredSymbols } from "./holding-monitor-store.ts";
 import { readRunnerBoardSymbols } from "./market-signals.ts";
+import { contractUnit, fillAlphaValuations, pickByPrice } from "./market-valuations-alpha.ts";
 import { getMarketAlertsConfig } from "./market-alerts-config.ts";
 import type { MarketAlertsConfig } from "./market-alerts-config.ts";
 import {
@@ -281,7 +282,8 @@ export function createBinanceFuturesClient(
       .slice(0, 50)
       .map((market) => ({
         ...market,
-        base: market.symbol.replace(/USDT$/i, "").toLowerCase(),
+        base: contractUnit(market.symbol).base.toLowerCase(),
+        multiplier: contractUnit(market.symbol).multiplier,
       }));
     if (!requested.length) return [];
     try {
@@ -297,13 +299,16 @@ export function createBinanceFuturesClient(
       if (!response.ok) throw new Error(`CoinGecko HTTP ${response.status}`);
       const rows = (await response.json()) as JsonRecord[];
       return requested.map((market) => {
+        // Several coins can share a ticker; keep the single one priced like the contract.
         const coin = Array.isArray(rows)
-          ? rows.find((row) => stringValue(row.symbol).toLowerCase() === market.base)
+          ? pickByPrice(rows.filter((row) => stringValue(row.symbol).toLowerCase() === market.base),
+            (row) => nullableNumber(row.current_price), market.price / market.multiplier,
+            (row) => nullableNumber(row.market_cap)) ?? undefined
           : undefined;
         const marketCapUsd = nullableNumber(coin?.market_cap);
         const directFdv = nullableNumber(coin?.fully_diluted_valuation);
         const supply = nullableNumber(coin?.total_supply) ?? nullableNumber(coin?.max_supply);
-        const fallbackFdv = supply && supply > 0 ? supply * market.price : null;
+        const fallbackFdv = supply && supply > 0 ? supply * market.price / market.multiplier : null;
         return {
           symbol: market.symbol,
           marketCapUsd: marketCapUsd && marketCapUsd > 0 ? marketCapUsd : null,
@@ -321,9 +326,11 @@ export function createBinanceFuturesClient(
 
   async function getMarketValuations(markets: MarketValuationRequest[]): Promise<MarketValuation[]> {
     const requested = markets.slice(0, 50);
-    const values = await getCoinGeckoValuations(requested);
+    // CoinGecko first, then Binance Alpha's token list (perpetual-only coins), then CoinMarketCap.
+    const geckoValues = await getCoinGeckoValuations(requested);
+    const alphaValues = await fillAlphaValuations(requested, geckoValues, { timeoutMs: config.requestTimeoutMs });
     const { fillCmcValuations } = await import("./market-valuations-cmc.ts");
-    return fillCmcValuations(requested, values, { timeoutMs: config.requestTimeoutMs });
+    return fillCmcValuations(requested, alphaValues, { timeoutMs: config.requestTimeoutMs });
   }
 
   return {
@@ -423,6 +430,7 @@ export async function refreshTriggeredMarketValuations(input: {
   >;
   nowMs?: number;
   refreshIntervalMs?: number;
+  extraSymbols?: string[];
 }) {
   if (!input.client.getMarketValuations) return 0;
   const nowMs = input.nowMs ?? Date.now();
@@ -431,6 +439,7 @@ export async function refreshTriggeredMarketValuations(input: {
     triggeredSince: new Date(nowMs - 24 * 60 * 60 * 1000).toISOString(),
     staleBefore: new Date(nowMs - (input.refreshIntervalMs ?? 60 * 60 * 1000)).toISOString(),
     limit: 50,
+    extraSymbols: input.extraSymbols,
   });
   if (!candidates.length) return 0;
   const received = await input.client.getMarketValuations(candidates);
@@ -1092,13 +1101,17 @@ export async function runVolatilityRestScan(input: {
     const additionalEquities = stockMarkets.filter(market => !included.has(market.symbol) && isActiveUsdtPerpetual(market.meta) &&
       equityBoardScanned(market.symbol, typeOf(market), heldStocks));
     // All equity quotes are already in ticker/24hr. Only liquid additions need K-line requests.
-    store.upsertMarketTickers(tickerInputs([...rankedAndTracked, ...additionalEquities], scanIso));
+    // Run-board coins outside the scan still need a quote row for their card's volume and market cap; no extra request.
+    const runnerSymbols = new Set(readRunnerBoardSymbols());
+    const runnerQuotes = allMarkets.filter(market => runnerSymbols.has(market.symbol) && !included.has(market.symbol));
+    store.upsertMarketTickers(tickerInputs([...rankedAndTracked, ...additionalEquities, ...runnerQuotes], scanIso));
     const liquidEquities = additionalEquities.filter(market => market.quoteVolume >= config.minQuoteVolumeUsd);
     const markets = [...rankedAndTracked, ...liquidEquities];
     const valuationRefreshes = await refreshTriggeredMarketValuations({
       client,
       store,
       nowMs,
+      extraSymbols: [...runnerSymbols],
     });
     const selected = restScanSymbols(
       markets,

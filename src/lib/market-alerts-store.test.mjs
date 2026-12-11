@@ -376,6 +376,16 @@ try {
     }),
     [],
   );
+  assert.deepEqual(
+    a.getMarketValuationRefreshCandidates({
+      triggeredSince: "2026-08-30T00:00:00.000Z",
+      staleBefore: "2026-08-30T23:00:04.000Z",
+      limit: 50,
+      extraSymbols: ["SOLUSDT", "NOPEUSDT"],
+    }),
+    [{ symbol: "SOLUSDT", price: 200 }],
+    "run-board coins are refreshed without an alert",
+  );
   const revisionBeforeChart = b.getMarketAlertsRevision();
   assert.equal(a.upsertMarketAlertChart({
     symbol: "BTCUSDT",

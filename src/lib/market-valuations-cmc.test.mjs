@@ -16,8 +16,11 @@ assert.equal(calls, 0);
 assert.deepEqual(await fillCmcValuations(markets, missing, { apiKey: "test", fetchImpl }), [{ symbol: "ABCUSDT", marketCapUsd: 100, fdvUsd: 200 }]);
 const partial = [{ symbol: "ABCUSDT", marketCapUsd: 90, fdvUsd: null }];
 assert.equal((await fillCmcValuations(markets, partial, { apiKey: "test", fetchImpl }))[0].marketCapUsd, 90);
-for (const data of [[coin, coin], [{ ...coin, quote: [{ ...coin.quote[0], price: 200 }] }]]) {
+for (const data of [[coin, coin], [coin, { ...coin, quote: [{ ...coin.quote[0], market_cap: 50 }] }], [{ ...coin, quote: [{ ...coin.quote[0], price: 200 }] }]]) {
   assert.deepEqual(await fillCmcValuations(markets, missing, { apiKey: "test", fetchImpl: async () => Response.json({ data }) }), missing);
 }
 assert.deepEqual(await fillCmcValuations(markets, missing, { apiKey: "test", fetchImpl: async () => { throw new Error("offline"); } }), missing);
+const namesake = { symbol: "ABC", quote: [{ symbol: "USD", price: 0.0001, market_cap: 1, fully_diluted_market_cap: 1 }] };
+assert.deepEqual(await fillCmcValuations(markets, missing, { apiKey: "test", fetchImpl: async () => Response.json({ data: [namesake, coin] }) }),
+  [{ symbol: "ABCUSDT", marketCapUsd: 100, fdvUsd: 200 }], "a namesake at another price is skipped");
 console.log("ok - CMC fallback preserves data and rejects ambiguous or mismatched assets");

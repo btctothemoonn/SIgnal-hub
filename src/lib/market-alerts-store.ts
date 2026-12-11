@@ -1199,6 +1199,8 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     triggeredSince: string;
     staleBefore: string;
     limit?: number;
+    /** Always refreshed too, alerted or not: the run board's coins show a market cap on every card. */
+    extraSymbols?: string[];
   }) {
     const limit = Math.max(1, Math.min(50, Math.floor(input.limit ?? 50)));
     return (
@@ -1206,12 +1208,12 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
         .prepare(`
           SELECT ticker.symbol, ticker.price
           FROM market_alert_tickers ticker
-          WHERE EXISTS (
+          WHERE (EXISTS (
             SELECT 1 FROM market_alert_events event
             WHERE event.symbol=ticker.symbol
               AND event.occurred_at>=?
               AND event.type IN ('volatility','short_squeeze')
-          )
+          ) OR ticker.symbol IN (SELECT value FROM json_each(?)))
             AND (
               ticker.valuation_updated_at IS NULL
               OR ticker.valuation_updated_at<?
@@ -1219,7 +1221,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
           ORDER BY COALESCE(ticker.valuation_updated_at, '') ASC, ticker.symbol ASC
           LIMIT ?
         `)
-        .all(input.triggeredSince, input.staleBefore, limit) as DbRow[]
+        .all(input.triggeredSince, JSON.stringify(input.extraSymbols ?? []), input.staleBefore, limit) as DbRow[]
     ).map((row) => ({
       symbol: stringValue(row.symbol),
       price: numberValue(row.price),

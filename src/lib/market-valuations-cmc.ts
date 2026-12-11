@@ -1,3 +1,5 @@
+import { contractUnit, pickByPrice } from "./market-valuations-alpha.ts";
+
 type Market = { symbol: string; price: number };
 type Valuation = { symbol: string; marketCapUsd: number | null; fdvUsd: number | null };
 type RecordValue = Record<string, unknown>;
@@ -7,7 +9,7 @@ function positive(value: unknown): number | null {
   return Number.isFinite(number) && number > 0 ? number : null;
 }
 
-// Only fill gaps; ambiguous symbols must not silently map to another token.
+// Only fill gaps. CMC lists many coins under one ticker (six AGTs); keep the single one priced like the contract.
 export async function fillCmcValuations(
   markets: Market[],
   values: Valuation[],
@@ -18,7 +20,7 @@ export async function fillCmcValuations(
   if (!apiKey.trim() || !missing.length) return values;
   try {
     const url = new URL("https://pro-api.coinmarketcap.com/v3/cryptocurrency/quotes/latest");
-    url.searchParams.set("symbol", [...new Set(missing.map((item) => item.symbol.replace(/USDT$/i, "")))].join(","));
+    url.searchParams.set("symbol", [...new Set(missing.map((item) => contractUnit(item.symbol).base))].join(","));
     url.searchParams.set("convert", "USD");
     const response = await (options.fetchImpl ?? fetch)(url, {
       headers: { "X-CMC_PRO_API_KEY": apiKey },
@@ -27,15 +29,19 @@ export async function fillCmcValuations(
     if (!response.ok) return values;
     const body = await response.json();
     if (Number(body.status?.error_code ?? 0) !== 0 || !Array.isArray(body.data)) return values;
+    const usd = (coin: RecordValue) => (coin.quote as RecordValue[] | undefined)?.find((item) => item.symbol === "USD");
     return values.map((value) => {
       if (value.marketCapUsd !== null && value.fdvUsd !== null) return value;
-      const base = value.symbol.replace(/USDT$/i, "").toUpperCase();
-      const candidates = body.data.filter((coin: RecordValue) => String(coin.symbol).toUpperCase() === base);
-      if (candidates.length !== 1) return value;
-      const quote = candidates[0].quote?.find((item: RecordValue) => item.symbol === "USD");
-      const price = positive(quote?.price);
+      const { base, multiplier } = contractUnit(value.symbol);
       const expected = markets.find((market) => market.symbol === value.symbol)?.price;
-      if (!price || !expected || Math.abs(price / expected - 1) > 0.2) return value;
+      const coin = pickByPrice(
+        body.data.filter((item: RecordValue) => String(item.symbol).toUpperCase() === base),
+        (item: RecordValue) => positive(usd(item)?.price),
+        expected ? expected / multiplier : undefined,
+        (item: RecordValue) => positive(usd(item)?.market_cap),
+      );
+      if (!coin) return value;
+      const quote = usd(coin);
       return {
         ...value,
         marketCapUsd: value.marketCapUsd ?? positive(quote?.market_cap),
