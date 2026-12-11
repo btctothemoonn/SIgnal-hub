@@ -6,6 +6,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { KpiStrip, KpiTile } from "@/components/kpi-tile";
 import { CalendarHoldingsStrip, EventCalendarStrip } from "@/components/event-calendar";
 import { EarningsTag, FreshnessBadge } from "@/components/market-context";
+import { SymbolSearchInput } from "@/components/symbol-search-input";
 import type { AlertWave } from "@/lib/market-alert-flow";
 import { CALENDAR_ZONE_LABEL, dayKey, formatTime } from "@/lib/calendar-display";
 import { holdingLabel, holdingsFor, type EquityHolding } from "@/lib/equity-holdings";
@@ -15,6 +16,7 @@ import { EQUITY_BACKTEST, EQUITY_RULES } from "@/lib/market-equities";
 import type { MarketEquityBoardData } from "@/lib/market-equities-view";
 import { categoryStats, type CategoryStat } from "@/lib/equity-categories";
 import { watchInfo, type WatchCategory } from "@/lib/equity-watchlist";
+import { matchesSymbolQuery } from "@/lib/symbol-search";
 import { usMarketState, type UsMarketPhase } from "@/lib/us-market-calendar";
 
 type Leveraged = { symbol: string; multiple: number }[];
@@ -372,6 +374,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const [category, setCategory] = useState<WatchCategory | null>(null);
   const [asiaSort, setAsiaSort] = useState<"gainers" | "losers">("gainers");
   const [flowOpen, setFlowOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -414,29 +417,46 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const R = EQUITY_RULES, B = EQUITY_BACKTEST;
   const holdings = useMemo(() => data.holdings?.positions ?? [], [data.holdings]);
   const stats = useMemo(() => categoryStats(data.movers ?? [], data.asia ?? []), [data.movers, data.asia]);
-  const inCategory = <T extends { symbol: string }>(rows: readonly T[]) => (category ? rows.filter(row => watchInfo(row.symbol).category === category) : [...rows]);
+  const trimmedQuery = searchQuery.trim();
+  const hasSearch = trimmedQuery.length > 0;
+  const filterRows = <T extends { symbol: string; leveraged?: Leveraged }>(rows: readonly T[]) =>
+    rows.filter(row => {
+      const info = watchInfo(row.symbol);
+      if (category && info.category !== category) return false;
+      if (!hasSearch) return true;
+      const candidates = [
+        row.symbol,
+        base(row.symbol),
+        info.name,
+        info.category,
+        ...(row.leveraged ? row.leveraged.flatMap(l => [l.symbol, base(l.symbol), watchInfo(l.symbol).name]) : []),
+      ];
+      return matchesSymbolQuery(searchQuery, candidates);
+    });
   const view = {
-    offHours: inCategory(data.offHours), gaps: inCategory(data.gaps), breakdowns: inCategory(data.breakdowns),
-    strong: inCategory(data.strong), allWaves: inCategory(data.flow.waves),
-    asia: inCategory(data.asia ?? []).sort((a, b) => asiaSort === "gainers"
+    offHours: filterRows(data.offHours), gaps: filterRows(data.gaps), breakdowns: filterRows(data.breakdowns),
+    strong: filterRows(data.strong), allWaves: filterRows(data.flow.waves),
+    asia: filterRows(data.asia ?? []).sort((a, b) => asiaSort === "gainers"
       ? (b.dayPct ?? -Infinity) - (a.dayPct ?? -Infinity)
       : (a.dayPct ?? Infinity) - (b.dayPct ?? Infinity)),
   };
   // Filter first, then cut: the server sends every wave of the last 24 hours (capped), so a quiet category
   // is not hidden behind 40 waves of another one.
   const waves = view.allWaves.slice(0, FLOW_LIMIT);
-  const flowTotal = category ? view.allWaves.length : data.flow.total;
-  const flowAlerts = category ? view.allWaves.reduce((sum, wave) => sum + wave.count, 0) : data.flow.alerts;
+  const isFiltered = Boolean(category || hasSearch);
+  const flowTotal = isFiltered ? view.allWaves.length : data.flow.total;
+  const flowAlerts = isFiltered ? view.allWaves.reduce((sum, wave) => sum + wave.count, 0) : data.flow.alerts;
+  const matchedTotal = (open ? 0 : view.offHours.length) + view.gaps.length + view.breakdowns.length + view.strong.length + view.asia.length + view.allWaves.length;
   const calendarValue = useMemo(() => ({ events: data.context?.calendar.events ?? [], nowMs, holdings }), [data.context, nowMs, holdings]);
   const offHoursRows = heldFirst(view.offHours, holdings), gapRows = heldFirst(view.gaps, holdings);
   const renderOffHours = (idPrefix = "", wide = false) => (
     <Section label="盘外异动" dot="bg-warning" count={`${view.offHours.length} 个 · 按幅度排序${holdings.length ? "，持仓在前" : ""}`}
       rule={`常规交易时段（UTC+8 夏令时 21:30–04:00、冬令时 22:30–05:00）以外——盘后、夜盘、盘前和周末——相对上一个常规收盘价涨跌 ${R.offHoursMovePct}% 以上的标的，财报和新闻常在这时先反映出来。`}
-      empty="常规收盘以来没有涨跌超过 3% 的标的"
+      empty={hasSearch ? `没有匹配「${trimmedQuery}」的盘外异动标的` : "常规收盘以来没有涨跌超过 3% 的标的"}
       note={<>回测（{B.period}）：常规时段外跌 ≥5% 的个股，当天常规时段平均再跌 <b className="text-foreground">{-B.offHours.downSessionPct}%</b>，次日再跌 <b className="text-foreground">{-B.offHours.downNextPct}%</b>；涨 ≥5% 的当天平均 +{B.offHours.upSessionPct}%，次日平均回落 <b className="text-foreground">{-B.offHours.upNextPct}%</b>。常规时段外每小时成交额只有常规时段的约 1/4，盘外成交额低于 100 万美元时价格可能失真。</>}>
       {view.offHours.length ? <>
-        <ul>{(allOffHours ? offHoursRows : offHoursRows.slice(0, OFF_HOURS_LIMIT)).map(row => <OffHoursRow key={row.symbol} row={row} idPrefix={idPrefix} wide={wide} />)}</ul>
-        <MoreButton total={view.offHours.length} limit={OFF_HOURS_LIMIT} open={allOffHours} onToggle={() => setAllOffHours(value => !value)} />
+        <ul>{(hasSearch || allOffHours ? offHoursRows : offHoursRows.slice(0, OFF_HOURS_LIMIT)).map(row => <OffHoursRow key={row.symbol} row={row} idPrefix={idPrefix} wide={wide} />)}</ul>
+        {hasSearch ? null : <MoreButton total={view.offHours.length} limit={OFF_HOURS_LIMIT} open={allOffHours} onToggle={() => setAllOffHours(value => !value)} />}
       </> : null}
     </Section>
   );
@@ -444,11 +464,11 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
     <Section label={open ? "今日开盘跳空" : "上一交易日开盘跳空"} dot="bg-info"
       count={`${open ? "实时" : market.lastClosed.key.slice(5)} · ${view.gaps.length} 个`}
       rule={`开盘后 30 分钟价格相对前一收盘 ±${R.gapPct}% 以上${open ? "；开盘 30 分钟内先用实时价相对昨收" : ""}。`}
-      empty={open ? "今天没有跳空超过 4% 的标的" : "上一交易日没有跳空超过 4% 的标的"}
+      empty={hasSearch ? `没有匹配「${trimmedQuery}」的跳空标的` : open ? "今天没有跳空超过 4% 的标的" : "上一交易日没有跳空超过 4% 的标的"}
       note={<>回测：大幅高开（≥8%）当天倾向延续（平均 +{B.gap.upRestPct}%），次日倾向回落；大幅低开当天小反弹，<b className="text-foreground">次日平均再跌 {-B.gap.downNextPct}%</b>。</>}>
       {view.gaps.length ? <>
-        <GapList rows={allGaps ? gapRows : gapRows.slice(0, GAP_LIMIT)} live={open} idPrefix={idPrefix} />
-        <MoreButton total={view.gaps.length} limit={GAP_LIMIT} open={allGaps} onToggle={() => setAllGaps(value => !value)} />
+        <GapList rows={hasSearch || allGaps ? gapRows : gapRows.slice(0, GAP_LIMIT)} live={open} idPrefix={idPrefix} />
+        {hasSearch ? null : <MoreButton total={view.gaps.length} limit={GAP_LIMIT} open={allGaps} onToggle={() => setAllGaps(value => !value)} />}
       </> : null}
     </Section>
   );
@@ -464,14 +484,14 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </div>
       )}
       rule="韩股、台股、港股、A 股和盘前名字（海力士、三星、联发科、Anthropic 等）的 Binance 合约，24 小时交易，不套美股时段、盘外异动和跳空规则；涨跌为今日口径（新加坡时间 0 点起算）。"
-      empty={category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
+      empty={hasSearch ? `没有匹配「${trimmedQuery}」的亚洲合约` : category ? "这个分类没有亚洲合约" : "暂无亚洲合约行情"}>
       {view.asia.length ? <AsiaList rows={view.asia} idPrefix={idPrefix} /> : null}
     </Section>
   );
   const renderBreakdowns = (idPrefix = "") => (
     <Section label="大涨后破位" dot="bg-danger" count={`${view.breakdowns.length} 个 · ${R.breakdownShowSessions} 个交易日内触发`}
       rule={`${R.pumpSessions} 个交易日涨 ≥${R.pumpPct}%，收盘距高点回撤 ≥${R.breakdownPct}% 并跌破前 3 日收盘。触发时回撤 ≥${R.strongBreakdownPct}% 标「强」。`}
-      empty="当前没有大涨后破位的标的"
+      empty={hasSearch ? `没有匹配「${trimmedQuery}」的大涨后破位标的` : "当前没有大涨后破位的标的"}
       note={<>回测：{B.breakdown.winRatePct}% 继续下跌，平均 <b className="text-foreground">+{B.breakdown.meanPct}%</b>（做空方向，盈亏比 {B.breakdown.profitFactor}）；回撤 ≥{R.strongBreakdownPct}% 的盈亏比 <b className="text-foreground">{B.breakdown.strongProfitFactor}</b>。样本 {B.breakdown.trades} 笔，仅 8 个月数据。</>}>
       {view.breakdowns.length ? <ul className="grid gap-3">{heldFirst(view.breakdowns, holdings).map(row => <BreakdownCard key={row.symbol} row={row} idPrefix={idPrefix} />)}</ul> : null}
     </Section>
@@ -485,7 +505,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
         </summary>
         <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌预警，同一波升级合并为一条；杠杆 ETF 的预警算到对应正股上。只含监控名单、持仓和亚洲 AI 合约{category ? `，当前只看「${category}」` : ""}。</p>
         {waves.length ? <ol className="mt-1 divide-y divide-line">{waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
-          : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
+          : <p className="py-6 text-center text-xs text-muted">{hasSearch ? `24 小时内没有匹配「${trimmedQuery}」的预警` : "24 小时内没有预警"}</p>}
       </details>
     </section>
   );
@@ -504,10 +524,19 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
             warnMs={SNAPSHOT_LATE_MS} staleMs={SNAPSHOT_STALE_MS} empty="尚未计算，等待下一个整点" />{data.computedAt ? " · 每小时重算" : null}</span>
           {connection === "retrying" ? <span className="text-warning">· 连接重试中</span> : null}
         </p>
-        <button type="button" onClick={refreshNow} disabled={refreshing} aria-label="刷新行情"
-          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-workspace-surface px-3 py-1.5 text-xs font-semibold text-foreground hover:border-accent disabled:opacity-60">
-          <RefreshCw aria-hidden className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "刷新中" : "刷新"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <SymbolSearchInput
+            value={searchQuery}
+            onChange={setSearchQuery}
+            placeholder="搜索代码或名称，如 NVDA、英伟达"
+            ariaLabel="搜索美股与 ETF 标的"
+            matchSummary={hasSearch ? (matchedTotal ? `匹配 ${matchedTotal} 项` : "无匹配") : null}
+          />
+          <button type="button" onClick={refreshNow} disabled={refreshing} aria-label="刷新行情"
+            className="inline-flex items-center gap-1.5 rounded-full border border-line bg-workspace-surface px-3 py-1.5 text-xs font-semibold text-foreground hover:border-accent disabled:opacity-60">
+            <RefreshCw aria-hidden className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "刷新中" : "刷新"}
+          </button>
+        </div>
       </div>
 
       <div data-wide-layout className="hidden min-w-0 grid-cols-[280px_minmax(0,1fr)_300px] items-start gap-3 min-[1440px]:!grid">
@@ -564,7 +593,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
                   <span className="text-xs text-muted">{view.strong.length} 个 · 只作观察</span>
                 </summary>
                 <p className="mt-1 mb-2 text-xs text-muted">{5} 个交易日涨 ≥{R.strongGainPct}% 且贴近 20 日高点。</p>
-                {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-muted">当前没有符合条件的强势股</p>}
+                {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-sm text-muted">{hasSearch ? `没有匹配「${trimmedQuery}」的强势股` : "当前没有符合条件的强势股"}</p>}
                 <p className="mt-2 rounded-lg bg-workspace-surface-raised px-3 py-2 text-xs text-muted">回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。</p>
               </details>
             </section>
@@ -594,7 +623,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
             {renderBreakdowns()}
             {open ? null : renderGaps()}
             <Section label="强势榜" dot="bg-accent" count={`${view.strong.length} 个 · 只作观察`}
-              rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty="当前没有符合条件的强势股"
+              rule={`${5} 个交易日涨 ≥${R.strongGainPct}% 且贴近 20 日高点。`} empty={hasSearch ? `没有匹配「${trimmedQuery}」的强势股` : "当前没有符合条件的强势股"}
               note="回测里追强势股平均是亏的（12 种参数盈亏比 0.4–1.0），这里不是买点，主要用来留意之后是否演变成「大涨后破位」。">
               {view.strong.length ? <StrongList rows={heldFirst(view.strong, holdings)} /> : null}
             </Section>

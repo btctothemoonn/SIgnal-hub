@@ -6,12 +6,14 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { KpiStrip, KpiTile } from "@/components/kpi-tile";
 import { EventCalendarStrip } from "@/components/event-calendar";
 import { FreshnessBadge, MacroEventTag, MarketTemperatureStrip } from "@/components/market-context";
+import { SymbolSearchInput } from "@/components/symbol-search-input";
 import type { AlertWave } from "@/lib/market-alert-flow";
 import type { CalendarEvent } from "@/lib/market-calendar";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import { RUNNER_BACKTEST, RUNNER_RULES, type RunnerCoin, type RunnerExit, type RunnerRunning, type RunnerWatch } from "@/lib/market-runners";
 import type { MarketRunnerBoardData } from "@/lib/market-runners-view";
 import { liveHint, liveWinRate } from "@/lib/scorecard-format";
+import { matchesSymbolQuery } from "@/lib/symbol-search";
 
 type Ticker = MarketRunnerBoardData["tickers"][number];
 type Liquidation = { longUsdt: number; shortUsdt: number };
@@ -339,6 +341,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   const [showAllRuns, setShowAllRuns] = useState(false);
   const [flowOpen, setFlowOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -419,9 +422,19 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   // quotes leaves it unchanged.
   const quoteAt = data.tickers.reduce((latest, ticker) => Math.max(latest, Date.parse(ticker.updatedAt) || 0), 0);
   const coins = data.runners?.coins ?? [];
-  const running = coins.filter((coin): coin is RunnerRunning => coin.stage === "running" || coin.stage === "topping");
-  const exits = coins.filter((coin): coin is RunnerExit => coin.stage === "exit");
-  const watch = coins.filter((coin): coin is RunnerWatch => coin.stage === "watch");
+  const trimmedQuery = searchQuery.trim();
+  const hasSearch = trimmedQuery.length > 0;
+  const matchesCoin = (symbol: string) => matchesSymbolQuery(searchQuery, [symbol, base(symbol)]);
+  const allRunning = coins.filter((coin): coin is RunnerRunning => coin.stage === "running" || coin.stage === "topping");
+  const allExits = coins.filter((coin): coin is RunnerExit => coin.stage === "exit");
+  const allWatch = coins.filter((coin): coin is RunnerWatch => coin.stage === "watch");
+  const running = hasSearch ? allRunning.filter(coin => matchesCoin(coin.symbol)) : allRunning;
+  const exits = hasSearch ? allExits.filter(coin => matchesCoin(coin.symbol)) : allExits;
+  const watch = hasSearch ? allWatch.filter(coin => matchesCoin(coin.symbol)) : allWatch;
+  const flowWaves = hasSearch ? data.flow.waves.filter(wave => matchesCoin(wave.symbol)) : data.flow.waves;
+  const flowTotal = hasSearch ? flowWaves.length : data.flow.total;
+  const flowAlerts = hasSearch ? flowWaves.reduce((sum, wave) => sum + wave.count, 0) : data.flow.alerts;
+  const matchedTotal = running.length + exits.length + watch.length + flowWaves.length;
   const { online, total } = getBoardWorkerHealth(data.health, "crypto", nowMs);
   const computedAt = data.runners ? Date.parse(data.runners.computedAt) : NaN;
   const stale = !data.runners || nowMs - computedAt > RUNNERS_STALE_MS;
@@ -433,18 +446,18 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
   const renderRunColumn = (idPrefix = "") => (
     <Column label="主升中" dot="bg-success" count={`${running.length} 个 · 按涨幅排序`}
       rule={`跟住，直到 15 分钟收盘跌破离场线（最高小时收盘价回撤 ${R.trailPct}%）。距高点回撤 ≥${R.toppingDrawdownPct}% 变为「见顶迹象」。`}
-      empty="当前没有处于主升段的币"
-      more={running.length > RUN_CARD_LIMIT ? <button type="button" aria-expanded={showAllRuns} onClick={() => setShowAllRuns(value => !value)}
+      empty={hasSearch ? `没有匹配「${trimmedQuery}」的主升币种` : "当前没有处于主升段的币"}
+      more={!hasSearch && running.length > RUN_CARD_LIMIT ? <button type="button" aria-expanded={showAllRuns} onClick={() => setShowAllRuns(value => !value)}
         className="mt-3 w-full rounded-lg border border-line bg-workspace-surface px-3 py-2 text-xs font-medium text-muted hover:text-foreground">
         {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
       </button> : null}
       note={<>{B.coins} 个合约的回测里，此类信号胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}：扣费后基本打平，新上线的币上为负。只作观察，不是买点；离场线是纪律，不是预测。</>}>
-      {(showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} nowMs={nowMs} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
+      {(hasSearch || showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} nowMs={nowMs} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
     </Column>
   );
   const renderWatchSection = (idPrefix = "", compactEmpty = false) => compactEmpty && !watch.length ? (
     <section aria-label="启动观察" className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-workspace-surface px-4 py-2.5 text-xs">
-      <span className="font-bold text-foreground">启动观察 <span className="ml-1 font-normal text-muted">· 0 个（当前没有连续 3 天收高且 3 天涨幅 ≥{R.watchGainPct}% 的币）</span></span>
+      <span className="font-bold text-foreground">启动观察 <span className="ml-1 font-normal text-muted">· 0 个（{hasSearch ? `没有匹配「${trimmedQuery}」的观察币种` : `当前没有连续 3 天收高且 3 天涨幅 ≥${R.watchGainPct}% 的币`}）</span></span>
       <span className="text-muted">还没到主升，先放进观察</span>
     </section>
   ) : (
@@ -454,13 +467,13 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
         <span className="text-xs text-muted">还没到主升，先放进观察</span>
       </header>
       {watch.length ? <ul className="divide-y divide-line">{watch.map(coin => <WatchRow key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} idPrefix={idPrefix} />)}</ul>
-        : <p className="py-6 text-center text-xs text-muted">当前没有连续 3 天收高且 3 天涨幅 ≥{R.watchGainPct}% 的币</p>}
+        : <p className="py-6 text-center text-xs text-muted">{hasSearch ? `没有匹配「${trimmedQuery}」的观察币种` : `当前没有连续 3 天收高且 3 天涨幅 ≥${R.watchGainPct}% 的币`}</p>}
     </section>
   );
   const renderExitColumn = (idPrefix = "") => (
     <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`}
       rule={`前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点。前期 ≥${R.exitStrongPumpPct}% 标「强」。`}
-      empty="当前没有大涨后破位的币"
+      empty={hasSearch ? `没有匹配「${trimmedQuery}」的撤退币种` : "当前没有大涨后破位的币"}
       note={<>前期 ≥{R.exitStrongPumpPct}% 的撤退：回测中 <b className="text-foreground">{B.exitStrong.winRatePct}%</b> 继续下跌，平均 {pct(B.exitStrong.meanPct)}（做空方向），盈亏比 {B.exitStrong.profitFactor}。{R.exitPumpPct}–{R.exitStrongPumpPct}% 的胜率 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}，回测亏损，仅作提醒。</>}>
       {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
     </Column>
@@ -470,11 +483,11 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
       <details open={flowOpen} onToggle={event => setFlowOpen(event.currentTarget.open)} className="group rounded-xl bg-workspace-surface p-4">
         <summary className="flex cursor-pointer list-none items-baseline justify-between gap-2">
           <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
-          <span className="text-xs text-muted">24h {data.flow.total} 波 · 原始 {data.flow.alerts} 条预警</span>
+          <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
         </summary>
         <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌与轧空预警，同一波升级合并为一条。它们是原始信号，不是买卖点。</p>
-        {data.flow.waves.length ? <ol className="mt-1 divide-y divide-line">{data.flow.waves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
-          : <p className="py-6 text-center text-xs text-muted">24 小时内没有预警</p>}
+        {flowWaves.length ? <ol className="mt-1 divide-y divide-line">{flowWaves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
+          : <p className="py-6 text-center text-xs text-muted">{hasSearch ? `24 小时内没有匹配「${trimmedQuery}」的预警` : "24 小时内没有预警"}</p>}
       </details>
     </section>
   );
@@ -491,11 +504,20 @@ export function MarketRunnerBoard({ initialData }: { initialData: MarketRunnerBo
         {data.runners ? <span>· 覆盖 {data.runners.universe} 个合约</span> : null}
         {connection === "retrying" ? <span className="text-warning">· 连接重试中</span> : null}
       </p>
-      <button type="button" onClick={refreshNow} disabled={refreshing} aria-label="刷新行情"
-        className="inline-flex items-center gap-1.5 rounded-full border border-line bg-workspace-surface px-3 py-1.5 text-xs font-semibold text-foreground hover:border-accent disabled:opacity-60">
-        <RefreshCw aria-hidden className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
-        {refreshing ? "刷新中" : "刷新"}
-      </button>
+      <div className="flex flex-wrap items-center gap-2">
+        <SymbolSearchInput
+          value={searchQuery}
+          onChange={setSearchQuery}
+          placeholder="搜索币种，如 BTC、PEPE"
+          ariaLabel="搜索币异动币种"
+          matchSummary={hasSearch ? (matchedTotal ? `匹配 ${matchedTotal} 项` : "无匹配") : null}
+        />
+        <button type="button" onClick={refreshNow} disabled={refreshing} aria-label="刷新行情"
+          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-workspace-surface px-3 py-1.5 text-xs font-semibold text-foreground hover:border-accent disabled:opacity-60">
+          <RefreshCw aria-hidden className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />
+          {refreshing ? "刷新中" : "刷新"}
+        </button>
+      </div>
       </div>
 
       <div data-wide-layout className="hidden min-w-0 grid-cols-[280px_minmax(0,1fr)_300px] items-start gap-3 min-[1440px]:!grid">

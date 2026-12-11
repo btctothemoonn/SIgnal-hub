@@ -11,6 +11,7 @@ const directory = dirname(fileURLToPath(import.meta.url));
 const lib = (name) => pathToFileURL(join(directory, "..", "lib", `${name}.ts`)).href;
 const panelFile = join(directory, `altcoin-probe-panel.runtime-${process.pid}.mjs`);
 const fixtureFile = join(directory, `altcoin-probe-fixture.runtime-${process.pid}.mjs`);
+const searchInputFile = join(directory, `symbol-search-input.runtime-${process.pid}.mjs`);
 
 const text = (node) =>
   node.children
@@ -40,9 +41,16 @@ try {
     "utf8",
   );
   writeFileSync(
+    searchInputFile,
+    transpile(join(directory, "symbol-search-input.tsx")),
+    "utf8",
+  );
+  writeFileSync(
     panelFile,
     transpile(join(directory, "altcoin-probe-panel.tsx"), [
       ["@/lib/altcoin-probe-types", lib("altcoin-probe-types")],
+      ["@/lib/symbol-search", lib("symbol-search")],
+      ["@/components/symbol-search-input", pathToFileURL(searchInputFile).href],
     ]),
     "utf8",
   );
@@ -163,6 +171,29 @@ try {
   assert.match(text(calendar), /FOMC 利率决议/);
   assert.match(text(calendar), /EDEN 生态激励解锁/);
 
+  // 4b. Symbol search filters cases, derivatives, and calendar; clearing restores all.
+  const searchInput = section.findByProps({ "data-symbol-search": true });
+  await act(async () => {
+    searchInput.props.onChange({ target: { value: "edenusdt" } });
+  });
+  assert.equal(section.findAll((node) => node.props["data-probe-case"] !== undefined).length, 1);
+  assert.match(text(section.findByProps({ "data-probe-derivatives": true })), /EDEN/);
+  assert.doesNotMatch(text(section.findByProps({ "data-probe-derivatives": true })), /ZETA/);
+  assert.match(text(section.findByProps({ "data-probe-calendar": true })), /EDEN 生态激励解锁/);
+  assert.doesNotMatch(text(section.findByProps({ "data-probe-calendar": true })), /FOMC 利率决议/);
+  assert.match(text(section.findByProps({ "data-symbol-search-summary": true })), /匹配 1 个案例/);
+
+  await act(async () => {
+    searchInput.props.onChange({ target: { value: "NOTFOUND" } });
+  });
+  assert.equal(section.findAll((node) => node.props["data-probe-case"] !== undefined).length, 0);
+  assert.match(text(section.findByProps({ "data-probe-empty": true })), /没有匹配「NOTFOUND」的尽调案例/);
+
+  await act(async () => {
+    section.findByProps({ "aria-label": "清空搜索" }).props.onClick();
+  });
+  assert.equal(section.findAll((node) => node.props["data-probe-case"] !== undefined).length, 3);
+
   // 5. Additional tag colors (提币新地址=blue, 量化空军=yellow).
   const extraTagsSection = await render({
     ...ALTCOIN_PROBE_FIXTURE,
@@ -210,4 +241,5 @@ try {
   if (renderer) await act(async () => renderer.unmount());
   rmSync(panelFile, { force: true });
   rmSync(fixtureFile, { force: true });
+  rmSync(searchInputFile, { force: true });
 }
