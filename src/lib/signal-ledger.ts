@@ -5,14 +5,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { PushEvent } from "./important-push-types.ts";
 import { EQUITY_RULES, LEVERAGED, classifyEquity, type EquityBar, type EquitySnapshot } from "./market-equities.ts";
-import { RUNNER_BACKTEST, RUNNER_RULES, type RunnerSnapshot } from "./market-runners.ts";
+import { RUNNER_BACKTEST, RUNNER_RULES, type RunnerEarlySignal, type RunnerSnapshot } from "./market-runners.ts";
 import { usSessionOn, usSessionsBetween } from "./us-market-calendar.ts";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const M30 = 30 * 60_000;
 
-export const LEDGER_RULE_VERSION = "ledger-v1";
+export const LEDGER_RULE_VERSION = "ledger-v2";
 
 export const LEDGER_RULES = {
   // Two taker fills on a Binance USDT perpetual (0.05% each).
@@ -39,7 +39,7 @@ export const LEDGER_RULES = {
 } as const;
 
 export type LedgerKind =
-  | "runner_run" | "runner_watch" | "runner_exit"
+  | "runner_run" | "runner_watch" | "runner_exit" | "runner_early"
   | "equity_breakdown" | "equity_gap" | "equity_offhours" | "equity_strong";
 export type LedgerMarket = "crypto" | "equities";
 export type LedgerDirection = "long" | "short";
@@ -109,6 +109,15 @@ function entry(fields: Omit<LedgerEntry, "status" | "outcome" | "market"> & { ma
  * snapshot maps to the same id. A watch counts only when the coin was not on watch in the previous snapshot,
  * and the caller skips it if the coin was already recorded on watch within 72h.
  */
+export function runnerEarlyLedgerEntry(signal: RunnerEarlySignal, seenAt: number, seenPrice: number | null = null) {
+  const { symbol, signalAt, entryPrice, ...detail } = signal;
+  return entry({
+    id: `runner:early:${symbol}:${signalAt}`, kind: "runner_early", symbol, direction: "long", variant: null,
+    signalAt, entryAt: signalAt, entryPrice, seenAt, seenPrice, detail,
+    late: seenAt - signalAt >= LEDGER_RULES.lateMs.crypto,
+  });
+}
+
 export function runnerLedgerCandidates(snapshot: RunnerSnapshot, input: {
   seenAt: number; startedAt: number; previous: RunnerSnapshot | null; marks?: ReadonlyMap<string, number>;
 }): LedgerEntry[] {
@@ -299,7 +308,7 @@ function closedTrade(entryRow: LedgerEntry, exitAt: number, exitPrice: number, r
   const sign = entryRow.direction === "long" ? 1 : -1;
   const grossPct = round(sign * 100 * (exitPrice / entryRow.entryPrice - 1));
   return {
-    exitAt, exitPrice, reason, grossPct, feePct: LEDGER_RULES.feePct, fundingPct: null, netPct: null,
+    exitAt, exitPrice, reason, grossPct, feePct: entryRow.kind === "runner_early" ? RUNNER_RULES.early.feePct : LEDGER_RULES.feePct, fundingPct: null, netPct: null,
     holdHours: round((exitAt - entryRow.entryAt) / HOUR_MS, 2),
   };
 }
@@ -307,7 +316,7 @@ function closedTrade(entryRow: LedgerEntry, exitAt: number, exitPrice: number, r
 type SimResult = { trade: LedgerTrade | null; open: { markPct: number; exitLine: number | null } | null };
 
 /** Long: hard stop on the hourly low, trail on hourly closes from the highest close since entry. */
-function simulateLong(row: LedgerEntry, bars: readonly LedgerHourBar[]): SimResult {
+export function simulateLong(row: LedgerEntry, bars: readonly LedgerHourBar[]): SimResult {
   const { stopPct, trailPct, maxHours } = LEDGER_RULES.long;
   const E = row.entryPrice;
   const stop = E * (1 - stopPct / 100);
@@ -517,7 +526,7 @@ const longRule = `收盘进场，-${LEDGER_RULES.long.stopPct}% 硬止损（小�
 const shortRule = `收盘做空，收盘站上前高止损，从最低收盘反弹 ${LEDGER_RULES.short.bouncePct}% 离场，最多 14 天`;
 
 // Kinds settled as a simulated trade (the rest only record moves over fixed horizons).
-const SIMULATED_KINDS = new Set<LedgerKind>(["runner_run", "runner_watch", "runner_exit", "equity_breakdown"]);
+const SIMULATED_KINDS = new Set<LedgerKind>(["runner_run", "runner_watch", "runner_exit", "runner_early", "equity_breakdown"]);
 
 export const SCORECARD_GROUPS: readonly GroupDef[] = [
   // 主升 and 启动观察 broke even over all 517 coins (research/runner-derivatives), so they are watched, not traded:
@@ -530,6 +539,8 @@ export const SCORECARD_GROUPS: readonly GroupDef[] = [
     backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, meanPct: RB.exitMedium.meanPct, profitFactor: RB.exitMedium.profitFactor, note: "回测亏损，仅作提醒" } },
   { key: "watch", label: "启动观察", kind: "runner_watch", direction: "long", mode: "observe", rule: longRule,
     backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径，扣费后打平，仅观察" } },
+  { key: "early", label: "起涨点（试运行）", kind: "runner_early", direction: "long", mode: "observe", rule: longRule,
+    backtest: { period: RB.period, trades: RB.early.full.trades, profitFactor: RB.early.full.profitFactor, note: "已扣 0.2% 往返费用。仅观察" } },
   // US equities left the review on 2026-12-08: the board watches an AI list and is not scored. Old equity_* rows
   // stay in the ledger but are neither settled nor shown (docs/signal-scorecard.md).
 ];
@@ -820,7 +831,11 @@ export function createSignalLedgerRepo(db: DatabaseSync, recordTrigger?: Trigger
       db.exec("BEGIN IMMEDIATE;");
       try {
         let added = 0;
+        const earlyConflict = db.prepare(`SELECT 1 FROM signal_ledger WHERE kind = 'runner_early' AND symbol = ?
+          AND (signal_at >= ? OR (status = 'open' AND json_extract(outcome_json, '$.trade.exitAt') IS NULL)
+            OR json_extract(outcome_json, '$.trade.exitAt') >= ?) LIMIT 1`);
         for (const e of entries) {
+          if (e.kind === "runner_early" && earlyConflict.get(e.symbol, e.signalAt, e.signalAt)) continue;
           const result = insert.run(e.id, e.kind, e.market, e.symbol, e.direction, e.variant, LEDGER_RULE_VERSION, e.signalAt, e.seenAt,
             e.entryAt, e.entryPrice, e.seenPrice, e.late ? 1 : 0, JSON.stringify(e.detail), nowMs);
           if (!Number(result.changes)) continue;
@@ -835,6 +850,9 @@ export function createSignalLedgerRepo(db: DatabaseSync, recordTrigger?: Trigger
         db.exec("ROLLBACK;");
         throw error;
       }
+    },
+    listEarly() {
+      return (db.prepare(`SELECT * FROM signal_ledger WHERE kind = 'runner_early' ORDER BY signal_at DESC`).all() as Row[]).map(rowToEntry);
     },
     listOpen(market: LedgerMarket, limit = 500) {
       return (db.prepare("SELECT * FROM signal_ledger WHERE status='open' AND market=? ORDER BY entry_at LIMIT ?").all(market, limit) as Row[]).map(rowToEntry);

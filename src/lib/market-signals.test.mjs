@@ -286,7 +286,7 @@ store.close();
   ], T);
   const closes = [...Array(200).fill(1), ...Array.from({ length: 48 }, (_, i) => 1 + (i + 1) / 48), ...Array(10).fill(1.95)];
   for (const symbol of ["RUNUSDT", "BTCUSDT", "NVDAUSDT"]) {
-    signals.upsertPositioning(closes.map((close, i) => ({ symbol, hourMs: start + i * H, close, oiValue: null, funding: null })));
+    signals.upsertPositioning(closes.map((close, i) => ({ symbol, hourMs: start + i * H, close, oiValue: null, funding: null, quoteVolume: 1, takerBuyQuote: 0.5 })));
   }
   const last = start + 257 * H;
   signals.markPositioning(last, last + H);

@@ -56,6 +56,13 @@ export const RUNNER_RULES = {
   // Open interest this far below its peak since the move began is highlighted on the card. In the replay,
   // 100-200% exits with OI already 20% off its peak broke even; the rest lost (research/runner-derivatives).
   oiOffPeakWarnPct: 20,
+  early: {
+    minHours: 336, breakoutHours: 24, minCloseRatio: 1.03, volumeHours: 168,
+    minVolumeMultiple: 3, maxLowRatio: 1.25, minQuoteVolume24h: 5_000_000,
+    highHours: 720, minF7: -0.08642113203761953, minF5: 0.5549657989921465,
+    showHours: 72, pushFreshMs: 15 * 60_000, brakeMinTrades: 15, brakeProfitFactor: 0.8,
+    feePct: 0.2,
+  },
 } as const;
 
 // Replay results shown next to the live signals (fees excluded). Update together with docs/market-runners.md.
@@ -68,11 +75,70 @@ export const RUNNER_BACKTEST = {
   // The 100-200% bucket alone.
   exitMedium: { trades: 327, winRatePct: 43, meanPct: -0.9, profitFactor: 0.9 },
   // Three rising daily closes (the 启动观察 conditions) traded with the same 25% trail; the live scorecard compares 启动观察 with it.
+  early: { validation: { trades: 43, profitFactor: 1.73 }, full: { trades: 87, profitFactor: 2.00 } },
   staircase: { trades: 1646, winRatePct: 30, meanPct: 0.4, profitFactor: 1.05 },
 } as const;
 
 /** `oiQty` is open interest in contracts (unaffected by price); `oiValue` is the same in USD. */
 export type RunnerBar = { hourMs: number; close: number; oiValue: number | null; oiQty?: number | null; funding: number | null };
+
+export type RunnerEarlyBar = {
+  hourMs: number; close: number; high: number | null; low: number | null;
+  quoteVolume: number | null; takerBuyQuote: number | null;
+};
+
+export type RunnerEarlySignal = {
+  symbol: string; signalAt: number; entryPrice: number;
+  change1hPct: number; volumeMultiple: number | null; f5: number; f7: number;
+};
+
+/** Evaluate an hourly close in an ascending series. Replay can pass an index without copying history. */
+export function classifyRunnerEarly(symbol: string, bars: readonly RunnerEarlyBar[], priorOpen: boolean, i = bars.length - 1): RunnerEarlySignal | null {
+  if (priorOpen || !isRunnerSymbol(symbol)) return null;
+  const setup = runnerEarlySetup(symbol, bars, i);
+  return setup && setup.f5 >= RUNNER_RULES.early.minF5 && setup.f7 >= RUNNER_RULES.early.minF7 ? setup : null;
+}
+
+/** Base setup and its F5/F7 measurements, before applying the frozen filters. */
+export function runnerEarlySetup(symbol: string, bars: readonly RunnerEarlyBar[], i: number): RunnerEarlySignal | null {
+  const rule = RUNNER_RULES.early;
+  if (i < rule.minHours - 1) return null;
+  const current = bars[i];
+  const previous = bars[i - 1];
+  if (!current || !previous || !(current.close / previous.close >= rule.minCloseRatio)) return null;
+  let count = 0, high = -Infinity, low = Infinity, quote24h = 0;
+  const baseline: number[] = [];
+  for (let offset = 0; offset <= rule.highHours && offset <= i; offset++) {
+    const bar = bars[i - offset];
+    if (bar.hourMs !== current.hourMs - offset * HOUR_MS) break;
+    count++;
+    if (offset > 0) {
+      if (bar.high === null || !(bar.high > 0)) return null;
+      if (offset <= rule.breakoutHours && current.close <= bar.high) return null;
+      high = Math.max(high, bar.high);
+    }
+    if (offset < rule.volumeHours) {
+      if (bar.low === null || !(bar.low > 0)) return null;
+      low = Math.min(low, bar.low);
+    }
+    if (offset <= rule.volumeHours) {
+      if (bar.quoteVolume === null || !Number.isFinite(bar.quoteVolume) || bar.quoteVolume < 0 ||
+          bar.takerBuyQuote === null || !Number.isFinite(bar.takerBuyQuote) || bar.takerBuyQuote < 0) return null;
+      if (offset < rule.breakoutHours) quote24h += bar.quoteVolume;
+      if (offset > 0) baseline.push(bar.quoteVolume);
+    }
+  }
+  if (count < rule.minHours || current.close >= low * rule.maxLowRatio || quote24h < rule.minQuoteVolume24h) return null;
+  baseline.sort((a, b) => a - b);
+  const mid = baseline.length / 2;
+  const median = (baseline[mid - 1] + baseline[mid]) / 2;
+  const quote = current.quoteVolume!;
+  if (quote <= 0 || quote < median * rule.minVolumeMultiple) return null;
+  const f5 = current.takerBuyQuote! / quote;
+  const f7 = current.close / high - 1;
+  return { symbol, signalAt: current.hourMs + HOUR_MS, entryPrice: current.close,
+    change1hPct: 100 * (current.close / previous.close - 1), volumeMultiple: median > 0 ? quote / median : null, f5, f7 };
+}
 
 type RunnerBase = {
   symbol: string;

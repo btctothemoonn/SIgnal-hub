@@ -77,6 +77,9 @@ async function loadRulesAt(ref) {
       summarizeLedger: pick(ledger, "summarizeLedger"),
       historyMs: runners.RUNNER_HISTORY_MS ?? live.historyMs,
       minHours: runners.RUNNER_RULES?.minHours ?? live.minHours,
+      early: runners.classifyRunnerEarly && ledger.runnerEarlyLedgerEntry
+        ? { classify: runners.classifyRunnerEarly, entry: ledger.runnerEarlyLedgerEntry }
+        : undefined,
     };
     if (missing.length) console.log(`Note: ${ref} has no ${missing.join(", ")}; using the working tree's.`);
     return rules;

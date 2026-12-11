@@ -6,10 +6,10 @@
 // hourly recomputes. Hourly bars cannot reproduce those. Pass the recorded events (`events`) to check the replay
 // against the live ledger; leave them out to compare two rule versions, since they were fixed by the live rules.
 import {
-  RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, isRunnerSymbol, type RunnerBar, type RunnerEvent, type RunnerSnapshot,
+  RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, classifyRunnerEarly, isRunnerSymbol, type RunnerEarlyBar, type RunnerBar, type RunnerEvent, type RunnerSnapshot,
 } from "./market-runners.ts";
 import {
-  freshLedgerEntries, runnerLedgerCandidates, settleCryptoEntry, summarizeLedger,
+  freshLedgerEntries, runnerEarlyLedgerEntry, runnerLedgerCandidates, settleCryptoEntry, summarizeLedger,
   type LedgerEntry, type LedgerHourBar, type LedgerKind, type ScorecardGroup,
 } from "./signal-ledger.ts";
 
@@ -17,8 +17,8 @@ const HOUR_MS = 3_600_000;
 /** The worker reads an hourly bar a few minutes after it closes (POSITIONING_SETTLE_MS). */
 const SEEN_DELAY_MS = 3 * 60_000;
 
-/** One stored hour: [hourMs (open time), close, high, low, oiValue, oiQty, funding]. */
-export type RunnerReplayRow = [number, number, number | null, number | null, number | null, number | null, number | null];
+/** One stored hour with optional quote-volume fields after funding. */
+export type RunnerReplayRow = [number, number, number | null, number | null, number | null, number | null, number | null, (number | null)?, (number | null)?];
 
 /** Exported by scripts/replay-export.mjs from market_positioning_hourly. */
 export type RunnerReplayFixture = {
@@ -42,10 +42,12 @@ export type RunnerReplayRules = {
   isRunnerSymbol: typeof isRunnerSymbol;
   historyMs: number;
   minHours: number;
+  early?: { classify: typeof classifyRunnerEarly; entry: typeof runnerEarlyLedgerEntry };
 };
 
 export const LIVE_RUNNER_REPLAY_RULES: RunnerReplayRules = {
   buildRunnerSnapshot, runnerLedgerCandidates, freshLedgerEntries, settleCryptoEntry, summarizeLedger, isRunnerSymbol,
+  early: { classify: classifyRunnerEarly, entry: runnerEarlyLedgerEntry },
   historyMs: RUNNER_HISTORY_MS, minHours: RUNNER_RULES.minHours,
 };
 
@@ -79,12 +81,18 @@ export function replayRunners(fixture: RunnerReplayFixture, options: {
   const symbols = [...new Set(fixture.coinSymbols)].filter(symbol => rules.isRunnerSymbol(symbol) && fixture.series[symbol]?.length).sort();
   const runnerBars = new Map<string, RunnerBar[]>();
   const ledgerBars = new Map<string, LedgerHourBar[]>();
+  const earlyBars = new Map<string, RunnerEarlyBar[]>();
   let first = Infinity, last = -Infinity;
   for (const symbol of symbols) {
     const rows = sortedRows(fixture.series[symbol]);
     if (!rows.length) continue;
     runnerBars.set(symbol, rows.map(([hourMs, close, , , oiValue, oiQty, funding]) => ({ hourMs, close, oiValue, oiQty, funding })));
     ledgerBars.set(symbol, rows.map(([hourMs, close, high, low]) => ({ hourMs, close, high, low })));
+    if (rules.early && rows.some(row => row[7] != null && row[8] != null)) {
+      earlyBars.set(symbol, rows.map(([hourMs, close, high, low, , , , quoteVolume, takerBuyQuote]) => ({
+        hourMs, close, high, low, quoteVolume: quoteVolume ?? null, takerBuyQuote: takerBuyQuote ?? null,
+      })));
+    }
     first = Math.min(first, rows[0][0]);
     last = Math.max(last, rows.at(-1)![0]);
   }
@@ -98,6 +106,7 @@ export function replayRunners(fixture: RunnerReplayFixture, options: {
   const recorded = new Map<string, LedgerEntry>();
   const latestSignal = new Map<string, number>();
   const latestSignalAt = (kind: LedgerKind, symbol: string) => latestSignal.get(`${kind}|${symbol}`) ?? null;
+  const previousEarly = new Map<string, LedgerEntry>();
   let previous: RunnerSnapshot | null = null;
   let snapshots = 0;
   const events = [...(options.events ?? [])].sort((a, b) => a.at - b.at);
@@ -126,6 +135,22 @@ export function replayRunners(fixture: RunnerReplayFixture, options: {
       const key = `${entry.kind}|${entry.symbol}`;
       latestSignal.set(key, Math.max(latestSignal.get(key) ?? -Infinity, entry.signalAt));
     }
+    if (rules.early && hourMs + HOUR_MS >= fromMs) {
+      for (const [symbol, bars] of earlyBars) {
+        if (!window.has(symbol)) continue;
+        const index = hi.get(symbol)! - 1;
+        const candidate = rules.early.classify(symbol, bars, false, index);
+        if (!candidate) continue;
+        const prior = previousEarly.get(symbol);
+        if (prior) {
+          const { outcome, done } = rules.settleCryptoEntry(prior, bars, candidate.signalAt);
+          if (outcome.trade ? outcome.trade.exitAt >= candidate.signalAt : !done) continue;
+        }
+        const entry = rules.early.entry(candidate, seenAt);
+        recorded.set(entry.id, entry);
+        previousEarly.set(symbol, entry);
+      }
+    }
     previous = snapshot;
   }
 
@@ -134,7 +159,7 @@ export function replayRunners(fixture: RunnerReplayFixture, options: {
     const { outcome, done } = rules.settleCryptoEntry(entry, ledgerBars.get(entry.symbol) ?? [], settledAtMs);
     return { ...entry, outcome, status: done ? "settled" as const : "open" as const };
   }).sort((a, b) => a.signalAt - b.signalAt || a.id.localeCompare(b.id));
-  const groups = rules.summarizeLedger(entries).filter(group => group.market === "crypto");
+  const groups = rules.summarizeLedger(entries).filter(group => group.market === "crypto" && (group.key !== "early" || group.counts.total > 0));
   return { fromMs, toMs, settledAtMs, symbols: runnerBars.size, snapshots, entries, groups };
 }
 

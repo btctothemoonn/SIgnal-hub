@@ -2,7 +2,7 @@ import { createBinanceFuturesClient, isActiveUsdtPerpetual, type BinanceMarketCl
 import { EQUITY_RULES, buildEquitySnapshot } from "./market-equities.ts";
 import { readHeldEquitySymbols } from "./equity-holdings-reader.ts";
 import { usWatchSymbols } from "./equity-watchlist.ts";
-import { RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, isPositioningSymbol, isRunnerSymbol, quarterTriggers, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
+import { RUNNER_HISTORY_MS, RUNNER_RULES, buildRunnerSnapshot, classifyRunnerEarly, isPositioningSymbol, isRunnerSymbol, quarterTriggers, type RunnerEvent, type RunnerSnapshot } from "./market-runners.ts";
 import {
   LEDGER_RULES,
   freshLedgerEntries,
@@ -12,11 +12,13 @@ import {
   scorecardStatusPushes,
   SCORECARD_DEFINITIONS,
   runnerLedgerCandidates,
+  runnerEarlyLedgerEntry,
   settleCryptoEntry,
   withFunding,
   type LedgerEntry,
   type LedgerHourBar,
 } from "./signal-ledger.ts";
+import { runnerEarlyBrakePush, runnerEarlyPush, runnerEarlyPushStatus, runnerEarlyStats, shouldBrakeRunnerEarly } from "./runner-early.ts";
 import { openMarketAlertsStore } from "./market-alerts-store.ts";
 import { runMarketContext, type MarketContextResult } from "./market-context-worker.ts";
 import type { EnvLike } from "./important-push-types.ts";
@@ -49,6 +51,9 @@ const ALERT_OUTCOME_FINAL_MS = 24 * HOUR_MS;
 const POSITIONING_SETTLE_MS = 3 * 60_000;
 // Run lifecycle: classify from 30 days of stored closes; a coin new to the universe gets 14 days once.
 const RUNNER_BACKFILL_HOURS = 336;
+// At most 12 sequential requests per cycle. A 720-bar request weighs 5 before client retries.
+const EARLY_VOLUME_REQUESTS_PER_CYCLE = 12;
+let earlyVolumeCursor = "";
 // A 15-minute bar is read one minute after it closes; checks stop if the hourly snapshot is over 2h old.
 const QUARTER_SETTLE_MS = 60_000;
 const QUARTER_STALE_MS = 2 * HOUR_MS;
@@ -121,6 +126,37 @@ function exchangeNumber(value: unknown) {
   if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function positioningVolume(row: readonly unknown[]) {
+  const quoteVolume = exchangeNumber(row[7]), takerBuyQuote = exchangeNumber(row[10]);
+  return { quoteVolume: quoteVolume !== null && quoteVolume >= 0 ? quoteVolume : null,
+    takerBuyQuote: takerBuyQuote !== null && takerBuyQuote >= 0 ? takerBuyQuote : null };
+}
+
+async function backfillRunnerVolume(signals: MarketSignalsStore, client: BinanceMarketClient, nowMs: number,
+  result: MarketSignalsCycleResult) {
+  if (!client.getKlinesSince) return;
+  const last = Math.floor(nowMs / HOUR_MS) * HOUR_MS - HOUR_MS;
+  const hours = RUNNER_RULES.early.highHours;
+  const first = last - (hours - 1) * HOUR_MS;
+  const missing = signals.missingRunnerVolume(first, last).filter(isRunnerSymbol);
+  const start = missing.findIndex(symbol => symbol > earlyVolumeCursor);
+  const ordered = start > 0 ? [...missing.slice(start), ...missing.slice(0, start)] : missing;
+  for (const symbol of ordered.slice(0, EARLY_VOLUME_REQUESTS_PER_CYCLE)) {
+    earlyVolumeCursor = symbol;
+    try {
+      const rows = await client.getKlinesSince(symbol, "1h", first, hours);
+      signals.backfillRunnerVolume(symbol, rows.flatMap(row => {
+        const hourMs = exchangeNumber(row[0]);
+        const { quoteVolume, takerBuyQuote } = positioningVolume(row);
+        return hourMs !== null && hourMs >= first && hourMs <= last && quoteVolume !== null && takerBuyQuote !== null
+          ? [{ hourMs, quoteVolume, takerBuyQuote }] : [];
+      }));
+    } catch (error) {
+      result.errors.push(`runner volume ${symbol}: ${safeError(error)}`);
+    }
+  }
 }
 
 async function runAlertOutcomes(input: {
@@ -254,8 +290,9 @@ async function runPositioning(input: {
         .map((bar) => ({ hourMs: bar.t, close: bar.c, high: bar.h, low: bar.l, oiValue: oiByHour.get(bar.t) ?? null }));
       if (!points.length || points.at(-1)!.hourMs !== hourMs) continue;
       const rate = funding.get(symbol) ?? null;
+      const volumeByHour = new Map(klineRows.map(row => [Number(row[0]), positioningVolume(row)]));
       signals.upsertPositioning(points.map((point) => ({
-        symbol, ...point, oiQuantity: quantityByCloseTime.get(point.hourMs + HOUR_MS) ?? null,
+        symbol, ...point, ...volumeByHour.get(point.hourMs), oiQuantity: quantityByCloseTime.get(point.hourMs + HOUR_MS) ?? null,
         funding: point.hourMs === hourMs ? rate : null,
       })));
       stored += 1;
@@ -471,6 +508,49 @@ async function runLedger(input: { signals: MarketSignalsStore; client: BinanceMa
   result.ledger.open = ledger.listOpen("crypto").length;
 }
 
+function runRunnerEarly(input: {
+  signals: MarketSignalsStore; nowMs: number; result: MarketSignalsCycleResult; coinSymbols: Set<string>;
+  env: EnvLike; marks?: ReadonlyMap<string, number>;
+}) {
+  const { signals, nowMs, result, coinSymbols, env, marks } = input;
+  const meta = signals.readMeta();
+  const latest = meta.lastPositioningHourMs;
+  const rule = RUNNER_RULES.early;
+  let rows = signals.ledger.listEarly();
+  if (latest !== null && latest > (meta.runnerEarlyHourMs ?? -Infinity) &&
+      latest + HOUR_MS >= signals.ledger.startedAt() && signals.readRunnerSnapshot()?.hourMs === latest) {
+    const signalAt = latest + HOUR_MS;
+    const cooling = new Set(rows.filter(row => {
+      const trade = row.outcome?.trade;
+      return trade ? trade.exitAt >= signalAt : row.status === "open";
+    }).map(row => row.symbol));
+    const eligible = new Set([...coinSymbols].filter(isRunnerSymbol));
+    const series = signals.readRunnerEarlySeries(latest - rule.highHours * HOUR_MS, latest, eligible);
+    const candidates = [...series].flatMap(([symbol, bars]) => {
+      const signal = classifyRunnerEarly(symbol, bars, cooling.has(symbol));
+      return signal ? [runnerEarlyLedgerEntry(signal, nowMs, marks?.get(symbol))] : [];
+    });
+    const recorded = signals.ledger.record(candidates, nowMs);
+    result.ledger.recorded += recorded;
+    signals.markRunnerEarlyHour(latest);
+    if (recorded) rows = signals.ledger.listEarly();
+  }
+  const status = runnerEarlyPushStatus(env, meta.runnerEarlyBrakedAt);
+  if (status === "braked") return;
+  const stats = runnerEarlyStats(rows);
+  if (shouldBrakeRunnerEarly(stats)) {
+    const notice = status === "on" ? runnerEarlyBrakePush(stats, nowMs) : null;
+    if (signals.brakeRunnerEarly(nowMs, notice)) result.ledger.pushed++;
+    return;
+  }
+  if (status !== "on") return;
+  for (const row of rows) {
+    if (row.signalAt <= nowMs - rule.pushFreshMs) break;
+    const event = runnerEarlyPush(row, nowMs);
+    if (event && signals.queueRunnerEarlyPush(event)) result.ledger.pushed++;
+  }
+}
+
 export async function runMarketSignalsCycle(input: {
   env?: EnvLike;
   nowMs?: number;
@@ -547,6 +627,16 @@ export async function runMarketSignalsCycle(input: {
       } catch (error) {
         result.errors.push(`ledger: ${safeError(error)}`);
       }
+    }
+    try {
+      await backfillRunnerVolume(signals, client, input.nowMs ?? Date.now(), result);
+    } catch (error) {
+      result.errors.push(`runner volume: ${safeError(error)}`);
+    }
+    try {
+      runRunnerEarly({ signals, nowMs: input.nowMs ?? Date.now(), result, coinSymbols, env, marks });
+    } catch (error) {
+      result.errors.push(`runner early: ${safeError(error)}`);
     }
     const previous = signals.ledger.readScorecard();
     // Also rebuild when a release changed the groups' definitions, so the page never shows stale backtest numbers.

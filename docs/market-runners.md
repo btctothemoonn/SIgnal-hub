@@ -8,6 +8,48 @@
 
 美股与 ETF 页签保持原来的分钟级异动面板，不受影响。
 
+## 起涨点（试运行）
+
+每次妖币雷达按整点重算时，对 `isRunnerSymbol` 币池中刚收盘的 1h K 线按以下条件判定。小时线按开盘时间存储，信号时间取收盘整点。
+
+1. 至少有 336 根连续 1h K 线。
+2. 收盘价高于前 24 根 K 线的最高价。
+3. 收盘价较前一根收盘上涨至少 3%。
+4. 本根成交额至少为前 168 根小时成交额中位数的 3 倍。
+5. 收盘价较近 168 根 K 线（含本根）最低价的涨幅低于 25%。
+6. 近 24 根 K 线（含本根）成交额合计至少 500 万 USDT。
+7. F7 为收盘价除以前最多 720 根连续 K 线的最高价再减 1，门槛为 `>= -0.08642113203761953`。
+8. F5 为本根主动买入成交额除以本根成交额，门槛为 `>= 0.5549657989921465`。
+9. 同币上一笔起涨点交易仍在持仓时跳过，上一笔的离场小时也跳过。平仓后的收益周期统计和资金费查询可继续进行。
+
+Binance 成交额 `[7]` 和主动买入成交额 `[10]` 分别写入 `market_positioning_hourly.quote_volume` 和 `taker_buy_quote`。升级自动补列，后台从近 30 天的已有行回补空值，每轮最多 12 个币、顺序请求，失败的币轮转重试。判定所需的成交额、主动买入成交额或高低价缺失时跳过。
+
+记分卡使用 `runner_early`，信号收盘价做多。小时最低价触及 −15% 止损线或小时收盘价跌破进场以来最高收盘 × 0.75 时离场，最长持有 14 天。该组仅观察，状态为 `observe`。研究按 0.2% 往返费用扣费，验证段 43 笔、盈亏比 1.73，全样本 87 笔、盈亏比 2.00。研究先对基础入场 E0 应用冷却，再按 F5/F7 筛选。以研究口径重跑共享函数复现 87 笔。线上按第 9 条只对实际记录的起涨点应用冷却，逐笔对照见 [起涨点回放](../research/runner-early/live-parity.md)。
+
+`RUNNER_EARLY_PUSH_ENABLED=true` 开启试运行推送，默认关。开关和刹车只影响推送，记分卡继续记录。信号通过现有 `signals` 推送源的 `runner_early` stage 发往 `/alerts`，在收盘 15 分钟后失效。每轮按所有已平仓起涨点计算扣除 0.2% 往返费用的盈亏比（资金费另外保存在记分卡）。至少 15 笔且盈亏比低于 0.8 时，自动写入 `market_signal_meta.runner_early_braked_at`。开关开启时通过 `runner_early_brake` stage 排队一次停推通知。
+
+恢复时由运营人员检查明细并在 `signals.sqlite` 手工执行 `UPDATE market_signal_meta SET runner_early_braked_at = NULL WHERE id = 1;`。实际推送仍取决于开关，且下一轮会按相同历史重新检查刹车。关闭开关后请重启读取该环境的 signals 和 Web Push worker。
+
+### API
+
+`GET /api/market-runners` 的 payload 增加 `early` 对象。
+
+| 字段 | 类型和口径 |
+| --- | --- |
+| `signals` | 近 72 小时信号，按 `signalAt` 倒序 |
+| `signals[].symbol` | Binance 合约名称，例如 `NEARUSDT` |
+| `signals[].signalAt` | UTC 收盘时间，Unix 毫秒整数 |
+| `signals[].entryPrice` | 信号 K 线收盘价，USDT |
+| `signals[].change1hPct` | 相对前一小时收盘的涨幅，百分数，例如 `3.5` 表示 3.5% |
+| `signals[].volumeMultiple` | 本根成交额除以前 168 根中位数。若中位数为 0 则为 `null` |
+| `signals[].f5` | 主动买入占比，小数，例如 `0.57` 表示 57% |
+| `signals[].f7` | 相对前 30 天高点的涨跌，小数，例如 `-0.08` 表示低 8% |
+| `signals[].currentPct` | 最新报价相对入场价的涨跌，单位为百分数。实时报价过期时用最后一根已收小时线，无行情为 `null` |
+| `signals[].status` | `open` 持仓中、`closed` 已平仓、`incomplete` 因数据不足结束 |
+| `stats` | `{ closedTrades: number, openTrades: number, profitFactor: number \| null }`，统计全部起涨点历史，盈亏比按扣费后盈利总额除以亏损总额。无亏损样本时为 `null` |
+| `pushStatus` | `on` 开、`off` 关、`braked` 已刹车 |
+| `backtest` | `{ validation: { trades: 43, profitFactor: 1.73 }, full: { trades: 87, profitFactor: 2.00 } }` |
+
 ## 阶段与规则
 
 阶段在每个整点按**已收盘的 1 小时收盘价**重算。离场和撤退这两个破位信号，另外在每根 15 分钟 K 线收盘后再确认一次（2026-12-01 起）。所有阈值定义在 `src/lib/market-runners.ts` 的 `RUNNER_RULES`。

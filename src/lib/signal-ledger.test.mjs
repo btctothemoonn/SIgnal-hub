@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   LEDGER_RULES,
+  LEDGER_RULE_VERSION,
   SCORECARD_DEFINITIONS,
   SCORECARD_GROUPS,
   SCORECARD_PUSH_KEYS,
@@ -311,8 +312,8 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.equal(repo.record(entries, T + 60_000), 0, "the same signal is recorded once");
   assert.equal(repo.latestSignalAt("runner_run", "RUNUSDT"), T);
   assert.deepEqual(db.prepare("SELECT event_id, kind, rule_version FROM market_trigger_snapshots ORDER BY event_id").all().map(r => ({ ...r })), [
-    { event_id: `ledger:runner:exit:EXUSDT:${T}`, kind: "ledger_runner_exit", rule_version: "ledger-v1" },
-    { event_id: `ledger:runner:run:RUNUSDT:${T}`, kind: "ledger_runner_run", rule_version: "ledger-v1" },
+    { event_id: `ledger:runner:exit:EXUSDT:${T}`, kind: "ledger_runner_exit", rule_version: LEDGER_RULE_VERSION },
+    { event_id: `ledger:runner:run:RUNUSDT:${T}`, kind: "ledger_runner_run", rule_version: LEDGER_RULE_VERSION },
   ]);
   const open = repo.listOpen("crypto");
   assert.equal(open.length, 2);

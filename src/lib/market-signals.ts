@@ -9,7 +9,8 @@ import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { createAlertOutcomeRepo, summarizeAlertOutcomes, type AlertOutcomeGroupStats } from "./market-alert-outcomes.ts";
 import { summarizeFocusAlerts, type FocusAlertCandidate, type FocusWinRateRow } from "./market-focus-win-rates.ts";
 import type { EquityBar, EquitySnapshot, EquitySymbolState } from "./market-equities.ts";
-import type { RunnerBar, RunnerCheck, RunnerCoin, RunnerEvent, RunnerSnapshot } from "./market-runners.ts";
+import { runnerEarlyPushStatus } from "./runner-early.ts";
+import type { RunnerBar, RunnerEarlyBar, RunnerCheck, RunnerCoin, RunnerEvent, RunnerSnapshot } from "./market-runners.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
 // Rules come from the 2026-08-31..11-11 backtest documented in docs/market-signals.md.
@@ -386,6 +387,8 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       oi_value REAL,
       oi_quantity REAL,
       funding REAL,
+      quote_volume REAL,
+      taker_buy_quote REAL,
       PRIMARY KEY(symbol, hour_ms)
     );
     CREATE INDEX IF NOT EXISTS idx_market_positioning_hour ON market_positioning_hourly(hour_ms);
@@ -401,6 +404,8 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       last_success_at TEXT,
       last_positioning_hour_ms INTEGER,
       last_positioning_at TEXT,
+      runner_early_hour_ms INTEGER,
+      runner_early_braked_at INTEGER,
       last_error TEXT,
       last_error_at TEXT
     );
@@ -463,6 +468,17 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
   if (!hasHighLow()) transaction(() => {
     if (!hasHighLow()) db.exec("ALTER TABLE market_positioning_hourly ADD COLUMN high REAL; ALTER TABLE market_positioning_hourly ADD COLUMN low REAL;");
   });
+  for (const [table, columns] of [
+    ["market_positioning_hourly", [["quote_volume", "REAL"], ["taker_buy_quote", "REAL"]]],
+    ["market_signal_meta", [["runner_early_hour_ms", "INTEGER"], ["runner_early_braked_at", "INTEGER"]]],
+  ] as const) {
+    const hasColumn = (column: string) => db.prepare(`PRAGMA table_info(${table})`).all().some(row => row.name === column);
+    for (const [column, type] of columns) {
+      if (!hasColumn(column)) transaction(() => {
+        if (!hasColumn(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      });
+    }
+  }
   const ledger = createSignalLedgerRepo(db, recordTrigger);
   const hasRunnerChecks = () => db.prepare("PRAGMA table_info(market_runner_snapshot)").all().some(row => row.name === "checks_json");
   if (!hasRunnerChecks()) transaction(() => {
@@ -535,17 +551,55 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
     upsertPositioning(rows: Array<{
       symbol: string; hourMs: number; close: number; high?: number | null; low?: number | null;
       oiValue: number | null; oiQuantity?: number | null; funding: number | null;
+      quoteVolume?: number | null; takerBuyQuote?: number | null;
     }>) {
       transaction(() => {
-        const stmt = db.prepare(`INSERT INTO market_positioning_hourly(symbol,hour_ms,close,high,low,oi_value,oi_quantity,funding) VALUES (?,?,?,?,?,?,?,?)
+        const stmt = db.prepare(`INSERT INTO market_positioning_hourly(symbol,hour_ms,close,high,low,oi_value,oi_quantity,funding,quote_volume,taker_buy_quote) VALUES (?,?,?,?,?,?,?,?,?,?)
           ON CONFLICT(symbol,hour_ms) DO UPDATE SET close=excluded.close,
             high=COALESCE(excluded.high, market_positioning_hourly.high),
             low=COALESCE(excluded.low, market_positioning_hourly.low),
             oi_value=COALESCE(excluded.oi_value, market_positioning_hourly.oi_value),
             oi_quantity=COALESCE(excluded.oi_quantity, market_positioning_hourly.oi_quantity),
-            funding=COALESCE(excluded.funding, market_positioning_hourly.funding)`);
-        for (const row of rows) stmt.run(row.symbol, row.hourMs, row.close, row.high ?? null, row.low ?? null, row.oiValue, row.oiQuantity ?? null, row.funding);
+            funding=COALESCE(excluded.funding, market_positioning_hourly.funding),
+            quote_volume=COALESCE(excluded.quote_volume, market_positioning_hourly.quote_volume),
+            taker_buy_quote=COALESCE(excluded.taker_buy_quote, market_positioning_hourly.taker_buy_quote)`);
+        for (const row of rows) stmt.run(row.symbol, row.hourMs, row.close, row.high ?? null, row.low ?? null, row.oiValue, row.oiQuantity ?? null, row.funding, row.quoteVolume ?? null, row.takerBuyQuote ?? null);
       });
+    },
+    missingRunnerVolume(fromMs: number, toMs: number) {
+      return db.prepare(`SELECT DISTINCT p.symbol FROM market_positioning_hourly p
+        JOIN market_symbol_class c ON c.symbol = p.symbol
+        WHERE c.underlying_type = 'COIN' AND c.active_usdt_perpetual = 1
+        AND p.hour_ms BETWEEN ? AND ? AND (p.quote_volume IS NULL OR p.taker_buy_quote IS NULL)
+        ORDER BY p.symbol`).all(fromMs, toMs).map(row => String(row.symbol));
+    },
+    backfillRunnerVolume(symbol: string, rows: readonly { hourMs: number; quoteVolume: number; takerBuyQuote: number }[]) {
+      transaction(() => {
+        const stmt = db.prepare(`UPDATE market_positioning_hourly
+          SET quote_volume = COALESCE(quote_volume, ?), taker_buy_quote = COALESCE(taker_buy_quote, ?)
+          WHERE symbol = ? AND hour_ms = ? AND (quote_volume IS NULL OR taker_buy_quote IS NULL)`);
+        for (const row of rows) stmt.run(row.quoteVolume, row.takerBuyQuote, symbol, row.hourMs);
+      });
+    },
+    readRunnerEarlySeries(fromMs: number, toMs: number, symbols: ReadonlySet<string>) {
+      const out = new Map<string, RunnerEarlyBar[]>();
+      const nullable = (value: unknown) => value === null ? null : Number(value);
+      for (const row of db.prepare(`SELECT p.* FROM market_positioning_hourly p
+        JOIN market_positioning_hourly latest ON latest.symbol = p.symbol AND latest.hour_ms = ?
+        WHERE p.hour_ms BETWEEN ? AND ? ORDER BY p.symbol, p.hour_ms`).all(toMs, fromMs, toMs)) {
+        const symbol = String(row.symbol);
+        if (!symbols.has(symbol)) continue;
+        let bars = out.get(symbol);
+        if (!bars) out.set(symbol, bars = []);
+        bars.push({ hourMs: Number(row.hour_ms), close: Number(row.close), high: nullable(row.high), low: nullable(row.low),
+          quoteVolume: nullable(row.quote_volume), takerBuyQuote: nullable(row.taker_buy_quote) });
+      }
+      return out;
+    },
+    readRunnerEarlyMark(symbol: string, nowMs: number) {
+      const row = db.prepare("SELECT close FROM market_positioning_hourly WHERE symbol=? AND hour_ms<=? ORDER BY hour_ms DESC LIMIT 1")
+        .get(symbol, nowMs - HOUR_MS);
+      return row ? Number(row.close) : null;
     },
     /** Hourly close/high/low of one coin from `fromMs`, oldest first, for settling scorecard entries. */
     readLedgerBars(symbol: string, fromMs: number): LedgerHourBar[] {
@@ -695,6 +749,8 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
         lastCycleAt: (row?.last_cycle_at as string | null) ?? null,
         lastSuccessAt: (row?.last_success_at as string | null) ?? null,
         lastPositioningHourMs: row?.last_positioning_hour_ms === null || row?.last_positioning_hour_ms === undefined ? null : Number(row.last_positioning_hour_ms),
+        runnerEarlyHourMs: typeof row.runner_early_hour_ms === "number" ? row.runner_early_hour_ms : null,
+        runnerEarlyBrakedAt: typeof row.runner_early_braked_at === "number" ? row.runner_early_braked_at : null,
         lastPositioningAt: (row?.last_positioning_at as string | null) ?? null,
         lastError: (row?.last_error as string | null) ?? null,
         lastErrorAt: (row?.last_error_at as string | null) ?? null,
@@ -752,6 +808,26 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       }
       return out;
     },
+    markRunnerEarlyHour(hourMs: number) {
+      db.prepare(`UPDATE market_signal_meta SET runner_early_hour_ms=?
+        WHERE id=1 AND (runner_early_hour_ms IS NULL OR runner_early_hour_ms < ?)`).run(hourMs, hourMs);
+    },
+    brakeRunnerEarly(nowMs: number, notice: PushEvent | null) {
+      return transaction(() => {
+        const changed = db.prepare("UPDATE market_signal_meta SET runner_early_braked_at=? WHERE id=1 AND runner_early_braked_at IS NULL").run(nowMs);
+        if (!changed.changes) return false;
+        if (notice) outbox.appendEvent(notice);
+        return Boolean(notice);
+      });
+    },
+    queueRunnerEarlyPush(event: PushEvent) {
+      return transaction(() => {
+        const meta = db.prepare("SELECT runner_early_braked_at FROM market_signal_meta WHERE id=1").get();
+        if (meta?.runner_early_braked_at !== null) return false;
+        if (db.prepare("SELECT 1 FROM important_push_outbox WHERE event_id=?").get(event.id)) return false;
+        return outbox.appendEvent(event) > 0;
+      });
+    },
     /** Queues a scorecard status push and remembers when that signal last pushed, in one transaction. */
     queueScorecardPush(key: string, event: PushEvent, nowMs: number) {
       transaction(() => {
@@ -768,6 +844,12 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
     revalidate(event: PushEvent, nowMs: number) {
       if (event.source === "signals" && event.stage === "watch_coin") return Date.parse(event.expiresAt) > nowMs;
       if (event.source === "signals" && event.stage === "altcoin_probe") return event.ruleVersion === PROBE_ATTRIBUTION_VERSION && Date.parse(event.expiresAt) > nowMs;
+      if (event.source === "signals" && event.stage === "runner_early_brake") return Date.parse(event.expiresAt) > nowMs;
+      if (event.source === "signals" && event.stage === "runner_early") {
+        const meta = db.prepare("SELECT runner_early_braked_at FROM market_signal_meta WHERE id=1").get();
+        const brakedAt = typeof meta?.runner_early_braked_at === "number" ? meta.runner_early_braked_at : null;
+        return runnerEarlyPushStatus(process.env, brakedAt) === "on" && Date.parse(event.expiresAt) > nowMs;
+      }
       // A scorecard push still goes out only while that signal's light is red.
       if (event.source === "signals" && event.stage === "scorecard_status" && event.episodeId.startsWith("scorecard:")) {
         const key = event.episodeId.split(":")[1];
