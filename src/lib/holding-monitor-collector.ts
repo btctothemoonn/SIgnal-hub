@@ -6,6 +6,26 @@ const number = (v:unknown):number|null => v===null || v===undefined || v==='' ||
 const underlyingAssets:Record<string,string>={'1000PEPEUSDT':'PEPE','1000BONKUSDT':'BONK','1000SHIBUSDT':'SHIB','1000FLOKIUSDT':'FLOKI','1000SATSUSDT':'SATS','1000LUNCUSDT':'LUNC','1000XECUSDT':'XEC'};
 export function holdingNewsAsset(symbol:string) {return underlyingAssets[symbol]??symbol.replace(/USDT$/,'');}
 
+type OiCache = {at:number; rows:Record<string,unknown>[]};
+function validOiTime(rows:OiCache["rows"], nowMs:number) {
+  const metrics=readHoldingMetrics(null,rows,nowMs);
+  return metrics.metricsAt ? Date.parse(metrics.metricsAt) : -Infinity;
+}
+
+// Binance can still be publishing a five-minute bucket when we fetch it.
+// A successful HTTP request does not extend the sample's ten-minute lifetime.
+export function holdingOiDue(cached:OiCache|undefined,nowMs:number) {
+  if(!cached) return true;
+  const elapsed=nowMs-cached.at;
+  return elapsed>=300_000 || (elapsed>=60_000 && nowMs-validOiTime(cached.rows,nowMs)>=480_000);
+}
+
+export function selectHoldingOi(cached:OiCache|undefined,rows:OiCache["rows"],nowMs:number):OiCache {
+  const prior=cached?validOiTime(cached.rows,nowMs):-Infinity;
+  const next=validOiTime(rows,nowMs);
+  return {at:nowMs, rows:next>prior?rows:cached && Number.isFinite(prior)?cached.rows:[]};
+}
+
 export function readHoldingMetrics(premium:Record<string,unknown>|null,oi:Record<string,unknown>[],nowMs:number) {
   const fundingAt=number(premium?.time);
   const rows=[...oi].sort((a,b)=>Number(a.timestamp)-Number(b.timestamp));

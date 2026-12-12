@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { getBinanceConfig, getBinanceHoldingSnapshot, resetBinanceHoldingRuntimeHints } from '../src/lib/binance-holdings.ts';
 import { openHoldingMonitorStore } from '../src/lib/holding-monitor-store.ts';
-import { collectHoldingObservations, readHoldingMetrics, holdingNewsAsset } from '../src/lib/holding-monitor-collector.ts';
+import { collectHoldingObservations, readHoldingMetrics, holdingNewsAsset, holdingOiDue, selectHoldingOi } from '../src/lib/holding-monitor-collector.ts';
 import { openMarketAlertsStore } from '../src/lib/market-alerts-store.ts';
 import { openEqnNewsStore } from '../src/lib/eqn-news-store.ts';
 import { createBinanceFuturesClient, buildVolatilityInputFromKlines } from '../src/lib/market-alerts-binance.ts';
@@ -42,6 +42,7 @@ try {
    const symbols=[...new Set(positions.map(p=>p.symbol))];
    const privateEvents=[];
    let sourceError=null;
+   let oiFetchErrors=0;
    // Price scan gaps stop holding alerts, so only they may raise a system notification.
    let priceScanFailed=false;
    if(symbols.length && Date.now()-premiumsAt>60000) {
@@ -51,8 +52,15 @@ try {
     scanSignal.throwIfAborted();
     if(Date.now()-started>120000) throw new Error('scan_deadline');
     const cached=metricCache.get(symbol);
-    if(!cached || Date.now()-cached.at>300000) {
-     try {metricCache.set(symbol,{at:Date.now(),rows:await client.getOpenInterestHistory(symbol)});} catch {sourceError='部分 OI 数据暂不可用';}
+    if(holdingOiDue(cached,Date.now())) {
+     try {
+      const rows=await client.getOpenInterestHistory(symbol);
+      metricCache.set(symbol,selectHoldingOi(cached,rows,Date.now()));
+     } catch {
+      oiFetchErrors++;
+      metricCache.set(symbol,selectHoldingOi(cached,[],Date.now()));
+      sourceError ??= '部分 OI 数据暂不可用';
+     }
     }
     try {
      const [one,five]=await Promise.all([client.getKlines(symbol,'1m',40),client.getKlines(symbol,'5m',40)]);
@@ -102,7 +110,9 @@ try {
    if(account!==fingerprint(await getBinanceConfig())) throw new Error('account_changed');
    scanSignal.throwIfAborted();
    if(!controller.signal.aborted) monitor.applyScan({account,observedAt:new Date(started).toISOString(),positions:enriched,observations:[...collectHoldingObservations(enriched,events,[...items.values()]),...riskObservations],nowMs:now,sourceError:priceScanFailed?'部分持仓价格扫描暂不可用':sourceError,sourceCritical:priceScanFailed});
-   logWorker('holding.monitor.cycle',{positions:positions.length,status:sourceError?'degraded':'live'});
+   logWorker('holding.monitor.cycle',{positions:positions.length,status:sourceError?'degraded':'live',
+    sourceError,oiFetchErrors,oiMissing:enriched.filter(p=>p.oiChangePct===null).length,
+    fundingMissing:enriched.filter(p=>p.fundingRate===null).length,priceScanFailed});
    // After the scan, so the kline fetches never delay an alert.
    const riskKey=symbols.slice().sort().join(',');
    if(riskContext && symbols.length && (riskKey!==riskStatsKey || Date.now()>=riskStatsDueAt) && !controller.signal.aborted) {

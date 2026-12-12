@@ -25,6 +25,7 @@ export function initX985AuditDb(db:DatabaseSync=getXPipelineDb()) {
     create table if not exists x_985_audit_candidates(tweet_id text primary key,username_key text not null,created_at text not null,first_missing_at text not null,last_missing_at text not null,checks integer not null,status text not null);
     create table if not exists x_985_promotions(username_key text primary key,tweet_id text not null,created_at text not null,confirmed_at text not null,reason text not null);
     create table if not exists x_985_audit_control(id integer primary key check(id=1),last_sweep_at text not null);
+    create table if not exists x_985_confirmation_turn(id integer primary key check(id=1),scheduled_at text not null);
     create table if not exists x_985_parse_fault(id integer primary key check(id=1),occurred_at text not null);
     create table if not exists x_985_author_monitoring(username_key text primary key,configured_since_at text not null,monitored_since_at text);
     create table if not exists x_985_recovery_state(username_key text primary key,covered_through_at text not null);
@@ -163,17 +164,16 @@ export function prepare985AuditAccounts(usernames:readonly string[],owned:readon
   for(const name of authors)db.prepare("insert or ignore into x_985_audit_state(username_key,status) values(?,'never_checked')").run(name);
   const rows=authors.map(name=>db.prepare('select * from x_985_audit_state where username_key=?').get(name) as Row);
   const recentFloor=new Date(nowMs-48*HOUR).toISOString();
-  const rechecks=rows.filter(row=>row.status==='suspected_missing' && nowMs-Date.parse(String(row.last_attempt_at))>=600_000).sort((a,b)=>String(a.last_attempt_at).localeCompare(String(b.last_attempt_at))).slice(0,Math.min(2,batchLimit));
+  const rechecks=rows.filter(row=>row.status==='suspected_missing' && nowMs-Date.parse(String(row.last_attempt_at))>=600_000).sort((a,b)=>String(a.last_attempt_at).localeCompare(String(b.last_attempt_at)));
   const control=db.prepare('select last_sweep_at from x_985_audit_control where id=1').get() as Row|undefined;
   const due=!control || nowMs-Date.parse(String(control.last_sweep_at))>=sweepIntervalMs;
-  // A single due slot is a fair sweep, including eligible rechecks. Suspected
-  // misses cannot indefinitely consume every turn ahead of unvisited authors.
+  // A single slot alternates priority and normal turns, including after interruptions.
   const singleSlotSweep=due && batchLimit===1;
-  const selected=singleSlotSweep ? [] : [...rechecks];
+  const selected=singleSlotSweep ? [] : rechecks.slice(0,Math.min(2,batchLimit));
   let priority: Row | undefined;
   if(due) {
     db.prepare('delete from x_985_post_rechecks where created_at<?').run(recentFloor);
-    const lastPriority=db.prepare('select max(scheduled_at) as at from x_985_post_rechecks').get();
+    const lastPriority=db.prepare('select max(scheduled_at) as at from (select scheduled_at from x_985_post_rechecks union all select scheduled_at from x_985_confirmation_turn)').get();
     // Leave a normal sweep between priority turns, including after an interrupted attempt.
     if(selected.length<batchLimit && (!lastPriority?.at || String(lastPriority.at)<String(control?.last_sweep_at || ''))) {
       const reports=db.prepare(`select r.* from x_985_post_rechecks r where r.attempted_at is null
@@ -184,6 +184,17 @@ export function prepare985AuditAccounts(usernames:readonly string[],owned:readon
         priority=next;
         selected.push(rows.find(row=>row.username_key===next.username_key)!);
         db.prepare('update x_985_post_rechecks set scheduled_at=? where tweet_id=?').run(at,String(next.tweet_id));
+      } else if(singleSlotSweep && rechecks.length) {
+        // Only expedite a real pending confirmation. This does not count as proof.
+        const pending=db.prepare(`select 1 from x_985_audit_candidates where username_key=?
+          and status='missing' and checks=1 and created_at>=? and last_missing_at<=? limit 1`);
+        const floor=new Date(Math.max(nowMs-48*HOUR,proofFloor)).toISOString();
+        const cutoff=new Date(nowMs-AUDIT_DELAY_MS).toISOString();
+        const retry=rechecks.find(row=>pending.get(String(row.username_key),floor,cutoff));
+        if(retry) {
+          selected.push(retry);
+          db.prepare('insert or replace into x_985_confirmation_turn values(1,?)').run(at);
+        }
       }
     }
     selected.push(...rows.filter(row=>!selected.includes(row) && (!singleSlotSweep || row.status!=='suspected_missing' || nowMs-Date.parse(String(row.last_attempt_at))>=600_000)).sort((a,b)=>String(a.last_attempt_at || '').localeCompare(String(b.last_attempt_at || '')) || String(a.username_key).localeCompare(String(b.username_key))).slice(0,Math.max(0,batchLimit-selected.length)));

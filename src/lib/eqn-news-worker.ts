@@ -26,6 +26,7 @@ const defaultTimers: Timers = {
 const CHANNEL_POLL_MS: Readonly<Record<string, number>> = {
   main: 15_000, binance: 15_000, korea: 15_000, alpha: 15_000,
   major: 30_000, cz: 30_000, tradfi: 30_000, earn: 30_000,
+  pricechange: 30_000, oi: 30_000,
 };
 const pollInterval = (channel: string) => CHANNEL_POLL_MS[channel] ?? 120_000;
 

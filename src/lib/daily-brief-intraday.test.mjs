@@ -85,7 +85,7 @@ try {
         aiCalls++;
         return Response.json({ choices: [{ message: { content: '{"assessments":[]}' } }] });
       }
-      assert.ok(["news.google.com", "api.theblockbeats.news"].includes(url.hostname));
+      assert.ok(["news.google.com", "www.theblockbeats.info"].includes(url.hostname));
       return new Response(url.searchParams.get("q")?.includes("reuters.com")
         ? `<rss><item><title>Routine update</title><link>${articleUrl}</link><source>Reuters</source><pubDate>${at(132).toUTCString()}</pubDate></item></rss>`
         : "<rss/>");

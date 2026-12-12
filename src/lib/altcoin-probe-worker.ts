@@ -39,7 +39,14 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
       opened_at INTEGER NOT NULL, card_json TEXT, pushed_json TEXT NOT NULL DEFAULT '[]');
     CREATE INDEX IF NOT EXISTS probe_cases_symbol ON probe_cases(symbol, opened_at);
     CREATE TABLE IF NOT EXISTS probe_contracts (symbol TEXT PRIMARY KEY, json TEXT, checked_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS probe_headers (
+      chain TEXT NOT NULL, height INTEGER NOT NULL, hash TEXT NOT NULL, at_ms INTEGER NOT NULL,
+      PRIMARY KEY(chain, height)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS probe_headers_time ON probe_headers(at_ms);
     CREATE TABLE IF NOT EXISTS probe_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+  const headerAt = db.prepare("SELECT at_ms FROM probe_headers WHERE chain=? AND height=? AND hash=?");
+  const saveHeaders = db.prepare(`INSERT OR REPLACE INTO probe_headers(chain,height,hash,at_ms)
+    SELECT ?, value->>0, value->>1, value->>2 FROM json_each(?)`);
   const readCard = (json: unknown) => {
     const card = json ? JSON.parse(String(json)) as ProbeCase : null;
     return card?.attributionVersion === PROBE_ATTRIBUTION_VERSION ? card : null;
@@ -50,6 +57,16 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
   });
   return {
     db,
+    headers: {
+      get(chain: ProbeChain, height: number, hash: string) {
+        const row = headerAt.get(chain, height, hash);
+        return row ? Number(row.at_ms) : undefined;
+      },
+      save(chain: ProbeChain, rows: [number, string, number][]) {
+        saveHeaders.run(chain, JSON.stringify(rows));
+      },
+      prune(before: number) { db.prepare("DELETE FROM probe_headers WHERE at_ms < ?").run(before); },
+    },
     openCases(nowMs: number) {
       return (db.prepare("SELECT * FROM probe_cases WHERE opened_at > ? ORDER BY opened_at DESC").all(nowMs - PROBE_RULES.caseTtlMs) as Record<string, unknown>[]).map(toRow);
     },
@@ -164,7 +181,7 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
   const positioning = await binancePositioning(row.perp, ctx.fetchImpl);
   let best: ProbeCase | null = null;
   for (const { chain, address } of contracts) {
-    const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl);
+    const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers);
     const decimals = await reader.decimals(address);
     let totalSupply: number | null = null;
     try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }
@@ -247,6 +264,7 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
   const pushEnabled = !["0", "false", "off", "no"].includes(env.ALTCOIN_PROBE_PUSH?.trim().toLowerCase() ?? "");
   let opened = 0, carded = 0, pushed = 0;
   try {
+    store.headers.prune(nowMs - PROBE_RULES.windowMs);
     const signals = openMarketSignalsStore(marketSignalsDbPath(env));
     let board: { symbol: string; stage: string }[] = [];
     try { board = signals.readRunnerSnapshot()?.coins ?? []; } finally { signals.close(); }

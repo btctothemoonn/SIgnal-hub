@@ -50,6 +50,16 @@ const articles = feedItems({
   startHoursAgo: 10,
 });
 
+function listPage(items, path) {
+  return items.map(({title, publishedAt}, i) => {
+    const id = 88000+i;
+    const a = path === "news" ? `class="article-item-title"><span>${title}</span>`
+      : `class="news-flash-title" title="${title}">12:00 ${title}`;
+    const stamp = publishedAt.getTime()/1000;
+    const record = i%2 ? `{article_id:${id},type:a,add_time:${stamp},img_url:b,title:"${title}"}` : `[${id},${stamp},"${title}"]`;
+    return `<a href="/${path}/${id}" ${a}</a><script>${record}</script>`;
+  }).join("") + '<a href="/flash/31313" class="news-flash-title" title="no timestamp"></a>';
+}
 const requestedUrls = [];
 const candidates = await collectIndependentDailyBriefCandidates({
   now,
@@ -65,10 +75,10 @@ const candidates = await collectIndependentDailyBriefCandidates({
     requestedUrls.push(url);
     assert.equal(init?.headers?.language, "cn");
     if (url.endsWith("/newsflash")) {
-      return new Response(rss([...latest, ...important]));
+      return new Response(listPage([...latest, ...important], "flash"));
     }
     if (url.endsWith("/article")) {
-      return new Response(rss(articles));
+      return new Response(listPage(articles, "news"));
     }
     throw new Error(`unexpected request: ${url}`);
   },
@@ -77,12 +87,12 @@ const candidates = await collectIndependentDailyBriefCandidates({
 assert.deepEqual(
   requestedUrls.sort(),
   [
-    "https://api.theblockbeats.news/v2/rss/article",
-    "https://api.theblockbeats.news/v2/rss/newsflash",
+    "https://www.theblockbeats.info/article",
+    "https://www.theblockbeats.info/newsflash",
   ],
 );
 assert.equal(candidates.length, 30);
-assert.equal(candidates[0].publicationTimeBasis, "publication", "valid RSS pubDate is publication evidence");
+assert.equal(candidates[0].publicationTimeBasis, "publication", "matching timestamp is publication evidence");
 assert.equal(
   candidates.filter((candidate) => candidate.title.startsWith("SEC 批准")).length,
   20,
@@ -110,7 +120,7 @@ const fallbackCandidates = await collectIndependentDailyBriefCandidates({
   fetchFn: async (input) => {
     const url = String(input);
     fallbackUrls.push(url);
-    if (url.startsWith("https://api.theblockbeats.news/")) {
+    if (url.startsWith("https://www.theblockbeats.info/")) {
       return Response.json({ status: 0, message: "", data: [] });
     }
     if (url.includes("news.google.com/rss/search")) {

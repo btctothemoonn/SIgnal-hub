@@ -26,7 +26,13 @@ const CHAIN_SPEC: Record<ProbeChain, { span: number; typicalBlockMs: number }> =
 
 type BlockHeader = { number: string; timestamp: string; hash: string };
 
+export type VerifiedHeaderCache = {
+  get(chain: ProbeChain, height: number, hash: string): number | undefined;
+  save(chain: ProbeChain, rows: [number, string, number][]): void;
+};
+
 export class ChainReader {
+  private headers?: VerifiedHeaderCache;
   private calls = 0;
   private blockHashes = new Map<number,string>();
   private blockTimes = new Map<number, number>();
@@ -35,7 +41,8 @@ export class ChainReader {
   private fetchImpl: FetchLike;
   private budget: number;
   // Plain fields, not parameter properties: the worker runs this file with Node's strip-only TypeScript.
-  constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200) {
+  constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200, headers?: VerifiedHeaderCache) {
+    this.headers = headers;
     this.chain = chain; this.urls = urls; this.fetchImpl = fetchImpl; this.budget = budget;
   }
 
@@ -80,7 +87,18 @@ export class ChainReader {
   }
 
   private async loadHeaders(blocks: Map<number, string>) {
-    const missing = [...blocks].filter(([n, hash]) => this.blockHashes.get(n) !== hash);
+    // Each scan still fetches fresh logs and computes the window against live headers.
+    // Reuse only a timestamp verified against the very same chain, height and hash.
+    const missing = [...blocks].filter(([n, hash]) => {
+      const observed = this.blockHashes.get(n);
+      if (observed && observed !== hash) throw new Error(`${this.chain} changed block ${n}`);
+      if (observed === hash) return false;
+      const at = this.headers?.get(this.chain, n, hash);
+      if (at === undefined) return true;
+      this.blockTimes.set(n, at);
+      this.blockHashes.set(n, hash);
+      return false;
+    });
     // A hot token can occupy hundreds of blocks. Keep both the batch payload and HTTP budget bounded.
     for (let i = 0; i < missing.length; i += 20) {
       const batch = missing.slice(i, i + 20);
@@ -89,9 +107,16 @@ export class ChainReader {
         if (!Array.isArray(value)) throw new Error("RPC does not support batched block headers");
         return new Map(value.map(r => [r.id, r.result as BlockHeader | null]));
       }).catch(() => null);
-      for (const [n, hash] of batch) {
-        const header = headers?.get(n) ?? await this.rpc<BlockHeader | null>("eth_getBlockByNumber", [`0x${n.toString(16)}`,false]);
-        this.recordHeader(n, header, hash);
+      const verified: [number, string, number][] = [];
+      try {
+        for (const [n, hash] of batch) {
+          const header = headers?.get(n) ?? await this.rpc<BlockHeader | null>("eth_getBlockByNumber", [`0x${n.toString(16)}`,false]);
+          this.recordHeader(n, header, hash);
+          verified.push([n, hash, this.blockTimes.get(n)!]);
+        }
+      } finally {
+        // Even a partial batch is useful on the next cycle. Never return a partial trace.
+        if (verified.length) this.headers?.save(this.chain, verified);
       }
     }
   }

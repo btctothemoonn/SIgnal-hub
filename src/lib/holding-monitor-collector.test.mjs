@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { collectHoldingObservations, readHoldingMetrics } from './holding-monitor-collector.ts';
+import { holdingOiDue, selectHoldingOi, collectHoldingObservations, readHoldingMetrics } from './holding-monitor-collector.ts';
 const now=Date.parse('2026-11-30T12:00:00Z');
 const at=new Date(now).toISOString();
 const p={symbol:'BTCUSDT',side:'LONG',amount:1,markPrice:90000};
@@ -21,3 +21,14 @@ assert.equal(titleOf('LONG',6),'快速上涨');
 assert.equal(titleOf('LONG',-6.52),'急跌后反弹','a 1m bounce inside a drop is not 快速上涨');
 assert.equal(titleOf('SHORT',4),'急涨后回落');
 console.log('ok - holding monitor exact news symbols, direction-aware alerts, metric freshness, move titles');
+
+const cached={at:now+285000,rows};
+assert.equal(holdingOiDue(cached,now+299000),false);
+assert.equal(holdingOiDue(cached,now+480000),true,'retry before an old sample expires even if recently fetched');
+assert.equal(holdingOiDue({at:now+480000,rows},now+495000),false,'bound retries');
+assert.equal(holdingOiDue({at:now,rows},now+300000),true);
+assert.equal(selectHoldingOi(cached,rows.slice(1),now+490000).rows,rows);
+assert.equal(selectHoldingOi(cached,[],now+601000).rows.length,0);
+const fresh=rows.map(r=>({...r,timestamp:r.timestamp+300000}));
+assert.equal(selectHoldingOi(cached,fresh,now+490000).rows,fresh);
+assert.equal(selectHoldingOi({rows:fresh,at:now},rows,now+490000).rows,fresh);

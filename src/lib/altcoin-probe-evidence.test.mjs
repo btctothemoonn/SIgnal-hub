@@ -310,6 +310,23 @@ test("busy tokens fit the RPC budget and use the hash and exact timestamp of eac
   assert.equal(found.length, 180);
   assert.equal(found.at(-1).atMs, 1360000);
   assert.ok(calls <= 30 && batches > 0);
+  const store = openProbeStore(":memory:");
+  try {
+    const resume = (budget) => new ChainReader("bsc", ["mock"], mocked, budget, store.headers)
+      .transfers("token", 0, 1002000, 1);
+    const coldCalls = calls;
+    batches = 0;
+    await assert.rejects(resume(coldCalls - 3), /budget used up/);
+    assert.ok(batches > 0);
+    batches = 0;
+    assert.deepEqual(await resume(coldCalls - 3), found);
+    assert.equal(batches, 3, "only unfinished header batches are requested again");
+    assert.equal(store.headers.get("base", 120, hash(120)), undefined);
+    assert.equal(store.headers.get("bsc", 120, hash(999)), undefined);
+    assert.equal(store.headers.get("bsc", 120, hash(120)), 1240000);
+    store.headers.prune(2000000);
+    assert.equal(store.headers.get("bsc", 120, hash(120)), undefined);
+  } finally { store.close(); }
   wrongHash = true;
   await assert.rejects(read, /changed block/);
 });

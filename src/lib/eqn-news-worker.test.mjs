@@ -79,6 +79,11 @@ try {
   await pollEqnNewsChannel(store, gapClient, "oi", { now });
   assert.equal(await pollEqnNewsChannel(store, gapClient, "oi", { now: now + 15_000 }), null);
 
+  await pollEqnNewsChannel(store, gapClient, "pricechange", { now });
+  for (const ch of ["oi","pricechange"]) {
+    assert.equal(await pollEqnNewsChannel(store, gapClient, ch, { now: now + 29_999 }), null);
+    assert.ok(await pollEqnNewsChannel(store, gapClient, ch, { now: now + 30_000 }));
+  }
   const feedRevision = store.feedRevision();
   const statusRevision = store.statusRevision();
   store.setState("status", { ...result, updatedAt: now + 1 });

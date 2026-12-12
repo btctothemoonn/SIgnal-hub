@@ -208,3 +208,17 @@ await test('an old candidate timestamp cannot shorten the independent confirmati
   }
  } finally {db.close();}
 });
+
+test('single-slot audit alternates real confirmations and ordinary sweeps',()=>{
+const retryDb=new DatabaseSync(':memory:');initXPipelineDb(retryDb);
+const sweep=(minute)=>prepare985AuditAccounts(['a','b','c'],[],retryDb,base+minute*60000,1,960000,base-3600000)[0].username;
+assert.equal(sweep(0),'a');
+const at0=new Date(base).toISOString();
+retryDb.prepare("update x_985_audit_state set status='suspected_missing' where username_key='a'").run();
+retryDb.prepare("insert into x_985_audit_candidates values('123','a',?,?,?,1,'missing')").run(at0,at0,at0);
+assert.equal(sweep(16),'a','a real first miss can be rechecked before the end of a full sweep');
+assert.equal(sweep(32),'b','interrupted priority checks cannot consume consecutive turns');
+retryDb.prepare("update x_985_audit_candidates set status='monitoring_reset'").run();
+assert.equal(sweep(48),'c','reset evidence does not qualify for a priority turn');
+retryDb.close();
+});

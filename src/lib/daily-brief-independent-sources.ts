@@ -1,3 +1,4 @@
+import { load } from "cheerio";
 import { getProviderApiKeys } from "./provider-api-keys.ts";
 import { newsPublicationTimeBasis } from "./important-news-push.ts";
 import type { SourceTimeBasis } from "./important-news-push.ts";
@@ -24,7 +25,7 @@ const MINIMAX_NEWS_QUERIES = [
   "AP News latest investment news Federal Reserve economy oil geopolitics China markets",
 ] as const;
 const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
-const BLOCKBEATS_RSS_BASE = "https://api.theblockbeats.news/v2/rss";
+const BLOCKBEATS_SITE = "https://www.theblockbeats.info";
 const BLOCKBEATS_IMPORTANT_PATTERN =
   /SEC|CFTC|ETF|美联储|降息|加息|利率|监管|法案|法院|批准|否决|制裁|黑客|攻击|漏洞|被盗|脱锚|清算|爆仓|破产|暂停(?:提现|提币)|交易所异常|系统性风险|比特币|BTC|以太坊|ETH|稳定币|USDT|USDC/i;
 const BLOCKBEATS_ARTICLE_PATTERN =
@@ -430,6 +431,40 @@ function parseBlockBeatsXmlCandidates({
     );
 }
 
+// Match visible links to the site's serialized publication data. Never execute
+// page scripts or infer publication dates from retrieval time or a clock label.
+export function parseBlockBeatsPage(html: string, feed: "article" | "newsflash", now: Date, lookbackHours: number) {
+  const $ = load(html);
+  const stamps = new Map<string, string>();
+  for (const script of $("script:not([src])").toArray()) {
+    const data = $(script).text();
+    // Repeated stories are serialized as tuples. Others have named fields.
+    const tuples = data.matchAll(/(?:^|[[(,])(\d{1,12}),(\d{10}),("(?:[^"\\]|\\.){1,2000}")/g);
+    const records = data.matchAll(/\barticle_id:(\d{1,12}),[^{}]{0,400}?\badd_time:(\d{10}),[^{}]{0,1400}?\btitle:("(?:[^"\\]|\\.){1,2000}")/g);
+    for (const match of [...tuples, ...records]) {
+      let title: string;
+      try { title = JSON.parse(match[3]); } catch { continue; }
+      const published = new Date(Number(match[2]) * 1000).toISOString();
+      if (isFresh(published, now, lookbackHours) && Date.parse(published) <= now.getTime()) {
+        stamps.set(match[1] + ":" + clampText(title, 500), published);
+      }
+    }
+  }
+  const article = feed === "article";
+  const items: IndependentDailyBriefCandidate[] = [];
+  $(article ? "a.article-item-title" : "a.news-flash-title").each((_, el) => {
+    const path = $(el).attr("href") ?? "";
+    const id = path.match(article ? /^\/news\/(\d+)$/ : /^\/flash\/(\d+)$/)?.[1];
+    const title = clampText($(el).attr("title") || $(el).text(), 500);
+    const publishedAt = stamps.get(id + ":" + title);
+    if (!id || !title || !publishedAt) return;
+    const url = BLOCKBEATS_SITE + path;
+    items.push({ id: url, source: "BlockBeats", title: clampText(title, 220), summary: null, url,
+      publishedAt, publicationTimeBasis: "publication", imageUrl: null, language: "zh-CN", country: "CN" });
+  });
+  return items;
+}
+
 async function collectBlockBeatsCandidates({
   now,
   env,
@@ -448,7 +483,7 @@ async function collectBlockBeatsCandidates({
   const groups = await Promise.all(
     feeds.map(async (feed) => {
       try {
-        const response = await fetchFn(`${BLOCKBEATS_RSS_BASE}/${feed}`, {
+        const response = await fetchFn(`${BLOCKBEATS_SITE}/${feed}`, {
           cache: "no-store",
           headers: {
             language: "cn",
@@ -457,8 +492,9 @@ async function collectBlockBeatsCandidates({
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const xml = await response.text();
-        return parseBlockBeatsXmlCandidates({ xml, now, lookbackHours });
+        const items = parseBlockBeatsPage(await response.text(), feed, now, lookbackHours);
+        if (!items.length) throw new Error("No recent timestamped items");
+        return items;
       } catch (error) {
         console.warn(
           JSON.stringify({
