@@ -1,27 +1,19 @@
+import { getIntradayWindow } from "./brief-clock.mjs";
+export { getIntradayWindow } from "./brief-clock.mjs";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { aiChatResponseError, runWithAiProviderFallback } from "./ai-provider-fallback.ts";
 import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
 import { collectIndependentDailyBriefCandidates, type IndependentDailyBriefCandidate as Candidate } from "./daily-brief-independent-sources.ts";
-import { getDailyBriefDbPath, getDailyBriefPeriod, getDailyBriefScheduleSlot, getNextDailyBriefScheduleAt, type DailyBriefItem } from "./daily-investment-brief.ts";
+import { getDailyBriefDbPath, getDailyBriefPeriod, type DailyBriefItem } from "./daily-investment-brief.ts";
 import { isDailyBriefPrewarmEnabled } from "./daily-investment-brief-prewarm.ts";
 import { blockbusterNewsRules, canonicalNewsPushUrl, createImportantNewsPushStore, IMPORTANT_NEWS_CATEGORIES, isDailyBriefNewsPushEnabled, isTrustedNewsPushUrl, NEWS_PUSH_FRESH_MS, normalizePushAssessment } from "./important-news-push.ts";
 import { isFreshPushTime } from "./important-push-policy.ts";
 import type { EnvLike } from "./important-push-types.ts";
 
-const INTERVAL_MS = 45 * 60_000;
 const BATCH_LIMIT = 24;
 const MODEL = "MiniMax-M3";
-
-export function getIntradayWindow(now: Date, env: EnvLike) {
-  const start = Date.parse(getDailyBriefScheduleSlot({ now, env }).scheduledAt);
-  const index = Math.floor((now.getTime() - start) / INTERVAL_MS);
-  return {
-    slot: index > 0 ? start + index * INTERVAL_MS : null,
-    nextAt: Math.min(start + (index + 1) * INTERVAL_MS, Date.parse(getNextDailyBriefScheduleAt({ now, env }))),
-  };
-}
 
 function eligibleUrl(candidate: Candidate, now: Date) {
   if (!candidate.id || !candidate.title || candidate.publicationTimeBasis !== "publication" ||

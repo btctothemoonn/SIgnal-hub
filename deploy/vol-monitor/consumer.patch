@@ -1,0 +1,61 @@
+--- a/scripts/vol-monitor-ws.mjs
++++ b/scripts/vol-monitor-ws.mjs
+@@ -9,2 +9,3 @@
+ import fs from 'fs';
++import { createKlineSource } from './kline-source.mjs';
+ import path from 'path';
+@@ -486,3 +487,7 @@
+
++const relay = !RAPID && WS_BASE === 'wss://fstream.binance.com/market/stream?streams='
++  && process.env.VOL_SHARED_SOCKET ? createKlineSource(process.env.VOL_SHARED_SOCKET) : null;
++
+ function connect(symbols) {
++  relay?.reset();
+   const url = buildWsUrl(symbols);
+@@ -493,2 +498,3 @@
+   localWs.onopen = () => {
++    if (ws === localWs) relay?.reset(url);
+     reconnectAttempt = 0;
+@@ -498,2 +504,3 @@
+   localWs.onmessage = ev => {
++    if (ws === localWs) relay?.frame(ev.data);
+     try {
+@@ -521,2 +528,3 @@
+   localWs.onclose = ev => {
++    if (ws === localWs) relay?.reset();
+     console.error(`[WS-CLOSE] code=${ev.code} reason=${ev.reason || ''}`);
+--- a/scripts/rapid-feed.py
++++ b/scripts/rapid-feed.py
+@@ -6,7 +6,10 @@
+ source=importlib.util.module_from_spec(spec); spec.loader.exec_module(source)
++share_spec=importlib.util.spec_from_file_location('mini_share',Path(__file__).with_name('mini_share.py'))
++share=importlib.util.module_from_spec(share_spec); share_spec.loader.exec_module(share)
+ async def main():
+     detector=source.Detector(); frames=0; heartbeat=0; sent={}
+-    async with websockets.connect(source.URL,open_timeout=15,close_timeout=2,max_queue=2,max_size=2**21,ping_interval=None) as ws:
++    async with websockets.connect(source.URL,open_timeout=15,close_timeout=2,max_queue=2,max_size=2**21,ping_interval=None) as ws, share.publisher(source.URL) as publish:
+         while True:
+-            rows=json.loads(await asyncio.wait_for(ws.recv(),15)); now=source.now(); frames+=1
++            raw=await asyncio.wait_for(ws.recv(),15); rows=json.loads(raw); now=source.now(); frames+=1
++            publish(raw)
+             for row in rows:
+--- a/rapid-discovery-shadow/shadow.py
++++ b/rapid-discovery-shadow/shadow.py
+@@ -50,2 +50,6 @@
+ async def main():
++ import importlib.util
++ spec=importlib.util.spec_from_file_location('mini_share',Path(__file__).with_name('mini_share.py'))
++ share=importlib.util.module_from_spec(spec); spec.loader.exec_module(share)
++ direct=False
+  store=Store(sqlite3.connect(ROOT/'shadow.sqlite3')); delay=5
+@@ -54,3 +58,4 @@
+   try:
+-   async with websockets.connect(URL,open_timeout=12,close_timeout=3,max_queue=2,max_size=2**21,ping_interval=None) as ws:
++   async with share.subscribe(URL,direct=direct) as ws:
++    direct=isinstance(ws,share.Reader)
+     while True:
+@@ -66,3 +71,3 @@
+      if w-prev>=10000:
+-      health(status='receiving',frames=frames,counts=dict(d.count),symbols_recent=len(d.h),sample=sample,comparison=d.sample);prev=w
++      health(status='receiving',transport='shared' if direct else 'binance',frames=frames,counts=dict(d.count),symbols_recent=len(d.h),sample=sample,comparison=d.sample);prev=w
+      if time.monotonic()-started>60:delay=5

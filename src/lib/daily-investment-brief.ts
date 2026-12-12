@@ -1,3 +1,6 @@
+import { csvValues, getShanghaiParts, pad2, getDailyBriefScheduleSlot } from "./brief-clock.mjs";
+export { getDailyBriefScheduleSlot, getNextDailyBriefScheduleAt } from "./brief-clock.mjs";
+export type DailyBriefScheduleSlot = ReturnType<typeof getDailyBriefScheduleSlot>;
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -39,13 +42,6 @@ export type DailyBriefPeriod = {
   startAt: string;
   endAt: string;
   timeZone: string;
-};
-
-export type DailyBriefScheduleSlot = {
-  dateKey: string;
-  hour: number;
-  key: string;
-  scheduledAt: string;
 };
 
 export type DailyBriefCandidate = {
@@ -131,7 +127,7 @@ const DEFAULT_LOOKBACK_HOURS = 36;
 const DEFAULT_GDELT_MAX_RECORDS = 60;
 const DEFAULT_MAX_CANDIDATES = 80;
 const DEFAULT_MAX_ITEMS_PER_GROUP = 10;
-const DEFAULT_SCHEDULE_HOURS = [0, 8, 16] as const;
+
 const DEFAULT_AI_TIMEOUT_MS = 120_000;
 const DEFAULT_HISTORY_DAYS = 15;
 const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
@@ -159,13 +155,6 @@ function isEnabled(raw: string | undefined, fallback = true) {
   const normalized = raw?.trim().toLowerCase();
   if (!normalized) return fallback;
   return !FALSE_VALUES.has(normalized);
-}
-
-function csvValues(raw: string | undefined) {
-  return (raw ?? "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
 }
 
 function normalizeAllowedDomain(domain: string) {
@@ -235,32 +224,8 @@ function clampText(value: unknown, maxChars: number) {
   return text.length > maxChars ? `${text.slice(0, maxChars).trim()}...` : text;
 }
 
-function getShanghaiParts(date: Date) {
-  const shifted = new Date(date.getTime() + 8 * 60 * 60 * 1000);
-  return {
-    year: shifted.getUTCFullYear(),
-    month: shifted.getUTCMonth() + 1,
-    day: shifted.getUTCDate(),
-    hour: shifted.getUTCHours(),
-    minute: shifted.getUTCMinutes(),
-  };
-}
-
-function pad2(value: number) {
-  return String(value).padStart(2, "0");
-}
-
 function formatDateLabel(parts: ReturnType<typeof getShanghaiParts>) {
   return `${parts.year} 年 ${parts.month} 月 ${parts.day} 日`;
-}
-
-function getDailyBriefScheduleHours(env: EnvLike) {
-  const configured = csvValues(env.DAILY_BRIEF_SCHEDULE_HOURS)
-    .map((value) => Number(value))
-    .filter((value) => Number.isInteger(value) && value >= 0 && value <= 23);
-  return configured.length > 0
-    ? Array.from(new Set(configured)).sort((left, right) => left - right)
-    : [...DEFAULT_SCHEDULE_HOURS];
 }
 
 function maxItemsPerGroupFromEnv(env: EnvLike) {
@@ -302,61 +267,6 @@ export function getDailyBriefPeriod({
     endAt: now.toISOString(),
     timeZone: env.DAILY_BRIEF_TIME_ZONE?.trim() || DEFAULT_TIME_ZONE,
   };
-}
-
-export function getDailyBriefScheduleSlot({
-  now = new Date(),
-  env = process.env,
-}: {
-  now?: Date;
-  env?: EnvLike;
-} = {}): DailyBriefScheduleSlot {
-  const parts = getShanghaiParts(now);
-  const scheduleHours = getDailyBriefScheduleHours(env);
-  let hour = scheduleHours.findLast((candidate) => candidate <= parts.hour);
-  let dayOffset = 0;
-  if (hour === undefined) {
-    hour = scheduleHours[scheduleHours.length - 1];
-    dayOffset = -1;
-  }
-  const scheduledAt = new Date(
-    Date.UTC(
-      parts.year,
-      parts.month - 1,
-      parts.day + dayOffset,
-      hour - 8,
-    ),
-  );
-  const scheduledParts = getShanghaiParts(scheduledAt);
-  const dateKey = `${scheduledParts.year}-${pad2(scheduledParts.month)}-${pad2(scheduledParts.day)}`;
-  return {
-    dateKey,
-    hour,
-    key: `${dateKey}@${pad2(hour)}`,
-    scheduledAt: scheduledAt.toISOString(),
-  };
-}
-
-export function getNextDailyBriefScheduleAt({
-  now = new Date(),
-  env = process.env,
-}: {
-  now?: Date;
-  env?: EnvLike;
-} = {}) {
-  const parts = getShanghaiParts(now);
-  const scheduleHours = getDailyBriefScheduleHours(env);
-  const localDayStartUtc =
-    Date.UTC(parts.year, parts.month - 1, parts.day) - 8 * 60 * 60 * 1000;
-  for (const hour of scheduleHours) {
-    const candidate = localDayStartUtc + hour * 60 * 60 * 1000;
-    if (candidate > now.getTime()) return new Date(candidate).toISOString();
-  }
-  return new Date(
-    localDayStartUtc +
-      24 * 60 * 60 * 1000 +
-      scheduleHours[0] * 60 * 60 * 1000,
-  ).toISOString();
 }
 
 function isValidDateKey(value: string) {

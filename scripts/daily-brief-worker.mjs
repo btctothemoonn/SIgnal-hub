@@ -1,41 +1,53 @@
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { getIntradayWindow, runDailyBriefIntraday } from "../src/lib/daily-brief-intraday.ts";
+import { fork } from "node:child_process";
+import { loadWorkerEnv as loadEnv, logWorker as log } from "./market-alerts-worker-runtime.mjs";
 import {
+  getIntradayWindow,
   getDailyBriefWorkerDelayMs,
   getDailyBriefWorkerIntervalMs,
   isDailyBriefPrewarmEnabled,
-  prewarmDailyInvestmentBrief,
-} from "../src/lib/daily-investment-brief-prewarm.ts";
+} from "../src/lib/brief-clock.mjs";
+
+// Only the clock stays resident. Each lane awaits its own child exit (including
+// SQLite cleanup), so intraday assessment cannot delay a scheduled full edition.
+const children = new Set();
+async function runJob(kind, now) {
+  if (process.argv.includes("--once") || process.argv.includes("--brief-child")) {
+    const options = { env: process.env, now };
+    if (kind === "intraday") {
+      const { runDailyBriefIntraday } = await import("../src/lib/daily-brief-intraday.ts");
+      return runDailyBriefIntraday(options);
+    }
+    const { prewarmDailyInvestmentBrief } = await import("../src/lib/daily-investment-brief-prewarm.ts");
+    return prewarmDailyInvestmentBrief(options);
+  }
+  return new Promise((resolve, reject) => {
+    const child = fork(new URL(import.meta.url), ["--brief-child", kind, now.toISOString()]);
+    children.add(child);
+    let result;
+    child.once("message", (value) => { result = value; });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      children.delete(child);
+      if (code === 0 && result) resolve(result);
+      else reject(new Error("brief child failed"));
+    });
+  });
+}
+
+if (process.argv.includes("--brief-child")) {
+  if (!process.send) throw new Error("brief child requires IPC");
+  try {
+    const result = await runJob(process.argv[3], new Date(process.argv[4]));
+    await new Promise((resolve, reject) => process.send(result, (err) => err ? reject(err) : resolve()));
+    process.exit(0);
+  } catch (error) {
+    log("daily_brief.child.error", { error: error instanceof Error ? error.message : String(error) });
+    process.exit(1);
+  }
+}
 
 let running = false;
 let stopRequested = false;
-
-function log(event, data = {}) {
-  console.log(JSON.stringify({ at: new Date().toISOString(), event, ...data }));
-}
-
-async function loadEnvFile(filePath) {
-  try {
-    const content = await readFile(filePath, "utf8");
-    for (const line of content.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const eqIndex = trimmed.indexOf("=");
-      if (eqIndex === -1) continue;
-      const key = trimmed.slice(0, eqIndex).trim();
-      const value = trimmed.slice(eqIndex + 1).trim().replace(/^["']|["']$/g, "");
-      if (!process.env[key]) {
-        process.env[key] = value;
-      }
-    }
-  } catch {}
-}
-
-async function loadEnv() {
-  await loadEnvFile(resolve(process.cwd(), ".env.local"));
-  await loadEnvFile(resolve(process.cwd(), ".env"));
-}
 
 async function runPrewarm(reason) {
   if (running) {
@@ -52,10 +64,7 @@ async function runPrewarm(reason) {
   const startedAt = Date.now();
   try {
     log("daily_brief.prewarm.start", { reason });
-    const result = await prewarmDailyInvestmentBrief({
-      env: process.env,
-      now: new Date(),
-    });
+    const result = await runJob("full", new Date());
     log("daily_brief.prewarm.done", {
       reason,
       durationMs: Date.now() - startedAt,
@@ -78,6 +87,7 @@ function installShutdownHandlers() {
   for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {
       stopRequested = true;
+      for (const child of children) child.kill(signal);
       log("daily_brief.worker.stop", { signal });
       setTimeout(() => process.exit(0), 200).unref();
     });
@@ -95,7 +105,7 @@ async function runIntradayLoop() {
         wakeAt = Math.min(nextAt, now.getTime() + retryMs);
       } else {
         try {
-          const result = await runDailyBriefIntraday({ now, env: process.env });
+          const result = await runJob("intraday", now);
           log("daily_brief.intraday.done", { slot, ...result });
         } catch (error) {
           log("daily_brief.intraday.error", { error: error instanceof Error ? error.message : String(error) });

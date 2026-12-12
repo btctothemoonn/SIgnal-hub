@@ -1,3 +1,4 @@
+import { writeSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -90,9 +91,11 @@ await loadEnv();
 installShutdownHandlers();
 
 const once = process.argv.includes("--once");
-await runPrewarm("startup");
+const timer = once && process.argv.includes("--timer");
+await runPrewarm(timer && process.argv.at(-1) === "interval" ? "interval" : "startup");
 
 if (once) {
+  if (timer) writeSync(3, String(getAlphaSummaryPrewarmIntervalMs(process.env) / 1000));
   process.exit(0);
 }
 
