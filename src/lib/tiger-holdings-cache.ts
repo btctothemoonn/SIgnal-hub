@@ -184,9 +184,12 @@ export function createTigerHoldingDataCache({
         });
       }
 
-      if (force || !value) {
+      // Forced reads always wait for the refresh, never for the old disk snapshot.
+      if (force) return pending;
+
+      if (!value) {
         const persisted = await readData();
-        if (persisted && !force) {
+        if (persisted) {
           value = persisted;
           return persisted;
         }
