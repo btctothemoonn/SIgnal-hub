@@ -9,7 +9,12 @@ test("concurrent saves backfill only new authors, respect the REST cap and isola
   const cwd = process.cwd();
   const dir = mkdtempSync(join(tmpdir(), "x-account-backfill-"));
   process.chdir(dir);
-  t.after(() => { process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    process.chdir(cwd);
+    const { closeXPipelineDb } = await import("./x-pipeline-store.ts");
+    closeXPipelineDb();
+    rmSync(dir, { recursive: true, force: true });
+  });
   mkdirSync(".signal-hub");
   writeFileSync(".signal-hub/runtime-config.json", JSON.stringify({ twitterAccounts: ["@Existing"] }));
   process.env.TWITTER_TOKEN = "fixture";

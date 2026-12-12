@@ -10,7 +10,8 @@ import {
 
 const DAY = 24 * 60 * 60 * 1000;
 const now = Date.UTC(2026, 11, 7);
-const root = mkdtempSync(join(tmpdir(), "telegram-media-retention-"));
+const fixture = mkdtempSync(join(tmpdir(), "telegram-media-retention-"));
+const root = join(fixture, "media");
 try {
   const write = (relative, ageDays) => {
     const path = join(root, relative);
@@ -24,8 +25,17 @@ try {
   const recentPreview = write("100/2-photo.jpg", 59);
   const oldAvatar = write("avatars/100.jpg", 400);
   const otherChannel = write("200/9-photo.jpg", 90);
-  const outside = write("../outside-" + Date.now() + ".jpg", 400);
-  symlinkSync(outside, join(root, "100", "link.jpg"));
+  const outside = write("../outside/9-photo.jpg", 400);
+  let link = join(root, "100", "link.jpg");
+  try {
+    symlinkSync(outside, link);
+  } catch (error) {
+    if (process.platform !== "win32" || error.code !== "EPERM") throw error;
+    // Without Developer Mode a Windows directory junction can still exercise
+    // the channel traversal boundary against a real, expired external file.
+    link = join(root, "300");
+    symlinkSync(join(fixture, "outside"), link, "junction");
+  }
 
   assert.deepEqual(await pruneTelegramMedia(root, { retentionDays: 0, nowMs: now }), { removed: 0, bytes: 0 }, "0 disables pruning");
   assert.ok(existsSync(oldPreview));
@@ -37,11 +47,11 @@ try {
   assert.ok(existsSync(recentPreview), "previews inside the window stay");
   assert.ok(existsSync(oldAvatar), "avatars are never pruned");
   assert.ok(existsSync(outside), "symlinks are never followed");
-  rmSync(outside, { force: true });
+  assert.ok(existsSync(link), "the link itself must also survive");
 
   assert.deepEqual(await pruneTelegramMedia(join(root, "missing"), { retentionDays: 60, nowMs: now }), { removed: 0, bytes: 0 });
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  rmSync(fixture, { recursive: true, force: true });
 }
 
 assert.equal(getTelegramMediaRetentionDays({}), TELEGRAM_MEDIA_RETENTION_DEFAULT_DAYS);

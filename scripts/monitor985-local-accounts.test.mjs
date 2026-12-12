@@ -68,9 +68,11 @@ test("a running worker uses the changed list for REST and the same SSE connectio
     TWITTER_TRANSLATE_ENABLED: "false", TWITTER_WATCH_USERNAMES: "", X_PIPELINE_DB: join(dir, "feed.sqlite"),
   } });
   const exited = once(child, "exit");
+  let db;
   t.after(async () => {
     child.kill();
     await exited;
+    db?.close();
     stream?.end();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
@@ -93,8 +95,7 @@ test("a running worker uses the changed list for REST and the same SSE connectio
   });
   await waitFor(() => stream);
   const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(join(dir, "feed.sqlite"));
-  t.after(() => db.close());
+  db = new DatabaseSync(join(dir, "feed.sqlite"));
   const saved = id => db.prepare("select id from x_feed where id = ?").get(id);
   writeFileSync(path + ".tmp", JSON.stringify({ twitterAccounts: ["new"] }));
   renameSync(path + ".tmp", path);
