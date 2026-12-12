@@ -1,4 +1,3 @@
-import { sharedSocketFactory } from "./market-stream-share.mjs";
 import { getMarketAlertsConfig } from "../src/lib/market-alerts-config.ts";
 import { startVolatilityWebSocketWorker } from "../src/lib/market-alerts-binance.ts";
 import { createMarketAlertDeliverer } from "../src/lib/market-alerts-delivery.ts";
@@ -22,14 +21,11 @@ if (!config.enabled) {
   process.exit(0);
 }
 
-const path = process.env.MARKET_VOLATILITY_SHARED_SOCKET;
-const createWebSocket = !once && path ? sharedSocketFactory(path) : undefined;
 let failures = 0;
 do {
   try {
     logWorker("market.volatility_ws.start", { once });
     const result = await startVolatilityWebSocketWorker({
-      createWebSocket,
       config,
       deliverAlert,
       writeChart: writeMarketAlertKlineChart,

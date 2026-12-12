@@ -1,29 +1,33 @@
 --- a/scripts/vol-monitor-ws.mjs
 +++ b/scripts/vol-monitor-ws.mjs
-@@ -9,2 +9,3 @@
- import fs from 'fs';
-+import { createKlineSource } from './kline-source.mjs';
- import path from 'path';
-@@ -486,3 +487,7 @@
+@@ -486,3 +486,6 @@
 
-+const relay = !RAPID && WS_BASE === 'wss://fstream.binance.com/market/stream?streams='
-+  && process.env.VOL_SHARED_SOCKET ? createKlineSource(process.env.VOL_SHARED_SOCKET) : null;
++let relay;
 +
  function connect(symbols) {
 +  relay?.reset();
    const url = buildWsUrl(symbols);
-@@ -493,2 +498,3 @@
+@@ -493,2 +496,3 @@
    localWs.onopen = () => {
 +    if (ws === localWs) relay?.reset(url);
      reconnectAttempt = 0;
-@@ -498,2 +504,3 @@
+@@ -498,2 +502,3 @@
    localWs.onmessage = ev => {
 +    if (ws === localWs) relay?.frame(ev.data);
      try {
-@@ -521,2 +528,3 @@
+@@ -521,2 +526,3 @@
    localWs.onclose = ev => {
 +    if (ws === localWs) relay?.reset();
      console.error(`[WS-CLOSE] code=${ev.code} reason=${ev.reason || ''}`);
+@@ -567,2 +573,8 @@
+   loadEnv();
++  if (!RAPID && process.env.VOL_SHARED_SOCKET && WS_BASE === 'wss://fstream.binance.com/market/stream?streams=') {
++    try {
++      const { createKlineSource } = await import('./kline-source.mjs');
++      relay = createKlineSource(process.env.VOL_SHARED_SOCKET);
++    } catch { console.error('[market-share] local publisher unavailable'); }
++  }
+   if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_CHAT_ID) throw new Error('missing Telegram env');
 --- a/scripts/rapid-feed.py
 +++ b/scripts/rapid-feed.py
 @@ -6,7 +6,10 @@
@@ -46,12 +50,12 @@
 + import importlib.util
 + spec=importlib.util.spec_from_file_location('mini_share',Path(__file__).with_name('mini_share.py'))
 + share=importlib.util.module_from_spec(spec); spec.loader.exec_module(share)
-+ direct=False
++ direct=os.getenv("VOL_MINI_SHARED")!="1"
   store=Store(sqlite3.connect(ROOT/'shadow.sqlite3')); delay=5
 @@ -54,3 +58,4 @@
    try:
 -   async with websockets.connect(URL,open_timeout=12,close_timeout=3,max_queue=2,max_size=2**21,ping_interval=None) as ws:
-+   async with share.subscribe(URL,direct=direct) as ws:
++   async with share.subscribe(URL,direct=direct or os.getenv("VOL_MINI_SHARED")!="1") as ws:
 +    direct=isinstance(ws,share.Reader)
      while True:
 @@ -66,3 +71,3 @@

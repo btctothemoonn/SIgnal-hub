@@ -1,7 +1,9 @@
 """One local copy of Binance's raw miniTicker array, before either detector."""
 import asyncio
 import os
+import socket
 import stat
+import struct
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -47,9 +49,13 @@ async def publisher(url, path=SOCKET):
             info = path.parent.lstat()
             if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
                     and not info.st_mode & 0o077):
-                server = await asyncio.start_unix_server(accept, path=str(path))
+                server = await asyncio.start_unix_server(accept, path=str(path), start_serving=False)
+                path.chmod(0o600)
+                await server.start_serving()
     except OSError:
-        pass  # Direct rapid feed must continue even if the socket is unavailable.
+        if server:
+            server.close()
+            server = None
     try:
         yield broadcast
     finally:
@@ -70,13 +76,36 @@ class Reader:
         return await self.stream.readexactly(length)
 
 
+def trusted_path(path):
+    folder = path.parent.lstat()
+    endpoint = path.lstat()
+    return (stat.S_ISDIR(folder.st_mode) and stat.S_ISSOCK(endpoint.st_mode)
+            and folder.st_uid == endpoint.st_uid == os.getuid()
+            and stat.S_IMODE(folder.st_mode) == 0o700
+            and stat.S_IMODE(endpoint.st_mode) == 0o600)
+
+
+def peer_uid(writer):
+    sock = writer.get_extra_info("socket")
+    if sock is None or not hasattr(socket, "SO_PEERCRED"):
+        return None
+    cred = struct.Struct("iII")
+    return cred.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, cred.size))[1]
+
+
 @asynccontextmanager
 async def subscribe(url, path=SOCKET, direct=False):
     if not direct and url == URL:
+        writer = None
         try:
+            if not trusted_path(path):
+                raise PermissionError("unsafe relay path")
             stream, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(path)), 1)
-        except (OSError, TimeoutError):
-            pass
+            if peer_uid(writer) != os.getuid() or not trusted_path(path):
+                raise PermissionError("untrusted relay")
+        except (OSError, TimeoutError, struct.error):
+            if writer is not None:
+                writer.close()
         else:
             try:
                 yield Reader(stream)

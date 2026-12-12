@@ -1,12 +1,6 @@
-import { isDailyBriefPrewarmEnabled } from "./brief-clock.mjs";
-export {
-  isDailyBriefPrewarmEnabled,
-  getDailyBriefWorkerIntervalMs,
-  getDailyBriefNextRunDelayMs,
-  getDailyBriefWorkerDelayMs,
-} from "./brief-clock.mjs";
 import {
   getLatestDailyInvestmentBrief,
+  getNextDailyBriefScheduleAt,
   getOrCreateDailyInvestmentBrief,
   isDailyBriefDue,
   type DailyBriefSnapshot,
@@ -33,6 +27,51 @@ export type DailyBriefPrewarmResult = {
   error: string | null;
   shouldRetry: boolean;
 };
+
+const DEFAULT_WORKER_INTERVAL_MS = 15 * 60 * 1000;
+const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
+
+function positiveInt(raw: string | undefined, fallback: number) {
+  const parsed = Number(raw?.trim());
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function isDailyBriefPrewarmEnabled(env: EnvLike = process.env) {
+  const raw = env.DAILY_BRIEF_ENABLED?.trim().toLowerCase();
+  return !raw || !FALSE_VALUES.has(raw);
+}
+
+export function getDailyBriefWorkerIntervalMs(env: EnvLike = process.env) {
+  return positiveInt(env.DAILY_BRIEF_WORKER_INTERVAL_MS, DEFAULT_WORKER_INTERVAL_MS);
+}
+
+export function getDailyBriefNextRunDelayMs({
+  now = new Date(),
+  env = process.env,
+}: {
+  now?: Date;
+  env?: EnvLike;
+} = {}) {
+  return Math.max(
+    1_000,
+    Date.parse(getNextDailyBriefScheduleAt({ now, env })) - now.getTime(),
+  );
+}
+
+export function getDailyBriefWorkerDelayMs({
+  now = new Date(),
+  env = process.env,
+  shouldRetry = false,
+}: {
+  now?: Date;
+  env?: EnvLike;
+  shouldRetry?: boolean;
+} = {}) {
+  const scheduleDelayMs = getDailyBriefNextRunDelayMs({ now, env });
+  return shouldRetry
+    ? Math.min(getDailyBriefWorkerIntervalMs(env), scheduleDelayMs)
+    : scheduleDelayMs;
+}
 
 export async function prewarmDailyInvestmentBrief({
   env = process.env,

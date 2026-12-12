@@ -4,6 +4,8 @@ import { createConnection } from "node:net";
 
 const base = "wss://fstream.binance.com/market/stream?streams=";
 
+// Replay/validation only. The live worker stays direct: a source reset during a
+// universe change loses intrabar alerts that REST cannot recreate.
 // A new universe always gets a new handshake. On either leg's failure, let the
 // normal worker restore its entire REST seed and reconnect directly.
 export function sharedSocketFactory(path, direct = (url) => new WebSocket(url), silenceMs = 15000) {
@@ -13,6 +15,9 @@ export function sharedSocketFactory(path, direct = (url) => new WebSocket(url), 
     const wanted = url.slice(base.length).split("/");
     const events = new EventTarget();
     let closed = false;
+    let opened = false;
+    const queued = [];
+    let queuedBytes = 0;
     let shared;
     let remote;
     let buffer = "";
@@ -39,6 +44,8 @@ export function sharedSocketFactory(path, direct = (url) => new WebSocket(url), 
     function close(code = 1000, reason = "") {
       if (closed) return;
       closed = true;
+      queued.length = 0;
+      if (code !== 1000) retryAfter = Date.now() + 60_000;
       clearTimeout(handshake);
       clearInterval(watchdog);
       local.destroy();
@@ -47,21 +54,32 @@ export function sharedSocketFactory(path, direct = (url) => new WebSocket(url), 
     }
     function fail() {
       if (closed) return;
-      retryAfter = Date.now() + 60_000;
       close(4003, "market leg disconnected");
     }
     function message(data) {
+      if (closed) return;
+      if (!opened) {
+        queuedBytes += Buffer.byteLength(data);
+        if (queued.length >= 4096 || queuedBytes > 1024 * 1024) return fail();
+        queued.push(data);
+        return;
+      }
       events.dispatchEvent(new MessageEvent("message", { data }));
     }
+    function open() {
+      if (closed || opened) return;
+      opened = true;
+      events.dispatchEvent(new Event("open"));
+      for (const frame of queued) message(frame);
+      queued.length = 0;
+    }
     function connect(streams) {
-      if (!streams.length) return events.dispatchEvent(new Event("open"));
+      if (!streams.length) return open();
       try {
         // Liquidations alone have no regular cadence.
         expectRemoteFrames = streams.some((stream) => !stream.startsWith("!"));
         remote = direct(base + streams.join("/"));
-        remote.addEventListener("open", () => {
-          if (!closed) events.dispatchEvent(new Event("open"));
-        });
+        remote.addEventListener("open", open);
         remote.addEventListener("message", ({ data }) => {
           lastRemote = Date.now();
           if (!closed) message(data);
@@ -74,6 +92,7 @@ export function sharedSocketFactory(path, direct = (url) => new WebSocket(url), 
     }
     function fallback() {
       if (closed || remote) return;
+      retryAfter = Date.now() + 60_000;
       clearTimeout(handshake);
       local.destroy();
       connect(wanted);

@@ -48,7 +48,33 @@ try {
   const silent = sharedSocketFactory(path, direct, 50)(url);
   await once(silent, "open");
   assert.equal((await once(silent, "close"))[0].code, 4003);
-  console.log("ok - exact intersection, native extras, source reset, cold fallback and silence");
+  // A stalled complementary WebSocket must never let the relay grow unbounded.
+  source.reset(base + "btc@ticker");
+  let started;
+  const connecting = new Promise((resolve) => { started = resolve; });
+  const stalled = sharedSocketFactory(path, (url) => {
+    urls.push(url);
+    const socket = new EventTarget();
+    socket.close = () => {};
+    started();
+    return socket;
+  });
+  const delayed = stalled(url);
+  await connecting;
+  let premature = 0;
+  delayed.addEventListener("message", () => { premature++; });
+  const disconnected = once(delayed, "close");
+  const large = JSON.stringify({ stream: "btc@ticker", data: "x".repeat(64 * 1024) });
+  for (let n = 0; n < 17; n++) {
+    source.frame(large);
+    await sleep(3);
+  }
+  assert.equal((await disconnected)[0].code, 4003);
+  assert.equal(premature, 0);
+  const retry = stalled(url);
+  assert.equal(urls.at(-1), url, "overflow must force full direct on retry");
+  retry.close();
+  console.log("ok - exact intersection, native extras, reset, fallback, silence and queue limit");
 } finally {
   source.close();
   rmSync(dir, { recursive: true, force: true });

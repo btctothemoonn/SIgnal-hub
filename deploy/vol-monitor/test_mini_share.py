@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import os
 from pathlib import Path
 from unittest.mock import patch
 from contextlib import asynccontextmanager
@@ -15,7 +16,24 @@ async def test(path):
     with patch("websockets.connect", native):
         async with subscribe(URL, path) as ws:
             assert ws == "native"
+        path.write_bytes(b"regular")
+        async with subscribe(URL, path) as ws:
+            assert ws == "native"
+        path.unlink()
         async with publisher(URL, path) as send:
+            for target, mode in [(path, 0o600), (path.parent, 0o700)]:
+                target.chmod(0o777)
+                async with subscribe(URL, path) as ws:
+                    assert ws == "native"
+                target.chmod(mode)
+            for uid in (None, os.getuid() + 1):
+                with patch("mini_share.peer_uid", return_value=uid):
+                    async with subscribe(URL, path) as ws:
+                        assert ws == "native"
+            with patch("mini_share.os.getuid", return_value=os.getuid() + 1):
+                async with subscribe(URL, path) as ws:
+                    assert ws == "native"
+            await asyncio.sleep(0.01)
             async with subscribe(URL, path) as ws:
                 assert isinstance(ws, Reader)
                 await asyncio.sleep(0.01)
