@@ -39,3 +39,8 @@ try {
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }
+
+assert.deepEqual(
+  summarizeWorker("telegram", [{ event: "openai_translation_failure", model: "gpt-5.4-mini", failure: "quota" }]),
+  { translated: 0, failed: 1, failures: { quota: 1 } },
+);

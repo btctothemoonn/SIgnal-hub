@@ -8,6 +8,7 @@
 // async translation) and telegram. "deferred" texts are ones the model cannot
 // translate usefully; they are in per-text backoff (src/lib/translate.ts) and are
 // reported, not counted as fresh failures.
+import { getTranslationProvider } from "../src/lib/translate.ts";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
@@ -52,8 +53,7 @@ function readCooldowns(now) {
   if (!existsSync(path)) return result;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    const base = (process.env.AI_TRANSLATION_BASE_URL?.trim() || "https://api.minimaxi.com/v1").replace(/\/+$/, "");
-    const key = process.env.AI_TRANSLATION_API_KEY?.trim() || process.env.MINIMAX_API_KEY?.trim() || "";
+    const { baseUrl: base, apiKey: key } = getTranslationProvider();
     const digest = createHash("sha256").update(JSON.stringify([base, key])).digest("hex");
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
     if (tables.has("cooldown")) {
@@ -74,7 +74,7 @@ export function summarizeWorker(name, events) {
   let translated = 0;
   let backlog = null;
   for (const event of events) {
-    if (event.event === "minimax_translation_failure") {
+    if (event.event === "minimax_translation_failure" || event.event === "openai_translation_failure") {
       const reason = String(event.failure || "unknown");
       failures[reason] = (failures[reason] || 0) + 1;
     }
@@ -95,7 +95,7 @@ export function check(now = Date.now()) {
       return { status: "worker_inactive", worker: name };
     }
   }
-  if (!(process.env.AI_TRANSLATION_API_KEY?.trim() || process.env.MINIMAX_API_KEY?.trim())) {
+  if (!getTranslationProvider().apiKey) {
     return { status: "key_missing" };
   }
   const cooldowns = readCooldowns(now);

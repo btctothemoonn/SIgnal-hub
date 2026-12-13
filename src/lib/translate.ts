@@ -13,7 +13,7 @@ import {
 export { isUsefulTranslation, shouldTranslateText } from "./translation-quality.ts";
 
 export type TranslationNote = {
-  provider: "google-web" | "mymemory" | "minimax" | "985monitor";
+  provider: "google-web" | "mymemory" | "minimax" | "openai" | "985monitor";
   sourceLanguage: string;
   targetLanguage: string;
   text: string;
@@ -172,14 +172,30 @@ function getMiniMaxTranslationModel() {
   );
 }
 
-async function translateWithMiniMax(
+export function getTranslationProvider() {
+  if (process.env.AI_TRANSLATION_PROVIDER?.trim().toLowerCase() === "openai") {
+    const baseUrl = "https://api.openai.com/v1";
+    // Only reuse the homepage credential when it belongs to this exact endpoint.
+    const summaryBase = process.env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
+    return {
+      id: "openai" as const, baseUrl, model: "gpt-5.4-mini",
+      apiKey: summaryBase === baseUrl ? process.env.ALPHA_SUMMARY_API_KEY?.trim() : undefined,
+    };
+  }
+  return {
+    id: "minimax" as const, baseUrl: getMiniMaxTranslationBaseUrl(),
+    model: getMiniMaxTranslationModel(), apiKey: getMiniMaxTranslationApiKey(),
+  };
+}
+
+async function translateWithProvider(
+  provider: ReturnType<typeof getTranslationProvider>,
   text: string,
   targetLanguage: string,
 ): Promise<TranslationNote | null> {
-  const apiKey = getMiniMaxTranslationApiKey();
+  const { id, apiKey, baseUrl, model } = provider;
   if (!apiKey) return null;
-  const baseUrl = getMiniMaxTranslationBaseUrl();
-  const model = getMiniMaxTranslationModel();
+  const maxTokens = positiveInt(process.env.AI_TRANSLATION_MAX_TOKENS, 2048);
   const cooldownKey = createHash("sha256").update(JSON.stringify([baseUrl, apiKey])).digest("hex");
   if (translationCooldown(cooldownKey) > Date.now()) return null;
   let ok = false;
@@ -206,14 +222,16 @@ async function translateWithMiniMax(
           content: `Translate to ${targetLanguage}:\n\n${text}`,
         },
       ],
-      temperature: 0.1,
-      max_tokens: positiveInt(process.env.AI_TRANSLATION_MAX_TOKENS, 2048),
-      // MiniMax-M3 reasons by default and can spend the whole token budget
-      // thinking (finish_reason "length", no translation). Translation does not
-      // need it: disabled, output is complete and ~15x cheaper.
-      ...(/^minimax/i.test(model) && process.env.AI_TRANSLATION_THINKING?.trim().toLowerCase() !== "enabled"
-        ? { thinking: { type: "disabled" } }
-        : {}),
+      ...(id === "openai"
+        ? { max_completion_tokens: maxTokens, reasoning_effort: "none" }
+        : {
+            temperature: 0.1,
+            max_tokens: maxTokens,
+            // MiniMax-M3 can otherwise spend the whole budget on reasoning.
+            ...(/^minimax/i.test(model) && process.env.AI_TRANSLATION_THINKING?.trim().toLowerCase() !== "enabled"
+              ? { thinking: { type: "disabled" } }
+              : {}),
+          }),
     }),
     signal: AbortSignal.timeout(
       positiveInt(process.env.AI_TRANSLATION_TIMEOUT_MS, 45_000),
@@ -255,7 +273,7 @@ async function translateWithMiniMax(
     typeof message?.content === "string" ? message.content.trim() : "",
   );
   const note: TranslationNote = {
-    provider: "minimax",
+    provider: id,
     sourceLanguage: "auto",
     targetLanguage,
     text: translated,
@@ -277,10 +295,10 @@ async function translateWithMiniMax(
     if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) failure = "timeout";
     return null;
   } finally {
-    if (!ok) console.warn(JSON.stringify({ event: "minimax_translation_failure", model, failure }));
+    if (!ok) console.warn(JSON.stringify({ event: `${id}_translation_failure`, model, failure }));
     if (ok || TEXT_FAILURES.has(failure)) recordTextOutcome(textFailureKey(text, targetLanguage), ok ? null : failure);
     try {
-      recordAiProviderAttempt({ providerId: "minimax", model, ok, usage,
+      recordAiProviderAttempt({ providerId: id, model, ok, usage,
         durationMs: Math.round(performance.now() - started) });
     } catch {
       // Usage metrics must not change translation.
@@ -289,7 +307,7 @@ async function translateWithMiniMax(
 }
 
 export function getTranslationProviderNames() {
-  return ["minimax"];
+  return [getTranslationProvider().id];
 }
 
 export async function translateText(
@@ -306,7 +324,8 @@ export async function translateText(
 
   const targetLanguage = options?.targetLanguage?.trim() || "zh-CN";
   const cacheNamespace = options?.cacheNamespace?.trim() || "default";
-  const cacheKey = `${cacheNamespace}:${targetLanguage}:${text}`;
+  const provider = getTranslationProvider();
+  const cacheKey = `${provider.id}:${provider.model}:${cacheNamespace}:${targetLanguage}:${text}`;
   const cached = translationCache.get(cacheKey);
 
   if (cached && cached.expiresAt > Date.now()) {
@@ -324,7 +343,7 @@ export async function translateText(
 
   const request = (async (): Promise<TranslationNote | null> => {
     try {
-      const result = await translateWithMiniMax(text, targetLanguage).catch(() => null);
+      const result = await translateWithProvider(provider, text, targetLanguage).catch(() => null);
       translationCache.delete(cacheKey);
       translationCache.set(cacheKey, { result, expiresAt: result ? Infinity : Date.now() + 5 * 60_000 });
       if (translationCache.size > 5000) {

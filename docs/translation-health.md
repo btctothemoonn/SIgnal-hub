@@ -1,8 +1,14 @@
 # 翻译健康与失败退避
 
-翻译只用 MiniMax-M3（`src/lib/translate.ts`）。X（985 补译、6551 异步翻译）和 Telegram 共用同一套逻辑与 `translation-cooldown.sqlite`。
+翻译默认使用 MiniMax-M3（`src/lib/translate.ts`）。X（985 补译、6551 异步翻译）和 Telegram 共用同一套逻辑与 `translation-cooldown.sqlite`。
 
-## 关闭推理（thinking）
+## 临时切到 OpenAI
+
+在 VPS 的 `.env.local` 设置 `AI_TRANSLATION_PROVIDER=openai`，仅切换 X 和 Telegram 翻译。模型固定为 `gpt-5.4-mini`，复用首页的 `ALPHA_SUMMARY_API_KEY`，要求 `ALPHA_SUMMARY_BASE_URL=https://api.openai.com/v1`。地址不匹配或缺少密钥时停止翻译，不跨服务商回退。保留已有的 MiniMax 配置，删除开关即可恢复。变更后重启 monitor985、x-pipeline、telegram 和 web 服务，或随正式版本发布生效。
+
+OpenAI 按 `AI_TRANSLATION_MAX_TOKENS` 设置 `max_completion_tokens`，关闭推理。译文及用量的服务商为 `openai`，失败事件为 `openai_translation_failure`。切换后可用 `TRANSLATION_HEALTH_WINDOW='15 minutes ago' node --env-file=.env.local scripts/check-translation-health.mjs` 核对近期补译，窗口内包含切换前的记录。
+
+## MiniMax 关闭推理（thinking）
 
 MiniMax-M3 默认先推理再输出。长文本会把 `max_tokens` 全部用在推理上，返回 `finish_reason: "length"`，没有译文。2026-11-28 实测：1572 字推文在 2048 和 8192 token 下都只有推理、没有译文；关闭推理后 377 token、约 10 秒完成，质量正常。
 
