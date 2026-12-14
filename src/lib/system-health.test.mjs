@@ -10,6 +10,7 @@ const moduleUrl = new URL("./system-health.ts", import.meta.url);
 const systemHealthSource = readFileSync(moduleUrl, "utf8");
 const {
   buildSystemHealthSnapshot,
+  holdingMonitorHealthItem,
   systemHealthStatusRank,
   summarizeMarketAlertsHeartbeat,
   summarizeServiceState,
@@ -137,4 +138,29 @@ try {
 } finally {
   summaryDb.close();
   rmSync(summaryDir, { recursive: true, force: true });
+}
+
+{
+  // A funding/OI gap is a warning (the watchdog waits 30 minutes); a price-scan gap is an error.
+  const { openHoldingMonitorStore } = await import(new URL("./holding-monitor-store.ts", import.meta.url));
+  const holdingDir = mkdtempSync(join(tmpdir(), "holding-health-"));
+  const holding = openHoldingMonitorStore(join(holdingDir, "holding-monitor.sqlite"));
+  const env = { SIGNAL_HUB_RUNTIME_DIR: holdingDir };
+  const scan = (at, sourceError = null, sourceCritical = false) => holding.applyScan({ account: "a",
+    positions: [{ symbol: "BTCUSDT", side: "LONG", amount: 1, markPrice: 90000 }],
+    observedAt: at.toISOString(), observations: [], nowMs: at.getTime(), sourceError, sourceCritical });
+  try {
+    assert.equal(holdingMonitorHealthItem(env, now).status, "warning", "no scan yet is waiting");
+    scan(now, "部分行情数据暂不可用");
+    assert.deepEqual(Object.values((({ status, detail }) => ({ status, detail }))(holdingMonitorHealthItem(env, now))),
+      ["warning", "部分行情数据暂不可用"]);
+    scan(new Date(now.getTime() + 60_000), "部分持仓价格扫描暂不可用", true);
+    assert.equal(holdingMonitorHealthItem(env, new Date(now.getTime() + 60_000)).status, "error");
+    scan(new Date(now.getTime() + 120_000));
+    assert.equal(holdingMonitorHealthItem(env, new Date(now.getTime() + 120_000)).status, "ok");
+    assert.equal(holdingMonitorHealthItem(env, new Date(now.getTime() + 420_000)).status, "error", "a stale scan is an error");
+  } finally {
+    holding.close();
+    rmSync(holdingDir, { recursive: true, force: true });
+  }
 }

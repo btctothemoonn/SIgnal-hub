@@ -62,3 +62,6 @@ __pycache__/
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# per-process test copies (src/components/*.test.mjs)
+*.runtime-[0-9]*.mjs

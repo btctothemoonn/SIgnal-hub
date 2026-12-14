@@ -21,10 +21,13 @@ export const HOLDING_HEALTH_PUSH_COOLDOWN_MS = 2 * 60 * 60_000;
 const emptyState = ():State => ({account:null,updatedAt:null,lastSuccessAt:null,error:null,failures:0,outage:null,positions:[]});
 const finite = (value:unknown):value is number => typeof value === 'number' && Number.isFinite(value);
 
-function summarizeHoldingState(state: Pick<State, 'updatedAt' | 'lastSuccessAt' | 'error'>, nowMs: number) {
+function summarizeHoldingState(state: Pick<State, 'updatedAt' | 'lastSuccessAt' | 'error' | 'failures' | 'criticalSourceFailures'>, nowMs: number) {
   const stale = !state.lastSuccessAt || nowMs - Date.parse(state.lastSuccessAt) > freshMs;
   const status = state.error ? 'error' : !state.updatedAt ? 'waiting' : stale ? 'stale' : 'live';
-  return { status, stale, updatedAt: state.updatedAt, lastSuccessAt: state.lastSuccessAt, error: state.error } as const;
+  // Only a failed read or a price-scan gap stops holding alerts (see applyScan). Missing
+  // funding/OI figures or a delayed news feed are shown on the page but are not an outage.
+  const critical = Boolean(state.error) && (state.failures > 0 || (state.criticalSourceFailures ?? 0) > 0);
+  return { status, stale, critical, updatedAt: state.updatedAt, lastSuccessAt: state.lastSuccessAt, error: state.error } as const;
 }
 
 export function readHoldingMonitorHealth(path: string, nowMs: number) {

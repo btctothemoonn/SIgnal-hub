@@ -518,13 +518,14 @@ export function webPushHealthItem(env: EnvLike = process.env, now = new Date()):
   finally { db?.close(); }
 }
 
-function holdingMonitorHealthItem(env: EnvLike, now: Date): SystemHealthItem {
+export function holdingMonitorHealthItem(env: EnvLike, now: Date): SystemHealthItem {
   const id = "holding-monitor";
   const label = "合约持仓监控心跳";
   try {
     const health = readHoldingMonitorHealth(getRuntimeDataPath(env, "holding-monitor.sqlite"), now.getTime());
-    return { id, label, status: health.status === "error" || health.status === "stale" ? "error" :
-      health.status === "waiting" ? "warning" : "ok", detail: health.error ||
+    // A non-critical gap (funding/OI, news) shows as a warning, so the watchdog only reports it after 30 minutes.
+    return { id, label, status: health.critical || (health.stale && health.status !== "waiting") ? "error" :
+      health.status === "error" || health.status === "waiting" ? "warning" : "ok", detail: health.error ||
       (health.stale ? "持仓扫描成功时间已过期" : "持仓扫描正常"), updatedAt: health.updatedAt, stale: health.stale };
   } catch (error) {
     return healthErrorItem(id, label, error);
