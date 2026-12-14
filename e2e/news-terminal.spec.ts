@@ -381,3 +381,22 @@ test("mobile preloads the visible coin chart without fetching its display statis
   await expect(page.locator("[data-news-chart] canvas").first()).toBeVisible();
   expect(views.filter(view => view === "chart")).toHaveLength(1);
 });
+
+test("AI pair appears on a live update and opens the chart without an order", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const orders = await setup(page);
+  const symbol = page.getByRole("textbox", { name: "行情币种" });
+  await expect(symbol).toHaveValue("BTC");
+  await page.route("**/api/eqn-news?*", route => route.fulfill({ json: {
+    ...feed, items: [{ ...feed.items[0], coins: [], aiPairs: [{ symbol: "DOGE", venue: "binance", pair: "DOGEUSDT" }] }],
+  } }));
+  await page.route("**/api/eqn-news/stream", route => route.fulfill({
+    contentType: "text/event-stream", body: "data: {}\n\n",
+  }));
+  const pair = page.getByRole("button", { name: /DOGEUSDT.*AI 推断/ });
+  await expect(pair).toBeVisible({ timeout: 12000 });
+  await expect(symbol).toHaveValue("BTC");
+  await pair.click();
+  await expect(symbol).toHaveValue("DOGE");
+  expect(orders).toEqual([]);
+});

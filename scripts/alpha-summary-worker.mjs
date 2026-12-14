@@ -1,4 +1,6 @@
 import { readFile } from "node:fs/promises";
+import { analyzeNewsPairs } from "../src/lib/eqn-news-ai.ts";
+import { getEqnNewsStore } from "../src/lib/eqn-news-store.ts";
 import { resolve } from "node:path";
 import {
   getAlphaSummaryPrewarmAudiences,
@@ -90,6 +92,35 @@ await loadEnv();
 installShutdownHandlers();
 
 const once = process.argv.includes("--once");
+// Keep shared model credentials out of the independent news ingestion worker.
+async function runNewsAnalysis() {
+  const retryAt = new Map();
+  let idleRevision;
+  while (!stopRequested) {
+    let delay = 3000;
+    try {
+      const store = getEqnNewsStore();
+      const revision = store.feedRevision();
+      for (const [id, time] of retryAt) {
+        if (time <= Date.now()) {
+          retryAt.delete(id);
+          idleRevision = undefined;
+        }
+      }
+      if (revision !== idleRevision) {
+        const result = await analyzeNewsPairs(store, { retryAt });
+        if (result) log("news.ai.analyzed", result);
+        else idleRevision = revision;
+      }
+    } catch (error) {
+      delay = error?.retryAfterMs ?? 30000;
+      log("news.ai.retry", { status: error?.status, delay });
+    }
+    await new Promise(resolve => setTimeout(resolve, delay));
+  }
+}
+
+if (!once && process.env.EQN_NEWS_AI_ENABLED !== "false") void runNewsAnalysis();
 await runPrewarm("startup");
 
 if (once) {

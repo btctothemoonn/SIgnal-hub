@@ -29,6 +29,8 @@ import {
   formatNewsMoney,
   formatNewsPrice,
   mergeNewsItems,
+  newsAiPairs,
+  refreshNewsPairs,
   newsExecutionSymbol,
   NEWS_SYMBOL_INPUT,
   normalizeNewsOrder,
@@ -317,7 +319,7 @@ export function NewsTerminal({
   function selectStory(item: NewsItem, coin?: string) {
     setSelected(item);
     setMobileOpen(true);
-    const next = coin || item.coins[0]?.symbol;
+    const next = coin || item.coins[0]?.symbol || newsAiPairs(item, venue)[0]?.symbol;
     if (next) selectSymbol(next);
   }
   function notify(message: string, error = false) {
@@ -375,9 +377,10 @@ export function NewsTerminal({
         });
         if (controller.signal.aborted) return;
         setFeedError(null);
-        if (!initial && listRef.current && listRef.current.scrollTop > 60)
+        if (!initial && listRef.current && listRef.current.scrollTop > 60) {
+          setFeed(previous => previous ? { ...previous, items: refreshNewsPairs(previous.items, data.items) } : previous);
           setPendingFeed(data);
-        else {
+        } else {
           setFeed(data);
           setPendingFeed(null);
         }
@@ -751,7 +754,7 @@ export function NewsTerminal({
   }
 
   const items = (feed?.items || []).filter(
-    (item) => !onlyCoins || item.coins.length > 0,
+    (item) => !onlyCoins || item.coins.length > 0 || newsAiPairs(item, venue).length > 0,
   );
   const sources: [string, string][] = sourceList.length
     ? sourceList.filter((item) => !item.blocked).map((item) => [item.source, item.name])
@@ -1198,6 +1201,21 @@ export function NewsTerminal({
                       ) : (
                         <ArrowUpRight size={13} className={styles.muted} />
                       )}
+                    </div>
+                  ))}
+                  {newsAiPairs(item, venue).map(({ symbol: base, pair }) => (
+                    <div className={styles.coinRow} key={`ai-${pair}`}>
+                      <button
+                        type="button"
+                        className={styles.coinLabel}
+                        title={`AI 推断关联 · 点击查看 ${pair} 行情`}
+                        onClick={() => selectStory(item, base)}
+                      >
+                        <span className={styles.coinMonogram}>AI</span>
+                        <strong>{pair}</strong>
+                        <small>AI 推断 · 查看行情</small>
+                        <ArrowUpRight size={13} className={styles.muted} />
+                      </button>
                     </div>
                   ))}
                 </div>

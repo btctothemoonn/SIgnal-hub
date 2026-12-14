@@ -2,7 +2,7 @@
 
 ## Public Contract
 
-Shared browser types in `news-terminal-types.ts` are unchanged. All routes are private through the existing `src/proxy.ts`; there are no upstream credentials or new public auth exceptions.
+Shared browser types are in `news-terminal-types.ts`. All routes are private through the existing `src/proxy.ts`; there are no upstream credentials or new public auth exceptions.
 
 - `GET /api/eqn-news?channel=&coin=&q=&source=&before=&limit=` returns `NewsFeed`. `channel=all`, limit 100 by default, capped at 200. Search and source filters apply to the local retained corpus, not a promise of complete upstream history. `before` is an opaque local keyset cursor; do not pass an MCP cursor here.
 - `GET /api/eqn-news/coin/[symbol]` returns the same paginated `NewsFeed` filtered to that coin.
@@ -12,6 +12,12 @@ Shared browser types in `news-terminal-types.ts` are unchanged. All routes are p
 - `GET /api/eqn-news/market?symbol=BTC&interval=1m&venue=binance` returns `NewsMarket`. Venues: `binance`, `hyperliquid`; intervals: `1m,5m,15m,1h,4h,1d`. Optional `assetId` is a fail-closed identity constraint. A market response may contain partial data and a non-null `error`. `pair=null` means no current verified mapping, never inferred trading availability. Unknown venues/intervals return 400; storage failures return 503; missing detail returns 404. Errors are `{error:string}`.
 
 `NewsItem.publishedAt`, `receivedAt`, `NewsMarket.fetchedAt`, worker timestamps, all internal exchange candles and reaction inputs use UTC **milliseconds**. Only public `NewsMarket.candles[].time` uses Unix **seconds** for chart compatibility. Prices/candle OHLC and base volume are **native instrument values**, including 1000PEPE and kPEPE: never divide by 1000 before passing a limit price to the trader. `symbol` remains the requested news ticker (PEPE); `pair` names the actual instrument (1000PEPEUSDT / kPEPE). Ticker volume and OI are USD quote notional; OI = native quantity * native instrument price, exactly once. Funding is the venue's fractional period rate, not annualized.
+
+## AI pair suggestions
+
+The long-running alpha summary worker checks feed revisions every three seconds. It analyzes one recent story per cycle using shared MiniMax-M3 credentials, without passing those credentials to the ingestion service. Set `EQN_NEWS_AI_ENABLED=false` in the summary worker environment to disable it. The worker looks at the newest 200 visible stories from the last 24 hours and skips tagged price and open-interest alerts. A balance or credentials error pauses requests for 15 minutes. Check `news.ai.retry` and `news.ai.analyzed` in the signal-hub-alpha-summary journal.
+
+`NewsItem.aiPairs` holds up to two inferred assets with a separate verified contract for each supported venue. An empty array means the analysis found no additional verified pair. A missing field means the story has no stored analysis. The terminal displays suggestions for the selected venue as chart links. They do not contribute to scoring, push selection, coin indexes, or quick orders.
 
 ## Exported Entry Points
 

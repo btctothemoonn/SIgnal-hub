@@ -3,7 +3,9 @@ export type NewsCoin = {
   assetId: string | null;
   marketCapAtPublish: number | null;
 };
+export type NewsAiPair = { symbol: string; venue: TradeVenue; pair: string };
 export type NewsItem = {
+  aiPairs?: NewsAiPair[];
   id: string;
   no: number | null;
   publishedAt: number;

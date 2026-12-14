@@ -5,6 +5,20 @@ import type {
   TradeVenue,
 } from "./news-terminal-types.ts";
 
+export function newsAiPairs(item: NewsItem, venue: TradeVenue) {
+  return item.aiPairs?.filter(pair => pair.venue === venue) ?? [];
+}
+
+// While reading older stories, update existing rows without inserting new headlines.
+export function refreshNewsPairs(current: NewsItem[], incoming: NewsItem[]) {
+  const byId = new Map(incoming.map(item => [item.id, item]));
+  return current.map(item => {
+    const fresh = byId.get(item.id);
+    if (!fresh || fresh.title !== item.title || fresh.original !== item.original) return item;
+    return fresh.aiPairs || item.aiPairs ? fresh : item;
+  });
+}
+
 export function mergeNewsItems(
   previous: NewsItem[],
   incoming: NewsItem[],

@@ -18,9 +18,13 @@ export function normalizeEqnBlockedSources(value: unknown): string[] {
   });
   return [...new Set(keys)].sort();
 }
+function sameAiInput(a: NewsItem, b: NewsItem) {
+  return a.title === b.title && a.original === b.original &&
+    a.coins.map(c => c.symbol).join(",") === b.coins.map(c => c.symbol).join(",");
+}
 const publicItem = (record: EqnRecord): NewsItem => {
   const { id, no, publishedAt, receivedAt, channels, kind, source, sourceName, title, original, url, images, coins, digest, score } = record;
-  return { id, no, publishedAt, receivedAt, channels, kind, source, sourceName, title, original, url, images, coins, digest, score };
+  return { id, no, publishedAt, receivedAt, channels, kind, source, sourceName, title, original, url, images, coins, digest, score, ...(record.aiPairs ? { aiPairs: record.aiPairs } : {}) };
 };
 const decode = (row: Record<string, unknown> | undefined): EqnRecord | null => row ? JSON.parse(String(row.json)) as EqnRecord : null;
 const cursorFor = (item: NewsItem) => Buffer.from(JSON.stringify([item.publishedAt, item.id])).toString("base64url");
@@ -133,6 +137,8 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
           return { ...coin, assetId: coin.assetId ?? previous?.assetId ?? null, marketCapAtPublish: coin.marketCapAtPublish ?? previous?.marketCapAtPublish ?? null };
         }),
       };
+      if (existing.aiPairs && sameAiInput(existing, merged)) merged.aiPairs = existing.aiPairs;
+      else delete merged.aiPairs;
       merged.score = scoreEqnNews(merged);
       if (JSON.stringify(merged) === JSON.stringify(existing)) return false;
       if (existing.id !== merged.id) {
@@ -211,6 +217,15 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     });
   }
   return {
+    saveAiPairs(input: NewsItem, pairs: NonNullable<NewsItem["aiPairs"]>) {
+      return transaction(() => {
+        const item = record(input.id);
+        if (!item || item.aiPairs || !sameAiInput(input, item)) return false;
+        db.prepare("UPDATE eqn_news SET json=? WHERE id=?").run(JSON.stringify({ ...item, aiPairs: pairs }), item.id);
+        if (pairs.length) bump();
+        return true;
+      });
+    },
     upsert, augment, getState, setState, status, feed, sources, blockedSources,
     recentPushCandidateIds: (after: number, through: number, minScore: number) =>
       db.prepare(`SELECT id FROM eqn_news WHERE published>? AND published<=?
