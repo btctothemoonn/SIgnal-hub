@@ -1,55 +1,68 @@
-// 独立链上扫描 (phase 2) acceptance. Real blocks: the O (Base) and CT (Ethereum) replays of 2026-12-13/14, served
+// 独立链上扫描 (phase 2) acceptance. Real blocks: the O (Base) and CT (Ethereum) replays of 2026-12-11…14, served
 // offline from recordings of scripts/onchain-scan-replay.mjs on public nodes. Synthetic nodes: resume without gaps or
-// duplicates, long stops, 429s, the daily cap / breaker, the header cap, and the phase-1 review's counter-examples.
+// duplicates, long stops, 429s, the daily/monthly cap and breaker, the header cap, one regression test for each blocker
+// of the phase-2 review (R1–R10) and the phase-1 review's counter-examples (B1–B6).
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { createLabelLookup } from "./altcoin-probe-labels.ts";
-import { readAlchemyKey, scanBudget, scanRpc, chainIntervalMs, SCAN_RULES } from "./onchain-scan-config.ts";
+import { readAlchemyKey, scanBudget, scanRpc, chainIntervalMs, contractsOn, SCAN_RULES } from "./onchain-scan-config.ts";
 import { batches, checkSafes, contractClusters, detectContract, refreshSafeBalances, updateBatch } from "./onchain-scan-detect.ts";
-import { RpcMeter, ScanBudgetError, meteredFetch } from "./onchain-scan-meter.ts";
+import { applyOnchainIngest, readOnchainSnapshot, verifyPush } from "./onchain-scan-ingest.ts";
+import { RpcMeter, ScanBudgetError } from "./onchain-scan-meter.ts";
 import { MULTICALL3, decodeAggregate3, decodeAggregate3Request, encodeAggregate3, encodeAggregate3Result } from "./onchain-scan-multicall.ts";
-import { scanChain, TRANSFER_TOPIC } from "./onchain-scan-reader.ts";
+import { updateProfiles } from "./onchain-scan-profile.ts";
+import { scanChain, TRANSFER_TOPIC, SPAN_RECOVERY_RUNS } from "./onchain-scan-reader.ts";
 import { replayRange } from "./onchain-scan-replay.ts";
-import { buildPushPayload, runOnchainScanTick, safeMessage } from "./onchain-scan-runner.ts";
+import { buildPushPayload, runOnchainScanTick, safeMessage, sendPush } from "./onchain-scan-runner.ts";
+import { ScanRpc } from "./onchain-scan-rpc.ts";
 import { openScanStore } from "./onchain-scan-store.ts";
-import { ChainReader } from "./altcoin-probe-chain.ts";
+import { pollSubwallets, registerSubwallets } from "./onchain-scan-subwallets.ts";
+import { PUSH_LIMITS } from "./onchain-scan-types.ts";
 
 const curated = JSON.parse(readFileSync(new URL("./altcoin-probe-exchange-labels.json", import.meta.url), "utf8"));
-const hot = (chain, exchange) => curated.rows.find((r) => r[0] === chain && r[2] === exchange && r[4] === "exchange_hot")[1];
+const hot = (chain, exchange) => curated.rows.find((r) => r[0] === chain && r[2] === exchange && r[4] === "exchange_hot")?.[1];
 const O_BASE = "0x182fa643e5f29d5eca75e7b9cf9336a3fe4620b2";
 const CT = "0x0a092e544da31150b439a1aaa1a3a2214a867f46";
 const LAB = "0x7ec43cf65f1663f820427c62a5780b8f2e25593a";
 const BTW = "0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa";
-const quietEnv = { ALCHEMY_API_KEY: "", ONCHAIN_SCAN_ALCHEMY_KEY_FILE: "/nonexistent", HOME: "/nonexistent" };
+const quietEnv = { ALCHEMY_API_KEY: "", ONCHAIN_SCAN_ALCHEMY_KEY_FILE: "/nonexistent", ONCHAIN_SCAN_PUSH_SECRET_FILE: "/nonexistent", HOME: "/nonexistent" };
+const H = 3600_000;
+const DAY = 24 * H;
 
 // ── offline node from a replay recording ──────────────────────────────────────────────────────────────────────────
+// Every attempt of the recorded run is kept in order, failures included (429s, JSON-RPC errors, network errors); each
+// request gets its recorded outcomes in the same order, so the offline run retries, backs off and meters exactly as the
+// live run did. The scanner's own retry settings match the recording (5 attempts), without the waits.
+const replayEnv = { ONCHAIN_SCAN_RPC_ATTEMPTS: "5", ONCHAIN_SCAN_RPC_BACKOFF_MS: "0" };
 function recordedFetch(file) {
   const entries = JSON.parse(gunzipSync(readFileSync(new URL(`./onchain-scan-fixtures/${file}`, import.meta.url))).toString("utf8"));
   const key = (body) => { const p = JSON.parse(body); return JSON.stringify([p.method, p.params]); };
-  const map = new Map();
-  for (const e of entries) if (e.body) map.set(key(e.body), e);
+  const queues = new Map();
+  for (const e of entries) if (e.body) { const k = key(e.body); if (!queues.has(k)) queues.set(k, []); queues.get(k).push(e); }
   const fetchImpl = async (_url, init) => {
-    const hit = map.get(key(init.body));
-    if (!hit) throw new Error(`not recorded: ${init.body.slice(0, 160)}`);
+    const queue = queues.get(key(init.body));
+    if (!queue) throw new Error(`not recorded: ${init.body.slice(0, 160)}`);
+    const hit = queue.length > 1 ? queue.shift() : queue[0];
+    if (hit.error) throw new TypeError(`fetch failed (recorded ${hit.error})`);
     return new Response(hit.response, { status: hit.status, headers: { "content-type": "application/json" } });
   };
   return { fetchImpl, entries };
 }
 
-async function replayO(store, onStep) {
+test("O · Base 2026-12-14: one batch, Bitget origin, all 500 recipients and 2.5M O (phase-1 B1)", async () => {
+  const store = openScanStore(":memory:");
   const labelDb = new DatabaseSync(":memory:");
   const { fetchImpl } = recordedFetch("o-base-20261214.json.gz");
-  const env = { ...quietEnv, ONCHAIN_SCAN_BASE_RPC: "https://base-rpc.publicnode.com" };
-  return replayRange({ chain: "base", fromBlock: 70_300_000, toBlock: 70_345_000, prices: { O: 0.836 }, store, labelDb, fetchImpl, env, onStep });
-}
-
-test("O · Base 2026-12-14: one batch, Bitget origin, all 500 recipients and 2.5M O (review B1)", async () => {
-  const store = openScanStore(":memory:");
+  const env = { ...quietEnv, ...replayEnv, ONCHAIN_SCAN_BASE_RPC: "https://base-rpc.publicnode.com" };
   const ids = new Set();
-  await replayO(store, () => { for (const b of batches(store, "base", O_BASE)) ids.add(b.id); });
+  const out = await replayRange({ chain: "base", fromBlock: 70_300_000, toBlock: 70_345_000, prices: { O: 0.836 }, store, labelDb, fetchImpl, env,
+    onStep: () => { for (const b of batches(store, "base", O_BASE)) ids.add(b.id); } });
   const list = batches(store, "base", O_BASE);
   assert.equal(list.length, 1);
   const [b] = list;
@@ -78,25 +91,32 @@ test("O · Base 2026-12-14: one batch, Bitget origin, all 500 recipients and 2.5
   assert.ok(Math.abs(leg.amount - 7198.678767890866) < 1e-9, "18-decimal amount from the raw value");
   assert.equal(leg.at_exact, 1);
   assert.ok(leg.at_ms > Date.parse("2026-12-14T12:00:00Z"));
-  // Recipients are registered for 72h balance tracking.
-  assert.equal(store.subwallets(b.id).length, 500);
+  // Recipients are registered for 72h balance tracking, each from its own leg (R10).
+  const subs = store.subwallets(b.id);
+  assert.equal(subs.length, 500);
+  assert.ok(subs.every((s) => s.untilMs - s.sinceMs === SCAN_RULES.subwalletTrackMs && s.sinceMs >= b.summary.firstLegMs));
+  // Real metering: every request of the run (start header included) is billed and summed over all simulated days.
+  assert.ok(out.usage.cu > 0);
+  assert.equal(out.usage.cu, Object.values(out.usage.byDay).reduce((s, v) => s + v, 0));
   store.close();
 });
 
-test("CT · Ethereum 2026-12-11…14: same-signer Safes withdrawing from several exchanges, signers read at each event block", async () => {
+test("CT · Ethereum 2026-12-11…14: same-signer Safes from four exchanges, signers read at each event block, one stable episode", async () => {
   const store = openScanStore(":memory:");
   const labelDb = new DatabaseSync(":memory:");
-  const { fetchImpl } = recordedFetch("ct-eth-20261212.json.gz");
-  const env = { ...quietEnv, ONCHAIN_SCAN_ETH_RPC: "https://rpc.mevblocker.io" };
-  const out = await replayRange({ chain: "ethereum", fromBlock: 26_600_000, toBlock: 26_630_000, prices: { CT: 0.144, PIEVERSE: 4.9 }, store, labelDb, fetchImpl, env });
-  const clusters = contractClusters(store, "ethereum", CT, out.endMs);
-  assert.ok(clusters.length >= 1);
+  const { fetchImpl, entries } = recordedFetch("ct-eth-20261212.json.gz");
+  const env = { ...quietEnv, ...replayEnv, ONCHAIN_SCAN_ETH_RPC: "https://rpc.mevblocker.io" };
+  const ids = new Set();
+  const out = await replayRange({ chain: "ethereum", fromBlock: 26_600_000, toBlock: 26_630_000, prices: { CT: 0.144, PIEVERSE: 4.9 }, store, labelDb, fetchImpl, env,
+    onStep: () => { for (const c of contractClusters(store, "ethereum", CT, store.chainNow("ethereum"))) ids.add(c.id); } });
+  const clusters = contractClusters(store, "ethereum", CT, store.chainNow("ethereum"));
+  assert.equal(clusters.length, 1);
   const [c] = clusters;
-  assert.ok(c.safes.length >= 2);
-  const safes = c.safes.map((s) => s.address);
-  assert.deepEqual(safes.sort(), ["0x44a3228b19b1aff59ef27d6951a6781ac6f57f94", "0x4860bb3ac79c873e25153c3646318546e67f9862", "0xd93bbfb7e4ded6e9662b8028c24b96c2b34ef942"]);
+  assert.deepEqual([...ids], [c.id], "one episode id from the first sighting to the end (R4)");
+  assert.deepEqual(c.safes.map((s) => s.address).sort(), ["0x44a3228b19b1aff59ef27d6951a6781ac6f57f94", "0x4860bb3ac79c873e25153c3646318546e67f9862", "0xd93bbfb7e4ded6e9662b8028c24b96c2b34ef942"]);
   assert.equal(c.owners.length, 3);
   for (const s of c.safes) assert.equal(s.threshold, 2);
+  assert.equal(c.basis, "event");
   assert.equal(c.signerSource, "event_block", "signer sets read at each withdrawal's block");
   assert.equal(c.ownersVerified, true);
   // Fan's post: ~2,703万 CT from OKX, Gate, KuCoin and Bitget over three days. The scanner counts withdrawals ≥ $20k
@@ -105,7 +125,14 @@ test("CT · Ethereum 2026-12-11…14: same-signer Safes withdrawing from several
   assert.ok(Math.abs(c.total - 26_998_309) < 1, String(c.total));
   assert.equal(c.firstMs, Date.parse("2026-12-11T12:57:35Z"));
   assert.equal(c.lastMs, Date.parse("2026-12-14T13:23:35Z"));
-  assert.equal(c.total, c.byExchange.reduce((s, x) => s + x.amount, 0));
+  // Real metering covers every simulated day of the replay, not only the last one.
+  assert.ok(Object.keys(out.usage.byDay).length >= 4, JSON.stringify(out.usage.byDay));
+  assert.equal(out.usage.cu, Object.values(out.usage.byDay).reduce((s, v) => s + v, 0));
+  assert.ok(out.usage.cu > out.today.cu);
+  // Every recorded attempt (the node's 429s and the scanner's retries included) is replayed and metered once.
+  assert.equal(out.usage.calls, entries.length);
+  assert.equal(out.usage.failures, entries.filter((e) => e.error || e.status !== 200 || /"error"\s*:/.test(e.response)).length);
+  assert.ok(out.usage.failures > 0, "the recording contains rate-limited attempts");
   store.close();
 });
 
@@ -113,10 +140,14 @@ test("CT · Ethereum 2026-12-11…14: same-signer Safes withdrawing from several
 const hex = (n) => `0x${BigInt(n).toString(16)}`;
 const topic = (a) => `0x${a.slice(2).padStart(64, "0")}`;
 const wallet = (n) => `0x${n.toString(16).padStart(40, "0")}`;
+const word = (v) => BigInt(v).toString(16).padStart(64, "0");
 const E18 = BigInt(10) ** BigInt(18);
+const ok = (id, result) => Response.json({ jsonrpc: "2.0", id, result });
+const rpcError = (id, code, message) => Response.json({ jsonrpc: "2.0", id, error: { code, message } });
+const safeOwners = (list) => `0x${word(32)}${word(list.length)}${list.map((o) => word(BigInt(o))).join("")}`;
 
 function node(opts) {
-  const state = { head: opts.head, calls: [], logs: opts.logs ?? [], fail: opts.fail ?? null };
+  const state = { head: opts.head, calls: [], logs: opts.logs ?? [], fail: opts.fail ?? null, maxRange: opts.maxRange ?? 5000 };
   const T0 = opts.t0 ?? Date.parse("2026-12-14T00:00:00Z");
   const blockMs = opts.blockMs ?? 1000;
   const timeOf = (b) => Math.floor((T0 + b * blockMs) / 1000);
@@ -125,38 +156,39 @@ function node(opts) {
     state.calls.push(p.method);
     const injected = state.fail?.(p, state.calls.length);
     if (injected) return injected;
-    const ok = (result) => Response.json({ jsonrpc: "2.0", id: p.id, result });
-    if (p.method === "eth_blockNumber") return ok(hex(state.head));
-    if (p.method === "eth_getBlockByNumber") { const n = Number(p.params[0]); return ok({ number: hex(n), hash: `0x${n.toString(16).padStart(64, "0")}`, timestamp: hex(timeOf(n)) }); }
-    if (p.method === "eth_getCode") return ok(opts.contracts?.has(p.params[0]) ? "0x6080" : "0x");
+    if (p.method === "eth_blockNumber") return ok(p.id, hex(state.head));
+    if (p.method === "eth_getBlockByNumber") { const n = Number(p.params[0]); return ok(p.id, { number: hex(n), hash: `0x${n.toString(16).padStart(64, "0")}`, timestamp: hex(timeOf(n)) }); }
+    if (p.method === "eth_getCode") return opts.code ? opts.code(p.params[0], p.params[1], p.id) : ok(p.id, opts.contracts?.has(p.params[0]) ? "0x6080" : "0x");
     if (p.method === "eth_getLogs") {
       const q = p.params[0], from = Number(q.fromBlock), to = Number(q.toBlock);
-      if (to - from + 1 > (opts.maxRange ?? 5000)) return Response.json({ jsonrpc: "2.0", id: p.id, error: { code: -32602, message: "block range too large" } });
+      if (to - from + 1 > state.maxRange) return rpcError(p.id, -32602, "block range too large");
       const addrs = new Set(q.address.map((a) => a.toLowerCase()));
-      return ok(state.logs.filter((l) => l.block >= from && l.block <= to && addrs.has(l.contract)).map((l) => ({
+      return ok(p.id, state.logs.filter((l) => l.block >= from && l.block <= to && addrs.has(l.contract)).map((l) => ({
         address: l.contract, topics: [TRANSFER_TOPIC, topic(l.from), topic(l.to)], data: hex(l.raw), blockNumber: hex(l.block),
         blockHash: `0x${l.block.toString(16).padStart(64, "0")}`, transactionHash: l.tx ?? `0x${(l.block * 1000 + l.logIndex).toString(16).padStart(64, "0")}`,
         transactionIndex: "0x0", logIndex: hex(l.logIndex), removed: false, ...(opts.noTimestamps ? {} : { blockTimestamp: hex(timeOf(l.block)) }),
       })));
     }
-    if (p.method === "eth_call") return opts.call ? opts.call(p.params[0], p.params[1], p.id) : ok("0x");
-    return ok(null);
+    if (p.method === "eth_call") return opts.call ? opts.call(p.params[0], p.params[1], p.id) : ok(p.id, "0x");
+    return ok(p.id, null);
   };
   return { state, fetchImpl, timeOf: (b) => timeOf(b) * 1000 };
 }
 
 const transfer = (block, logIndex, from, to, tokens, contract = LAB) => ({ block, logIndex, from, to, raw: BigInt(Math.round(tokens * 1e6)) * E18 / BigInt(1e6), contract });
+const meterFor = (store, env = quietEnv, now = () => Date.parse("2026-12-14T12:00:00Z")) => new RpcMeter(store, scanBudget(env), now);
+const rpcFor = (store, n, env = quietEnv, now) => new ScanRpc("bsc", "https://bsc.test", n.fetchImpl, meterFor(store, env, now));
 
-function scanOnce(store, n, env, { maxSpans, nowMs, headersLeft } = {}) {
-  const meter = new RpcMeter(store, scanBudget(env), () => nowMs ?? Date.parse("2026-12-14T12:00:00Z"));
-  const reader = new ChainReader("bsc", ["https://bsc.test"], meteredFetch(n.fetchImpl, meter, "bsc"), 1e9);
+function scanOnce(store, n, env, { maxSpans, nowMs, backfillBlocks } = {}) {
+  const meter = meterFor(store, env, () => nowMs ?? Date.parse("2026-12-14T12:00:00Z"));
+  const reader = new ScanRpc("bsc", "https://bsc.test", n.fetchImpl, meter);
   return scanChain({ chain: "bsc", store, reader, contracts: [{ address: LAB, decimals: 18, symbol: "LAB" }, { address: BTW, decimals: 18, symbol: "BTW" }],
-    nowMs: nowMs ?? Date.parse("2026-12-14T12:00:00Z"), exactMinTokens: new Map(), headersLeft: headersLeft ?? (() => meter.headersLeft()), backfillBlocks: 100_000, maxSpans });
+    nowMs: nowMs ?? Date.parse("2026-12-14T12:00:00Z"), exactMinTokens: new Map(), headersLeft: () => meter.headersLeft(), backfillBlocks: backfillBlocks ?? 100_000, maxSpans });
 }
 
 const keys = (store) => store.db.prepare("SELECT chain||':'||tx||':'||log_index AS k FROM transfer_log ORDER BY block, log_index").all().map((r) => r.k);
 
-test("resume after a failure mid-scan: no gap, no duplicate", async () => {
+test("resume after a failure mid-scan: no gap, no duplicate; the cursor never moves back", async () => {
   const logs = [];
   for (let b = 1; b <= 20_000; b += 7) logs.push(transfer(b, b % 3, wallet(b), wallet(b + 1), 1 + (b % 5)));
   const full = openScanStore(":memory:");
@@ -168,13 +200,13 @@ test("resume after a failure mid-scan: no gap, no duplicate", async () => {
   let gets = 0;
   const flaky = node({ head: 20_030, logs, fail: (p) => (p.method === "eth_getLogs" && ++gets === 4 ? new Response("boom", { status: 502 }) : null) });
   await assert.rejects(scanOnce(store, flaky, quietEnv, { maxSpans: 100 }));
-  const cursorAfterFailure = store.cursor("bsc").block;
-  assert.equal(cursorAfterFailure, 2_000 * 3 - 1, "cursor stops at the last committed span");
+  assert.equal(store.cursor("bsc").block, 2_000 * 3 - 1, "cursor stops at the last committed span");
   await scanOnce(store, flaky, quietEnv, { maxSpans: 100 });
   assert.deepEqual(keys(store), expected);
-  // Re-reading an already committed range is harmless (insert-or-ignore by tx + log index).
-  store.commitSpan("bsc", full.logs("bsc", LAB, 0), { block: store.cursor("bsc").block, hash: null, atMs: null }, Date.now());
-  assert.deepEqual(keys(store), expected);
+  const before = store.cursor("bsc").block;
+  store.commitSpan("bsc", full.logs("bsc", LAB, 0), { block: 10, hash: null, atMs: null, atExact: false }, Date.now());
+  assert.deepEqual(keys(store), expected, "re-reading a committed range is harmless");
+  assert.equal(store.cursor("bsc").block, before);
   full.close(); store.close();
 });
 
@@ -193,24 +225,40 @@ test("a long stop is caught up over several runs without skipping blocks", async
   store.close();
 });
 
-test("node range limits halve the span; HTTP 429 is reported and leaves the cursor in place", async () => {
-  const logs = [transfer(100, 0, wallet(1), wallet(2), 5), transfer(4_000, 1, wallet(3), wallet(4), 5)];
+test("R1: a 429 on the very first span keeps the start; the next run reads the same prefix", async () => {
+  // head 1,030 − 30 confirmations = 1,000; 100 blocks back: the first run starts at 900 whatever happens next.
+  const logs = [transfer(905, 0, wallet(1), wallet(2), 5), transfer(915, 0, wallet(3), wallet(4), 5), transfer(1_010, 0, wallet(5), wallet(6), 5)];
+  let limited = true;
+  const n = node({ head: 1_030, logs, fail: (p) => (limited && p.method === "eth_getLogs" ? new Response("{}", { status: 429 }) : null) });
   const store = openScanStore(":memory:");
-  await scanOnce(store, node({ head: 6_000, logs, maxRange: 600 }), quietEnv);
-  assert.equal(store.logCount("bsc"), 2);
-  assert.ok(Number(store.meta("span:bsc")) <= 600);
-
-  const limited = openScanStore(":memory:");
-  const n429 = node({ head: 6_000, logs, fail: (p) => (p.method === "eth_getLogs" ? new Response("{}", { status: 429 }) : null) });
-  await assert.rejects(scanOnce(limited, n429, quietEnv), /429/);
-  assert.equal(limited.cursor("bsc"), null, "nothing committed, nothing skipped");
-  limited.close(); store.close();
+  await assert.rejects(scanOnce(store, n, quietEnv, { backfillBlocks: 100 }), /429/);
+  assert.equal(store.cursor("bsc").block, 899, "the start is stored before the first getLogs");
+  limited = false;
+  n.state.head = 1_050; // a start recomputed from this head would be 920 and lose 900–919
+  await scanOnce(store, n, quietEnv, { backfillBlocks: 100 });
+  assert.equal(store.logCount("bsc"), 3, "905 and 915 are read");
+  assert.equal(store.cursor("bsc").block, 1_020);
+  store.close();
 });
 
-test("tick: a 429 shows up in the pushed status, the breaker opens after repeated failures, the cursor holds", async () => {
+test("node range limits halve the span and it grows back after a run of successes", async () => {
+  const logs = [transfer(100, 0, wallet(1), wallet(2), 5), transfer(4_000, 1, wallet(3), wallet(4), 5)];
+  const store = openScanStore(":memory:");
+  const n = node({ head: 6_030, logs, maxRange: 600 });
+  await scanOnce(store, n, quietEnv, { backfillBlocks: 6_000, maxSpans: 100 });
+  assert.equal(store.logCount("bsc"), 2);
+  const halved = Number(store.meta("span:bsc"));
+  assert.ok(halved <= 600);
+  n.state.maxRange = 1_000_000;
+  n.state.head = 6_030 + halved * SPAN_RECOVERY_RUNS * 2;
+  await scanOnce(store, n, quietEnv, { maxSpans: SPAN_RECOVERY_RUNS + 1 });
+  assert.ok(Number(store.meta("span:bsc")) > halved, "a temporary limit is not kept forever");
+  store.close();
+});
+
+test("tick: a 429 shows up in the pushed status, the breaker opens after repeated failures, nothing is committed", async () => {
   const store = openScanStore(":memory:");
   const labelDb = new DatabaseSync(":memory:");
-  // The node answers every call with 429 (rate limited).
   const n = node({ head: 1_000, logs: [], fail: () => new Response("{}", { status: 429 }) });
   const fetchImpl = async (url, init) => (String(url).includes("coingecko") ? Response.json({}) : n.fetchImpl(url, init));
   const env = { ...quietEnv, ONCHAIN_SCAN_BSC_RPC: "https://bsc.test", ONCHAIN_SCAN_ETH_RPC: "https://eth.test", ONCHAIN_SCAN_BASE_RPC: "https://base.test", ONCHAIN_SCAN_BREAKER_FAILURES: "3" };
@@ -230,16 +278,15 @@ test("tick: a 429 shows up in the pushed status, the breaker opens after repeate
   store.close();
 });
 
-test("daily CU cap: refuses before sending, logs the refusal, opens until the next UTC day", async () => {
+test("daily and monthly CU caps: refuse before sending, log the refusal, open until the next UTC day / month", async () => {
   const store = openScanStore(":memory:");
   let now = Date.parse("2026-12-14T23:00:00Z");
-  const meter = new RpcMeter(store, { dailyCu: 200, dailyHeaderCalls: 10, failureThreshold: 5, cooldownMs: 60_000 }, () => now);
+  const meter = new RpcMeter(store, { dailyCu: 200, monthlyCu: 1e9, dailyHeaderCalls: 10, failureThreshold: 5, cooldownMs: 60_000 }, () => now);
   let sent = 0;
-  const f = meteredFetch(async () => { sent++; return Response.json({ result: "0x1" }); }, meter, "bsc");
-  const call = (method) => f("https://x", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: [] }) });
-  await call("eth_getLogs"); await call("eth_getLogs"); await call("eth_getLogs"); // 180 CU
-  await assert.rejects(call("eth_getLogs"), (e) => e instanceof ScanBudgetError && e.code === "cap");
-  await assert.rejects(call("eth_blockNumber"), (e) => e instanceof ScanBudgetError && e.code === "breaker");
+  const rpc = new ScanRpc("bsc", "https://x", async () => { sent++; return ok(1, "0x1"); }, meter);
+  await rpc.rpc("eth_getLogs", []); await rpc.rpc("eth_getLogs", []); await rpc.rpc("eth_getLogs", []); // 180 CU
+  await assert.rejects(rpc.rpc("eth_getLogs", []), (e) => e instanceof ScanBudgetError && e.code === "cap");
+  await assert.rejects(rpc.rpc("eth_blockNumber", []), (e) => e instanceof ScanBudgetError && e.code === "breaker");
   assert.equal(sent, 3);
   const s = meter.status();
   assert.equal(s.cu, 180);
@@ -247,9 +294,16 @@ test("daily CU cap: refuses before sending, logs the refusal, opens until the ne
   assert.equal(new Date(s.breaker.until).toISOString(), "2026-12-15T00:00:00.000Z");
   assert.ok(store.db.prepare("SELECT 1 FROM usage_events WHERE kind='breaker_open'").get());
   now = Date.parse("2026-12-15T00:00:01Z");
-  await call("eth_getLogs");
+  await rpc.rpc("eth_getLogs", []);
   assert.equal(sent, 4, "a new UTC day starts with a fresh budget");
-  store.close();
+  const m = openScanStore(":memory:");
+  const monthly = new RpcMeter(m, { dailyCu: 1e9, monthlyCu: 100, dailyHeaderCalls: 10, failureThreshold: 5, cooldownMs: 60_000 }, () => now);
+  const r2 = new ScanRpc("bsc", "https://x", async () => ok(1, "0x1"), monthly);
+  await r2.rpc("eth_getLogs", []);
+  await assert.rejects(r2.rpc("eth_getLogs", []), (e) => e instanceof ScanBudgetError && e.code === "month_cap");
+  assert.equal(new Date(monthly.breaker().until).toISOString(), "2027-01-01T00:00:00.000Z");
+  assert.equal(monthly.status().monthCu, 60);
+  store.close(); m.close();
 });
 
 test("header cap: exact times only within the cap, the rest interpolated and marked", async () => {
@@ -258,13 +312,12 @@ test("header cap: exact times only within the cap, the rest interpolated and mar
   const n = node({ head: 1_100, logs, noTimestamps: true });
   const store = openScanStore(":memory:");
   const env = { ...quietEnv, ONCHAIN_SCAN_DAILY_HEADER_CAP: "3" };
-  const meter = new RpcMeter(store, scanBudget(env), () => Date.parse("2026-12-14T12:00:00Z"));
-  const reader = new ChainReader("bsc", ["https://bsc.test"], meteredFetch(n.fetchImpl, meter, "bsc"), 1e9);
+  const meter = meterFor(store, env);
+  const reader = new ScanRpc("bsc", "https://bsc.test", n.fetchImpl, meter);
   const r = await scanChain({ chain: "bsc", store, reader, contracts: [{ address: LAB, decimals: 18, symbol: "LAB" }], nowMs: Date.parse("2026-12-14T12:00:00Z"),
     exactMinTokens: new Map([[LAB, 10]]), headersLeft: () => meter.headersLeft(), onHeaderCap: () => meter.noteHeaderCap("bsc"), backfillBlocks: 10_000 });
   assert.equal(n.state.calls.filter((m) => m === "eth_getBlockByNumber").length, 3);
   assert.equal(r.exactTimes + r.interpolatedTimes, logs.length);
-  assert.ok(r.interpolatedTimes >= logs.length - 3);
   const stored = store.logs("bsc", LAB, 0);
   assert.ok(stored.every((l) => l.atMs > 0), "never a zero time");
   assert.ok(stored.filter((l) => !l.atExact).length >= logs.length - 3);
@@ -272,39 +325,39 @@ test("header cap: exact times only within the cap, the rest interpolated and mar
   store.close();
 });
 
-// ── review counter-examples on the event tables ───────────────────────────────────────────────────────────────────
+// ── event tables ──────────────────────────────────────────────────────────────────────────────────────────────────
 const OKX = hot("bsc", "OKX");
 const GATE = hot("bsc", "Gate.io") ?? hot("bsc", "Gate");
-const H = 3600_000;
 const T0 = Date.parse("2026-12-10T00:00:00Z");
 
+/** rows: [atMs, block, logIndex, from, to, tokens, contract?]; the cursor moves to the last block, at the newest log time. */
 function seed(store, rows) {
-  // rows: [atMs, block, logIndex, from, to, tokens, contract?]
-  const byBlock = rows.map(([atMs, block, logIndex, from, to, tokens, contract = LAB]) => ({
+  const logs = rows.map(([atMs, block, logIndex, from, to, tokens, contract = LAB]) => ({
     chain: "bsc", contract, tx: `0x${(block * 1000 + logIndex).toString(16).padStart(64, "0")}`, logIndex, blockNumber: block,
     blockHash: `0x${block.toString(16).padStart(64, "0")}`, transactionIndex: 0, atMs, atExact: true, decimals: 18,
     from, to, rawAmount: (BigInt(Math.round(tokens * 1e6)) * E18 / BigInt(1e6)).toString(), amount: tokens,
   }));
-  const max = Math.max(...byBlock.map((l) => l.blockNumber), store.cursor("bsc")?.block ?? 0);
-  store.commitSpan("bsc", byBlock, { block: max, hash: null, atMs: null }, Date.now());
+  const max = Math.max(...logs.map((l) => l.blockNumber), store.cursor("bsc")?.block ?? 0);
+  const at = Math.max(...logs.map((l) => l.atMs), store.cursor("bsc")?.atMs ?? 0);
+  store.commitSpan("bsc", logs, { block: max, hash: null, atMs: at, atExact: true }, Date.now());
 }
+/** Move the chain cursor (and so chain time) forward without logs. */
+const advance = (store, atMs) => { const c = store.cursor("bsc"); store.commitSpan("bsc", [], { block: (c?.block ?? 0) + 1, hash: null, atMs, atExact: true }, Date.now()); };
 
 const lookup = () => createLabelLookup(new DatabaseSync(":memory:"));
 const SRC = wallet(0xabc0);
+const dispersal = (start, src = SRC, base = 0x5000, firstBlock = 200, amount = 7_000) => Array.from({ length: 20 }, (_, i) => [start + i * 1000, firstBlock + i, 1, src, wallet(base + i), amount]);
 
-test("review B2: a batch keeps its id, origin and legs past 24h and 50h; a later withdrawal does not erase it", () => {
+test("phase-1 B2: a batch keeps its id, origin and legs past 24h and 50h; a later withdrawal does not erase it", () => {
   const store = openScanStore(":memory:");
   const L = lookup();
-  const rows = [[T0, 100, 0, OKX, SRC, 1_000_000]];
-  for (let i = 0; i < 20; i++) rows.push([T0 + H + i * 1000, 200 + i, 1, SRC, wallet(0x5000 + i), 7_000]);
-  seed(store, rows);
-  for (const at of [T0 + 2 * H, T0 + 25 * H, T0 + 50 * H]) detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: at });
+  seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H)]);
+  for (const at of [T0 + 2 * H, T0 + 25 * H, T0 + 50 * H]) { advance(store, at); detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: at }); }
   let list = batches(store, "bsc", LAB);
   assert.equal(list.length, 1);
   assert.equal(list[0].originAmount, 1_000_000);
   assert.equal(list[0].summary.legs, 20);
   assert.equal(list[0].summary.remaining, 1_000_000 - 140_000);
-  // Another withdrawal into the same source after the batch: an inflow of the same batch, legs untouched.
   seed(store, [[T0 + 51 * H, 900, 0, OKX, SRC, 110_000]]);
   detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 52 * H });
   list = batches(store, "bsc", LAB);
@@ -313,8 +366,7 @@ test("review B2: a batch keeps its id, origin and legs past 24h and 50h; a later
   assert.equal(list[0].summary.moreWithdrawn, 110_000);
   // Without an exchange origin the remaining amount is unknown, never invented.
   const s2 = openScanStore(":memory:");
-  const other = wallet(0xdef0);
-  seed(s2, Array.from({ length: 20 }, (_, i) => [T0 + i * 1000, 300 + i, 0, other, wallet(0x6000 + i), 7_000]));
+  seed(s2, dispersal(T0, wallet(0xdef0), 0x6000, 300));
   detectContract(s2, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + H });
   const [nb] = batches(s2, "bsc", LAB);
   assert.equal(nb.originTx, null);
@@ -323,7 +375,7 @@ test("review B2: a batch keeps its id, origin and legs past 24h and 50h; a later
   store.close(); s2.close();
 });
 
-test("review B3: follow-ups count only after the recipient's own leg, once per log, and late ones within 72h", () => {
+test("phase-1 B3: follow-ups count only after the recipient's own leg, once per log, and late ones within 72h", () => {
   const store = openScanStore(":memory:");
   const L = lookup();
   const r0 = wallet(0x7000);
@@ -339,34 +391,224 @@ test("review B3: follow-ups count only after the recipient's own leg, once per l
   store.close();
 });
 
-test("review B6: Safe signers come from the withdrawal block; balances are per token", async () => {
+test("R2: detection follows the blocks read, not the machine clock (cold start, late catch-up, lagging close, prune)", () => {
+  const L = lookup();
+  // Cold start 12h after the dispersal: found, with its exchange origin.
+  const a = openScanStore(":memory:");
+  seed(a, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H)]);
+  detectContract(a, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 12 * H });
+  assert.equal(batches(a, "bsc", LAB).length, 1);
+  assert.equal(batches(a, "bsc", LAB)[0].originAmount, 1_000_000);
+  // Catch-up: blocks read in a later run (machine clock far ahead) are still detected.
+  const b = openScanStore(":memory:");
+  seed(b, [[T0 - H, 50, 0, wallet(1), wallet(2), 5]]);
+  detectContract(b, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 12 * H });
+  seed(b, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H)]);
+  detectContract(b, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 200 * H });
+  assert.equal(batches(b, "bsc", LAB).length, 1, "legs found during a catch-up are not skipped");
+  assert.equal(batches(b, "bsc", LAB)[0].status, "active", "machine time does not close it");
+  // Lagging: the machine clock is 100h past the start, chain time only ~1h: still open; closes by chain time.
+  detectContract(a, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 100 * H });
+  assert.equal(batches(a, "bsc", LAB)[0].status, "active");
+  advance(a, T0 + 73 * H);
+  detectContract(a, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 101 * H });
+  assert.equal(batches(a, "bsc", LAB)[0].status, "closed", "closes 72h after the start, in chain time");
+  // Prune: logs older than 7 days of chain time go only once every detector has passed them.
+  const c = openScanStore(":memory:");
+  seed(c, [[T0, 100, 0, wallet(1), wallet(2), 5], [T0 + 8 * DAY, 200, 0, wallet(3), wallet(4), 5]]);
+  c.prune(T0 + 30 * DAY, ["bsc"]);
+  assert.equal(c.logCount("bsc"), 2, "unprocessed logs are kept");
+  for (const coin of contractsOn("bsc")) {
+    detectContract(c, { chain: "bsc", contract: coin.address, lookup: L, price: 0.1, nowMs: T0 + 30 * DAY });
+    updateProfiles(c, "bsc", coin.address, L);
+  }
+  c.prune(T0 + 30 * DAY, ["bsc"]);
+  assert.equal(c.logCount("bsc"), 1, "the processed 8-day-old log goes, the recent one stays");
+  a.close(); b.close(); c.close();
+});
+
+test("R3: without a price nothing is decided and the logs wait; the origin is kept once the price arrives (and filled in later)", () => {
+  const L = lookup();
+  const store = openScanStore(":memory:");
+  seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H)]);
+  const first = detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: null, nowMs: T0 + 2 * H });
+  assert.equal(first.waitingForPrice, true);
+  assert.equal(batches(store, "bsc", LAB).length, 0, "no batch before its origin can be checked");
+  assert.ok(buildPushPayload(store, meterFor(store), quietEnv, T0 + 2 * H).status.coverage.some((t) => /LAB 暂无价格/.test(t)));
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 3 * H });
+  const [b] = batches(store, "bsc", LAB);
+  assert.equal(b.originExchange, "OKX");
+  assert.equal(b.originAmount, 1_000_000);
+  // A batch stored without origin is completed in place (same id) when a matching withdrawal appears later.
+  const s2 = openScanStore(":memory:");
+  const src = wallet(0xdef0);
+  seed(s2, dispersal(T0 + H, src, 0x6000, 300));
+  detectContract(s2, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  const [nb] = batches(s2, "bsc", LAB);
+  assert.equal(nb.originTx, null);
+  s2.db.prepare(`INSERT INTO withdrawal (chain, contract, tx, log_index, block, block_hash, tx_index, at_ms, at_exact, exchange, from_addr, to_addr, amount, raw, decimals)
+    VALUES ('bsc', ?, ?, 0, 250, ?, 0, ?, 1, 'OKX', ?, ?, 900000, '0', 18)`).run(LAB, `0x${"ab".repeat(32)}`, `0x${"cd".repeat(32)}`, T0, OKX, src);
+  const filled = updateBatch(s2, nb, L, T0 + 3 * H);
+  assert.equal(filled.id, nb.id);
+  assert.equal(filled.originAmount, 900_000);
+  assert.equal(batches(s2, "bsc", LAB)[0].originExchange, "OKX");
+  store.close(); s2.close();
+});
+
+/** A withdrawal into a Safe with known signers (bypassing RPC), for the episode tests. */
+function safeWithdrawal(store, { at, block, to, owners, source = "event_block", exchange = "OKX", amount = 100_000, contract = LAB }) {
+  const tx = `0x${(block * 1000).toString(16).padStart(64, "0")}`;
+  store.db.prepare(`INSERT INTO withdrawal (chain, contract, tx, log_index, block, block_hash, tx_index, at_ms, at_exact, exchange, from_addr, to_addr, amount, raw, decimals)
+    VALUES ('bsc', ?, ?, 0, ?, ?, 0, ?, 1, ?, ?, ?, ?, '0', 18)`).run(contract, tx, block, tx, at, exchange, OKX, to, amount);
+  store.db.prepare("INSERT OR REPLACE INTO safe_signers (chain, address, block, threshold, owners, owner_key, source, observed_ms) VALUES ('bsc',?,?,2,?,?,?,0)")
+    .run(to, block, JSON.stringify(owners), [...owners].sort().join(","), source);
+}
+
+test("R4: an accumulation episode keeps one id, is never shown twice, ends 72h after its last withdrawal, and the VPS page drops it", () => {
+  const store = openScanStore(":memory:");
+  const owners = [wallet(0xa1), wallet(0xb2), wallet(0xc3)];
+  const [s1, s2] = [wallet(0x5af1), wallet(0x5af2)];
+  for (let d = 0; d <= 14; d++) safeWithdrawal(store, { at: T0 + d * DAY, block: 1_000 + d, to: d % 2 ? s2 : s1, owners });
+  const at = (ms) => contractClusters(store, "bsc", LAB, ms, ms);
+  const [c] = at(T0 + 14 * DAY);
+  assert.equal(c.entries.length, 15);
+  const next = at(T0 + 14 * DAY + 1);
+  assert.equal(next.length, 1, "one card, not one per look-back window");
+  assert.equal(next[0].id, c.id, "the oldest withdrawal leaving a window does not change the id");
+  // Signers that arrive late (e.g. after 429s) for an earlier withdrawal join the episode; same id.
+  safeWithdrawal(store, { at: T0 - 10 * H, block: 990, to: s2, owners });
+  const [c3] = at(T0 + 14 * DAY + 2);
+  assert.equal(c3.id, c.id);
+  assert.equal(c3.entries.length, 16);
+  assert.equal(at(T0 + 14 * DAY + 72 * H + 1).length, 0, "gone 72h after the last withdrawal (chain time)");
+  // A withdrawal bridging two episodes merges them into the older id; the newer id is never shown again.
+  const other = [wallet(0xd1), wallet(0xd2)];
+  const otherKey = [...other].sort().join(",");
+  safeWithdrawal(store, { at: T0, block: 2_000, to: wallet(0x6af1), owners: other });
+  safeWithdrawal(store, { at: T0 + 4 * DAY, block: 2_004, to: wallet(0x6af2), owners: other });
+  safeWithdrawal(store, { at: T0 + 4 * DAY + H, block: 2_005, to: wallet(0x6af1), owners: other });
+  const before = contractClusters(store, "bsc", LAB, T0 + 4 * DAY + 2 * H, 0).filter((x) => x.ownerKey === otherKey);
+  assert.equal(before.length, 1);
+  safeWithdrawal(store, { at: T0 + 2 * DAY, block: 2_002, to: wallet(0x6af2), owners: other });
+  const merged = contractClusters(store, "bsc", LAB, T0 + 4 * DAY + 2 * H, 0).filter((x) => x.ownerKey === otherKey);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].entries.length, 4);
+  assert.ok(merged[0].id.endsWith(`:0x${(2_000 * 1000).toString(16).padStart(64, "0")}:0`), "the oldest id survives the merge");
+  assert.notEqual(merged[0].id, before[0].id);
+  // An entry whose signers were only inferred from the current state forms its own episode, never mixed in.
+  safeWithdrawal(store, { at: T0 + 4 * DAY + 90 * 60_000, block: 2_006, to: wallet(0x6af3), owners: other, source: "latest" });
+  safeWithdrawal(store, { at: T0 + 4 * DAY + 100 * 60_000, block: 2_007, to: wallet(0x6af4), owners: other, source: "latest" });
+  const split = contractClusters(store, "bsc", LAB, T0 + 4 * DAY + 2 * H, 0).filter((x) => x.ownerKey === otherKey);
+  assert.deepEqual(split.map((x) => x.basis).sort(), ["current", "event"]);
+  assert.equal(split.find((x) => x.basis === "event").entries.length, 4);
+  // Push → VPS: the page shows exactly the current set; an empty set clears it, the archive keeps the record.
+  const hk = new DatabaseSync(":memory:");
+  const push = (ms) => {
+    advance(store, ms);
+    return applyOnchainIngest(hk, JSON.stringify(buildPushPayload(store, meterFor(store, quietEnv, () => ms), quietEnv, ms)), ms);
+  };
+  assert.equal(push(T0 + 14 * DAY).status, 200);
+  const shown = readOnchainSnapshot(hk, T0 + 14 * DAY).events.filter((e) => e.kind === "multisig");
+  assert.deepEqual(shown.map((e) => e.id), [c.id]);
+  assert.equal(push(T0 + 18 * DAY).status, 200);
+  const snap = readOnchainSnapshot(hk, T0 + 18 * DAY);
+  assert.equal(snap.events.length, 0, "an empty current set shows nothing");
+  assert.ok(snap.archived >= 1, "kept in the 90-day archive");
+  store.close(); hk.close();
+});
+
+test("R5: code and signers at the event block; a later deployment is still checked; missing state → inference re-read later; 429s back off and recover", async () => {
+  const L = lookup();
+  const store = openScanStore(":memory:");
+  const owners = [wallet(0xa1), wallet(0xb2), wallet(0xc3)];
+  const late = wallet(0x5afe9); // receives at block 100, deployed as a Safe at block 150, receives again at 200
+  const nohist = [wallet(0x5a1), wallet(0x5a2)]; // the node has no state for their event blocks at first
+  let history = false, limited = 0;
+  const tagBlock = (tag) => (tag === "latest" ? Infinity : Number(tag));
+  const n = node({
+    head: 1_000,
+    code: (addr, tag, id) => {
+      if (limited > 0) { limited--; return new Response("{}", { status: 429 }); }
+      if (nohist.includes(addr) && tag !== "latest" && !history) return rpcError(id, -32000, "missing trie node");
+      if (addr === late) return ok(id, tagBlock(tag) >= 150 ? "0x6080" : "0x");
+      return ok(id, nohist.includes(addr) ? "0x6080" : "0x");
+    },
+    call: (tx, tag, id) => {
+      if (nohist.includes(tx.to) && tag !== "latest" && !history) return rpcError(id, -32000, "missing trie node");
+      if (![late, ...nohist].includes(tx.to) || (tx.to === late && tagBlock(tag) < 150)) return ok(id, "0x");
+      return ok(id, tx.data === "0xe75235b8" ? `0x${word(2)}` : safeOwners(owners));
+    },
+  });
+  seed(store, [[T0, 100, 0, OKX, late, 300_000], [T0 + H, 200, 0, OKX, late, 300_000], [T0 + 2 * H, 300, 0, OKX, nohist[0], 300_000], [T0 + 3 * H, 310, 0, GATE, nohist[1], 300_000]]);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 4 * H });
+  const env = { ...quietEnv, ONCHAIN_SCAN_BREAKER_FAILURES: "100" };
+  let now = T0 + 4 * H;
+  const reader = rpcFor(store, n, env, () => now);
+  await checkSafes(store, { chain: "bsc", reader, nowMs: now });
+  const status = (addr, block) => store.db.prepare("SELECT status FROM safe_queue WHERE chain='bsc' AND address=? AND block=?").get(addr, block).status;
+  assert.equal(status(late, 100), "not_safe", "no code at block 100");
+  assert.equal(status(late, 200), "done", "deployed later: the block-200 withdrawal is still checked (no permanent EOA cache)");
+  assert.equal(status(nohist[0], 300), "inferred");
+  let list = contractClusters(store, "bsc", LAB, T0 + 4 * H);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].basis, "current", "inferred signers form their own episode, never mixed into a verified one");
+  assert.equal(list[0].signerSource, "latest");
+  assert.equal(list[0].ownersVerified, false);
+  assert.ok(buildPushPayload(store, meterFor(store), quietEnv, now).events.some((e) => /仅按当前状态推断/.test(e.headline)));
+  // Later the node serves that state: the entries are re-read at their blocks and move to the verified episode.
+  history = true;
+  now += SCAN_RULES.historyRetryMs + 1;
+  const up = await checkSafes(store, { chain: "bsc", reader, nowMs: now });
+  assert.equal(up.upgraded, 2);
+  assert.equal(status(nohist[0], 300), "done");
+  list = contractClusters(store, "bsc", LAB, T0 + 4 * H);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].basis, "event");
+  assert.equal(list[0].safes.length, 3);
+  // Rate limits: six 429s in a row never end the entry; it backs off, is shown as retrying, then succeeds.
+  const s2 = openScanStore(":memory:");
+  seed(s2, [[T0, 100, 0, OKX, nohist[0], 300_000]]);
+  detectContract(s2, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + H });
+  limited = 6;
+  let t = T0 + H;
+  const r2 = rpcFor(s2, n, env, () => t);
+  const early = await checkSafes(s2, { chain: "bsc", reader: r2, nowMs: t });
+  assert.equal(early.retrying, 1);
+  assert.equal((await checkSafes(s2, { chain: "bsc", reader: r2, nowMs: t + 1 })).checked, 0, "not retried before its backoff");
+  for (let i = 1; i < 6; i++) { t += SCAN_RULES.safeRetryMaxMs + 1; await checkSafes(s2, { chain: "bsc", reader: r2, nowMs: t }); }
+  const q = s2.db.prepare("SELECT status, attempts FROM safe_queue").get();
+  assert.deepEqual([q.status, q.attempts], ["pending", 6]);
+  assert.ok(buildPushPayload(s2, meterFor(s2), quietEnv, t).status.coverage.some((x) => /多次失败，退避重试/.test(x)));
+  t += SCAN_RULES.safeRetryMaxMs + 1;
+  await checkSafes(s2, { chain: "bsc", reader: r2, nowMs: t });
+  assert.equal(s2.db.prepare("SELECT status FROM safe_queue").get().status, "done");
+  store.close(); s2.close();
+});
+
+test("phase-1 B6: signers come from the withdrawal block; partial overlap never clusters; balances are per token", async () => {
   const store = openScanStore(":memory:");
   const L = lookup();
   const [s1, s2] = [wallet(0x5afe1), wallet(0x5afe2)];
   const A = wallet(0xa1), B = wallet(0xb2), C = wallet(0xc3), D = wallet(0xd4);
-  // At block 100/120 the Safes share only A and B; by "latest" s2's third owner became C as well.
-  const owners = { [s1]: () => [A, B, C], [s2]: (block) => (block === "latest" ? [A, B, C] : [A, B, D]) };
-  const word = (v) => BigInt(v).toString(16).padStart(64, "0");
+  // At blocks 100/120 the Safes share only A and B; by "latest" s2's third owner became C as well.
+  const owners = { [s1]: () => [A, B, C], [s2]: (tag) => (tag === "latest" ? [A, B, C] : [A, B, D]) };
   const call = (tx, tag, id) => {
     if (tx.to === MULTICALL3) {
       const calls = decodeAggregate3Request(tx.data);
       const bal = { [`${LAB}:${s1}`]: 1_000_000n, [`${LAB}:${s2}`]: 1_000_000n, [`${CT}:${s1}`]: 80_000n, [`${CT}:${s2}`]: 0n };
-      return Response.json({ id, result: encodeAggregate3Result(calls.map((c) => (bal[`${c.target}:0x${c.callData.slice(-40)}`] ?? 0n) * E18)) });
+      return ok(id, encodeAggregate3Result(calls.map((c) => (bal[`${c.target}:0x${c.callData.slice(-40)}`] ?? 0n) * E18)));
     }
     const list = owners[tx.to]?.(tag);
-    if (!list) return Response.json({ id, result: "0x" });
-    if (tx.data === "0xe75235b8") return Response.json({ id, result: `0x${word(2)}` });
-    return Response.json({ id, result: `0x${word(32)}${word(list.length)}${list.map((o) => word(BigInt(o))).join("")}` });
+    if (!list) return ok(id, "0x");
+    return ok(id, tx.data === "0xe75235b8" ? `0x${word(2)}` : safeOwners(list));
   };
   const n = node({ head: 1_000, contracts: new Set([s1, s2]), call });
   seed(store, [[T0, 100, 0, OKX, s1, 300_000], [T0 + H, 120, 0, GATE, s2, 400_000]]);
   detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
-  const meter = new RpcMeter(store, scanBudget(quietEnv), () => T0 + 2 * H);
-  const reader = new ChainReader("bsc", ["https://bsc.test"], meteredFetch(n.fetchImpl, meter, "bsc"), 1e9);
-  const run = await checkSafes(store, { chain: "bsc", reader, rpcUrl: "https://bsc.test", fetchImpl: meteredFetch(n.fetchImpl, meter, "bsc"), nowMs: T0 + 2 * H });
+  const reader = rpcFor(store, n);
+  const run = await checkSafes(store, { chain: "bsc", reader, nowMs: T0 + 2 * H });
   assert.equal(run.safes, 2);
   assert.equal(contractClusters(store, "bsc", LAB, T0 + 2 * H).length, 0, "only two shared signers at the event blocks: no cluster");
-  // Same Safes, both tokens: balances never cross tokens.
   await refreshSafeBalances(store, { chain: "bsc", contract: LAB, decimals: 18, reader, safes: [s1, s2], nowMs: T0 + 2 * H });
   await refreshSafeBalances(store, { chain: "bsc", contract: CT, decimals: 18, reader, safes: [s1, s2], nowMs: T0 + 2 * H });
   const bal = (c, a) => store.db.prepare("SELECT amount FROM safe_balance WHERE chain='bsc' AND contract=? AND address=?").get(c, a).amount;
@@ -374,52 +616,170 @@ test("review B6: Safe signers come from the withdrawal block; balances are per t
   store.close();
 });
 
-test("review B6/B8: identical signers cluster; a node without history falls back to current signers and says so; small withdrawals are probed", async () => {
+test("R6: a 30-withdrawal episode passes the receiver; one invalid event is skipped without failing the push", () => {
   const store = openScanStore(":memory:");
-  const L = lookup();
-  const safes = [wallet(0x5a1), wallet(0x5a2), wallet(0x5a3)];
-  const owners = [wallet(0xa1), wallet(0xb2), wallet(0xc3)];
-  const word = (v) => BigInt(v).toString(16).padStart(64, "0");
-  const call = (tx, tag, id) => {
-    if (tag !== "latest") return Response.json({ id, error: { code: -32000, message: "missing trie node" } });
-    if (!safes.includes(tx.to)) return Response.json({ id, result: "0x" });
-    if (tx.data === "0xe75235b8") return Response.json({ id, result: `0x${word(2)}` });
-    return Response.json({ id, result: `0x${word(32)}${word(3)}${owners.map((o) => word(BigInt(o))).join("")}` });
+  const owners = [wallet(0xa1), wallet(0xb2)];
+  for (let i = 0; i < 30; i++) safeWithdrawal(store, { at: T0 + i * H, block: 3_000 + i, to: wallet(0x7af0 + (i % 3)), owners });
+  advance(store, T0 + 30 * H);
+  const payload = buildPushPayload(store, meterFor(store), quietEnv, T0 + 30 * H);
+  const [m] = payload.events.filter((e) => e.kind === "multisig");
+  assert.equal(m.facts.transfers, 30);
+  for (const v of Object.values(m.facts)) if (typeof v === "string") assert.ok(v.length <= PUSH_LIMITS.maxFactChars);
+  assert.match(m.facts.txs, /等 30 项$/, "a long list is cut, the total kept");
+  assert.match(m.facts.balanceKnown, /^0\/3$/, "the share of Safes with a checked balance is shown");
+  const hk = new DatabaseSync(":memory:");
+  const res = applyOnchainIngest(hk, JSON.stringify(payload), T0 + 30 * H);
+  assert.equal(res.status, 200);
+  assert.equal(readOnchainSnapshot(hk, T0 + 30 * H).events.length, 1);
+  const bad = { ...payload, batchId: "orca-bad-00000001", generatedAtMs: payload.generatedAtMs + 1,
+    events: [...payload.events, { ...m, id: "x:bad", facts: { huge: "y".repeat(5000) } }] };
+  const res2 = applyOnchainIngest(hk, JSON.stringify(bad), T0 + 30 * H + 1);
+  assert.equal(res2.status, 200);
+  assert.equal(res2.body.rejectedEvents, 1);
+  assert.equal(readOnchainSnapshot(hk, T0 + 30 * H + 1).events.length, 1, "the valid event is still shown");
+  assert.equal(hk.prepare("SELECT updated_ms FROM onchain_scan_status WHERE k='status'").get().updated_ms, bad.generatedAtMs, "status still updated");
+  store.close(); hk.close();
+});
+
+test("R7: usage bills the UTC day of each request; a JSON-RPC 429 inside HTTP 200 is a failure; the push is signed when sent", async () => {
+  const store = openScanStore(":memory:");
+  let now = Date.parse("2026-12-14T23:59:59Z");
+  const meter = new RpcMeter(store, { dailyCu: 80, monthlyCu: 1e9, dailyHeaderCalls: 1, failureThreshold: 5, cooldownMs: 60_000 }, () => now);
+  const rpc = new ScanRpc("bsc", "https://x", async () => ok(1, { number: "0x1", timestamp: "0x1", hash: "0x" }), meter);
+  await rpc.rpc("eth_getLogs", []);
+  await rpc.rpc("eth_getBlockByNumber", ["0x1", false]);
+  now = Date.parse("2026-12-15T00:00:01Z"); // the same run crosses midnight
+  await rpc.rpc("eth_getLogs", []); // the 14th's cap would refuse this
+  await rpc.rpc("eth_getBlockByNumber", ["0x1", false]); // so would its header cap
+  const byDay = Object.fromEntries(store.db.prepare("SELECT day, SUM(cu) AS cu FROM rpc_usage GROUP BY day").all().map((r) => [r.day, r.cu]));
+  assert.deepEqual(byDay, { "2026-12-14": 80, "2026-12-15": 80 });
+  const s2 = openScanStore(":memory:");
+  const m2 = new RpcMeter(s2, scanBudget(quietEnv), () => now);
+  const limited = new ScanRpc("bsc", "https://x", async () => rpcError(1, 429, "Your app has exceeded its compute units per second capacity"), m2);
+  for (let i = 0; i < 5; i++) await assert.rejects(limited.rpc("eth_getLogs", []), /rpc 429/);
+  await assert.rejects(limited.rpc("eth_getLogs", []), (e) => e instanceof ScanBudgetError && e.code === "breaker");
+  assert.equal(s2.db.prepare("SELECT SUM(failures) AS n FROM rpc_usage").get().n, 5);
+  const secret = "s".repeat(40);
+  const payload = buildPushPayload(s2, m2, quietEnv, Date.parse("2026-12-15T00:00:00Z"));
+  let headers = null, body = null;
+  const sendAt = Date.parse("2026-12-15T00:10:00Z"); // a long run: 10 minutes after the tick started
+  await sendPush(payload, { ...quietEnv, ONCHAIN_SCAN_PUSH_URL: "https://hub.test/api/onchain-scan/ingest", ONCHAIN_SCAN_PUSH_SECRET: secret },
+    async (_u, init) => { headers = init.headers; body = init.body; return new Response("{}"); }, () => sendAt);
+  assert.equal(headers["x-onchain-timestamp"], String(sendAt));
+  assert.equal(verifyPush({ secret, signature: headers["x-onchain-signature"], timestamp: headers["x-onchain-timestamp"], body, nowMs: sendAt + 1000 }).ok, true);
+  store.close(); s2.close();
+});
+
+test("R7: two processes on one database never pass the cap together; a second scanner cannot take the lock", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "onchain-meter-"));
+  try {
+    const db = join(dir, "scan.sqlite");
+    const child = join(dir, "child.mjs");
+    writeFileSync(child, `import { openScanStore } from ${JSON.stringify(new URL("./onchain-scan-store.ts", import.meta.url).href)};
+import { RpcMeter } from ${JSON.stringify(new URL("./onchain-scan-meter.ts", import.meta.url).href)};
+const store = openScanStore(process.argv[2]);
+const meter = new RpcMeter(store, { dailyCu: 6000, monthlyCu: 1e9, dailyHeaderCalls: 10, failureThreshold: 5, cooldownMs: 60000 }, () => Date.parse("2026-12-14T12:00:00Z"));
+let admitted = 0;
+for (let i = 0; i < 150; i++) { try { meter.reserve("bsc", ["eth_getLogs"]); admitted++; } catch (e) { if (e.name !== "ScanBudgetError" && !e.code) throw e; } }
+console.log(admitted); store.close();`);
+    openScanStore(db).close();
+    const run = () => new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, ["--experimental-strip-types", "--experimental-transform-types", "--no-warnings", child, db]);
+      let out = "", err = "";
+      p.stdout.on("data", (d) => { out += d; });
+      p.stderr.on("data", (d) => { err += d; });
+      p.on("exit", (code) => (code === 0 ? resolve(Number(out.trim())) : reject(new Error(`child exit ${code}: ${err}`))));
+    });
+    const admitted = await Promise.all([run(), run()]);
+    assert.equal(admitted[0] + admitted[1], 100, `6000 CU / 60 = 100 calls in total (${admitted})`);
+    const store = openScanStore(db);
+    assert.equal(store.db.prepare("SELECT SUM(cu) AS cu FROM rpc_usage").get().cu, 6000);
+    // Single instance: a live, fresh holder keeps the lock; a dead or stale one does not.
+    const t = Date.parse("2026-12-14T12:00:00Z");
+    assert.equal(store.acquireLock({ owner: "a", pid: 1, host: "h", atMs: t }, 15 * 60_000).ok, true);
+    assert.equal(store.acquireLock({ owner: "b", pid: 2, host: "h", atMs: t + 60_000 }, 15 * 60_000).ok, false);
+    assert.equal(store.acquireLock({ owner: "b", pid: 2, host: "h", atMs: t + 60_000 }, 15 * 60_000, () => false).ok, true, "dead holder");
+    assert.equal(store.acquireLock({ owner: "c", pid: 3, host: "h", atMs: t + 30 * 60_000 }, 15 * 60_000).ok, true, "stale holder");
+    store.releaseLock("c");
+    assert.equal(store.acquireLock({ owner: "d", pid: 4, host: "h", atMs: t + 30 * 60_000 }, 15 * 60_000).ok, true, "released");
+    store.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R9: breaker reasons, usage events, stored errors and the push never carry the key or the node URL", async () => {
+  const key = "AbCdEfGh1234567890IjKlMnOpQrStUv";
+  const store = openScanStore(":memory:");
+  const labelDb = new DatabaseSync(":memory:");
+  const env = { ...quietEnv, ALCHEMY_API_KEY: key, ONCHAIN_SCAN_BREAKER_FAILURES: "2" };
+  const fetchImpl = async (url) => {
+    if (String(url).includes("coingecko")) return Response.json({});
+    throw new TypeError(`fetch failed: connect ECONNREFUSED ${url} (key ${key})`);
   };
-  const n = node({ head: 1_000, contracts: new Set(safes), call });
-  // $30k and $80k withdrawals at $0.1: both ≥ $20k, both recorded and probed (no second $50k gate).
-  seed(store, [[T0, 100, 0, OKX, safes[0], 300_000], [T0 + H, 120, 0, GATE, safes[1], 800_000], [T0 + 2 * H, 130, 0, OKX, safes[2], 250_000]]);
-  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 3 * H });
-  const meter = new RpcMeter(store, scanBudget(quietEnv), () => T0 + 3 * H);
-  const reader = new ChainReader("bsc", ["https://bsc.test"], meteredFetch(n.fetchImpl, meter, "bsc"), 1e9);
-  await checkSafes(store, { chain: "bsc", reader, rpcUrl: "https://bsc.test", fetchImpl: meteredFetch(n.fetchImpl, meter, "bsc"), nowMs: T0 + 3 * H });
-  const [c] = contractClusters(store, "bsc", LAB, T0 + 3 * H);
-  assert.equal(c.safes.length, 3);
-  assert.equal(c.total, 1_350_000);
-  assert.equal(c.signerSource, "latest");
-  assert.deepEqual(c.byExchange.map((x) => x.exchange).sort(), ["Gate.io", "OKX"].sort());
-  // 72h after the last withdrawal the episode is over.
-  assert.equal(contractClusters(store, "bsc", LAB, T0 + 2 * H + 72 * H + 1).length, 0);
+  const now = Date.parse("2026-12-14T00:00:00Z");
+  await runOnchainScanTick({ env, fetchImpl, store, labelDb, nowMs: now, force: true, push: false });
+  const dump = JSON.stringify([
+    store.db.prepare("SELECT * FROM meta").all(), store.db.prepare("SELECT * FROM usage_events").all(),
+    buildPushPayload(store, new RpcMeter(store, scanBudget(env), () => now), env, now),
+  ]);
+  assert.ok(/breaker_open/.test(dump), "the breaker did open");
+  assert.ok(/network error/.test(dump), "the category is kept");
+  assert.equal(dump.includes(key), false);
+  assert.equal(/alchemy\.com\/v2/.test(dump), false);
+  assert.equal(safeMessage(new Error(`x ${key} https://eth-mainnet.g.alchemy.com/v2/${key}`)).includes(key), false);
   store.close();
 });
 
-test("review B8: probe failures (429) stay queued, are retried, and are visible", async () => {
+test("R10: 500 sub-wallets are checked every 15 minutes for the full 72h; a late recipient gets its own 72h; expired events never crowd out live ones", async () => {
+  const store = openScanStore(":memory:");
+  const addrs = Array.from({ length: 500 }, (_, i) => wallet(0x100000 + i));
+  const n = node({ head: 1_000, call: (tx, _tag, id) => ok(id, encodeAggregate3Result(decodeAggregate3Request(tx.data).map(() => 1n))) });
+  for (let e = 0; e < 31; e++) store.trackSubwallets(`old-${e}`, "bsc", LAB, [{ address: wallet(0x9000 + e), sinceMs: T0 - 10 * DAY + e }], SCAN_RULES.subwalletTrackMs);
+  store.trackSubwallets("live", "bsc", LAB, addrs.slice(0, 499).map((a) => ({ address: a, sinceMs: T0 })), SCAN_RULES.subwalletTrackMs);
+  store.trackSubwallets("live", "bsc", LAB, [{ address: addrs[499], sinceMs: T0 + 10 * H }], SCAN_RULES.subwalletTrackMs); // late leg
+  let now = T0;
+  const reader = rpcFor(store, n, { ...quietEnv, ONCHAIN_SCAN_DAILY_CU_CAP: "100000000" }, () => now);
+  let rounds = 0;
+  for (; now < T0 + 82 * H; now += 15 * 60_000) {
+    const r = await pollSubwallets(store, "bsc", reader, now);
+    if (r.events) rounds++;
+    assert.deepEqual(r.stopped, []);
+  }
+  const ev = store.subwalletEvent("live");
+  assert.equal(ev.stopped, null, "never stopped by the per-event call cap");
+  assert.ok(ev.calls <= SCAN_RULES.maxBalanceCallsPerEvent, String(ev.calls));
+  const rows = store.subwallets("live");
+  const first = rows.find((r) => r.address === addrs[0]), lateRow = rows.find((r) => r.address === addrs[499]);
+  assert.ok(first.checkedMs >= T0 + 72 * H - 15 * 60_000, "checked until the end of its 72h");
+  assert.equal(lateRow.untilMs, T0 + 82 * H);
+  assert.ok(lateRow.checkedMs >= T0 + 82 * H - 15 * 60_000, "the late recipient is tracked 72h from its own leg");
+  assert.equal(rounds, 82 * 4, "the live event is polled every round despite 31 expired events");
+  store.close();
+});
+
+test("profiles: a focus address added before a restart is still backfilled from the stored logs, once", () => {
   const store = openScanStore(":memory:");
   const L = lookup();
-  const target = wallet(0x5a9);
-  let limited = true;
-  const n = node({ head: 1_000, contracts: new Set([target]), fail: (p) => (limited && p.method === "eth_getCode" ? new Response("{}", { status: 429 }) : null) });
-  seed(store, [[T0, 100, 0, OKX, target, 300_000]]);
-  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + H });
-  const meter = new RpcMeter(store, scanBudget(quietEnv), () => T0 + H);
-  const reader = new ChainReader("bsc", ["https://bsc.test"], meteredFetch(n.fetchImpl, meter, "bsc"), 1e9);
-  const first = await checkSafes(store, { chain: "bsc", reader, rpcUrl: "https://bsc.test", fetchImpl: n.fetchImpl, nowMs: T0 + H });
-  assert.deepEqual([first.failed, first.pending], [1, 1]);
-  const payload = buildPushPayload(store, meter, quietEnv, T0 + H);
-  assert.ok(payload.status.coverage.some((t) => /多签识别待查 1/.test(t)));
-  limited = false;
-  const second = await checkSafes(store, { chain: "bsc", reader, rpcUrl: "https://bsc.test", fetchImpl: n.fetchImpl, nowMs: T0 + 2 * H });
-  assert.equal(second.pending, 0);
+  const who = wallet(0xf00d);
+  seed(store, [[T0, 100, 0, OKX, who, 5_000], [T0 + H, 110, 0, who, wallet(2), 1_000]]);
+  updateProfiles(store, "bsc", LAB, L); // the mark passes both logs; nobody is in focus yet
+  store.focus("bsc", LAB, who, "test", null, T0 + 2 * H); // …the process stops here…
+  updateProfiles(store, "bsc", LAB, L);
+  const sum = () => store.profileDays("bsc", LAB, who).reduce((s, d) => [s[0] + d.inAmt, s[1] + d.outAmt], [0, 0]);
+  assert.deepEqual(sum(), [5_000, 1_000]);
+  updateProfiles(store, "bsc", LAB, L);
+  assert.deepEqual(sum(), [5_000, 1_000], "never applied twice");
+  store.close();
+});
+
+test("sub-wallet registration: recipients of active batches, each tracked from its own leg", () => {
+  const store = openScanStore(":memory:");
+  const L = lookup();
+  seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H)]);
+  const { batches: list } = detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  registerSubwallets(store, list);
+  const rows = store.subwallets(list[0].id);
+  assert.equal(rows.length, 20);
+  assert.equal(rows.find((r) => r.address === wallet(0x5000 + 19)).sinceMs, T0 + H + 19_000);
   store.close();
 });
 
@@ -441,6 +801,7 @@ test("config: Alchemy key from env or file, never in payloads; BTW's BlockPI/Ank
   assert.equal(chainIntervalMs("bsc", {}), 15 * 60_000);
   assert.equal(chainIntervalMs("ethereum", { ONCHAIN_SCAN_ETH_INTERVAL_MIN: "30" }), 30 * 60_000);
   assert.equal(safeMessage(new Error(`fetch https://eth-mainnet.g.alchemy.com/v2/${key} failed`)).includes(key), false);
+  assert.equal(safeMessage(new Error(`bad ${key}`), { ALCHEMY_API_KEY: key }).includes(key), false, "a short key is masked when known");
   const store = openScanStore(":memory:");
   const withKey = { ...quietEnv, ALCHEMY_API_KEY: key };
   const payload = buildPushPayload(store, new RpcMeter(store, scanBudget(withKey)), withKey, Date.now());
@@ -454,14 +815,14 @@ test("batch lifetime: legs after 72h are not counted and the batch closes with i
   const L = lookup();
   const rows = [[T0, 100, 0, OKX, SRC, 1_000_000]];
   for (let i = 0; i < 20; i++) rows.push([T0 + H + i, 200 + i, 0, SRC, wallet(0x8000 + i), 1_000]);
-  rows.push([T0 + 73 * H, 9_000, 0, SRC, wallet(0x9999), 50_000]);
   seed(store, rows);
-  for (const at of [T0 + 2 * H, T0 + 74 * H]) detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: at });
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  seed(store, [[T0 + 73 * H, 9_000, 0, SRC, wallet(0x9999), 50_000]]);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 74 * H });
   const [b] = batches(store, "bsc", LAB);
   assert.equal(b.summary.legs, 20);
   assert.equal(b.status, "closed");
   assert.equal(SCAN_RULES.batchLifeMs, 72 * H);
-  // A closed batch is not recomputed (its summary is final even after the raw logs expire).
-  assert.equal(updateBatch(store, b, L, T0 + 75 * H).summary.legs, 20);
+  assert.equal(updateBatch(store, b, L, T0 + 75 * H).summary.legs, 20, "a closed batch keeps its final summary");
   store.close();
 });

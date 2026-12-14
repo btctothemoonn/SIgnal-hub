@@ -75,23 +75,44 @@ export const SCAN_RULES = {
   minTransferUsd: 20_000,
   /** Withdrawal recipients and exchange depositors at or above this value per transfer become profile focus addresses. */
   focusMinUsd: 50_000,
-  /** Batch distribution lifetime: legs and follow-ups are counted from the start (origin withdrawal) for 72 hours. */
+  /** A price older than this is still used for thresholds, but the pushed status says it is stale. */
+  priceStaleMs: 60 * 60_000,
+  // ── 集中提币后批量分发 (phase 2's own thresholds; nothing is imported from the phase-1 dispersal code) ──
+  /** Distinct unlabelled recipients within `dispersalWindowMs` of chain time before a sender counts as a batch. */
+  minRecipients: 20,
+  dispersalWindowMs: 6 * 3600_000,
+  /** A sender receiving from more counterparties than this looks like a pool or a router, not a wallet. */
+  maxInboundCounterparties: 3,
+  /** Batch distribution lifetime: legs and follow-ups are counted from the start (origin withdrawal) for 72 hours of chain time. */
   batchLifeMs: 72 * 3600_000,
-  /** Safe probes (getCode, then signers at the event block) per chain per run; the rest wait in the queue. */
+  /** A closed batch stays in the pushed (current) list this long after it closed; the VPS keeps it 90 days as archive. */
+  batchShowMs: 72 * 3600_000,
+  // ── 同签名人多签收筹 (phase 2's own rules) ──
+  /** Withdrawals of one exact signer set join one accumulation episode while each gap is at most this (chain time). */
+  episodeGapMs: 72 * 3600_000,
+  minSafes: 2,
+  /** Safe probes (code, then signers at the event block) per chain per run; the rest wait in the queue. */
   maxSafeChecksPerRun: 20,
-  safeMaxAttempts: 5,
+  /** Transient probe failures back off (1 min, doubling, at most 6 h) and are retried without a final give-up. */
+  safeRetryBaseMs: 60_000,
+  safeRetryMaxMs: 6 * 3600_000,
+  /** Signers read only at "latest" (node had no state for the event block) are re-read at the event block later. */
+  historyRetryMs: 6 * 3600_000,
+  historyMaxAttempts: 8,
   /** Raw logs kept locally (batch legs and sub-wallet follow-ups need 72h; profiles keep their own daily roll-up). */
   logRetentionMs: 7 * 24 * 3600_000,
   /** 90-day address profiles (重点地址档案). */
   profileRetentionDays: 90,
   maxFocusPerContract: 300,
-  /** Sub-wallets of a batch distribution: balance checks every 15 minutes for 72 hours, 50 addresses per Multicall3 call. */
+  /**
+   * Sub-wallets of a batch distribution: balance checks every 15 minutes for 72 hours from each address's own leg,
+   * 100 addresses per Multicall3 call. 1,000 addresses need 10 calls × 288 rounds = 2,880 calls, under the cap.
+   */
   subwalletIntervalMin: 15,
   subwalletTrackMs: 72 * 3600_000,
-  subwalletBatch: 50,
+  subwalletBatch: 100,
   maxSubwalletsPerEvent: 1000,
-  /** eth_call budget of one batch event over its 72h (item 58: 2,500 calls per event). */
-  maxBalanceCallsPerEvent: 2_500,
+  maxBalanceCallsPerEvent: 3_000,
   maxTrackedEvents: 30,
   /** First run without a cursor starts this far back. */
   backfillHours: 24,
@@ -103,6 +124,8 @@ export const SCAN_RULES = {
 export type ScanBudget = {
   /** Hard cap of compute units per UTC day, all chains together. */
   dailyCu: number;
+  /** Hard cap of compute units per UTC calendar month. */
+  monthlyCu: number;
   /** Cap of eth_getBlockByNumber calls per UTC day (block timestamps); beyond it times are interpolated. */
   dailyHeaderCalls: number;
   /** Consecutive failures that open the breaker for `cooldownMs`. */
@@ -117,10 +140,11 @@ const num = (env: EnvLike, name: string, fallback: number, min = 0) => {
   return Number.isFinite(value) && value >= min ? value : fallback;
 };
 
-/** Defaults: ≈ $0.15/day at the cap (300k CU); the planned load is about a third of that. */
+/** Defaults: 300k CU/day (≈ $0.15) and 9M CU/month (≈ $4.50); the measured load is well under both. */
 export function scanBudget(env: EnvLike): ScanBudget {
   return {
     dailyCu: num(env, "ONCHAIN_SCAN_DAILY_CU_CAP", 300_000, 1),
+    monthlyCu: num(env, "ONCHAIN_SCAN_MONTHLY_CU_CAP", 9_000_000, 1),
     dailyHeaderCalls: num(env, "ONCHAIN_SCAN_DAILY_HEADER_CAP", 1_000, 0),
     failureThreshold: num(env, "ONCHAIN_SCAN_BREAKER_FAILURES", 5, 1),
     cooldownMs: num(env, "ONCHAIN_SCAN_BREAKER_COOLDOWN_MIN", 15, 1) * 60_000,
@@ -165,6 +189,26 @@ export function scanRpc(chain: ProbeChain, env: EnvLike, key = readAlchemyKey(en
 /** URL text for logs and the pushed status: host only, never the key path. */
 export function redactUrl(url: string) {
   try { return new URL(url).host; } catch { return "invalid-url"; }
+}
+
+/**
+ * Text safe for logs, the local DB and the push: URLs cut to their host, `/v2/<key>` paths masked, any given secret
+ * (the Alchemy key, the push secret) replaced, and long key-like tokens masked. Every stored or pushed error goes
+ * through this.
+ */
+export function safeMessage(error: unknown, secrets: readonly (string | null | undefined)[] = []) {
+  let text = error instanceof Error ? error.message : String(error);
+  for (const s of secrets) if (s && s.length >= 6) text = text.split(s).join("***");
+  return text
+    .replace(/https?:\/\/[^\s"'<>]+/g, (url) => redactUrl(url))
+    .replace(/\/v[23]\/[A-Za-z0-9_-]+/g, "/v2/***")
+    .replace(/\b[A-Za-z0-9_-]{24,}\b/g, (t) => (/^0x[0-9a-fA-F]+$/.test(t) ? t : "***"))
+    .slice(0, 240);
+}
+
+/** Secrets of this process that must never appear in stored or pushed text. */
+export function knownSecrets(env: EnvLike) {
+  return [readAlchemyKey(env), pushConfig(env).secret];
 }
 
 export function scanDataDir(env: EnvLike) {

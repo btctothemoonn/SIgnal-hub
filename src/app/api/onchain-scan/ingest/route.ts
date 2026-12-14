@@ -1,4 +1,4 @@
-import { applyOnchainIngest, openOnchainDb, SIGNATURE_HEADER, TIMESTAMP_HEADER, verifyPush } from "../../../../lib/onchain-scan-ingest.ts";
+import { applyOnchainIngest, openOnchainDb, precheckPush, readLimited, SIGNATURE_HEADER, TIMESTAMP_HEADER, verifySignature } from "../../../../lib/onchain-scan-ingest.ts";
 import { PUSH_LIMITS } from "../../../../lib/onchain-scan-types.ts";
 
 export const dynamic = "force-dynamic";
@@ -10,20 +10,21 @@ const json = (status: number, body: Record<string, unknown>) =>
 /**
  * One-way push from the Orca compute node (独立链上扫描). Not behind the login cookie (src/proxy.ts lets this one path
  * through); every request must carry an HMAC-SHA256 signature made with ONCHAIN_SCAN_PUSH_SECRET. Without the secret
- * configured the endpoint is off (503).
+ * configured the endpoint is off (503). Secret, headers, timestamp and declared size are checked before any byte of
+ * the body is read; the body is then read as a stream that stops at 2 MiB.
  */
 export async function POST(request: Request) {
-  const declared = Number(request.headers.get("content-length") ?? 0);
-  if (declared > PUSH_LIMITS.maxBytes) return json(413, { ok: false, error: "too large" });
-  const body = await request.text();
-  if (Buffer.byteLength(body) > PUSH_LIMITS.maxBytes) return json(413, { ok: false, error: "too large" });
-  const verdict = verifyPush({
-    secret: process.env.ONCHAIN_SCAN_PUSH_SECRET,
-    signature: request.headers.get(SIGNATURE_HEADER),
-    timestamp: request.headers.get(TIMESTAMP_HEADER),
-    body,
-    nowMs: Date.now(),
-  });
+  const secret = process.env.ONCHAIN_SCAN_PUSH_SECRET;
+  const signature = request.headers.get(SIGNATURE_HEADER);
+  const timestamp = request.headers.get(TIMESTAMP_HEADER);
+  const pre = precheckPush({ secret, signature, timestamp, contentLength: request.headers.get("content-length"), nowMs: Date.now() });
+  if (!pre.ok) {
+    await request.body?.cancel().catch(() => undefined);
+    return json(pre.status, { ok: false, error: pre.reason });
+  }
+  const body = await readLimited(request.body, PUSH_LIMITS.maxBytes);
+  if (body === null) return json(413, { ok: false, error: "too large" });
+  const verdict = verifySignature({ secret, signature: signature!, timestamp: timestamp!, body });
   if (!verdict.ok) return json(verdict.status, { ok: false, error: verdict.reason });
   const db = openOnchainDb();
   try {

@@ -1,14 +1,19 @@
 // RPC metering for the independent scanner: every JSON-RPC request is priced in compute units before it is sent.
-// A UTC-day hard cap and a consecutive-failure breaker stop all calls; block-header lookups have their own daily cap.
-// Every call (and every refusal) lands in rpc_usage / usage_events, so a day's spend can be read back at any time.
+// A UTC-day cap, a UTC-month cap and a consecutive-failure breaker stop all calls; block-header lookups have their own
+// daily cap. Every call (and every refusal) lands in rpc_usage / usage_events, so a day's spend can be read back.
+//
+// - The clock is read per request, so a run that crosses UTC midnight bills the new day from its first new request.
+// - Check-and-record is one BEGIN IMMEDIATE transaction: two processes on the same DB (a stray `--once` next to the
+//   service) cannot both pass the check for the last units of the budget.
+// - Failure reasons are categories ("HTTP 429", "rpc 429", "network", "timeout"), never raw error text, and are passed
+//   through safeMessage before they are stored.
 import type { ProbeChain } from "./altcoin-probe-types.ts";
-import type { FetchLike } from "./altcoin-probe-chain.ts";
-import { DEFAULT_METHOD_CU, METHOD_CU, USD_PER_MILLION_CU, type ScanBudget } from "./onchain-scan-config.ts";
+import { DEFAULT_METHOD_CU, METHOD_CU, safeMessage, USD_PER_MILLION_CU, type ScanBudget } from "./onchain-scan-config.ts";
 import { utcDay, type ScanStore } from "./onchain-scan-store.ts";
 
 export class ScanBudgetError extends Error {
-  readonly code: "cap" | "breaker" | "header_cap";
-  constructor(code: "cap" | "breaker" | "header_cap", message: string) {
+  readonly code: "cap" | "month_cap" | "breaker" | "header_cap";
+  constructor(code: ScanBudgetError["code"], message: string) {
     super(message);
     this.code = code;
   }
@@ -17,28 +22,27 @@ export class ScanBudgetError extends Error {
 export type BreakerState = { until: number; reason: string; openedAt: number } | null;
 
 const HEADER_METHOD = "eth_getBlockByNumber";
-const nextUtcMidnight = (ms: number) => Math.floor(ms / 86_400_000) * 86_400_000 + 86_400_000;
+const DAY = 86_400_000;
+const nextUtcMidnight = (ms: number) => Math.floor(ms / DAY) * DAY + DAY;
+const nextUtcMonth = (ms: number) => { const d = new Date(ms); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1); };
+const utcMonth = (ms: number) => new Date(ms).toISOString().slice(0, 7);
 
 export function methodCu(method: string) {
   return METHOD_CU[method] ?? DEFAULT_METHOD_CU;
 }
 
-/** Methods inside one HTTP JSON-RPC body (single call or batch array). Batch items are billed one by one. */
-export function rpcMethods(body: unknown): string[] {
-  if (typeof body !== "string") return [];
-  try {
-    const parsed = JSON.parse(body) as { method?: unknown } | { method?: unknown }[];
-    const list = Array.isArray(parsed) ? parsed : [parsed];
-    return list.map((p) => (typeof p?.method === "string" ? p.method : "unknown"));
-  } catch { return []; }
-}
-
 export class RpcMeter {
   private store: ScanStore;
   private budget: ScanBudget;
-  private now: () => number;
+  readonly now: () => number;
   constructor(store: ScanStore, budget: ScanBudget, now: () => number = Date.now) {
     this.store = store; this.budget = budget; this.now = now;
+  }
+
+  private tx<T>(fn: () => T): T {
+    const db = this.store.db;
+    db.exec("BEGIN IMMEDIATE");
+    try { const out = fn(); db.exec("COMMIT"); return out; } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
 
   breaker(): BreakerState {
@@ -48,12 +52,13 @@ export class RpcMeter {
   }
 
   private event(chain: string, kind: string, detail: string) {
-    this.store.db.prepare("INSERT INTO usage_events (at_ms, chain, kind, detail) VALUES (?,?,?,?)").run(this.now(), chain, kind, detail.slice(0, 300));
+    this.store.db.prepare("INSERT INTO usage_events (at_ms, chain, kind, detail) VALUES (?,?,?,?)").run(this.now(), chain, kind, safeMessage(detail).slice(0, 300));
   }
 
   private open(chain: string, until: number, reason: string) {
-    this.store.setMeta("breaker", JSON.stringify({ until, reason, openedAt: this.now() }));
-    this.event(chain, "breaker_open", `${reason}; until ${new Date(until).toISOString()}`);
+    const safe = safeMessage(reason);
+    this.store.setMeta("breaker", JSON.stringify({ until, reason: safe, openedAt: this.now() }));
+    this.event(chain, "breaker_open", `${safe}; until ${new Date(until).toISOString()}`);
   }
 
   private record(chain: string, method: string, calls: number, cu: number, column: "calls" | "blocked") {
@@ -67,6 +72,11 @@ export class RpcMeter {
     return Number(r.cu);
   }
 
+  monthCu() {
+    const r = this.store.db.prepare("SELECT COALESCE(SUM(cu),0) AS cu FROM rpc_usage WHERE substr(day,1,7)=?").get(utcMonth(this.now())) as { cu: number };
+    return Number(r.cu);
+  }
+
   todayHeaders() {
     const r = this.store.db.prepare("SELECT COALESCE(SUM(calls),0) AS n FROM rpc_usage WHERE day=? AND method=?").get(utcDay(this.now()), HEADER_METHOD) as { n: number };
     return Number(r.n);
@@ -74,7 +84,7 @@ export class RpcMeter {
 
   /** Log (once per UTC day and chain) that exact block times stopped because the header cap was reached. */
   noteHeaderCap(chain: string) {
-    const start = Math.floor(this.now() / 86_400_000) * 86_400_000;
+    const start = Math.floor(this.now() / DAY) * DAY;
     const seen = this.store.db.prepare("SELECT 1 FROM usage_events WHERE kind='header_cap' AND chain=? AND at_ms>=?").get(chain, start);
     if (!seen) this.event(chain, "header_cap", `daily header cap ${this.budget.dailyHeaderCalls} reached; later times are interpolated`);
   }
@@ -82,45 +92,60 @@ export class RpcMeter {
   /** Headers still allowed today (callers interpolate times once this reaches zero). */
   headersLeft() { return Math.max(0, this.budget.dailyHeaderCalls - this.todayHeaders()); }
 
-  /** Price and admit one HTTP request; throws ScanBudgetError (and records the refusal) when it must not be sent. */
+  /**
+   * Price and admit one HTTP request atomically; throws ScanBudgetError (and records the refusal) when it must not
+   * be sent. Batch bodies are billed item by item.
+   */
   reserve(chain: ProbeChain, methods: readonly string[]) {
     const list = methods.length ? methods : ["unknown"];
-    const block = (code: ScanBudgetError["code"], message: string) => {
-      for (const m of list) this.record(chain, m, 1, 0, "blocked");
-      throw new ScanBudgetError(code, message);
-    };
-    const open = this.breaker();
-    if (open) block("breaker", `RPC breaker open until ${new Date(open.until).toISOString()} (${open.reason})`);
-    const headers = list.filter((m) => m === HEADER_METHOD).length;
-    if (headers && this.todayHeaders() + headers > this.budget.dailyHeaderCalls) {
-      this.noteHeaderCap(chain);
-      block("header_cap", `daily block-header cap ${this.budget.dailyHeaderCalls} reached`);
-    }
-    const cu = list.reduce((sum, m) => sum + methodCu(m), 0);
-    const used = this.todayCu();
-    if (used + cu > this.budget.dailyCu) {
-      this.open(chain, nextUtcMidnight(this.now()), `daily CU cap ${this.budget.dailyCu} reached (used ${used})`);
-      block("cap", `daily RPC budget used up (${used}/${this.budget.dailyCu} CU)`);
-    }
-    const counts = new Map<string, number>();
-    for (const m of list) counts.set(m, (counts.get(m) ?? 0) + 1);
-    for (const [m, n] of counts) this.record(chain, m, n, n * methodCu(m), "calls");
+    const refusal = this.tx((): ScanBudgetError | null => {
+      const refuse = (code: ScanBudgetError["code"], message: string) => {
+        for (const m of list) this.record(chain, m, 1, 0, "blocked");
+        return new ScanBudgetError(code, message);
+      };
+      const open = this.breaker();
+      if (open) return refuse("breaker", `RPC breaker open until ${new Date(open.until).toISOString()} (${open.reason})`);
+      const headers = list.filter((m) => m === HEADER_METHOD).length;
+      if (headers && this.todayHeaders() + headers > this.budget.dailyHeaderCalls) {
+        this.noteHeaderCap(chain);
+        return refuse("header_cap", `daily block-header cap ${this.budget.dailyHeaderCalls} reached`);
+      }
+      const cu = list.reduce((sum, m) => sum + methodCu(m), 0);
+      const day = this.todayCu();
+      if (day + cu > this.budget.dailyCu) {
+        this.open(chain, nextUtcMidnight(this.now()), `daily CU cap ${this.budget.dailyCu} reached (used ${day})`);
+        return refuse("cap", `daily RPC budget used up (${day}/${this.budget.dailyCu} CU)`);
+      }
+      const month = this.monthCu();
+      if (month + cu > this.budget.monthlyCu) {
+        this.open(chain, nextUtcMonth(this.now()), `monthly CU cap ${this.budget.monthlyCu} reached (used ${month})`);
+        return refuse("month_cap", `monthly RPC budget used up (${month}/${this.budget.monthlyCu} CU)`);
+      }
+      const counts = new Map<string, number>();
+      for (const m of list) counts.set(m, (counts.get(m) ?? 0) + 1);
+      for (const [m, n] of counts) this.record(chain, m, n, n * methodCu(m), "calls");
+      return null;
+    });
+    if (refusal) throw refusal;
   }
 
-  failure(chain: ProbeChain, methods: readonly string[], detail: string) {
-    for (const m of methods.length ? methods : ["unknown"]) {
-      this.store.db.prepare("UPDATE rpc_usage SET failures=failures+1 WHERE day=? AND chain=? AND method=?").run(utcDay(this.now()), chain, m);
-    }
-    const streak = Number(this.store.meta("failureStreak") ?? 0) + 1;
-    this.store.setMeta("failureStreak", String(streak));
-    if (streak >= this.budget.failureThreshold && !this.breaker()) {
-      this.open(chain, this.now() + this.budget.cooldownMs, `${streak} consecutive RPC failures (last: ${detail})`);
-      this.store.setMeta("failureStreak", "0");
-    }
+  /** One failed request (`category` is a fixed description such as "HTTP 429" or "rpc 429"; never raw error text). */
+  failure(chain: ProbeChain, methods: readonly string[], category: string) {
+    this.tx(() => {
+      for (const m of methods.length ? methods : ["unknown"]) {
+        this.store.db.prepare("UPDATE rpc_usage SET failures=failures+1 WHERE day=? AND chain=? AND method=?").run(utcDay(this.now()), chain, m);
+      }
+      const streak = Number(this.store.meta("failureStreak") ?? 0) + 1;
+      this.store.setMeta("failureStreak", String(streak));
+      if (streak >= this.budget.failureThreshold && !this.breaker()) {
+        this.open(chain, this.now() + this.budget.cooldownMs, `${streak} consecutive RPC failures (last: ${chain} ${methods.join("+") || "?"} ${category})`);
+        this.store.setMeta("failureStreak", "0");
+      }
+    });
   }
 
   success() {
-    if (this.store.meta("failureStreak") !== "0") this.store.setMeta("failureStreak", "0");
+    if ((this.store.meta("failureStreak") ?? "0") !== "0") this.store.setMeta("failureStreak", "0");
   }
 
   /** Today's usage for the log command and the pushed status. */
@@ -137,6 +162,7 @@ export class RpcMeter {
     const cu = rows.reduce((s, r) => s + Number(r.cu), 0);
     return {
       day, cu, capCu: this.budget.dailyCu, usd: (cu / 1e6) * USD_PER_MILLION_CU,
+      monthCu: this.monthCu(), monthCapCu: this.budget.monthlyCu,
       headerCalls: this.todayHeaders(), headerCap: this.budget.dailyHeaderCalls,
       byChain, breaker: this.breaker(),
       methods: rows.map((r) => ({ ...r, calls: Number(r.calls), cu: Number(r.cu), failures: Number(r.failures), blocked: Number(r.blocked) })),
@@ -144,20 +170,18 @@ export class RpcMeter {
   }
 }
 
-/** A fetch that goes through the meter. Transport errors, HTTP errors and 429s count towards the breaker. */
-export function meteredFetch(base: FetchLike, meter: RpcMeter, chain: ProbeChain): FetchLike {
-  return (async (input: Parameters<FetchLike>[0], init?: Parameters<FetchLike>[1]) => {
-    const methods = rpcMethods(init?.body);
-    meter.reserve(chain, methods);
-    let response: Response;
-    try {
-      response = await base(input, init);
-    } catch (error) {
-      meter.failure(chain, methods, error instanceof Error ? error.message : String(error));
-      throw error;
-    }
-    if (!response.ok) meter.failure(chain, methods, `HTTP ${response.status}`);
-    else meter.success();
-    return response;
-  }) as FetchLike;
+/** Usage summed over a range of UTC days (replays and the usage command): totals, per day, per method. */
+export function usageBetween(store: ScanStore, fromDay: string, toDay: string) {
+  const rows = store.db.prepare("SELECT day, chain, method, calls, cu, failures, blocked FROM rpc_usage WHERE day>=? AND day<=? ORDER BY day, chain, method").all(fromDay, toDay) as
+    { day: string; chain: string; method: string; calls: number; cu: number; failures: number; blocked: number }[];
+  const byDay: Record<string, number> = {};
+  const byMethod: Record<string, { calls: number; cu: number }> = {};
+  let cu = 0, calls = 0, failures = 0, blocked = 0;
+  for (const r of rows) {
+    byDay[r.day] = (byDay[r.day] ?? 0) + Number(r.cu);
+    const m = byMethod[r.method] ?? { calls: 0, cu: 0 };
+    m.calls += Number(r.calls); m.cu += Number(r.cu); byMethod[r.method] = m;
+    cu += Number(r.cu); calls += Number(r.calls); failures += Number(r.failures); blocked += Number(r.blocked);
+  }
+  return { cu, calls, failures, blocked, byDay, byMethod };
 }

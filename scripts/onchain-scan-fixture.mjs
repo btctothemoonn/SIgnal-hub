@@ -1,7 +1,8 @@
 // Turn a replay recording (scripts/onchain-scan-replay.mjs --record) into a compact offline fixture for the tests.
 // Requests and non-log responses are kept verbatim. eth_getLogs results keep every log that touches an address the
 // replay found relevant (batch sources and recipients, withdrawal ends, probed Safes, their counterparties) plus every
-// 20th other log as background; nothing is edited, only left out.
+// 20th other log as background, plus the newest transfer of each response (the time anchor); nothing is edited, only
+// left out.
 //   node --experimental-strip-types scripts/onchain-scan-fixture.mjs <record.json> <replay.sqlite> <out.json.gz>
 import { readFileSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
@@ -20,11 +21,16 @@ const topicAddress = (t) => `0x${t.slice(-40)}`.toLowerCase();
 let kept = 0, dropped = 0, n = 0;
 const out = JSON.parse(readFileSync(recordPath, "utf8")).map((entry) => {
   const req = JSON.parse(entry.body ?? "null");
-  if (req?.method !== "eth_getLogs") return entry;
-  const res = JSON.parse(entry.response);
-  if (!Array.isArray(res.result)) return entry;
+  if (req?.method !== "eth_getLogs" || !entry.response) return entry;
+  let res;
+  try { res = JSON.parse(entry.response); } catch { return entry; }
+  if (!Array.isArray(res?.result)) return entry;
+  // The newest valid transfer of each response carries the span's time anchor (the cursor's chain time): always kept,
+  // so the offline run has exactly the live run's chain time.
+  const valid = (log) => log.topics?.length === 3 && log.data && !/^0x0*$/.test(log.data) && log.topics[1] !== log.topics[2];
+  const anchorBlock = res.result.reduce((m, log) => (valid(log) ? Math.max(m, Number(log.blockNumber)) : m), -1);
   res.result = res.result.filter((log) => {
-    const keep = relevant.has(topicAddress(log.topics[1])) || relevant.has(topicAddress(log.topics[2])) || n++ % 20 === 0;
+    const keep = relevant.has(topicAddress(log.topics[1])) || relevant.has(topicAddress(log.topics[2])) || Number(log.blockNumber) === anchorBlock || n++ % 20 === 0;
     if (keep) kept++; else dropped++;
     return keep;
   });

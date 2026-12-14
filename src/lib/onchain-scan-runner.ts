@@ -1,33 +1,36 @@
 // One tick of the independent on-chain scanner (compute node). The long-running loop is scripts/onchain-scan-worker.mjs;
 // tests and replays call this directly. Per tick: refresh prices (CoinGecko, not metered), scan every chain whose
 // interval is due, record events from the stored logs, poll sub-wallet balances when due, then push one signed snapshot.
+// The RPC meter reads the clock per request and the push is signed when it is sent, so long runs bill the right UTC
+// day and never send an expired signature.
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { ChainReader, type FetchLike } from "./altcoin-probe-chain.ts";
 import { createLabelLookup } from "./altcoin-probe-labels.ts";
 import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import {
-  CHAIN_SPECS, chainIntervalMs, contractsOn, pushConfig, redactUrl, SCAN_CHAINS, SCAN_COINS, SCAN_RULES, scanBudget, scanRpc, subwalletIntervalMs,
+  CHAIN_SPECS, chainIntervalMs, contractsOn, knownSecrets, pushConfig, redactUrl, safeMessage as redact, SCAN_CHAINS, SCAN_COINS, SCAN_RULES, scanBudget, scanRpc,
+  subwalletIntervalMs,
 } from "./onchain-scan-config.ts";
 import { batches, checkSafes, contractClusters, detectContract, refreshSafeBalances, type BatchRow, type ClusterView, type SafeCheckRun } from "./onchain-scan-detect.ts";
-import { meteredFetch, RpcMeter, ScanBudgetError } from "./onchain-scan-meter.ts";
+import { RpcMeter, ScanBudgetError } from "./onchain-scan-meter.ts";
 import { batchTokenBalances } from "./onchain-scan-multicall.ts";
 import { focusFromDetection, profileSummaries, updateProfiles } from "./onchain-scan-profile.ts";
 import { scanChain, type ScanResult } from "./onchain-scan-reader.ts";
+import { ScanRpc, type FetchLike } from "./onchain-scan-rpc.ts";
 import type { ScanStore } from "./onchain-scan-store.ts";
 import { pollSubwallets, registerSubwallets, subwalletStats } from "./onchain-scan-subwallets.ts";
 import { signPush, SIGNATURE_HEADER, TIMESTAMP_HEADER } from "./onchain-scan-ingest.ts";
-import { ONCHAIN_PUSH_VERSION, type OnchainChainStatus, type OnchainEvent, type OnchainProfile, type OnchainPushPayload } from "./onchain-scan-types.ts";
+import { fitPayload, listFact, ONCHAIN_PUSH_VERSION, type OnchainChainStatus, type OnchainEvent, type OnchainProfile, type OnchainPushPayload } from "./onchain-scan-types.ts";
 
 const PRICE_TTL_MS = 10 * 60_000;
 const BALANCE_TTL_MS = 6 * 3600_000;
+const SAFE_BALANCE_TTL_MS = 3600_000;
 const PROFILES_PER_CONTRACT = 25;
 
-/** Error text safe for logs and the pushed status: node URLs (which carry the key) are cut to their host. */
-export function safeMessage(error: unknown) {
-  const text = error instanceof Error ? error.message : String(error);
-  return text.replace(/https?:\/\/[^\s"']+/g, (url) => redactUrl(url)).replace(/\/v2\/[A-Za-z0-9_-]+/g, "/v2/***").slice(0, 240);
+/** Error text safe for logs, the local DB and the push (URLs cut to the host, keys and secrets masked). */
+export function safeMessage(error: unknown, env?: EnvLike) {
+  return redact(error, env ? knownSecrets(env) : []);
 }
 
 export async function refreshPrices(store: ScanStore, fetchImpl: FetchLike, nowMs: number) {
@@ -44,21 +47,20 @@ export async function refreshPrices(store: ScanStore, fetchImpl: FetchLike, nowM
       if (row?.usd && row.usd > 0) { store.savePrice(c.symbol, nowMs, row.usd, row.usd_24h_change ?? null); refreshed++; }
     }
     return { refreshed, error: null };
-  } catch (error) { return { refreshed: 0, error: safeMessage(error) }; }
+  } catch (error) { return { refreshed: 0, error: redact(error) }; }
 }
 
-function readerFor(chain: ProbeChain, env: EnvLike, fetchImpl: FetchLike, meter: RpcMeter) {
+export function readerFor(chain: ProbeChain, env: EnvLike, fetchImpl: FetchLike, meter: RpcMeter) {
   const rpc = scanRpc(chain, env);
-  // The meter is the budget; ChainReader's own per-instance call cap is set out of the way.
-  return { rpc, reader: new ChainReader(chain, [rpc.url], meteredFetch(fetchImpl, meter, chain), 1_000_000) };
+  const attempts = Number(env.ONCHAIN_SCAN_RPC_ATTEMPTS ?? 1) || 1;
+  const backoff = Number(env.ONCHAIN_SCAN_RPC_BACKOFF_MS);
+  return { rpc, reader: new ScanRpc(chain, rpc.url, fetchImpl, meter, { attempts, ...(Number.isFinite(backoff) && backoff >= 0 && env.ONCHAIN_SCAN_RPC_BACKOFF_MS?.trim() ? { backoffMs: backoff } : {}) }) };
 }
 
 export type ChainTick = {
   chain: ProbeChain; scanned: boolean; result?: ScanResult; withdrawals: number; batchesOpened: number; batches: number; clusters: number;
-  safes?: SafeCheckRun; error?: string;
+  safes?: SafeCheckRun; waitingForPrice?: string[]; error?: string;
 };
-
-const SAFE_BALANCE_TTL_MS = 3600_000;
 
 /** Scan one chain, then record events for its contracts. Exported for the replay script. */
 export async function scanAndDetect(input: {
@@ -66,7 +68,7 @@ export async function scanAndDetect(input: {
   stopAt?: number; maxSpans?: number; backfillBlocks?: number; prices?: Record<string, number>;
 }): Promise<ChainTick> {
   const { chain, store, nowMs } = input;
-  const { rpc, reader } = readerFor(chain, input.env, input.fetchImpl, input.meter);
+  const { reader } = readerFor(chain, input.env, input.fetchImpl, input.meter);
   const contracts = contractsOn(chain);
   const priceOf = (symbol: string) => input.prices?.[symbol] ?? store.lastPrice(symbol)?.usd ?? null;
   const exactMinTokens = new Map<string, number>();
@@ -79,22 +81,24 @@ export async function scanAndDetect(input: {
   });
   if (!store.meta(`coverageStart:${chain}`) && result.fromBlock !== null) {
     const first = store.db.prepare("SELECT MIN(at_ms) AS t FROM transfer_log WHERE chain=?").get(chain) as { t: number | null };
-    store.setMeta(`coverageStart:${chain}`, JSON.stringify({ block: result.fromBlock, atMs: first.t ?? nowMs }));
+    store.setMeta(`coverageStart:${chain}`, JSON.stringify({ block: result.fromBlock, atMs: first.t ?? store.chainNow(chain) ?? nowMs }));
   }
   const lookup = createLabelLookup(input.labelDb);
-  const tick: ChainTick = { chain, scanned: true, result, withdrawals: 0, batchesOpened: 0, batches: 0, clusters: 0 };
-  const found = new Map<string, { batches: BatchRow[] }>();
+  const tick: ChainTick = { chain, scanned: true, result, withdrawals: 0, batchesOpened: 0, batches: 0, clusters: 0, waitingForPrice: [] };
+  const found = new Map<string, BatchRow[]>();
   for (const c of contracts) {
     const detected = detectContract(store, { chain, contract: c.address, lookup, price: priceOf(c.symbol), nowMs });
-    registerSubwallets(store, detected.batches, nowMs);
+    registerSubwallets(store, detected.batches);
     tick.withdrawals += detected.withdrawals;
     tick.batchesOpened += detected.opened;
-    found.set(c.address, { batches: detected.batches });
+    if (detected.waitingForPrice) tick.waitingForPrice!.push(c.symbol);
+    found.set(c.address, detected.batches);
   }
-  // Signer sets at each withdrawal's block (queued by recordWithdrawals), then clusters and per-token Safe balances.
-  tick.safes = await checkSafes(store, { chain, reader, rpcUrl: rpc.url, fetchImpl: meteredFetch(input.fetchImpl, input.meter, chain), nowMs });
+  // Code and signer sets at each withdrawal's block (queued by recordWithdrawals), then episodes and Safe balances.
+  tick.safes = await checkSafes(store, { chain, reader, nowMs });
+  const chainNow = store.chainNow(chain);
   for (const c of contracts) {
-    let clusters: ClusterView[] = contractClusters(store, chain, c.address, nowMs);
+    let clusters: ClusterView[] = contractClusters(store, chain, c.address, chainNow, nowMs);
     const safes = [...new Set(clusters.flatMap((cl) => cl.safes.map((s) => s.address)))];
     const balKey = `safeBalances:${chain}:${c.address}`;
     const prev = JSON.parse(store.meta(balKey) ?? "null") as { atMs: number; safes: string[] } | null;
@@ -102,19 +106,19 @@ export async function scanAndDetect(input: {
       try {
         await refreshSafeBalances(store, { chain, contract: c.address, decimals: c.decimals, reader, safes, nowMs });
         store.setMeta(balKey, JSON.stringify({ atMs: nowMs, safes }));
-        clusters = contractClusters(store, chain, c.address, nowMs);
+        clusters = contractClusters(store, chain, c.address, chainNow, nowMs);
       } catch (error) { if (!(error instanceof ScanBudgetError)) throw error; }
     }
     tick.clusters += clusters.length;
-    const { batches: list } = found.get(c.address)!;
+    const list = found.get(c.address)!;
     tick.batches += list.length;
-    const fresh = focusFromDetection({ store, chain, contract: c.address, lookup, batches: list, clusters, price: priceOf(c.symbol), nowMs });
-    updateProfiles(store, chain, c.address, lookup, fresh, nowMs);
+    focusFromDetection({ store, chain, contract: c.address, lookup, batches: list, clusters, price: priceOf(c.symbol), nowMs });
+    updateProfiles(store, chain, c.address, lookup);
   }
   return tick;
 }
 
-async function refreshFocusBalances(store: ScanStore, chain: ProbeChain, reader: ChainReader, nowMs: number) {
+async function refreshFocusBalances(store: ScanStore, chain: ProbeChain, reader: ScanRpc, nowMs: number) {
   for (const c of contractsOn(chain)) {
     const key = `balances:${chain}:${c.address}`;
     const cached = store.meta(key);
@@ -147,7 +151,7 @@ export function batchEvent(store: ScanStore, b: BatchRow, symbol: string, decima
       exchangeRecipients: s?.followUps.exchange_return.recipients ?? 0, exchangeAmount: s?.followUps.exchange_return.amount ?? 0,
       secondaryRecipients: s?.followUps.secondary_transfer.recipients ?? 0, secondaryAmount: s?.followUps.secondary_transfer.amount ?? 0,
       swapRecipients: s?.followUps.swap.recipients ?? 0, backToSource: s?.followUps.back_to_source.amount ?? 0,
-      growth: (s?.growth ?? []).map((g) => g.recipients).join(" → "), timesInterpolated: s?.timesInterpolated ?? 0,
+      growth: listFact((s?.growth ?? []).map((g) => String(g.recipients)), " → "), timesInterpolated: s?.timesInterpolated ?? 0,
       // Balance tracker: null until the first multicall round (never shown as zero when not collected).
       tracked: sub.tracked, checked: sub.checked, withGas: sub.checked ? sub.withGas : null, gasTopups: sub.checked ? sub.gasTopups : null,
       holding: sub.checked ? sub.holding : null, heldTokens: sub.checked ? sub.heldTokens : null, lastCheckedMs: sub.lastCheckedMs,
@@ -160,31 +164,47 @@ const durationText = (ms: number) => (ms >= 48 * 3600_000 ? `${Math.round(ms / 8
 
 export function clusterEvent(c: ClusterView, symbol: string): OnchainEvent {
   const exchanges = c.byExchange.map((x) => x.exchange).join("、");
+  const known = c.safes.filter((s) => s.balance !== null);
   return {
-    // One id per signer set and episode (its first withdrawal), stable while the episode grows.
-    id: `${c.chain}:${c.contract}:multisig:${createHash("sha256").update(c.ownerKey).digest("hex").slice(0, 16)}:${c.entries[0].transfer.tx}:${c.entries[0].transfer.logIndex}`,
+    // Fixed when the episode was created (signer set + its first withdrawal); merges keep the older id.
+    id: c.id,
     kind: "multisig", symbol, chain: c.chain, contract: c.contract, firstSeenMs: c.firstMs, updatedMs: c.lastMs,
-    headline: `${c.safes.length} 个同签名人多签（${c.owners.length} 名签名人）${durationText(c.lastMs - c.firstMs)}内从 ${exchanges} 提出 ${amountText(c.total)} 枚`,
+    headline: `${c.safes.length} 个同签名人多签（${c.owners.length} 名签名人）${durationText(c.lastMs - c.firstMs)}内从 ${exchanges} 提出 ${amountText(c.total)} 枚${c.basis === "current" ? "（签名人仅按当前状态推断）" : ""}`,
     facts: {
       safes: c.safes.length, owners: c.owners.length, total: c.total, firstMs: c.firstMs, lastMs: c.lastMs, transfers: c.entries.length,
       signerSource: c.signerSource,
-      byExchange: c.byExchange.map((x) => `${x.exchange} ${amountText(x.amount)}（${x.transfers} 笔）`).join("；"),
-      safeList: c.safes.map((s) => `${s.address} ${s.threshold}/${c.owners.length} 提 ${amountText(s.withdrawn)}${s.balance === null ? "" : ` 余 ${amountText(s.balance)}`}`).join("；"),
-      balance: c.safes.every((s) => s.balance === null) ? null : c.safes.reduce((sum, s) => sum + (s.balance ?? 0), 0),
-      balanceAtMs: c.safes.reduce<number | null>((m, s) => (s.balanceAtMs !== null && (m === null || s.balanceAtMs > m) ? s.balanceAtMs : m), null),
-      txs: c.entries.slice(0, 40).map((e) => e.transfer.tx).join(","),
+      groupRule: `同一组签名人（完全一致）在同一代币上、相邻提币间隔 ≤ ${SCAN_RULES.episodeGapMs / 3600_000} 小时即连成一段；按时间归组，不代表同一用途`,
+      byExchange: listFact(c.byExchange.map((x) => `${x.exchange} ${amountText(x.amount)}（${x.transfers} 笔）`), "；"),
+      safeList: listFact(c.safes.map((s) => `${s.address} ${s.threshold}/${c.owners.length} 提 ${amountText(s.withdrawn)}${s.balance === null ? " 余额未查" : ` 余 ${amountText(s.balance)}`}`), "；"),
+      balance: known.length ? known.reduce((sum, s) => sum + (s.balance ?? 0), 0) : null,
+      balanceKnown: `${known.length}/${c.safes.length}`,
+      balanceAtMs: known.reduce<number | null>((m, s) => (s.balanceAtMs !== null && (m === null || s.balanceAtMs > m) ? s.balanceAtMs : m), null),
+      txs: listFact(c.entries.map((e) => e.tx), ","),
     },
   };
 }
 
-/** Events, profiles and status for the push, all read from the local store. */
+function priceNotes(store: ScanStore, nowMs: number) {
+  return SCAN_COINS.flatMap((c) => {
+    const p = store.lastPrice(c.symbol);
+    if (!p) return [`${c.symbol} 暂无价格：提币与拆分判定暂停，日志保留，有价格后补判`];
+    if (nowMs - p.atMs > SCAN_RULES.priceStaleMs) return [`${c.symbol} 价格已 ${Math.round((nowMs - p.atMs) / 60_000)} 分钟未更新，按最后价格判定门槛`];
+    return [];
+  });
+}
+
+/** Current events, profiles and status for the push, all read from the local store. */
 export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike, nowMs: number): OnchainPushPayload {
   const events: OnchainEvent[] = [];
   const profiles: OnchainProfile[] = [];
   for (const chain of SCAN_CHAINS) {
+    const chainNow = store.chainNow(chain);
     for (const c of contractsOn(chain)) {
-      for (const b of batches(store, chain, c.address)) events.push(batchEvent(store, b, c.symbol, c.decimals));
-      for (const cl of contractClusters(store, chain, c.address, nowMs)) events.push(clusterEvent(cl, c.symbol));
+      for (const b of batches(store, chain, c.address)) {
+        const shown = b.status === "active" || (chainNow !== null && chainNow - (b.startMs + SCAN_RULES.batchLifeMs) <= SCAN_RULES.batchShowMs);
+        if (shown) events.push(batchEvent(store, b, c.symbol, c.decimals));
+      }
+      for (const cl of contractClusters(store, chain, c.address, chainNow, nowMs)) events.push(clusterEvent(cl, c.symbol));
       const balances = JSON.parse(store.meta(`balances:${chain}:${c.address}`) ?? "null") as { values: Record<string, number | null> } | null;
       profiles.push(...profileSummaries(store, { chain, contract: c.address, symbol: c.symbol, nowMs, limit: PROFILES_PER_CONTRACT, balances: balances ? new Map(Object.entries(balances.values)) : undefined }));
     }
@@ -200,50 +220,62 @@ export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike
   });
   const usage = meter.status();
   const modes = new Set(chains.map((c) => c.mode));
-  const queue = store.db.prepare("SELECT chain, status, COUNT(*) AS n FROM safe_queue WHERE status IN ('pending','failed') GROUP BY chain, status").all() as { chain: string; status: string; n: number }[];
+  const queue = store.db.prepare(`SELECT chain, status, SUM(CASE WHEN attempts>=5 THEN 1 ELSE 0 END) AS retrying, COUNT(*) AS n FROM safe_queue
+    WHERE status IN ('pending','inferred') GROUP BY chain, status`).all() as { chain: string; status: string; retrying: number; n: number }[];
   const coverage = [
     ...(modes.has("public") ? ["部分链在用公共节点（小样本模式），可能限流或缺历史"] : []),
     ...(usage.breaker ? [`RPC 熔断中：${usage.breaker.reason}`] : []),
     ...chains.filter((c) => c.lastError).map((c) => `${c.chain} 本轮扫描失败：${c.lastError}（断点保留，恢复后从断点续扫）`),
-    ...queue.map((q) => `${q.chain} 多签识别${q.status === "pending" ? "待查" : "失败"} ${q.n} 个地址`),
+    ...chains.filter((c) => (c.lagBlocks ?? 0) > CHAIN_SPECS[c.chain].span * 2).map((c) => `${c.chain} 落后 ${c.lagBlocks} 块，追赶中（事件按链上时间判定，不会漏判）`),
+    ...queue.map((q) => q.status === "pending"
+      ? `${q.chain} 多签识别待查 ${q.n} 个${Number(q.retrying) ? `（其中 ${q.retrying} 个多次失败，退避重试中）` : ""}`
+      : `${q.chain} ${q.n} 个多签只能按当前签名人推断（节点缺当时状态），稍后按当时区块重查`),
+    ...priceNotes(store, nowMs),
     ...SCAN_CHAINS.flatMap((chain) => { const v = JSON.parse(store.meta(`coverageStart:${chain}`) ?? "null") as { atMs: number } | null; return v ? [`${chain} 自 ${new Date(v.atMs).toISOString().slice(0, 16)}Z 起连续覆盖`] : []; }),
     "仅统计单笔 ≥ 2 万美元的交易所提币；不含 Sui 等非 EVM 链；补 Gas 只看余额变化（不读原生币转账）",
-  ];
-  return {
+  ].map((t) => safeMessage(t, env));
+  return fitPayload({
     v: ONCHAIN_PUSH_VERSION, batchId: `orca-${nowMs}-${randomUUID().slice(0, 8)}`, generatedAtMs: nowMs,
-    events: events.sort((a, b) => b.updatedMs - a.updatedMs).slice(0, 200), profiles: profiles.slice(0, 400),
+    events: events.sort((a, b) => b.updatedMs - a.updatedMs), profiles,
     status: {
       generatedAtMs: nowMs, chains, coverage,
-      usage: { day: usage.day, cu: usage.cu, capCu: usage.capCu, usd: usage.usd, headerCalls: usage.headerCalls, headerCap: usage.headerCap,
-        breaker: usage.breaker ? { until: usage.breaker.until, reason: usage.breaker.reason } : null, byChain: usage.byChain },
+      usage: { day: usage.day, cu: usage.cu, capCu: usage.capCu, usd: usage.usd, monthCu: usage.monthCu, monthCapCu: usage.monthCapCu, headerCalls: usage.headerCalls, headerCap: usage.headerCap,
+        breaker: usage.breaker ? { until: usage.breaker.until, reason: safeMessage(usage.breaker.reason, env) } : null, byChain: usage.byChain },
     },
-  };
+  });
 }
 
 /** Content hash without the per-push fields, to skip unchanged pushes between heartbeats. */
 export function payloadDigest(p: OnchainPushPayload) {
-  const stable = { events: p.events, profiles: p.profiles, chains: p.status.chains.map((c) => ({ ...c, head: null, lagBlocks: null, lastScanMs: null })) };
+  const stable = { events: p.events, profiles: p.profiles, chains: p.status.chains.map((c) => ({ ...c, head: null, lagBlocks: null, lastScanMs: null })), coverage: p.status.coverage };
   return createHash("sha256").update(JSON.stringify(stable)).digest("hex");
 }
 
-export async function sendPush(payload: OnchainPushPayload, env: EnvLike, fetchImpl: FetchLike, nowMs: number) {
+/** Sign at the moment of sending (clock()), never with the tick's start time. */
+export async function sendPush(payload: OnchainPushPayload, env: EnvLike, fetchImpl: FetchLike, clock: () => number = Date.now) {
   const { url, secret } = pushConfig(env);
   if (!url || !secret) return { sent: false, status: null as number | null, reason: !url ? "ONCHAIN_SCAN_PUSH_URL not set" : "push secret missing" };
   const body = JSON.stringify(payload);
+  const ts = clock();
   const res = await fetchImpl(url, {
     method: "POST", body, signal: AbortSignal.timeout(SCAN_RULES.pushTimeoutMs),
-    headers: { "content-type": "application/json", [TIMESTAMP_HEADER]: String(nowMs), [SIGNATURE_HEADER]: signPush(secret, nowMs, body) },
+    headers: { "content-type": "application/json", [TIMESTAMP_HEADER]: String(ts), [SIGNATURE_HEADER]: signPush(secret, ts, body) },
   });
   const text = await res.text().catch(() => "");
-  return { sent: res.ok, status: res.status, reason: res.ok ? null : text.slice(0, 200) };
+  return { sent: res.ok, status: res.status, reason: res.ok ? null : safeMessage(text.slice(0, 200), env), response: res.ok ? safeMessage(text.slice(0, 200), env) : null };
 }
 
 export type TickSummary = { chains: ChainTick[]; prices: { refreshed: number; error: string | null }; subwallets: Record<string, unknown> | null; push: Record<string, unknown> | null; usage: ReturnType<RpcMeter["status"]> };
 
-export async function runOnchainScanTick(input: { env: EnvLike; fetchImpl: FetchLike; store: ScanStore; labelDb: DatabaseSync; nowMs?: number; force?: boolean; push?: boolean }): Promise<TickSummary> {
+/**
+ * One tick. `clock` is read per RPC request and at push time (default Date.now; tests may pass a fixed `nowMs`, which
+ * then is also the clock). Detection itself uses chain time from the stored cursor.
+ */
+export async function runOnchainScanTick(input: { env: EnvLike; fetchImpl: FetchLike; store: ScanStore; labelDb: DatabaseSync; nowMs?: number; clock?: () => number; force?: boolean; push?: boolean }): Promise<TickSummary> {
   const { env, fetchImpl, store, labelDb } = input;
-  const nowMs = input.nowMs ?? Date.now();
-  const meter = new RpcMeter(store, scanBudget(env), () => nowMs);
+  const clock = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : Date.now);
+  const nowMs = input.nowMs ?? clock();
+  const meter = new RpcMeter(store, scanBudget(env), clock);
   const prices = await refreshPrices(store, fetchImpl, nowMs);
   const chains: ChainTick[] = [];
   for (const chain of SCAN_CHAINS) {
@@ -254,7 +286,7 @@ export async function runOnchainScanTick(input: { env: EnvLike; fetchImpl: Fetch
       store.setMeta(`lastScan:${chain}`, JSON.stringify({ atMs: nowMs, head: tick.result?.head ?? null, error: null }));
       chains.push(tick);
     } catch (error) {
-      const message = safeMessage(error);
+      const message = safeMessage(error, env);
       store.setMeta(`lastScan:${chain}`, JSON.stringify({ atMs: nowMs, head: null, error: message }));
       chains.push({ chain, scanned: false, withdrawals: 0, batchesOpened: 0, batches: 0, clusters: 0, error: message });
     }
@@ -268,11 +300,11 @@ export async function runOnchainScanTick(input: { env: EnvLike; fetchImpl: Fetch
         const { reader } = readerFor(chain, env, fetchImpl, meter);
         subwallets[chain] = await pollSubwallets(store, chain, reader, nowMs);
         await refreshFocusBalances(store, chain, reader, nowMs);
-      } catch (error) { subwallets[chain] = { error: safeMessage(error) }; }
+      } catch (error) { subwallets[chain] = { error: safeMessage(error, env) }; }
     }
     store.setMeta("lastSubwalletMs", String(nowMs));
   }
-  if (nowMs - Number(store.meta("lastPruneMs") ?? 0) >= 3600_000) { store.prune(nowMs); store.setMeta("lastPruneMs", String(nowMs)); }
+  if (nowMs - Number(store.meta("lastPruneMs") ?? 0) >= 3600_000) { store.prune(nowMs, SCAN_CHAINS); store.setMeta("lastPruneMs", String(nowMs)); }
   let push: Record<string, unknown> | null = null;
   if (input.push !== false) {
     const payload = buildPushPayload(store, meter, env, nowMs);
@@ -280,10 +312,10 @@ export async function runOnchainScanTick(input: { env: EnvLike; fetchImpl: Fetch
     const lastPush = JSON.parse(store.meta("lastPush") ?? "null") as { atMs: number; digest: string } | null;
     if (!lastPush || lastPush.digest !== digest || nowMs - lastPush.atMs >= SCAN_RULES.pushHeartbeatMs) {
       try {
-        const out = await sendPush(payload, env, fetchImpl, nowMs);
-        push = { ...out, bytes: JSON.stringify(payload).length, events: payload.events.length, profiles: payload.profiles.length };
+        const out = await sendPush(payload, env, fetchImpl, clock);
+        push = { ...out, bytes: Buffer.byteLength(JSON.stringify(payload)), events: payload.events.length, profiles: payload.profiles.length };
         if (out.sent) store.setMeta("lastPush", JSON.stringify({ atMs: nowMs, digest }));
-      } catch (error) { push = { sent: false, reason: safeMessage(error) }; }
+      } catch (error) { push = { sent: false, reason: safeMessage(error, env) }; }
     }
   }
   return { chains, prices, subwallets, push, usage: meter.status() };

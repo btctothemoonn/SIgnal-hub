@@ -1,22 +1,22 @@
-// Sub-wallet tracking for 集中提币后批量分发: each batch's recipients are checked with Multicall3 every 15 minutes
-// for 72 hours (native balance → gas top-ups, token balance → coins still held). Secondary transfers need no RPC: they
-// come from the logs the scanner already stores (onchain-scan-detect updateBatch).
-import type { ChainReader } from "./altcoin-probe-chain.ts";
-import { batchRecipients, type BatchRow } from "./onchain-scan-detect.ts";
+// Sub-wallet tracking for 集中提币后批量分发: each recipient's native balance (gas top-ups) and token balance (coins
+// still held) are read with Multicall3 every 15 minutes for 72 hours from that recipient's own first leg, 100 addresses
+// per eth_call. Secondary transfers need no RPC: they come from the logs the scanner already stores (updateBatch).
+// Coverage check: 1,000 addresses = 10 calls a round × 288 rounds = 2,880 calls ≤ maxBalanceCallsPerEvent (3,000).
 import type { ProbeChain } from "./altcoin-probe-types.ts";
 import { SCAN_RULES } from "./onchain-scan-config.ts";
+import { batchRecipients, type BatchRow } from "./onchain-scan-detect.ts";
 import { ScanBudgetError } from "./onchain-scan-meter.ts";
 import { batchBalances } from "./onchain-scan-multicall.ts";
+import type { RpcReader } from "./onchain-scan-rpc.ts";
 import type { ScanStore } from "./onchain-scan-store.ts";
 
-/** Register the recipients of active batches (started ≤ 72h ago); the newest batches win when over the cap. */
-export function registerSubwallets(store: ScanStore, list: readonly BatchRow[], nowMs: number) {
+/** Register the recipients of active batches; each address is tracked for 72h from its own first leg. */
+export function registerSubwallets(store: ScanStore, list: readonly BatchRow[]) {
   let added = 0;
-  const recent = list.filter((b) => b.status === "active" && nowMs - b.startMs <= SCAN_RULES.subwalletTrackMs)
-    .sort((a, b) => b.startMs - a.startMs).slice(0, SCAN_RULES.maxTrackedEvents);
-  for (const b of recent) {
-    const recipients = batchRecipients(store, b.id).map((r) => r.address).slice(0, SCAN_RULES.maxSubwalletsPerEvent);
-    added += store.trackSubwallets(b.id, b.chain, b.contract, recipients, b.startMs, b.startMs + SCAN_RULES.subwalletTrackMs);
+  const active = list.filter((b) => b.status === "active").sort((a, b) => b.startMs - a.startMs).slice(0, SCAN_RULES.maxTrackedEvents);
+  for (const b of active) {
+    const recipients = batchRecipients(store, b.id).slice(0, SCAN_RULES.maxSubwalletsPerEvent).map((r) => ({ address: r.address, sinceMs: r.atMs }));
+    added += store.trackSubwallets(b.id, b.chain, b.contract, recipients, SCAN_RULES.subwalletTrackMs);
   }
   return added;
 }
@@ -24,15 +24,15 @@ export function registerSubwallets(store: ScanStore, list: readonly BatchRow[], 
 export type SubwalletPoll = { events: number; addresses: number; calls: number; stopped: string[] };
 
 /**
- * One balance round for every active event on `chain`. An event stops polling (logs keep tracking it) when its next
- * round would pass maxBalanceCallsPerEvent; a budget refusal ends the round for the chain.
+ * One balance round on `chain` for the newest events that still have addresses inside their window (expired events are
+ * filtered out before the per-run limit, so they never crowd out live ones). An event stops polling (its logs keep being
+ * tracked) when its next round would pass maxBalanceCallsPerEvent; a budget refusal ends the round for the chain.
  */
-export async function pollSubwallets(store: ScanStore, chain: ProbeChain, reader: ChainReader, nowMs: number): Promise<SubwalletPoll> {
+export async function pollSubwallets(store: ScanStore, chain: ProbeChain, reader: RpcReader, nowMs: number): Promise<SubwalletPoll> {
   const out: SubwalletPoll = { events: 0, addresses: 0, calls: 0, stopped: [] };
-  const active = store.subwalletEvents().filter((e) => e.chain === chain && !e.stopped)
-    .slice(-SCAN_RULES.maxTrackedEvents);
-  for (const e of active) {
-    const rows = store.subwallets(e.eventId).filter((r) => r.untilMs > nowMs);
+  for (const e of store.liveSubwalletEvents(chain, nowMs, SCAN_RULES.maxTrackedEvents)) {
+    if (e.stopped) continue;
+    const rows = store.subwallets(e.eventId).filter((r) => r.untilMs > nowMs && r.sinceMs <= nowMs);
     if (!rows.length) continue;
     const need = Math.ceil(rows.length / SCAN_RULES.subwalletBatch);
     if (e.calls + need > SCAN_RULES.maxBalanceCallsPerEvent) {
@@ -59,7 +59,7 @@ export function subwalletStats(store: ScanStore, eventId: string, decimals = 18)
   const rows = store.subwallets(eventId);
   const checked = rows.filter((r) => r.checkedMs !== null);
   const scale = 10 ** decimals;
-  const meta = store.subwalletEvents().find((e) => e.eventId === eventId);
+  const meta = store.subwalletEvent(eventId);
   return {
     tracked: rows.length,
     checked: checked.length,

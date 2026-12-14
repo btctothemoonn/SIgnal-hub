@@ -1,25 +1,26 @@
 // Event detection for the independent scanner, over the logs already stored by the cursor-based reader (no log RPC).
-// Each finding is a row keyed by on-chain identity, never a window snapshot:
+// Every detector is driven by block marks and chain time (the cursor block's time), never by the machine clock, so a
+// scanner that is catching up after a stop finds exactly what a live one would have found. Each finding is a row
+// keyed by on-chain identity:
 //   - exchange withdrawals: (chain, tx, log index), from a labelled exchange hot wallet to a non-exchange address;
-//   - batch distributions (集中提币后批量分发): batch id = origin withdrawal (chain, contract, tx, log index), or the
-//     first leg when no withdrawal funded it; legs keyed by (batch, tx, log index), counted for 72h by chain time;
-//   - same-signer Safes (多签集中提币): signer set read at the withdrawal's own block (probeSafe blockTag), grouped by
-//     the exact set with buildClusters; balances per (chain, token, Safe) at a recorded block.
-// Reused from phase 1 unchanged: LabelLookup semantics, DISPERSAL_RULES / MULTISIG_RULES thresholds, probeSafe,
-// ownerKeyOf, buildClusters. Not reused (see the phase-1 review): fixed blocks-per-second windows, the 24h rolling
-// re-read, the per-case ledger and the chain+address Safe cache.
-import type { FetchLike, ChainReader } from "./altcoin-probe-chain.ts";
-import { DISPERSAL_RULES } from "./altcoin-probe-dispersal.ts";
-import { buildClusters, MULTISIG_RULES, ownerKeyOf, type ClusterEntry, type MultisigCluster, type SafeOwnerSnapshot } from "./altcoin-probe-multisig.ts";
-import { probeSafe } from "./altcoin-probe-safe.ts";
+//   - batch distributions (集中提币后批量分发): id = origin withdrawal (chain, contract, tx, log index), or the first
+//     leg when no withdrawal funded it; legs keyed by (batch, tx, log index), counted for 72h of chain time;
+//   - same-signer Safes (多签集中提币): code and signer set read at the withdrawal's own block; withdrawals of one exact
+//     signer set form persisted accumulation episodes (stable id, entries assigned once, gap ≤ 72h of chain time).
+// Phase 2's own logic: only the label lookup (exchange / DEX labels) is shared with the phase-1 case worker.
+import { createHash } from "node:crypto";
 import type { LabelLookup, ProbeChain } from "./altcoin-probe-types.ts";
-import { SCAN_RULES } from "./onchain-scan-config.ts";
+import { SCAN_RULES, safeMessage } from "./onchain-scan-config.ts";
 import { ScanBudgetError } from "./onchain-scan-meter.ts";
 import { batchTokenBalances } from "./onchain-scan-multicall.ts";
+import { RpcError, type RpcReader } from "./onchain-scan-rpc.ts";
 import type { ScanStore, StoredLog } from "./onchain-scan-store.ts";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
 const hex = (n: number) => `0x${n.toString(16)}`;
+const markKey = (kind: string, chain: ProbeChain, contract: string) => `${kind}:${chain}:${contract}`;
+const mark = (store: ScanStore, kind: string, chain: ProbeChain, contract: string) => Number(store.meta(markKey(kind, chain, contract)) ?? -1);
+
 /** Chain order of two logs: block, then log index. */
 export const after = (a: { blockNumber: number; logIndex: number }, b: { blockNumber: number; logIndex: number }) =>
   a.blockNumber > b.blockNumber || (a.blockNumber === b.blockNumber && a.logIndex > b.logIndex);
@@ -31,165 +32,314 @@ export function exchangeOf(lookup: LabelLookup, chain: ProbeChain, address: stri
   return null;
 }
 
-/** Same test as phase 1's batch detection: no label, or only an activity/new-wallet hint. */
+/** No label, or only an activity/new-wallet hint. */
 export function unlabelled(lookup: LabelLookup, chain: ProbeChain, address: string) {
   const e = lookup(chain, address);
   return !e || e.source === "nonce" || e.role === "unknown" || e.role === "new_wallet";
 }
 
+export const ownerKeyOf = (owners: readonly string[]) => [...new Set(owners.map((o) => o.toLowerCase()))].sort().join(",");
+
 // ── exchange withdrawals ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Record withdrawals among logs after the contract's detection mark, up to the chain cursor, and queue a Safe check
- * for each (recipient, block). The mark only moves when the run had a price, so nothing is skipped for lack of one.
+ * Record withdrawals among logs after the contract's withdrawal mark, up to the chain cursor, and queue a Safe check
+ * for every (recipient, block). Without a price nothing is decided and the mark stays: batch detection waits behind
+ * this mark too, so a missing price delays events instead of losing their exchange origin.
  */
-export function recordWithdrawals(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; minTokens: number; nowMs: number }) {
+export function recordWithdrawals(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; minTokens: number | null; nowMs: number }) {
   const { chain, contract, lookup } = input;
-  const markKey = `withdrawalMark:${chain}:${contract}`;
-  const mark = Number(store.meta(markKey) ?? -1);
+  const from = mark(store, "withdrawalMark", chain, contract);
   const upTo = store.cursor(chain)?.block ?? -1;
-  if (upTo <= mark) return { added: 0, queued: 0 };
-  const rows = store.db.prepare("SELECT * FROM transfer_log WHERE chain=? AND contract=? AND block>? AND block<=? ORDER BY block, log_index")
-    .all(chain, contract, mark, upTo) as Record<string, unknown>[];
+  if (upTo <= from) return { added: 0, queued: 0, waiting: false };
+  if (input.minTokens === null) return { added: 0, queued: 0, waiting: true };
   const insert = store.db.prepare(`INSERT OR IGNORE INTO withdrawal (chain, contract, tx, log_index, block, block_hash, tx_index, at_ms, at_exact,
     exchange, from_addr, to_addr, amount, raw, decimals) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-  const queue = store.db.prepare("INSERT OR IGNORE INTO safe_queue (chain, address, block, status, updated_ms) VALUES (?,?,?, 'pending', ?)");
-  const kind = store.db.prepare("SELECT is_contract FROM addr_kind WHERE chain=? AND address=?");
+  const queue = store.db.prepare("INSERT OR IGNORE INTO safe_queue (chain, address, block, status, next_ms, updated_ms) VALUES (?,?,?, 'pending', 0, ?)");
   let added = 0, queued = 0;
-  store.db.exec("BEGIN");
-  try {
-    for (const r of rows) {
-      const from = String(r.from_addr), to = String(r.to_addr), amount = Number(r.amount);
-      if (amount < input.minTokens) continue;
-      const exchange = exchangeOf(lookup, chain, from, true);
-      if (!exchange || exchangeOf(lookup, chain, to)) continue;
-      added += Number(insert.run(chain, contract, r.tx, r.log_index, r.block, r.block_hash, r.tx_index, r.at_ms, r.at_exact, exchange, from, to,
-        amount, r.raw, r.decimals).changes);
-      const k = kind.get(chain, to) as { is_contract: number } | undefined;
-      if (!k || Number(k.is_contract) === 1) queued += Number(queue.run(chain, to, r.block, input.nowMs).changes);
+  store.tx(() => {
+    for (const l of store.logsBetween(chain, contract, from, upTo)) {
+      if (l.amount < input.minTokens!) continue;
+      const exchange = exchangeOf(lookup, chain, l.from, true);
+      if (!exchange || exchangeOf(lookup, chain, l.to)) continue;
+      added += Number(insert.run(chain, contract, l.tx, l.logIndex, l.blockNumber, l.blockHash, l.transactionIndex, l.atMs, l.atExact ? 1 : 0,
+        exchange, l.from, l.to, l.amount, l.rawAmount, l.decimals).changes);
+      queued += Number(queue.run(chain, l.to, l.blockNumber, input.nowMs).changes);
     }
-    store.setMeta(markKey, String(upTo));
-    store.db.exec("COMMIT");
-  } catch (error) { store.db.exec("ROLLBACK"); throw error; }
-  return { added, queued };
+    store.setMeta(markKey("withdrawalMark", chain, contract), String(upTo));
+  });
+  return { added, queued, waiting: false };
 }
 
-// ── Safe signer sets at the event block ───────────────────────────────────────────────────────────────────────────
+// ── Safe code and signer sets at the event block ──────────────────────────────────────────────────────────────────
 
-const HISTORY_MISSING = /missing trie|header not found|state.*(not available|pruned|unavailable)|historical|archive|block.*not found|unknown block|old data/i;
+export type SafeInfo = { threshold: number; owners: string[] };
+const GET_THRESHOLD = "0xe75235b8";
+const GET_OWNERS = "0xa0e67e2b";
 
-export type SafeCheckRun = { checked: number; safes: number; notSafe: number; latestOnly: number; failed: number; pending: number };
+function decodeSafe(thresholdHex: string, ownersHex: string): SafeInfo | null {
+  if (!/^0x[0-9a-f]{64}$/i.test(thresholdHex) || !/^0x(?:[0-9a-f]{64}){2,}$/i.test(ownersHex)) return null;
+  const [offset, count, ...ownerWords] = ownersHex.slice(2).match(/.{64}/g)!;
+  if (BigInt(`0x${offset}`) !== BigInt(32) || BigInt(`0x${count}`) !== BigInt(ownerWords.length)) return null;
+  const threshold = BigInt(thresholdHex);
+  if (threshold < BigInt(1) || threshold > BigInt(ownerWords.length)) return null;
+  const owners: string[] = [];
+  for (const w of ownerWords) {
+    if (!/^0{24}[0-9a-f]{40}$/i.test(w) || BigInt(`0x${w}`) <= BigInt(1)) return null;
+    owners.push(`0x${w.slice(24).toLowerCase()}`);
+  }
+  return new Set(owners).size === owners.length ? { threshold: Number(threshold), owners } : null;
+}
+
+/** Safe signer interface at `blockTag`; null when the contract is not a Safe (reverts or returns nothing usable). */
+export async function readSafe(reader: RpcReader, address: string, blockTag: string): Promise<SafeInfo | null> {
+  const call = async (data: string) => {
+    try { return await reader.rpc<string>("eth_call", [{ to: address, data }, blockTag]); } catch (error) {
+      if (error instanceof RpcError && error.kind === "revert") return "";
+      throw error;
+    }
+  };
+  const threshold = await call(GET_THRESHOLD);
+  if (typeof threshold !== "string" || !/^0x[0-9a-f]{64}$/i.test(threshold) || BigInt(threshold) === BigInt(0)) return null;
+  const owners = await call(GET_OWNERS);
+  return typeof owners === "string" ? decodeSafe(threshold, owners) : null;
+}
+
+type CodeAt = "code" | "none" | "code_now_unknown_then";
 
 /**
- * Work the Safe queue oldest first, at most SCAN_RULES.maxSafeChecksPerRun entries: getCode once per address (EOAs
- * leave the queue), then getThreshold/getOwners at the withdrawal's block. When the node has no state for that block,
- * the current set is stored with source "latest" and the cluster says so. Transport errors and 429s keep the entry
- * pending (attempts counted); a budget refusal stops the run and leaves the rest for the next one.
+ * Did `address` have code at `block`? Uses what is already known (code seen at or before a block stays; no code at a
+ * block means none before it either), else getCode at the block. A node without that state answers from "latest":
+ * no code now means none then; code now but unknown then is reported as such (signers become an inference).
  */
-export async function checkSafes(store: ScanStore, input: { chain: ProbeChain; reader: ChainReader; rpcUrl: string; fetchImpl: FetchLike; nowMs: number }): Promise<SafeCheckRun> {
-  const { chain, nowMs } = input;
-  const run: SafeCheckRun = { checked: 0, safes: 0, notSafe: 0, latestOnly: 0, failed: 0, pending: 0 };
-  const todo = store.db.prepare("SELECT address, block, attempts FROM safe_queue WHERE chain=? AND status='pending' ORDER BY updated_ms, block LIMIT ?")
-    .all(chain, SCAN_RULES.maxSafeChecksPerRun) as { address: string; block: number; attempts: number }[];
-  const setStatus = store.db.prepare("UPDATE safe_queue SET status=?, attempts=?, last_error=?, updated_ms=? WHERE chain=? AND address=? AND block=?");
+async function codeAt(store: ScanStore, reader: RpcReader, chain: ProbeChain, address: string, block: number, nowMs: number): Promise<CodeAt> {
+  const known = store.db.prepare("SELECT code_from, nocode_to FROM addr_code WHERE chain=? AND address=?").get(chain, address) as { code_from: number | null; nocode_to: number | null } | undefined;
+  if (known?.code_from !== null && known?.code_from !== undefined && block >= Number(known.code_from)) return "code";
+  if (known?.nocode_to !== null && known?.nocode_to !== undefined && block <= Number(known.nocode_to)) return "none";
+  const save = (codeFrom: number | null, nocodeTo: number | null) => store.db.prepare(`INSERT INTO addr_code (chain, address, code_from, nocode_to, checked_ms) VALUES (?,?,?,?,?)
+    ON CONFLICT (chain, address) DO UPDATE SET code_from=CASE WHEN excluded.code_from IS NULL THEN code_from WHEN code_from IS NULL THEN excluded.code_from ELSE MIN(code_from, excluded.code_from) END,
+    nocode_to=CASE WHEN excluded.nocode_to IS NULL THEN nocode_to WHEN nocode_to IS NULL THEN excluded.nocode_to ELSE MAX(nocode_to, excluded.nocode_to) END, checked_ms=excluded.checked_ms`)
+    .run(chain, address, codeFrom, nocodeTo, nowMs);
+  try {
+    const code = await reader.rpc<string>("eth_getCode", [address, hex(block)]);
+    const has = typeof code === "string" && code.length > 2;
+    save(has ? block : null, has ? null : block);
+    return has ? "code" : "none";
+  } catch (error) {
+    if (!(error instanceof RpcError) || error.kind !== "history") throw error;
+    const code = await reader.rpc<string>("eth_getCode", [address, "latest"]);
+    if (typeof code === "string" && code.length > 2) return "code_now_unknown_then";
+    save(null, block);
+    return "none";
+  }
+}
+
+export type SafeCheckRun = { checked: number; safes: number; notSafe: number; inferred: number; upgraded: number; retrying: number; pending: number };
+
+const backoff = (attempts: number) => Math.min(SCAN_RULES.safeRetryMaxMs, SCAN_RULES.safeRetryBaseMs * 2 ** Math.max(0, attempts - 1));
+
+/**
+ * Work the due Safe queue in block order, at most SCAN_RULES.maxSafeChecksPerRun entries:
+ * - pending: code at the event block, then getThreshold/getOwners at the event block. If the node has no state for
+ *   that block, the current signers are stored as an inference (`latest`) and the entry is re-read at the event block
+ *   later (status inferred, up to historyMaxAttempts).
+ * - Node trouble (429, HTTP, network, JSON-RPC errors) never ends an entry: it backs off (1 min doubling, ≤ 6 h) and is
+ *   retried until it succeeds. A budget refusal stops the run.
+ */
+export async function checkSafes(store: ScanStore, input: { chain: ProbeChain; reader: RpcReader; nowMs: number; limit?: number }): Promise<SafeCheckRun> {
+  const { chain, reader, nowMs } = input;
+  const run: SafeCheckRun = { checked: 0, safes: 0, notSafe: 0, inferred: 0, upgraded: 0, retrying: 0, pending: 0 };
+  const todo = store.db.prepare(`SELECT address, block, status, attempts, history_attempts FROM safe_queue WHERE chain=? AND status IN ('pending','inferred') AND next_ms<=?
+    ORDER BY block LIMIT ?`).all(chain, nowMs, input.limit ?? SCAN_RULES.maxSafeChecksPerRun) as { address: string; block: number; status: string; attempts: number; history_attempts: number }[];
+  const setStatus = store.db.prepare("UPDATE safe_queue SET status=?, attempts=?, history_attempts=?, next_ms=?, last_error=?, updated_ms=? WHERE chain=? AND address=? AND block=?");
+  const saveSigners = store.db.prepare(`INSERT OR REPLACE INTO safe_signers (chain, address, block, threshold, owners, owner_key, source, observed_ms) VALUES (?,?,?,?,?,?,?,?)`);
   for (const item of todo) {
-    const attempts = Number(item.attempts) + 1;
+    const block = Number(item.block);
+    const tag = hex(block);
+    let attempts = Number(item.attempts);
+    const historyAttempts = Number(item.history_attempts);
     try {
-      let kind = store.db.prepare("SELECT is_contract FROM addr_kind WHERE chain=? AND address=?").get(chain, item.address) as { is_contract: number } | undefined;
-      if (!kind) {
-        const code = await input.reader.code(item.address);
-        kind = { is_contract: typeof code === "string" && code.length > 2 ? 1 : 0 };
-        store.db.prepare("INSERT OR REPLACE INTO addr_kind (chain, address, is_contract, checked_ms) VALUES (?,?,?,?)").run(chain, item.address, kind.is_contract, nowMs);
-      }
       run.checked++;
-      if (Number(kind.is_contract) !== 1) {
-        setStatus.run("not_safe", attempts, null, nowMs, chain, item.address, item.block);
+      if (item.status === "inferred") {
+        // Re-read the event block for an entry that so far only has the current signers.
+        let info: SafeInfo | null;
+        try { info = await readSafe(reader, item.address, tag); } catch (error) {
+          if (!(error instanceof RpcError) || error.kind !== "history") throw error;
+          const n = historyAttempts + 1;
+          setStatus.run(n >= SCAN_RULES.historyMaxAttempts ? "done" : "inferred", attempts, n, nowMs + SCAN_RULES.historyRetryMs, "no state at event block", nowMs, chain, item.address, block);
+          continue;
+        }
+        if (!info) {
+          store.db.prepare("DELETE FROM safe_signers WHERE chain=? AND address=? AND block=?").run(chain, item.address, block);
+          setStatus.run("not_safe", attempts, historyAttempts + 1, 0, null, nowMs, chain, item.address, block);
+          run.notSafe++;
+          continue;
+        }
+        saveSigners.run(chain, item.address, block, info.threshold, JSON.stringify(info.owners), ownerKeyOf(info.owners), "event_block", nowMs);
+        setStatus.run("done", attempts, historyAttempts + 1, 0, null, nowMs, chain, item.address, block);
+        run.upgraded++;
+        continue;
+      }
+      const code = await codeAt(store, reader, chain, item.address, block, nowMs);
+      if (code === "none") {
+        setStatus.run("not_safe", attempts + 1, historyAttempts, 0, null, nowMs, chain, item.address, block);
         run.notSafe++;
         continue;
       }
-      const opts = { rpcUrls: { [chain]: input.rpcUrl }, fetcher: input.fetchImpl };
       let source: "event_block" | "latest" = "event_block";
-      let info;
-      try {
-        info = await probeSafe(chain, item.address, { ...opts, blockTag: hex(Number(item.block)) });
-      } catch (error) {
-        if (error instanceof ScanBudgetError || !HISTORY_MISSING.test(error instanceof Error ? error.message : String(error))) throw error;
-        source = "latest";
-        info = await probeSafe(chain, item.address, opts);
-      }
+      let info: SafeInfo | null = null;
+      if (code === "code") {
+        try { info = await readSafe(reader, item.address, tag); } catch (error) {
+          if (!(error instanceof RpcError) || error.kind !== "history") throw error;
+          source = "latest";
+        }
+      } else source = "latest";
+      if (source === "latest") info = await readSafe(reader, item.address, "latest");
       if (!info) {
-        setStatus.run("not_safe", attempts, null, nowMs, chain, item.address, item.block);
+        setStatus.run("not_safe", attempts + 1, historyAttempts, 0, null, nowMs, chain, item.address, block);
         run.notSafe++;
         continue;
       }
-      store.db.prepare(`INSERT OR REPLACE INTO safe_signers (chain, address, block, threshold, owners, owner_key, source, observed_ms)
-        VALUES (?,?,?,?,?,?,?,?)`).run(chain, item.address, item.block, info.threshold, JSON.stringify(info.owners), ownerKeyOf(info.owners), source, nowMs);
-      setStatus.run("done", attempts, null, nowMs, chain, item.address, item.block);
+      saveSigners.run(chain, item.address, block, info.threshold, JSON.stringify(info.owners), ownerKeyOf(info.owners), source, nowMs);
+      if (source === "latest") {
+        setStatus.run("inferred", attempts + 1, historyAttempts, nowMs + SCAN_RULES.historyRetryMs, "no state at event block", nowMs, chain, item.address, block);
+        run.inferred++;
+      } else {
+        setStatus.run("done", attempts + 1, historyAttempts, 0, null, nowMs, chain, item.address, block);
+      }
       run.safes++;
-      if (source === "latest") run.latestOnly++;
     } catch (error) {
       if (error instanceof ScanBudgetError) break;
-      const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
-      setStatus.run(attempts >= SCAN_RULES.safeMaxAttempts ? "failed" : "pending", attempts, message, nowMs, chain, item.address, item.block);
-      run.failed++;
+      attempts++;
+      const category = error instanceof RpcError ? `${error.kind}${error.code !== null ? ` ${error.code}` : ""}` : safeMessage(error).slice(0, 80);
+      setStatus.run(item.status, attempts, historyAttempts, nowMs + backoff(attempts), category, nowMs, chain, item.address, block);
+      run.retrying++;
     }
   }
   run.pending = Number((store.db.prepare("SELECT COUNT(*) AS n FROM safe_queue WHERE chain=? AND status='pending'").get(chain) as { n: number }).n);
   return run;
 }
 
-export type ClusterView = MultisigCluster & { signerSource: "event_block" | "latest" | "mixed" };
+// ── accumulation episodes of one exact signer set ─────────────────────────────────────────────────────────────────
 
-/** How far back an accumulation episode may reach (bounded work; withdrawals themselves are kept 90 days). */
-export const EPISODE_LOOKBACK_MS = 14 * 24 * 3600_000;
+type EpisodeRow = { id: string; first_ms: number; last_ms: number };
+
+function refreshEpisode(store: ScanStore, id: string, nowMs: number) {
+  const r = store.db.prepare(`SELECT MIN(w.at_ms) AS f, MAX(w.at_ms) AS l, COUNT(*) AS n FROM safe_episode_entry e
+    JOIN withdrawal w ON w.chain=e.chain AND w.tx=e.tx AND w.log_index=e.log_index WHERE e.episode_id=?`).get(id) as { f: number | null; l: number | null; n: number };
+  if (!Number(r.n)) store.db.prepare("UPDATE safe_episode SET status='empty', updated_ms=? WHERE id=?").run(nowMs, id);
+  else store.db.prepare("UPDATE safe_episode SET first_ms=?, last_ms=?, status=CASE WHEN status='empty' THEN 'open' ELSE status END, updated_ms=? WHERE id=?").run(Number(r.f), Number(r.l), nowMs, id);
+}
 
 /**
- * Same-signer Safe clusters of one contract (exact signer set, ≥ 2 Safes), as accumulation episodes: an episode keeps
- * extending while each next withdrawal of the same signer set comes within 72h of the previous one, and it is shown
- * until 72h after its last withdrawal. (A plain rolling 72h window cut the real CT case: Bitget's 2.38M on 12-11
- * 12:57 UTC fell 26 minutes outside it although the accumulation never paused for more than a day.)
+ * Assign every withdrawal that has a signer set (read at its block) to an episode, once. An entry joins the open
+ * episode of the same chain, token, exact signer set and evidence basis whose time span it lies within 72h of; when it
+ * bridges two episodes they merge into the older one (the newer is marked merged and never shown again). Entries whose
+ * signers were only inferred from "latest" form separate `current`-basis episodes; once re-read at the event block they
+ * move to the `event` episodes. The id is fixed when the episode is created and never changes.
  */
-export function contractClusters(store: ScanStore, chain: ProbeChain, contract: string, nowMs: number): ClusterView[] {
-  const gap = MULTISIG_RULES.windowMs;
-  const rows = store.db.prepare(`SELECT w.*, s.owner_key, s.threshold, s.source, s.owners FROM withdrawal w
-    JOIN safe_signers s ON s.chain=w.chain AND s.address=w.to_addr AND s.block=w.block
-    WHERE w.chain=? AND w.contract=? AND w.at_ms>=? AND w.at_ms<=? ORDER BY w.at_ms, w.block, w.log_index`).all(chain, contract, nowMs - EPISODE_LOOKBACK_MS, nowMs) as Record<string, unknown>[];
-  const sourceOf = new Map<string, string>();
-  const all: ClusterEntry[] = rows.map((r) => {
-    sourceOf.set(`${r.tx}:${r.log_index}`, String(r.source));
-    return {
-      chain, contract, safe: String(r.to_addr), exchange: String(r.exchange), amount: Number(r.amount), atMs: Number(r.at_ms),
-      ownerKey: String(r.owner_key), threshold: Number(r.threshold), ownersAt: r.source === "latest" ? "current" : "event",
-      transfer: {
-        chain, tx: String(r.tx), blockNumber: Number(r.block), blockHash: String(r.block_hash), transactionIndex: Number(r.tx_index),
-        logIndex: Number(r.log_index), atMs: Number(r.at_ms), from: String(r.from_addr), to: String(r.to_addr), rawAmount: String(r.raw),
-        decimals: Number(r.decimals), amount: Number(r.amount), creditedAmount: Number(r.amount),
-      },
-    };
+export function assignEpisodes(store: ScanStore, chain: ProbeChain, contract: string, nowMs: number) {
+  const rows = store.db.prepare(`SELECT w.tx, w.log_index, w.at_ms, s.owner_key, s.source, e.episode_id, e.basis AS cur_basis, e.owner_key AS cur_key
+    FROM withdrawal w JOIN safe_signers s ON s.chain=w.chain AND s.address=w.to_addr AND s.block=w.block
+    LEFT JOIN safe_episode_entry e ON e.chain=w.chain AND e.tx=w.tx AND e.log_index=w.log_index
+    WHERE w.chain=? AND w.contract=? AND (e.episode_id IS NULL OR e.basis <> CASE WHEN s.source='latest' THEN 'current' ELSE 'event' END OR e.owner_key <> s.owner_key)
+    ORDER BY w.at_ms, w.block, w.log_index`).all(chain, contract) as Record<string, unknown>[];
+  if (!rows.length) return 0;
+  const gap = SCAN_RULES.episodeGapMs;
+  store.tx(() => {
+    for (const r of rows) {
+      const tx = String(r.tx), log = Number(r.log_index), at = Number(r.at_ms), key = String(r.owner_key);
+      const basis = r.source === "latest" ? "current" : "event";
+      if (r.episode_id) {
+        store.db.prepare("DELETE FROM safe_episode_entry WHERE chain=? AND tx=? AND log_index=?").run(chain, tx, log);
+        refreshEpisode(store, String(r.episode_id), nowMs);
+      }
+      const candidates = store.db.prepare(`SELECT id, first_ms, last_ms FROM safe_episode WHERE chain=? AND contract=? AND owner_key=? AND basis=? AND status='open'
+        AND first_ms-?<=? AND last_ms+?>=? ORDER BY first_ms, id`).all(chain, contract, key, basis, gap, at, gap, at) as EpisodeRow[];
+      let id: string;
+      if (!candidates.length) {
+        id = `${chain}:${contract}:multisig:${createHash("sha256").update(key).digest("hex").slice(0, 16)}:${basis === "current" ? "inferred:" : ""}${tx}:${log}`;
+        store.db.prepare(`INSERT OR IGNORE INTO safe_episode (id, chain, contract, owner_key, basis, first_ms, last_ms, status, created_ms, updated_ms)
+          VALUES (?,?,?,?,?,?,?, 'open', ?, ?)`).run(id, chain, contract, key, basis, at, at, nowMs, nowMs);
+        store.db.prepare("UPDATE safe_episode SET status='open' WHERE id=? AND status='empty'").run(id);
+      } else {
+        id = candidates[0].id;
+        for (const other of candidates.slice(1)) {
+          store.db.prepare("UPDATE safe_episode_entry SET episode_id=? WHERE episode_id=?").run(id, other.id);
+          store.db.prepare("UPDATE safe_episode SET status='merged', merged_into=?, updated_ms=? WHERE id=?").run(id, nowMs, other.id);
+        }
+      }
+      store.db.prepare("INSERT OR REPLACE INTO safe_episode_entry (chain, tx, log_index, episode_id, basis, owner_key) VALUES (?,?,?,?,?,?)").run(chain, tx, log, id, basis, key);
+      refreshEpisode(store, id, nowMs);
+    }
   });
-  // Per signer set: the latest episode (walk back from the last withdrawal while gaps stay ≤ 72h), if still live.
-  const bySet = new Map<string, ClusterEntry[]>();
-  for (const e of all) { const list = bySet.get(e.ownerKey) ?? []; list.push(e); bySet.set(e.ownerKey, list); }
-  const entries: ClusterEntry[] = [];
-  for (const list of bySet.values()) {
-    if (nowMs - list.at(-1)!.atMs > gap) continue;
-    let i = list.length - 1;
-    while (i > 0 && list[i].atMs - list[i - 1].atMs <= gap) i--;
-    entries.push(...list.slice(i));
+  return rows.length;
+}
+
+export type ClusterView = {
+  id: string;
+  chain: ProbeChain;
+  contract: string;
+  ownerKey: string;
+  owners: string[];
+  /** event: every signer set read at its withdrawal's block; current: only the present signers are known (inference). */
+  basis: "event" | "current";
+  signerSource: "event_block" | "latest";
+  ownersVerified: boolean;
+  safes: { address: string; threshold: number; withdrawn: number; balance: number | null; balanceAtMs: number | null }[];
+  byExchange: { exchange: string; amount: number; transfers: number }[];
+  total: number;
+  firstMs: number;
+  lastMs: number;
+  entries: { tx: string; logIndex: number; atMs: number; safe: string; exchange: string; amount: number }[];
+};
+
+/**
+ * Live same-signer clusters of one contract: open episodes with ≥ 2 Safes whose last withdrawal is at most 72h before
+ * the chain time (`chainNowMs`). Assignments are brought up to date first (cheap and idempotent).
+ */
+export function contractClusters(store: ScanStore, chain: ProbeChain, contract: string, chainNowMs: number | null, nowMs = chainNowMs ?? 0): ClusterView[] {
+  assignEpisodes(store, chain, contract, nowMs);
+  if (chainNowMs === null) return [];
+  const episodes = store.db.prepare(`SELECT * FROM safe_episode WHERE chain=? AND contract=? AND status='open' AND last_ms>=? AND first_ms<=? ORDER BY first_ms`)
+    .all(chain, contract, chainNowMs - SCAN_RULES.episodeGapMs, chainNowMs) as Record<string, unknown>[];
+  const balances = new Map((store.db.prepare("SELECT address, amount, at_ms FROM safe_balance WHERE chain=? AND contract=?").all(chain, contract) as Record<string, unknown>[])
+    .map((b) => [String(b.address), { amount: Number(b.amount), atMs: Number(b.at_ms) }]));
+  const out: ClusterView[] = [];
+  for (const ep of episodes) {
+    const entries = store.db.prepare(`SELECT w.tx, w.log_index, w.at_ms, w.to_addr, w.exchange, w.amount, s.threshold, s.owners FROM safe_episode_entry e
+      JOIN withdrawal w ON w.chain=e.chain AND w.tx=e.tx AND w.log_index=e.log_index
+      JOIN safe_signers s ON s.chain=w.chain AND s.address=w.to_addr AND s.block=w.block
+      WHERE e.episode_id=? ORDER BY w.at_ms, w.block, w.log_index`).all(String(ep.id)) as Record<string, unknown>[];
+    const safes = new Map<string, ClusterView["safes"][number]>();
+    const exchanges = new Map<string, { exchange: string; amount: number; transfers: number }>();
+    for (const e of entries) {
+      const address = String(e.to_addr);
+      const b = balances.get(address);
+      const s = safes.get(address) ?? { address, threshold: Number(e.threshold), withdrawn: 0, balance: b?.amount ?? null, balanceAtMs: b?.atMs ?? null };
+      s.withdrawn += Number(e.amount);
+      safes.set(address, s);
+      const x = exchanges.get(String(e.exchange)) ?? { exchange: String(e.exchange), amount: 0, transfers: 0 };
+      x.amount += Number(e.amount); x.transfers++;
+      exchanges.set(x.exchange, x);
+    }
+    if (safes.size < SCAN_RULES.minSafes) continue;
+    const basis = ep.basis === "current" ? "current" : "event";
+    out.push({
+      id: String(ep.id), chain, contract, ownerKey: String(ep.owner_key), owners: String(ep.owner_key).split(","), basis,
+      signerSource: basis === "event" ? "event_block" : "latest", ownersVerified: basis === "event",
+      safes: [...safes.values()].sort((a, b) => b.withdrawn - a.withdrawn),
+      byExchange: [...exchanges.values()].sort((a, b) => b.amount - a.amount),
+      total: entries.reduce((sum, e) => sum + Number(e.amount), 0),
+      firstMs: Number(ep.first_ms), lastMs: Number(ep.last_ms),
+      entries: entries.map((e) => ({ tx: String(e.tx), logIndex: Number(e.log_index), atMs: Number(e.at_ms), safe: String(e.to_addr), exchange: String(e.exchange), amount: Number(e.amount) })),
+    });
   }
-  // Balances of THIS token only, each with the block it was read at.
-  const balances = new Map<string, SafeOwnerSnapshot>();
-  for (const b of store.db.prepare("SELECT address, amount, at_ms FROM safe_balance WHERE chain=? AND contract=?").all(chain, contract) as Record<string, unknown>[]) {
-    balances.set(String(b.address), { chain, address: String(b.address), threshold: 0, owners: [], balance: Number(b.amount), observedAtMs: Number(b.at_ms) });
-  }
-  return buildClusters(entries, balances).filter((c) => c.safes.length >= MULTISIG_RULES.minSafes).map((c) => {
-    const sources = new Set(c.entries.map((e) => sourceOf.get(`${e.transfer.tx}:${e.transfer.logIndex}`)));
-    return { ...c, signerSource: sources.size > 1 ? "mixed" : sources.has("latest") ? "latest" : "event_block" };
-  });
+  return out;
 }
 
 /** Token balances of the clustered Safes, read at the chain cursor's block (multicall, one call per 100 Safes). */
-export async function refreshSafeBalances(store: ScanStore, input: { chain: ProbeChain; contract: string; decimals: number; reader: ChainReader; safes: readonly string[]; nowMs: number }) {
+export async function refreshSafeBalances(store: ScanStore, input: { chain: ProbeChain; contract: string; decimals: number; reader: RpcReader; safes: readonly string[]; nowMs: number }) {
   const block = store.cursor(input.chain)?.block;
   if (!input.safes.length || block === undefined) return 0;
   const { rows, calls } = await batchTokenBalances(input.reader, input.safes, input.contract, 100, hex(block));
@@ -248,45 +398,62 @@ export function batches(store: ScanStore, chain: ProbeChain, contract: string): 
   return (store.db.prepare("SELECT * FROM batch WHERE chain=? AND contract=? ORDER BY start_ms").all(chain, contract) as Record<string, unknown>[]).map(toBatch);
 }
 
-export function batchRecipients(store: ScanStore, batchId: string): { address: string; blockNumber: number; logIndex: number }[] {
-  return (store.db.prepare(`SELECT to_addr, block, log_index FROM batch_leg WHERE batch_id=? ORDER BY block, log_index`).all(batchId) as Record<string, unknown>[])
-    .reduce<{ address: string; blockNumber: number; logIndex: number }[]>((out, r) => {
-      if (!out.some((x) => x.address === r.to_addr)) out.push({ address: String(r.to_addr), blockNumber: Number(r.block), logIndex: Number(r.log_index) });
-      return out;
-    }, []);
+export function batchRecipients(store: ScanStore, batchId: string): { address: string; blockNumber: number; logIndex: number; atMs: number }[] {
+  return (store.db.prepare(`SELECT to_addr, block, log_index, at_ms FROM batch_leg WHERE batch_id=? ORDER BY block, log_index`).all(batchId) as Record<string, unknown>[])
+    .reduce<{ seen: Set<string>; out: { address: string; blockNumber: number; logIndex: number; atMs: number }[] }>((acc, r) => {
+      const a = String(r.to_addr);
+      if (!acc.seen.has(a)) { acc.seen.add(a); acc.out.push({ address: a, blockNumber: Number(r.block), logIndex: Number(r.log_index), atMs: Number(r.at_ms) }); }
+      return acc;
+    }, { seen: new Set(), out: [] }).out;
+}
+
+/** The latest exchange withdrawal into `source` within 72h before a position (the batch's origin). */
+function originBefore(store: ScanStore, chain: ProbeChain, contract: string, source: string, pos: { blockNumber: number; logIndex: number; atMs: number }) {
+  return (store.db.prepare(`SELECT * FROM withdrawal WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND (block<? OR (block=? AND log_index<?))
+    ORDER BY block DESC, log_index DESC LIMIT 1`).get(chain, contract, source, pos.atMs - SCAN_RULES.batchLifeMs, pos.blockNumber, pos.blockNumber, pos.logIndex) as Record<string, unknown> | undefined) ?? null;
 }
 
 /**
- * Open batches for senders that reached ≥ minRecipients distinct unlabelled recipients within 6h of chain time
- * (log timestamps, not a blocks-per-second constant). Looks back from the previous run minus 6h, so a stopped scanner
- * picks up where it left off. One active batch per source: later withdrawals into it are inflows of that batch.
+ * Open batches over the blocks after the batch mark, never past the withdrawal mark (so an origin withdrawal is always
+ * recorded before the batch it funds). A sender qualifies with ≥ minRecipients distinct unlabelled recipients within 6h
+ * of chain time; the look-back reaches 6h before the new blocks, so legs split across runs or found during a catch-up
+ * are counted together. One active batch per source; after a batch closes, only later legs can start a new one.
  */
-export function openBatches(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; sinceMs: number; nowMs: number }) {
+export function openBatches(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; nowMs: number }) {
   const { chain, contract, lookup, nowMs } = input;
-  const candidates = store.db.prepare(`SELECT from_addr, COUNT(DISTINCT to_addr) AS n FROM transfer_log WHERE chain=? AND contract=? AND at_ms>=?
-    GROUP BY from_addr HAVING n >= ?`).all(chain, contract, input.sinceMs, DISPERSAL_RULES.minRecipients) as { from_addr: string }[];
+  const from = mark(store, "batchMark", chain, contract);
+  const upTo = Math.min(store.cursor(chain)?.block ?? -1, mark(store, "withdrawalMark", chain, contract));
+  if (upTo <= from) return 0;
+  const window = SCAN_RULES.dispersalWindowMs;
+  const senders = store.db.prepare(`SELECT from_addr, MIN(at_ms) AS lo, MAX(at_ms) AS hi FROM transfer_log WHERE chain=? AND contract=? AND block>? AND block<=?
+    GROUP BY from_addr`).all(chain, contract, from, upTo) as { from_addr: string; lo: number; hi: number }[];
+  const distinct = store.db.prepare(`SELECT COUNT(DISTINCT to_addr) AS n FROM transfer_log WHERE chain=? AND contract=? AND from_addr=? AND at_ms>=? AND at_ms<=? AND block<=?`);
   let opened = 0;
-  for (const { from_addr: source } of candidates) {
+  for (const s of senders) {
+    const source = s.from_addr;
     if (source === ZERO || !unlabelled(lookup, chain, source)) continue;
-    const active = store.db.prepare("SELECT 1 FROM batch WHERE chain=? AND contract=? AND source=? AND status='active'").get(chain, contract, source);
-    if (active) continue;
-    const outs = store.logsFrom(chain, contract, [source], -1).filter((l) => l.atMs >= input.sinceMs && l.to !== source && unlabelled(lookup, chain, l.to));
+    const lo = Number(s.lo) - window, hi = Number(s.hi) + window;
+    if (Number((distinct.get(chain, contract, source, lo, hi, upTo) as { n: number }).n) < SCAN_RULES.minRecipients) continue;
+    const previous = store.db.prepare("SELECT status, start_ms FROM batch WHERE chain=? AND contract=? AND source=? ORDER BY start_ms DESC LIMIT 1").get(chain, contract, source) as { status: string; start_ms: number } | undefined;
+    if (previous?.status === "active") continue;
+    const notBefore = previous ? Number(previous.start_ms) + SCAN_RULES.batchLifeMs : -Infinity;
+    const outs = store.logsFrom(chain, contract, [source], -1, upTo)
+      .filter((l) => l.atMs >= lo && l.atMs <= hi && l.atMs > notBefore && l.to !== source && unlabelled(lookup, chain, l.to));
     // Earliest leg whose next 6h of chain time reach the recipient threshold (two pointers, distinct-recipient counts).
     let start: StoredLog | null = null;
     const counts = new Map<string, number>();
     for (let i = 0, j = 0; i < outs.length; i++) {
-      for (; j < outs.length && outs[j].atMs - outs[i].atMs <= DISPERSAL_RULES.windowMs; j++) counts.set(outs[j].to, (counts.get(outs[j].to) ?? 0) + 1);
-      if (counts.size >= DISPERSAL_RULES.minRecipients) { start = outs[i]; break; }
+      for (; j < outs.length && outs[j].atMs - outs[i].atMs <= window; j++) counts.set(outs[j].to, (counts.get(outs[j].to) ?? 0) + 1);
+      if (counts.size >= SCAN_RULES.minRecipients) { start = outs[i]; break; }
       const left = (counts.get(outs[i].to) ?? 1) - 1;
       if (left) counts.set(outs[i].to, left); else counts.delete(outs[i].to);
     }
     if (!start) continue;
     // A pool or router receives from many counterparties; a distributing wallet from a few.
     const inbound = store.db.prepare(`SELECT COUNT(DISTINCT from_addr) AS n FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND at_ms<=?`)
-      .get(chain, contract, source, start.atMs - SCAN_RULES.batchLifeMs, start.atMs + DISPERSAL_RULES.windowMs) as { n: number };
-    if (Number(inbound.n) > DISPERSAL_RULES.maxInboundCounterparties) continue;
-    const origin = (store.db.prepare(`SELECT * FROM withdrawal WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND (block<? OR (block=? AND log_index<?))
-      ORDER BY block DESC, log_index DESC LIMIT 1`).get(chain, contract, source, start.atMs - SCAN_RULES.batchLifeMs, start.blockNumber, start.blockNumber, start.logIndex) as Record<string, unknown> | undefined) ?? null;
+      .get(chain, contract, source, start.atMs - SCAN_RULES.batchLifeMs, start.atMs + window) as { n: number };
+    if (Number(inbound.n) > SCAN_RULES.maxInboundCounterparties) continue;
+    const origin = originBefore(store, chain, contract, source, start);
     const id = origin ? `${chain}:${contract}:${origin.tx}:${origin.log_index}` : `${chain}:${contract}:${source}:${start.tx}:${start.logIndex}`;
     const r = store.db.prepare(`INSERT OR IGNORE INTO batch (id, chain, contract, source, origin_tx, origin_log, origin_block, origin_exchange, origin_amount,
       start_block, start_log, start_ms, opened_ms, status, updated_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'active', ?)`).run(
@@ -296,6 +463,7 @@ export function openBatches(store: ScanStore, input: { chain: ProbeChain; contra
       origin ? Number(origin.at_ms) : start.atMs, nowMs, nowMs);
     opened += Number(r.changes);
   }
+  store.setMeta(markKey("batchMark", chain, contract), String(upTo));
   return opened;
 }
 
@@ -307,11 +475,24 @@ function classify(lookup: LabelLookup, chain: ProbeChain, source: string, to: st
 
 /**
  * Add this batch's new legs (insert-or-ignore by tx + log index, so re-reading never double counts) and recompute its
- * summary from the stored logs. Follow-ups count only transfers strictly after the recipient's own first leg, each
- * log once, classified with today's labels. After 72h the batch closes with its last summary frozen.
+ * summary from the stored logs. A batch opened without an exchange origin gets it filled in (same id) once the
+ * withdrawal is recorded. Follow-ups count only transfers strictly after the recipient's own first leg, each log once.
+ * The batch closes 72h after its start in CHAIN time (`chainNowMs`), with its last summary frozen.
  */
-export function updateBatch(store: ScanStore, batch: BatchRow, lookup: LabelLookup, nowMs: number): BatchRow {
+export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLookup, chainNowMs: number | null, nowMs = chainNowMs ?? 0): BatchRow {
+  let batch = input;
   const { chain, contract, source } = batch;
+  if (batch.originTx === null) {
+    const firstLeg = store.db.prepare("SELECT block, log_index, at_ms FROM batch_leg WHERE batch_id=? ORDER BY block, log_index LIMIT 1").get(batch.id) as Record<string, unknown> | undefined;
+    const pos = firstLeg ? { blockNumber: Number(firstLeg.block), logIndex: Number(firstLeg.log_index), atMs: Number(firstLeg.at_ms) } : { blockNumber: batch.startBlock, logIndex: batch.startLog + 1, atMs: batch.startMs };
+    const origin = originBefore(store, chain, contract, source, pos);
+    if (origin) {
+      store.db.prepare(`UPDATE batch SET origin_tx=?, origin_log=?, origin_block=?, origin_exchange=?, origin_amount=?, start_block=?, start_log=?, start_ms=? WHERE id=?`)
+        .run(String(origin.tx), Number(origin.log_index), Number(origin.block), String(origin.exchange), Number(origin.amount), Number(origin.block), Number(origin.log_index), Number(origin.at_ms), batch.id);
+      batch = { ...batch, originTx: String(origin.tx), originLog: Number(origin.log_index), originBlock: Number(origin.block), originExchange: String(origin.exchange),
+        originAmount: Number(origin.amount), startBlock: Number(origin.block), startLog: Number(origin.log_index), startMs: Number(origin.at_ms) };
+    }
+  }
   const startPos = { blockNumber: batch.startBlock, logIndex: batch.startLog };
   const endMs = batch.startMs + SCAN_RULES.batchLifeMs;
   const sourceLogs = store.logsFrom(chain, contract, [source], batch.startBlock - 1).filter((l) => after(l, startPos) && l.atMs <= endMs);
@@ -358,7 +539,7 @@ export function updateBatch(store: ScanStore, batch: BatchRow, lookup: LabelLook
   const remaining = batch.originAmount === null ? null : batch.originAmount + moreWithdrawn + otherIn - distributed - toExchange - otherOut;
   const prev = batch.summary;
   const growth = [...(prev?.growth ?? [])];
-  if (!growth.length || growth.at(-1)!.recipients !== recipients.length) growth.push({ atMs: nowMs, recipients: recipients.length });
+  if (!growth.length || growth.at(-1)!.recipients !== recipients.length) growth.push({ atMs: chainNowMs ?? nowMs, recipients: recipients.length });
   const summary: BatchSummary = {
     recipients: recipients.length, legs: legs.length, distributed,
     firstLegMs: legs.length ? Number(legs[0].at_ms) : null, lastLegMs: legs.length ? Number(legs.at(-1)!.at_ms) : null,
@@ -366,22 +547,19 @@ export function updateBatch(store: ScanStore, batch: BatchRow, lookup: LabelLook
     remaining: remaining === null ? null : Math.max(0, remaining), usedPriorHoldings: remaining !== null && remaining < -1e-9,
     followUps, growth: growth.slice(-24), timesInterpolated: legs.filter((l) => Number(l.at_exact) !== 1).length,
   };
-  const status = nowMs > endMs ? "closed" : "active";
+  const status = chainNowMs !== null && chainNowMs > endMs ? "closed" : "active";
   store.db.prepare("UPDATE batch SET summary=?, status=?, updated_ms=? WHERE id=?").run(JSON.stringify(summary), status, nowMs, batch.id);
   return { ...batch, summary, status, updatedMs: nowMs };
 }
 
-export type ContractDetect = { withdrawals: number; opened: number; batches: BatchRow[]; clusters: ClusterView[] };
+export type ContractDetect = { withdrawals: number; opened: number; batches: BatchRow[]; clusters: ClusterView[]; waitingForPrice: boolean };
 
 /** All event work for one contract after a scan (pure local work; Safe checks and balances run in the runner). */
 export function detectContract(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; price: number | null; nowMs: number }): ContractDetect {
   const { chain, contract, lookup, nowMs } = input;
-  const w = input.price ? recordWithdrawals(store, { chain, contract, lookup, minTokens: SCAN_RULES.minTransferUsd / input.price, nowMs }) : { added: 0 };
-  const lastKey = `batchScan:${chain}:${contract}`;
-  const last = Number(store.meta(lastKey) ?? 0);
-  const sinceMs = Math.max(nowMs - SCAN_RULES.logRetentionMs, (last || nowMs) - DISPERSAL_RULES.windowMs - 3600_000);
-  const opened = openBatches(store, { chain, contract, lookup, sinceMs, nowMs });
-  store.setMeta(lastKey, String(nowMs));
-  const list = batches(store, chain, contract).map((b) => (b.status === "active" ? updateBatch(store, b, lookup, nowMs) : b));
-  return { withdrawals: w.added, opened, batches: list, clusters: contractClusters(store, chain, contract, nowMs) };
+  const chainNow = store.chainNow(chain);
+  const w = recordWithdrawals(store, { chain, contract, lookup, minTokens: input.price ? SCAN_RULES.minTransferUsd / input.price : null, nowMs });
+  const opened = openBatches(store, { chain, contract, lookup, nowMs });
+  const list = batches(store, chain, contract).map((b) => (b.status === "active" ? updateBatch(store, b, lookup, chainNow, nowMs) : b));
+  return { withdrawals: w.added, opened, batches: list, clusters: contractClusters(store, chain, contract, chainNow, nowMs), waitingForPrice: w.waiting };
 }

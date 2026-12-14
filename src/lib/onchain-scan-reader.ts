@@ -1,10 +1,11 @@
 // Incremental Transfer reader: one merged eth_getLogs per span for every scanned contract on a chain, only blocks
 // after the stored cursor, never past head − confirmations. Each span's logs and the cursor move are one SQLite
 // transaction, so an interrupted run resumes at the first unread block: nothing is skipped and nothing counted twice.
+// The first run stores its starting cursor BEFORE the first getLogs, so a failure there cannot move the start later.
 import type { ProbeChain } from "./altcoin-probe-types.ts";
-import type { ChainReader } from "./altcoin-probe-chain.ts";
 import { CHAIN_SPECS } from "./onchain-scan-config.ts";
 import { ScanBudgetError } from "./onchain-scan-meter.ts";
+import { RpcError, type RpcReader } from "./onchain-scan-rpc.ts";
 import type { ScanStore, StoredLog } from "./onchain-scan-store.ts";
 
 export const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -38,10 +39,11 @@ const QTY = /^0x[0-9a-f]+$/i;
 
 /** A node refusing the size of a range (not a rate limit): halve the span and retry. */
 export function isRangeError(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/rate|429|budget|breaker/i.test(message)) return false;
-  return /range|too many|more than|exceed|limit|size|10000|10k|response/i.test(message);
+  return error instanceof RpcError && error.kind === "range";
 }
+
+/** Successful spans in a row before a halved span is doubled again (towards the configured size). */
+export const SPAN_RECOVERY_RUNS = 10;
 
 function amountOf(raw: bigint, decimals: number) {
   const scale = BigInt(10) ** BigInt(decimals);
@@ -58,7 +60,7 @@ export function interpolate(block: number, lower: { block: number; atMs: number 
 export async function scanChain(input: {
   chain: ProbeChain;
   store: ScanStore;
-  reader: ChainReader;
+  reader: RpcReader;
   contracts: readonly ScanContract[];
   nowMs: number;
   /** Per contract: transfers at or above this many tokens get an exact block time (header lookup) when the log has none. */
@@ -78,13 +80,29 @@ export async function scanChain(input: {
   const byAddress = new Map(input.contracts.map((c) => [c.address.toLowerCase(), c]));
   const head = await reader.latest();
   const target = Math.min(input.stopAt ?? Number.MAX_SAFE_INTEGER, head - spec.confirmations);
+  /** Estimated time of a block from the head (used only when no exact anchor is known). */
+  const estimate = (block: number) => input.nowMs - (head - block) * spec.typicalBlockMs;
   let cursor = store.cursor(chain);
   if (!cursor) {
-    cursor = { block: Math.max(0, target - input.backfillBlocks) - 1, hash: null, atMs: null, updatedMs: input.nowMs };
+    // Persist the start first: whatever fails next, the following run continues from exactly here.
+    const start = Math.max(0, target - input.backfillBlocks) - 1;
+    store.commitSpan(chain, [], { block: start, hash: null, atMs: estimate(start), atExact: false }, input.nowMs);
+    if (start >= 0 && input.headersLeft() > 0) {
+      try {
+        const header = await reader.rpc<{ number: string; timestamp: string; hash: string } | null>("eth_getBlockByNumber", [hex(start), false]);
+        if (header && Number(header.number) === start && QTY.test(header.timestamp)) {
+          store.commitSpan(chain, [], { block: start, hash: HASH.test(header.hash) ? header.hash.toLowerCase() : null, atMs: Number(header.timestamp) * 1000, atExact: true }, input.nowMs);
+        }
+      } catch (error) {
+        if (error instanceof ScanBudgetError && error.code !== "header_cap") throw error;
+        // Without the header the estimate stays; times are refined by the first exact header or log time.
+      }
+    }
+    cursor = store.cursor(chain)!;
   }
   let span = Number(store.meta(`span:${chain}`) ?? spec.span) || spec.span;
   const result: ScanResult = { chain, head, target, fromBlock: null, toBlock: null, spans: 0, logs: 0, added: 0, behind: 0, exactTimes: 0, interpolatedTimes: 0, spanSize: span };
-  let anchor: { block: number; atMs: number } | null = cursor.atMs !== null ? { block: cursor.block, atMs: cursor.atMs } : null;
+  let anchor: { block: number; atMs: number } | null = cursor.atMs !== null && cursor.atExact ? { block: cursor.block, atMs: cursor.atMs } : null;
   let from = cursor.block + 1;
   const maxSpans = input.maxSpans ?? spec.maxSpansPerRun;
   while (from <= target && result.spans < maxSpans) {
@@ -93,9 +111,10 @@ export async function scanChain(input: {
     try {
       raw = await reader.rpc<RawLog[]>("eth_getLogs", [{ address: [...byAddress.keys()], topics: [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }]);
     } catch (error) {
-      if (!(error instanceof ScanBudgetError) && isRangeError(error) && span > 10) {
+      if (isRangeError(error) && span > 10) {
         span = Math.max(10, Math.floor(span / 2));
         store.setMeta(`span:${chain}`, String(span));
+        store.setMeta(`spanOk:${chain}`, "0");
         continue;
       }
       throw error;
@@ -150,19 +169,30 @@ export async function scanChain(input: {
           break;
         }
       }
-      upper = exact.has(to) ? { block: to, atMs: exact.get(to)! } : { block: to, atMs: anchor ? anchor.atMs + (to - anchor.block) * spec.typicalBlockMs : input.nowMs };
+      upper = exact.has(to) ? { block: to, atMs: exact.get(to)! } : { block: to, atMs: anchor ? anchor.atMs + (to - anchor.block) * spec.typicalBlockMs : estimate(to) };
     }
     const logs: StoredLog[] = parsed.map(({ ts, ...p }) => {
       const known = ts ?? exact.get(p.blockNumber);
       if (known !== undefined) result.exactTimes++; else result.interpolatedTimes++;
       return { ...p, atMs: known ?? interpolate(p.blockNumber, anchor, upper!, spec.typicalBlockMs), atExact: known !== undefined };
     });
-    const nextAnchor = exact.has(to) ? { block: to, atMs: exact.get(to)! } : upper && exact.has(upper.block) ? upper : null;
-    result.added += store.commitSpan(chain, logs, { block: to, hash: null, atMs: nextAnchor?.atMs ?? null }, input.nowMs);
+    // Newest exact time in this span (header of `to`, or the latest log that carried its block time) anchors the next.
+    let nextAnchor: { block: number; atMs: number } | null = null;
+    for (const [block, atMs] of exact) if (!nextAnchor || block > nextAnchor.block) nextAnchor = { block, atMs };
+    const cursorAt = exact.has(to)
+      ? { atMs: exact.get(to)!, atExact: true }
+      : { atMs: nextAnchor ? nextAnchor.atMs + (to - nextAnchor.block) * spec.typicalBlockMs : anchor ? anchor.atMs + (to - anchor.block) * spec.typicalBlockMs : estimate(to), atExact: false };
+    result.added += store.commitSpan(chain, logs, { block: to, hash: null, ...cursorAt }, input.nowMs);
     result.logs += logs.length;
     result.fromBlock ??= from;
     result.toBlock = to;
-    anchor = nextAnchor ?? (logs.length ? { block: logs.at(-1)!.blockNumber, atMs: logs.at(-1)!.atMs } : anchor);
+    if (nextAnchor) anchor = nextAnchor;
+    // A halved span grows back after a run of successes (a temporary node limit is not kept forever).
+    if (span < spec.span) {
+      const ok = Number(store.meta(`spanOk:${chain}`) ?? 0) + 1;
+      if (ok >= SPAN_RECOVERY_RUNS) { span = Math.min(spec.span, span * 2); store.setMeta(`span:${chain}`, String(span)); store.setMeta(`spanOk:${chain}`, "0"); }
+      else store.setMeta(`spanOk:${chain}`, String(ok));
+    }
     from = to + 1;
   }
   result.behind = Math.max(0, target - (from - 1));

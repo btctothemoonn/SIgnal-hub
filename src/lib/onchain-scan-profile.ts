@@ -1,11 +1,10 @@
 // 90-day address profiles (重点地址档案), kept on the compute node. Focus addresses come from what detection found
 // (batch sources, same-signer Safes, large withdrawal recipients, exchange depositors); their daily in/out and exchange
 // flows are rolled up from the stored logs once, incrementally, and kept for 90 days after the logs themselves expire.
-import type { MultisigCluster } from "./altcoin-probe-multisig.ts";
-import { exchangeOf, unlabelled, type BatchRow } from "./onchain-scan-detect.ts";
+import { exchangeOf, unlabelled, type BatchRow, type ClusterView } from "./onchain-scan-detect.ts";
 import type { LabelLookup, ProbeChain } from "./altcoin-probe-types.ts";
 import { SCAN_RULES } from "./onchain-scan-config.ts";
-import { DAY_MS, utcDay, type ScanStore } from "./onchain-scan-store.ts";
+import { DAY_MS, utcDay, type ScanStore, type StoredLog } from "./onchain-scan-store.ts";
 import type { OnchainProfile } from "./onchain-scan-types.ts";
 
 /** A gap this long between two active days marks a 沉睡地址苏醒. */
@@ -19,9 +18,11 @@ const isExchange = (lookup: LabelLookup, chain: ProbeChain, address: string) => 
  */
 export function focusFromDetection(input: {
   store: ScanStore; chain: ProbeChain; contract: string; lookup: LabelLookup;
-  batches: readonly BatchRow[]; clusters: readonly MultisigCluster[]; price: number | null; nowMs: number;
+  batches: readonly BatchRow[]; clusters: readonly ClusterView[]; price: number | null; nowMs: number;
 }) {
   const { store, chain, contract, nowMs } = input;
+  // Chain time, so a catch-up run looks at the 72h before the blocks it has read.
+  const since = (store.chainNow(chain) ?? nowMs) - 72 * 3600_000;
   const label = (a: string) => {
     const e = input.lookup(chain, a);
     return e && e.role !== "unknown" ? e.label : null;
@@ -32,9 +33,9 @@ export function focusFromDetection(input: {
   if (input.price) {
     const min = SCAN_RULES.focusMinUsd / input.price;
     for (const w of store.db.prepare("SELECT to_addr, exchange FROM withdrawal WHERE chain=? AND contract=? AND at_ms>=? AND amount>=?")
-      .all(chain, contract, nowMs - 72 * 3600_000, min) as { to_addr: string; exchange: string }[]) list.push([w.to_addr, `大额提币(${w.exchange})`]);
+      .all(chain, contract, since, min) as { to_addr: string; exchange: string }[]) list.push([w.to_addr, `大额提币(${w.exchange})`]);
     for (const d of store.db.prepare("SELECT from_addr, to_addr FROM transfer_log WHERE chain=? AND contract=? AND at_ms>=? AND amount>=?")
-      .all(chain, contract, nowMs - 72 * 3600_000, min) as { from_addr: string; to_addr: string }[]) {
+      .all(chain, contract, since, min) as { from_addr: string; to_addr: string }[]) {
       const ex = exchangeOf(input.lookup, chain, d.to_addr);
       if (ex && unlabelled(input.lookup, chain, d.from_addr)) list.push([d.from_addr, `大额充值(${ex})`]);
     }
@@ -51,31 +52,42 @@ export function focusFromDetection(input: {
 }
 
 /**
- * Roll stored logs into the daily profile. New focus addresses get the logs already applied (≤ the profile mark)
- * first, then every focus address gets the logs after the mark; each log is applied once per address.
+ * Roll stored logs into the daily profile, by block. A focus address not yet backfilled first gets every stored log up
+ * to the profile mark (the flag is cleared in the same transaction, so a restart in between only repeats the backfill,
+ * never skips it); then every focus address gets the logs between the mark and the cursor. Each log is applied once per
+ * address. Only the new block range is read, never the whole 7 days.
  */
-export function updateProfiles(store: ScanStore, chain: ProbeChain, contract: string, lookup: LabelLookup, fresh: readonly string[], nowMs: number) {
+export function updateProfiles(store: ScanStore, chain: ProbeChain, contract: string, lookup: LabelLookup) {
   const markKey = `profileBlock:${chain}:${contract}`;
   const mark = Number(store.meta(markKey) ?? -1);
-  const focus = new Set(store.focusList(chain, contract).map((f) => f.address));
-  if (!focus.size) return { applied: 0 };
-  const logs = store.logs(chain, contract, nowMs - SCAN_RULES.logRetentionMs, nowMs);
-  const freshSet = new Set(fresh);
-  let applied = 0, maxBlock = mark;
-  store.db.exec("BEGIN");
-  try {
-    for (const l of logs) {
-      const old = l.blockNumber <= mark;
-      for (const [address, side, other] of [[l.from, "out", l.to], [l.to, "in", l.from]] as const) {
-        if (!focus.has(address) || (old && !freshSet.has(address))) continue;
-        store.addProfileFlow(chain, contract, address, l.atMs, side, l.amount, isExchange(lookup, chain, other));
-        applied++;
+  const upTo = store.cursor(chain)?.block ?? -1;
+  const focus = store.focusList(chain, contract);
+  const focusSet = new Set(focus.map((f) => f.address));
+  let applied = 0;
+  const apply = (l: StoredLog, address: string) => {
+    const side = l.from === address ? "out" : "in";
+    store.addProfileFlow(chain, contract, address, l.atMs, side, l.amount, isExchange(lookup, chain, side === "out" ? l.to : l.from));
+    applied++;
+  };
+  store.tx(() => {
+    const byFrom = store.db.prepare("SELECT * FROM transfer_log WHERE chain=? AND contract=? AND block<=? AND (from_addr=? OR to_addr=?) ORDER BY block, log_index");
+    for (const f of focus) {
+      if (f.backfilled) continue;
+      for (const r of byFrom.all(chain, contract, mark, f.address, f.address) as Record<string, unknown>[]) {
+        apply({ from: String(r.from_addr), to: String(r.to_addr), atMs: Number(r.at_ms), amount: Number(r.amount) } as StoredLog, f.address);
       }
-      if (l.blockNumber > maxBlock) maxBlock = l.blockNumber;
+      store.db.prepare("UPDATE focus_addr SET backfilled=1 WHERE chain=? AND contract=? AND address=?").run(chain, contract, f.address);
     }
-    store.setMeta(markKey, String(maxBlock));
-    store.db.exec("COMMIT");
-  } catch (error) { store.db.exec("ROLLBACK"); throw error; }
+    if (upTo > mark) {
+      if (focusSet.size) {
+        for (const l of store.logsBetween(chain, contract, mark, upTo)) {
+          if (focusSet.has(l.from)) apply(l, l.from);
+          if (focusSet.has(l.to)) apply(l, l.to);
+        }
+      }
+      store.setMeta(markKey, String(upTo));
+    }
+  });
   return { applied };
 }
 

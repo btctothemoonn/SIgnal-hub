@@ -63,13 +63,14 @@ function DispersalFacts({ e }: { e: OnchainEvent }) {
 
 function MultisigFacts({ e }: { e: OnchainEvent }) {
   const f = e.facts;
-  const signer = f.signerSource === "event_block" ? "按提币当时区块读取，签名人完全一致" : f.signerSource === "latest" ? "节点无历史状态：仅当前签名人相同" : "部分按当时区块、部分仅当前签名人";
+  const signer = f.signerSource === "event_block" ? "按每笔提币当时的区块读取，签名人完全一致" : "节点缺当时状态：仅当前签名人相同（推断，稍后按当时区块重查）";
   return (
     <dl className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
       <Fact label="交易所分布" value={String(f.byExchange ?? "—")} />
       <Fact label="签名人证据" value={signer} />
+      <Fact label="归组规则" value={String(f.groupRule ?? "—")} />
       <Fact label="多签明细" value={String(f.safeList ?? "—").split("；").map((s) => s.replace(/0x[0-9a-f]{40}/, (a) => short(a))).join("；")} />
-      <Fact label="当前合计余额" value={f.balance === null ? "未读取" : `${tokens(num(f.balance))} 枚（${at(num(f.balanceAtMs))}）`} />
+      <Fact label="当前合计余额" value={f.balance === null ? "未读取" : `${tokens(num(f.balance))} 枚（已查 ${f.balanceKnown ?? "—"} 个，${at(num(f.balanceAtMs))}）`} />
     </dl>
   );
 }
@@ -141,7 +142,7 @@ export function OnchainScanPanel({ snapshot }: { snapshot: OnchainSnapshot | nul
         <h2 className="text-base font-bold text-foreground">链上独立扫描</h2>
         <span className="text-xs text-muted">BTW · PIEVERSE · CT · O · LAB，不依赖行情触发</span>
         <span className="ml-auto font-mono text-[11px] tabular-nums text-muted">
-          推送 {at(snapshot.receivedAtMs)} UTC+8 · 今日 RPC {usage.cu.toLocaleString()} / {usage.capCu.toLocaleString()} CU（≈ ${usage.usd.toFixed(3)}）
+          推送 {at(snapshot.receivedAtMs)} UTC+8 · 今日 RPC {usage.cu.toLocaleString()} / {usage.capCu.toLocaleString()} CU（≈ ${usage.usd.toFixed(3)}）{usage.monthCu !== undefined ? ` · 本月 ${usage.monthCu.toLocaleString()} CU` : ""}
         </span>
       </header>
       {snapshot.stale ? <p data-onchain-stale className="text-xs text-warning">计算节点超过 2 小时没有推送，以下为最后一次结果。</p> : null}
@@ -153,8 +154,9 @@ export function OnchainScanPanel({ snapshot }: { snapshot: OnchainSnapshot | nul
       {snapshot.events.length ? (
         <ul className="grid min-w-0 gap-2.5">{snapshot.events.map((e) => <EventItem key={e.id} e={e} />)}</ul>
       ) : (
-        <p className="rounded-xl border border-dashed border-line bg-workspace-surface px-4 py-6 text-center text-sm text-muted">暂无拆分或多签收筹事件</p>
+        <p className="rounded-xl border border-dashed border-line bg-workspace-surface px-4 py-6 text-center text-sm text-muted">暂无进行中的拆分或多签收筹事件</p>
       )}
+      {snapshot.archived > snapshot.events.length ? <p className="text-[11px] text-muted">另有 {snapshot.archived - snapshot.events.length} 条已结束事件存档 90 天（不在此展示）。</p> : null}
       {profiles.length ? (
         <div className="min-w-0 rounded-xl border border-line bg-workspace-surface p-3.5 sm:p-4">
           <div className="mb-2 flex items-baseline justify-between gap-2">

@@ -1,7 +1,7 @@
-// Multicall3 batch balances: one eth_call reads the native balance (gas) and the token balance of up to 50 addresses.
+// Multicall3 batch balances: one eth_call reads the native balance (gas) and the token balance of up to 100 addresses.
 // Multicall3 is deployed at the same address on Ethereum, BSC and Base (github.com/mds1/multicall3 deployments.json);
 // item 58 decoded 500 Base addresses this way on PublicNode. A plain JSON-RPC batch would be billed per item instead.
-import type { ChainReader } from "./altcoin-probe-chain.ts";
+import type { RpcReader } from "./onchain-scan-rpc.ts";
 
 export const MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11";
 const AGGREGATE3 = "82ad56cb";
@@ -51,7 +51,7 @@ export type BalanceRow = { address: string; nativeWei: bigint | null; tokenRaw: 
  * Native + token balances, `batch` addresses per eth_call (2 sub-calls each). Returns rows in input order and the
  * number of eth_calls spent. `token` null reads native balances only.
  */
-export async function batchBalances(reader: ChainReader, addresses: readonly string[], token: string | null, batch = 50, blockTag = "latest") {
+export async function batchBalances(reader: RpcReader, addresses: readonly string[], token: string | null, batch = 100, blockTag = "latest") {
   const rows: BalanceRow[] = [];
   let calls = 0;
   for (let i = 0; i < addresses.length; i += batch) {
@@ -70,7 +70,7 @@ export async function batchBalances(reader: ChainReader, addresses: readonly str
 }
 
 /** Token balances only (address profiles), `batch` addresses per eth_call. */
-export async function batchTokenBalances(reader: ChainReader, addresses: readonly string[], token: string, batch = 100, blockTag = "latest") {
+export async function batchTokenBalances(reader: RpcReader, addresses: readonly string[], token: string, batch = 100, blockTag = "latest") {
   const rows: { address: string; tokenRaw: bigint | null }[] = [];
   let calls = 0;
   for (let i = 0; i < addresses.length; i += batch) {

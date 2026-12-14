@@ -9,7 +9,7 @@ Orca 本机（6 核 8G）                                               香港 V
 │  每 30 s 看哪条链到点：BSC/ETH 15 分钟、Base 3 分钟 │            │                                  │
 │  ├ reader：同链 8 合约合并一次 eth_getLogs，       │            │ POST /api/onchain-scan/ingest     │
 │  │  游标续扫（只读新块，事务提交，不漏不重）         │  HMAC 签名  │  ├ 验签（±5 分钟，常量时间比较）   │
-│  ├ meter：每日 CU 硬上限 + 连续失败熔断 + 区块头上限 │ ─────────▶ │  ├ 只写 4 张新表 onchain_scan_*   │
+│  ├ meter：日/月 CU 硬上限 + 熔断 + 区块头上限       │ ─────────▶ │  ├ 只写 4 张新表 onchain_scan_*   │
 │  ├ detect：交易所提币 → Safe 队列（事件块签名人）    │  事件+档案  │  └ 重复/过期批次忽略              │
 │  │  批量分发事件表、同签名人多签收筹段              │  +状态      │                                  │
 │  ├ subwallets：拆分子钱包 multicall 余额，72h       │            │ /alerts/probe「独立链上扫描」面板  │
@@ -30,46 +30,90 @@ Orca 本机（6 核 8G）                                               香港 V
 | O | bsc `0x500a02a20b0b0a3f3efccfc0559543f5743bd1c4`，base `0x182fa643e5f29d5eca75e7b9cf9336a3fe4620b2` |
 | LAB | bsc `0x7ec43cf65f1663f820427c62a5780b8f2e25593a` |
 
-## 判定（与一期的区别）
+## 判定（二期自带，不依赖一期的拆分/多签逻辑）
 
-- **扫描**：按游标只读「链头 − 确认数」之前的新块；每段日志和游标在一个事务里提交，中断后从游标续扫。节点报区间过大时自动减半。
-- **提币**：交易所热钱包 → 非交易所，且金额 ≥ $20k，写入 `withdrawal` 表。
-- **批量分发**：未标注地址在 6 小时链上时间内转给 ≥ N 个新地址时，生成一条事件，id 固定为「来源提币 tx:log」。腿数只增不减，72 小时后关闭并保留汇总；后续动作只统计接收方自己那条腿之后的转账。
-- **同签名人多签**：签名人在提币当时的区块上读取；节点没有历史时退回最新状态，并标注「latest」。余额按（链、代币、Safe）分别记录，不跨币。收筹段的规则：相邻两笔提币间隔 ≤ 72h 就连成一段，最后一笔之后 72h 不再显示（最多回看 14 天）。
-- **一期代码只按接口复用**：标签、ownerKeyOf、buildClusters、probeSafe(blockTag)、DISPERSAL_RULES。一期文件一行未改。
+二期只从一期借用标签库（`altcoin-probe-labels`）和类型定义；拆分、多签、Safe 读取、阈值全部在 `onchain-scan-*` 里自带（`SCAN_RULES`）。一期将来只保留标签和内部归集也不影响二期。
+
+- **扫描**：按游标只读「链头 − 确认数」之前的新块；每段日志和游标在一个事务里提交，中断后从游标续扫。首次启动先把起点写进游标再读，第一段就被限流也不会丢前缀。节点报区间过大时自动减半，连续 10 段成功后再翻倍回到默认值。
+- **时间**：所有判定按**链上时间**（游标所在块的时间），不按本机时钟。每个检测器有自己的块标记（提币、分发、档案），追赶、停机重启、补扫都从标记继续；原始日志只有在所有标记都越过之后、且早于链上时间 7 天才删除。
+- **提币**：交易所热钱包 → 非交易所，且金额 ≥ $20k，写入 `withdrawal` 表。没有价格时不做判定、标记不前进（分发判定也排在提币标记之后），有价格后补判，来源不会丢；状态里显示「暂无价格」。
+- **批量分发**：未标注地址在 6 小时链上时间内转给 ≥ 20 个新地址时，生成一条事件，id 固定为「来源提币 tx:log」（无提币来源时为第一条腿；之后找到来源会原地补上，id 不变）。腿数只增不减，开始后 72 小时（链上时间）关闭并保留汇总；后续动作只统计接收方自己那条腿之后的转账。
+- **同签名人多签**：
+  - 代码和签名人都在**提币当时的区块**上读取；「当时没有代码」只对那个块及更早的块成立，之后部署的 Safe 照样识别。
+  - 节点没有当时的状态时，先用当前签名人存为「推断」（单独成段，标题注明「仅按当前状态推断」，不与已核实的段混合），6 小时后按当时区块重读，读到后移入已核实的段。
+  - 429、HTTP、网络错误只退避（1 分钟起翻倍，最长 6 小时），不会把条目判死；失败 ≥ 5 次的条目在状态里显示「多次失败，退避重试中」。
+  - 收筹段：同一组签名人（完全一致）、同一代币，相邻提币间隔 ≤ 72h 就连成一段，持久化在 `safe_episode`。段的 id 在创建时固定，补来的早期提币并入原段，桥接两段时并入较早的段；最后一笔之后 72h（链上时间）不再显示。
+  - 余额按（链、代币、Safe）分别记录，事件里写明「已查 x/y」。
+- **推送内容**：每次推送的 `events` 就是「当前事件集合」。香港按这份集合显示，不在集合里的事件不再显示，但仍保留 90 天存档。单个字段超长时截断并写「等 N 项」；单个坏事件只被跳过，其余照常入库。
 
 ## 成本控制与用量
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `ONCHAIN_SCAN_DAILY_CU_CAP` | 300000 | 每日 CU 硬上限（UTC 日）；发请求前先计价，超限拒发并熔断到次日 |
+| `ONCHAIN_SCAN_DAILY_CU_CAP` | 300000 | 每日 CU 硬上限（UTC 日，按每个请求发出时的时钟计）；发请求前在事务里原子预留，超限拒发并熔断到次日 |
+| `ONCHAIN_SCAN_MONTHLY_CU_CAP` | 9000000 | 每月 CU 硬上限（UTC 自然月，≈ $4.5）；超限熔断到下月 1 日 |
 | `ONCHAIN_SCAN_DAILY_HEADER_CAP` | 1000 | 每日按块查时间戳的次数上限，超出部分插值并标注 |
-| `ONCHAIN_SCAN_BREAKER_FAILURES` / `_COOLDOWN_MIN` | 5 / 15 | 连续失败多少次后熔断，以及冷却分钟数 |
+| `ONCHAIN_SCAN_BREAKER_FAILURES` / `_COOLDOWN_MIN` | 5 / 15 | 连续失败多少次后熔断，以及冷却分钟数。HTTP 200 里的 JSON-RPC 限流错误也算失败；熔断原因只记类别和状态码（如 `rpc 429`），不记原始报错、URL 或 key |
+| `ONCHAIN_SCAN_RPC_ATTEMPTS` / `_RPC_BACKOFF_MS` | 1 / 1500 | 单个请求遇到 429/网络错误时的尝试次数（每次尝试都计价）和递增退避毫秒数 |
 | `ONCHAIN_SCAN_{BSC,ETH,BASE}_INTERVAL_MIN` | 15/15/3 | 各链扫描间隔 |
 | `ONCHAIN_SCAN_SUBWALLET_INTERVAL_MIN` | 15 | 子钱包余额轮询间隔 |
 | `ONCHAIN_SCAN_BACKFILL_HOURS` | 24 | 首次启动时回补多少小时 |
 | `ONCHAIN_SCAN_{BSC,ETH,BASE}_RPC` | — | 指定节点（优先于 Alchemy） |
-| `ONCHAIN_SCAN_DATA_DIR` / `ONCHAIN_SCAN_DB` / `ONCHAIN_SCAN_LABEL_DB` | `~/.signal-hub-onchain` | 本机存储 |
+| `ONCHAIN_SCAN_DATA_DIR` / `ONCHAIN_SCAN_DB` / `ONCHAIN_SCAN_LABEL_DB` | `~/.signal-hub-onchain` | 本机存储（目录 700，文件 600） |
+| `ONCHAIN_SCAN_ENV_FILE` | `~/.config/signal-hub/onchain-scan.env` | worker 和用量命令都读这个文件（已有的环境变量优先），保证打开同一个数据库 |
 | `ONCHAIN_SCAN_PUSH_URL` / `ONCHAIN_SCAN_PUSH_SECRET`（或 `_SECRET_FILE`，默认 `~/.config/signal-hub/onchain-push-secret`） | — | 推送目标和共享密钥（≥ 32 字符） |
 
-查看当日用量：`node --experimental-strip-types --experimental-transform-types scripts/onchain-scan-usage.mjs [YYYY-MM-DD] [--reset-breaker]`。会按链、按方法列出调用数、CU、失败数、被拒数，以及熔断状态。
+查看用量：`node --experimental-strip-types --experimental-transform-types scripts/onchain-scan-usage.mjs [YYYY-MM-DD] [--reset-breaker]`。先打印所用数据库路径，再按链、按方法列出当日调用数、CU、失败数、被拒数，以及本月累计和熔断状态。
 
-用量估算（Alchemy，$0.5 / 百万 CU）：Base 每 3 分钟一次，每次 blockNumber+getLogs 共 70 CU，约 3.4 万 CU/天；BSC 与 ETH 每 15 分钟一次，合计约 1.3–2 万 CU/天；Safe 识别、余额 multicall 和子钱包轮询每天几千 CU；区块头最多 1000 次 × 20 = 2 万 CU/天。正常情况每天约 6–8 万 CU，即每月约 $1–1.2。硬上限 30 万 CU/天，对应每月最多约 $4.5。
+单实例：worker 启动时在数据库里取锁（同机按 PID 判断持有者是否存活，15 分钟未刷新视为失效）。手动 `--once` 撞上正在运行的服务会直接退出，不会两个进程一起扫、一起花预算。
+
+### 成本估算（按实测计量，2026-12-14）
+
+三条链都用真实区块回放，经扫描器自己的计价器统计（`scripts/onchain-scan-replay.mjs` 输出的 `usage`）。每一次尝试都计入，包括起点区块头和 429 之后的重试；多日回放按每个模拟日分别累加（上一版只取了最后一天，低估了用量）。价格按 Alchemy $0.5 / 百万 CU 计。
+
+| 链 | 回放 | 实测 CU | 折合每天 |
+| --- | --- | --- | --- |
+| Base（O） | 70,300,000–70,345,000，150 分钟，51 轮（每 3 分钟） | 3,710 | ≈ 3.5 万 |
+| Ethereum（CT/PIEVERSE） | 26,600,000–26,630,000，4.2 天，401 轮；公共节点限流，含 43 次 429 重试 | 32,130（逐日：3,150 / 7,324 / 8,238 / 7,738 / 5,680）；同区间另一次回放 95 次重试，33,686 | 最高 ≈ 0.9 万 |
+| BSC（5 个合约） | 139,350,000–139,366,000，2 小时，9 轮，9,485 条日志 | 716 | ≈ 0.9 万 |
+
+另外几项按调用次数推算：
+
+- 区块时间戳：公共节点的日志自带 `blockTimestamp`，实测几乎不查区块头。如果 Alchemy 的日志不带，最多每天 1,000 次 × 20 = 2 万 CU（上限 `ONCHAIN_SCAN_DAILY_HEADER_CAP`）。
+- 子钱包：每 100 个地址 1 次 multicall（26 CU），每 15 分钟一轮。一个 500 地址的分发事件在 72 小时内每天约 1.25 万 CU；1,000 个地址约 2.5 万。
+- 关注地址余额：每 6 小时一轮，最多 8 个合约 × 300 个地址，每天 ≤ 2,500 CU。Safe 余额每小时一轮，每天几百 CU。
+
+| 场景 | 每天 CU | 每月 CU | 每月费用 |
+| --- | --- | --- | --- |
+| 平常（三链扫描 + 余额） | ≈ 5.5 万 | ≈ 165 万 | ≈ $0.8 |
+| 日志不带时间戳（区块头打满） | ≈ 7.5 万 | ≈ 225 万 | ≈ $1.1 |
+| 再加一个 500 地址的分发事件持续跟踪 | ≈ 8.8 万 | ≈ 264 万 | ≈ $1.3 |
+| 硬上限 | 30 万（日） | 900 万（月） | ≤ $4.5 |
 
 ## 香港新表：迁移与回滚
 
-第一次收到合法推送时，`ensureOnchainTables()` 在现有 `altcoin-probe.sqlite` 里执行 `CREATE TABLE IF NOT EXISTS`，新建以下 4 张表，不改任何已有表：
+数据库路径：`$SIGNAL_HUB_RUNTIME_DIR/market-alerts/altcoin-probe.sqlite`（未设 `SIGNAL_HUB_RUNTIME_DIR` 时为 web 工作目录下的 `.signal-hub/market-alerts/altcoin-probe.sqlite`），与一期同一个文件。
 
-- `onchain_scan_batches`：已收批次（去重、防回退）
-- `onchain_scan_events`：事件（保留 90 天）
-- `onchain_scan_profiles`：地址档案（每次整体替换）
-- `onchain_scan_status`：扫描状态
+第一次收到合法推送时，`ensureOnchainTables()` 执行 `CREATE TABLE IF NOT EXISTS`，新建以下 4 张表，不改任何已有表：
 
-未签名、签名错误或过期的请求不会创建数据库文件。
+- `onchain_scan_batches`：已收批次（去重、防回退；去重和过期判断在同一个 `BEGIN IMMEDIATE` 事务里）
+- `onchain_scan_events`：事件存档（保留 90 天；内容没变的行不重写）
+- `onchain_scan_profiles`：地址档案（推送里没有的删除，没变的不重写）
+- `onchain_scan_status`：扫描状态、当前事件集合（`k='current'`）、最近一次接收结果（含被跳过的坏事件数）
+
+接口检查顺序：密钥是否配置（503）→ 签名头格式和 ±5 分钟时间窗（401）→ 声明的 Content-Length（413）→ 按流读取，超过 2 MiB 立即中止（413）→ 常量时间验签（401）→ 打开数据库。前几步都不读请求体，也不创建数据库文件。
 
 回滚：
 1. 从 `.env.local` 删除 `ONCHAIN_SCAN_PUSH_SECRET` 并重启 web。接口随即返回 503，面板显示最后状态并标为过期。
-2. 如需清表：`sqlite3 <数据目录>/market-alerts/altcoin-probe.sqlite "DROP TABLE onchain_scan_batches; DROP TABLE onchain_scan_events; DROP TABLE onchain_scan_profiles; DROP TABLE onchain_scan_status;"`。表不存在时，面板不显示。
+2. 如需清表（先停 Orca worker 或确认密钥已删）：
+
+   ```sh
+   sqlite3 "$SIGNAL_HUB_RUNTIME_DIR/market-alerts/altcoin-probe.sqlite" "BEGIN IMMEDIATE;
+     DROP TABLE IF EXISTS onchain_scan_batches; DROP TABLE IF EXISTS onchain_scan_events;
+     DROP TABLE IF EXISTS onchain_scan_profiles; DROP TABLE IF EXISTS onchain_scan_status; COMMIT;"
+   ```
+
+   表不存在时，面板不显示。一期的表不受影响。
 3. 回滚代码只需撤掉本分支提交；`src/proxy.ts` 只多放行了这一条精确路径。
 
 ## 上线步骤
@@ -80,7 +124,31 @@ Orca 本机（6 核 8G）                                               香港 V
 3. 写 `~/.config/signal-hub/onchain-scan.env`，至少包含 `ONCHAIN_SCAN_PUSH_URL=https://<站点>/api/onchain-scan/ingest`；成本上限和间隔按需填写。
 4. （可选）从 VPS 复制一份标签库到 `~/.signal-hub-onchain/probe-labels.sqlite`。不复制也能运行，只用代码自带的交易所标签。
 5. 先空跑一次：`NODE_USE_ENV_PROXY=1 node --experimental-strip-types --experimental-transform-types scripts/onchain-scan-worker.mjs --once --no-push`，再用 `onchain-scan-usage.mjs` 看用量。
-6. 安装 systemd 用户单元（`Environment=NODE_USE_ENV_PROXY=1`，`ExecStart` 用 Node 24 运行 worker，`Restart=on-failure`），然后 `systemctl --user enable --now`。
+6. 安装 systemd 用户单元 `~/.config/systemd/user/signal-hub-onchain-scan.service`：
+
+   ```ini
+   [Unit]
+   Description=Signal Hub independent on-chain scanner (Orca compute node)
+   After=network-online.target
+
+   [Service]
+   Type=simple
+   WorkingDirectory=%h/Claude-Workspace/signal-hub
+   Environment=NODE_USE_ENV_PROXY=1
+   Environment=ONCHAIN_SCAN_ENV_FILE=%h/.config/signal-hub/onchain-scan.env
+   UMask=0077
+   ExecStart=%h/.local/share/signalhub-tools/node_modules/.bin/node --experimental-strip-types --experimental-transform-types scripts/onchain-scan-worker.mjs
+   Restart=on-failure
+   RestartSec=60
+   KillSignal=SIGTERM
+   TimeoutStopSec=30
+   Nice=10
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+   然后 `systemctl --user daemon-reload && systemctl --user enable --now signal-hub-onchain-scan`。代理变量（`HTTPS_PROXY` 等）写在 `onchain-scan.env` 里，不改全局配置。worker 自身也会设 `umask 077`。
 
 ### 香港 VPS
 1. 合并、发布本分支（走现有自动更新流程，不新增服务）。
