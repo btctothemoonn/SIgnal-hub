@@ -53,7 +53,21 @@ done
 
 ## 首次接入（仅获发布授权后）
 
-在 VPS 用 ubuntu 操作，需现有非交互 sudo 可管理这些 unit、安装 /etc 下文件、创建静态目录和 reload caddy。不给 Web 新的 root 权限。以下仅适用已运行 3000、单域名第一站点、第二站点重定向、已有 current 和版本 API 的这台机器。空机先按原运维流程准备健康基线。先暂停 timer，确认无在途更新及手动发布。将经独立审查的本分支 deploy 目录与 scripts/web-slots.sh、probe-web.mjs、src/lib/admin-auth.ts 按路径放在单独的只读审查目录（例如用 git archive 导出），不提前改线上检出。命令分段人工核对，任一步异常暂停。
+在 VPS 用 ubuntu 操作，需现有非交互 sudo 可管理这些 unit、安装 /etc 下文件、创建静态目录和 reload caddy。不给 Web 新的 root 权限。以下仅适用已运行 3000、单域名第一站点、第二站点重定向、已有 current 和版本 API 的这台机器。空机先按原运维流程准备健康基线。先暂停 timer，确认无在途更新及手动发布。本地在已核准提交上按下列清单导出，授权后单独传输、核对摘要，在 VPS 上用 ubuntu 解包到新的只读审查目录 R，保留路径。共 8 个文件，R 不需要 node_modules 或环境文件，不提前改线上检出。命令分段人工核对，任一步异常暂停。
+
+```bash
+# 仅在本地独立工作树导出，先核准 git rev-parse HEAD
+git archive -o /tmp/hub-reviewed.tar HEAD deploy/caddy/hub-{3000,3001} deploy/caddy/hub.caddy deploy/systemd/web-{3000,3001}.conf scripts/{web-slots.sh,probe-web.mjs} src/lib/admin-auth.ts
+sha256sum /tmp/hub-reviewed.tar
+```
+
+```bash
+# 仅在 VPS 授权窗口，人工比对上一步的摘要。若 R 已存在，先核实内容，不要覆盖
+sha256sum /home/ubuntu/hub-reviewed.tar
+mkdir -m700 /home/ubuntu/hub-reviewed
+tar -xf /home/ubuntu/hub-reviewed.tar -C /home/ubuntu/hub-reviewed
+chmod -R a-w /home/ubuntu/hub-reviewed
+```
 
 ```bash
 set -euo pipefail
@@ -71,8 +85,19 @@ ss -Hltnp 'sport = :3000 or sport = :3001'
 test -z "$(ss -Hltn 'sport = :3001')"
 free -m; df -h . /var/lib
 caddy version
-test ! -e /etc/caddy/hub-live
-test ! -e /etc/systemd/system/signal-hub-web-green.service
+u=/etc/systemd/system/signal-hub-web
+test ! -e .signal-hub/web-transition
+for f in /etc/caddy/{Caddyfile.before-hub,hub-live,hub-host,hub-3000,hub-3001,hub.caddy} \
+  "$u-green.service" "$u-green.service.d" "$u.service.d/zzzzz-slot.conf" \
+  /var/lib/signal-hub-static ../signal-hub-web-{3000,3001}; do
+  [[ ! -e "$f" && ! -L "$f" ]] || { echo "Unexpected existing path $f" >&2; exit 1; }
+done
+# 在改动任何配置前验证旧版，旧 Next 无须提供新指标或端口头
+source "$R/scripts/web-slots.sh"
+NODE_BIN=/usr/bin/node
+APP_DIR=$R
+web_probe 3000 "$old"
+APP_DIR=$PWD
 sudo -n cp -a /etc/caddy/Caddyfile /etc/caddy/Caddyfile.before-hub
 sudo -n install -d -m 0755 -o ubuntu -g ubuntu /var/lib/signal-hub-static
 test ! -e /var/lib/signal-hub-static/3000
@@ -80,7 +105,6 @@ test -z "$(find "$old/.next/static" -type l -print -quit)"
 cp -R "$old/.next/static" /var/lib/signal-hub-static/3000
 chmod -R a+rX /var/lib/signal-hub-static/3000
 ln -s "$old" ../signal-hub-web-3000
-u=/etc/systemd/system/signal-hub-web
 sudo -n cp -a "$u.service" "$u-green.service"
 sudo -n cp -a "$u.service.d" "$u-green.service.d"
 sudo -n install -m644 "$R/deploy/systemd/web-3000.conf" "$u.service.d/zzzzz-slot.conf"
@@ -96,8 +120,7 @@ sudo -n sed -i -E 's|^([[:space:]]*)reverse_proxy 127\.0\.0\.1:3000[[:space:]]*$
 sudo -n grep -q 'import /etc/caddy/hub-live' /etc/caddy/Caddyfile
 sudo -n -u caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo -n systemctl reload caddy
-source "$R/scripts/web-slots.sh"
-NODE_BIN=/usr/bin/node
+# 此时端口头由 Caddy 写入，探针从 R 运行，静态对照路径从真实 APP_DIR 解析
 APP_DIR=$R
 web_probe 3000 "$old"
 APP_DIR=$PWD
@@ -141,7 +164,7 @@ test ! -e .signal-hub/web-transition
 
 ## 中断恢复或退回上一版
 
-先停 timer 并确认更新进程退出，禁止和自动回滚并发。以下为本次 18 服务拓扑，16 个后台单元原来都 active，trader 独立不动。若开关、凭据、worker 清单或数据库变更，先独立审查恢复范围。核对记录里的目标 SHA、链接和目录仍存在，失败重试可能已复用槽位，校验不符不能强切。恢复入口使用当前检出中的工具，回退的是运行版本。不要回退 Git main 或清理失败标记。
+先停 timer 并确认更新进程退出，禁止和自动回滚并发。以下为本次 18 服务拓扑，16 个后台单元原来都 active，trader 独立不动。以下命令还需 sudo 只读核对各 MainPID 的工作目录，应全部指向 release 实体。若开关、凭据、工作目录约定、worker 清单或数据库变更，先独立审查恢复范围。核对记录里的目标 SHA、链接和目录仍存在，失败重试可能已复用槽位，校验不符不能强切。恢复入口使用当前检出中的工具，回退的是运行版本。不要回退 Git main 或清理失败标记。
 
 ```bash
 set -euo pipefail
@@ -153,13 +176,21 @@ APP_DIR=$PWD; NODE_BIN=/usr/bin/node
 source scripts/web-slots.sh
 j=.signal-hub/web-transition
 if [[ ! -e "$j" ]]; then j=.signal-hub/web-previous; fi
+test -f "$j"
 mapfile -t state < "$j"
+test "${#state[@]}" = 3
 p=${state[0]}; old=${state[1]}; new=${state[2]}
 u=$(slot_unit "$p"); q=$((6001-p)); v=$(slot_unit "$q")
 test "$(readlink -f "$APP_DIR-web-$p")" = "$old"
 test "$(readlink -f "$APP_DIR-web-$q")" = "$new"
+active=$(readlink -f ../signal-hub-current)
+[[ "$old" != "$new" && ( "$active" == "$old" || "$active" == "$new" ) ]]
 cat "$old/.release-commit" "$new/.release-commit"
-# 人工核对 old 是批准回退的版本后才继续
+# 核对 old 是批准回退的版本，核实 16 个单元仍应运行。普通回滚也先写入中断保护
+if [[ "$j" == .signal-hub/web-previous ]]; then
+  mv -T "$j" .signal-hub/web-transition
+  j=.signal-hub/web-transition
+fi
 sudo -n systemctl enable --now "$u"
 for n in {1..15}; do web_probe "$p" "$old" && break; sleep 2; done
 web_probe "$p" "$old"
@@ -168,8 +199,25 @@ drain_web "$q"
 edge_probe "$p"
 ln -s "$old" "../signal-hub-current.restore-$$"
 mv -Tf "../signal-hub-current.restore-$$" ../signal-hub-current
-# 确认本次曾经切换后台时才执行以下 restart。仅候选启动失败跳过。
-sudo -n systemctl restart signal-hub-{stocks-cache,alpha-summary,daily-brief,telegram,monitor985,tiger-holdings,holding-monitor,market-volatility-rest,market-volatility-ws,market-squeeze,market-opportunity,watchdog,web-push,x-pipeline,x-owned-reader,eqn-news}
+# 包括恢复命令本身在换回 current 后中断的情形。仅恢复不在旧目录的单元
+workers=(signal-hub-{stocks-cache,alpha-summary,daily-brief,telegram,monitor985,tiger-holdings,holding-monitor,market-volatility-rest,market-volatility-ws,market-squeeze,market-opportunity,watchdog,web-push,x-pipeline,x-owned-reader,eqn-news})
+on_old() {
+  local pid
+  pid=$(systemctl show -p MainPID --value "$1") || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$1" &&
+    [[ "$(sudo -n readlink -f "/proc/$pid/cwd")" == "$old" ]]
+}
+restore=()
+for worker in "${workers[@]}"; do
+  on_old "$worker" || restore+=("$worker")
+done
+if (( ${#restore[@]} )); then
+  printf 'Review restart list: %s\n' "${restore[@]}"
+  read -r -p '确认清单与权限后键入 RESTORE 继续 ' answer
+  test "$answer" = RESTORE
+  sudo -n systemctl restart "${restore[@]}"
+fi
+for worker in "${workers[@]}"; do on_old "$worker" || exit 1; done
 web_probe "$p" "$old"
 edge_probe "$p"
 sudo -n systemctl disable --now "$v"
@@ -179,16 +227,54 @@ mv -T "$j" .signal-hub/web-restored
 exec 9>&-
 ```
 
-回滚后保持 timer 停止，直至修复获批。需要撤销首次接入时，先核对流量、current 和健康实例全在 3000、绿色槽已停用、未发生其他站点配置变更。如仍在 3001，先按上节安全退到 3000。
+回滚后保持 timer 停止，直至修复获批。若恢复中断，保留 web-transition，排除问题后从本节开头重新核验。不要在未经核实的情况下重启清单内的单元。
+
+## 撤销接入及再次接入
+
+仅适用于已经创建 Caddyfile.before-hub 且此后无其他站点、unit 和静态目录变更的接入。先确认健康流量与 current 均在 3000，若已切至 3001 先按上节回退。若在首次预检中断且还未创建备份，不执行下列归档。核对以下路径均由本次接入创建，避免移动他人配置。目录归档保留在 root 专用位置，不能随交付单外传。
 
 ```bash
+set -euo pipefail
+cd /home/ubuntu/signal-hub
+sudo -n systemctl stop signal-hub-auto-update.timer
+test "$(systemctl show -p ActiveState --value signal-hub-auto-update)" = inactive
+exec 9>.signal-hub-deploy.lock; flock -n 9
+test ! -e .signal-hub/web-transition
+R=/home/ubuntu/hub-reviewed
+source "$R/scripts/web-slots.sh"
+NODE_BIN=/usr/bin/node
+APP_DIR=$R
+old=$(readlink -f ../signal-hub-current)
+web_probe 3000 "$old"
+APP_DIR=$PWD
+u=/etc/systemd/system/signal-hub-web
+if [[ -L /etc/caddy/hub-live ]]; then test "$(readlink /etc/caddy/hub-live)" = hub-3000; fi
+if systemctl is-active --quiet signal-hub-web-green; then exit 1; fi
+test -z "$(ss -Hltn 'sport = :3001')"
+sudo -n -u caddy caddy validate --config /etc/caddy/Caddyfile.before-hub --adapter caddyfile
 sudo -n cp -a /etc/caddy/Caddyfile.before-hub /etc/caddy/Caddyfile
-sudo -n -u caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo -n systemctl reload caddy
-sudo -n mv /etc/systemd/system/signal-hub-web.service.d/zzzzz-slot.conf /etc/systemd/system/signal-hub-web.service.d/zzzzz-slot.conf.off
+# 旧代理没有 X-Hub-Port，仍须验证本机 TLS 和登录页
+host=$(sudo -n awk 'NR==1 && $1~/^[A-Za-z0-9.-]+$/ {print $1}' /etc/caddy/Caddyfile)
+test -n "$host"
+test "$(curl -q -fsS --noproxy '*' --max-time 6 --resolve "$host:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$host/login")" = 200
+if [[ -f "$u-green.service" ]]; then sudo -n systemctl disable --now signal-hub-web-green; fi
+backup=$(sudo -n mktemp -d /var/backups/hub-retired.XXXXXXXX)
+echo "$backup"
+for f in "$u.service.d/zzzzz-slot.conf" "$u-green.service" "$u-green.service.d" \
+  /etc/caddy/{hub-live,hub-host,hub-3000,hub-3001,hub.caddy} \
+  ../signal-hub-web-{3000,3001} /var/lib/signal-hub-static /etc/caddy/Caddyfile.before-hub; do
+  if [[ -e "$f" || -L "$f" ]]; then sudo -n mv -T "$f" "$backup/${f##*/}"; fi
+done
 sudo -n systemctl daemon-reload
-systemctl show signal-hub-web -p WorkingDirectory
+test "$(systemctl show -p WorkingDirectory --value signal-hub-web)" = /home/ubuntu/signal-hub-current
+APP_DIR=$R
+web_probe 3000 "$old"
+APP_DIR=$PWD
+exec 9>&-
 ```
+
+撤销不删除 release、.signal-hub 或 R。归档中断时先按打印的备份路径核对已移动项目，确保 Caddy 已使用原配置、3000 正常，再补齐归档并 daemon-reload。再次接入可复用经校验的相同 R，若版本变化需另建目录并相应改 R。重新从首次接入的暂停 timer、加锁和路径预检开始，不能直接恢复 timer。
 
 ## 响应耗时
 
