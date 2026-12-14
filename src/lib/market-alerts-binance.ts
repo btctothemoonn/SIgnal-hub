@@ -1793,6 +1793,9 @@ export async function startVolatilityWebSocketWorker(input: {
       let transportEnded = false;
       let cacheReady = false;
       const bufferedKlines = new Map<string, unknown>();
+      // Compare before replacing even a buffered frame. A closed candle is final,
+      // and cumulative base volume cannot shrink within a Binance candle.
+      const latestKline = new Map<string, { t: number; event: number; volume: number; closed: boolean }>();
       let firstMessageTimer: ReturnType<typeof setTimeout> | null = null;
       const silenceMs = input.silenceTimeoutMs ?? 60_000;
       let lastMessageAt = Date.now();
@@ -1811,6 +1814,7 @@ export async function startVolatilityWebSocketWorker(input: {
       const finishTransport = () => {
         if (transportEnded) return false;
         transportEnded = true;
+        bufferedKlines.clear();
         clearTimeout(refreshTimer);
         clearInterval(watchdog);
         if (firstMessageTimer) clearTimeout(firstMessageTimer);
@@ -1823,6 +1827,7 @@ export async function startVolatilityWebSocketWorker(input: {
         return true;
       };
       const startFirstMessageTimeout = () => setTimeout(() => {
+        if (receivedFirstMessage) return;
         if (finishTransport()) {
           socket.close(4000, "first-message-timeout");
           reject(new Error("Binance WebSocket did not deliver the first market message in time"));
@@ -1832,6 +1837,7 @@ export async function startVolatilityWebSocketWorker(input: {
       socket.addEventListener("open", () => {
         if (transportEnded) return;
         if (!input.once) nextCoverageAt = Math.ceil(Date.now() / 60_000) * 60_000;
+        if (receivedFirstMessage) return;
         store.setMarketAlertsHeartbeat({
           worker: "volatility-ws",
           status: "connecting",
@@ -1842,6 +1848,7 @@ export async function startVolatilityWebSocketWorker(input: {
         firstMessageTimer = startFirstMessageTimeout();
       });
       const handleMessage = (rawData: unknown, replay = false) => {
+        if (transportEnded || input.signal?.aborted) return;
         try {
           const envelope = JSON.parse(String(rawData)) as JsonRecord;
           const stream = stringValue(envelope.stream);
@@ -1909,14 +1916,32 @@ export async function startVolatilityWebSocketWorker(input: {
             }
             return;
           }
+          if (!kline) return;
+          const minute = stream === symbol.toLowerCase() + "@kline_1m";
+          if (!minute && stream !== symbol.toLowerCase() + "@kline_5m") return;
+          const t = numberValue(kline.t);
+          const volume = numberValue(kline.v);
+          if (!replay) {
+            const previous = latestKline.get(stream);
+            const event = numberValue(payload.E);
+            if (previous && (t < previous.t || (t === previous.t && (
+              previous.closed || volume < previous.volume ||
+              (event > 0 && event < previous.event)
+            )))) return;
+            latestKline.set(stream, {
+              t, volume, closed: kline.x === true,
+              event: event || (previous?.t === t ? previous.event : 0),
+            });
+          }
           if (!cacheReady) {
             bufferedKlines.set(stream, rawData);
             return;
           }
-          if (!kline) return;
-          const row = wsKlineToRow(kline);
-          if (stream.includes("@kline_1m")) upsertKline(item.one, row, 40);
-          if (stream.includes("@kline_5m")) upsertKline(item.five, row, 36);
+          const rows = minute ? item.one : item.five;
+          const last = rows.at(-1);
+          if (last && (numberValue(last[0]) > t ||
+              (numberValue(last[0]) === t && klineVolume(last) > volume))) return;
+          upsertKline(rows, wsKlineToRow(kline), minute ? 40 : 36);
           if (item.one.length < 31 || item.five.length < 31) return;
           const nowMs = Date.now();
           const metrics = buildVolatilityInputFromKlines({
@@ -2009,6 +2034,7 @@ export async function startVolatilityWebSocketWorker(input: {
       });
       if (input.signal?.aborted) onAbort();
       cacheHydration = mapLimit(minuteMarkets, 10, async (market) => {
+        if (transportEnded || input.signal?.aborted) return;
         try {
           // Capture before requesting. A slow response may contain a partial candle which has since closed.
           const seedClosedBy = Date.now();
@@ -2017,11 +2043,12 @@ export async function startVolatilityWebSocketWorker(input: {
           const minuteLimit = subscribed ? 81 : (CARD_WINDOW_MS + CARD_CANDLE_MS) / 60_000;
           const [one, five] = await Promise.all([
             client.getKlines(market.symbol, "1m", input.once ? 40 : minuteLimit).then((rows) => {
-              if (!input.once) for (const row of rows) queueMinute(market.symbol, row, seedClosedBy);
+              if (!transportEnded && !input.signal?.aborted && !input.once) for (const row of rows) queueMinute(market.symbol, row, seedClosedBy);
               return rows;
             }),
             subscribed ? client.getKlines(market.symbol, "5m", 36) : Promise.resolve([]),
           ]);
+          if (transportEnded || input.signal?.aborted) return;
           const item = cache.get(market.symbol);
           if (!item) return;
           item.one = one.slice(-40);
@@ -2030,6 +2057,7 @@ export async function startVolatilityWebSocketWorker(input: {
           console.error(`[VOLATILITY-WS-CACHE] ${market.symbol}: ${safeError(error)}`);
         }
       }).then(() => {
+        if (transportEnded || input.signal?.aborted) return;
         cacheReady = true;
         for (const rawData of bufferedKlines.values()) handleMessage(rawData, true);
         bufferedKlines.clear();
