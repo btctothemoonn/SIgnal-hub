@@ -32,6 +32,8 @@ export type ExchangeFlow = {
   lastMs: number;
   depositAddresses: string[];
   hops: number;
+  /** Part that went straight from an unlabelled address into the exchange (no upstream, may be the exchange's own). */
+  unverifiedAmount?: number;
 };
 /** A deposit address (or hot wallet) moving coins into a hot wallet of the same exchange. Never an external inflow. */
 export type InternalSweep = {
@@ -129,10 +131,18 @@ function summarize(landings: Landing[], nodes: Map<string, TraceNode>) {
         lastMs: Math.max(...times),
         depositAddresses: [...group.via].filter((a) => nodes.get(a)?.kind === "deposit"),
         hops: Math.max(...parts.map((p) => p.path.length)),
+        unverifiedAmount: parts
+          .filter((p) => p.path.length === 1 && unlabelledNode(nodes.get(p.path[0].from)))
+          .reduce((n, p) => n + p.amount, 0),
       };
       return { flow, parts };
     })
     .sort((a, b) => b.flow.amount - a.flow.amount);
+}
+
+function unlabelledNode(n: TraceNode | undefined) {
+  const e = n?.entity;
+  return !e || e.source === "nonce" || e.role === "unknown" || e.role === "new_wallet";
 }
 
 function name(n: TraceNode) {
@@ -258,8 +268,11 @@ export function traceTransfers(
   for (const n of nodes.values()) {
     if (n.kind !== "sink") continue;
     const known = n.entity && n.entity.role !== "unknown" && n.entity.role !== "new_wallet";
+    // A deposit address forwards what it received. One that sends far more than it was seen receiving holds its own
+    // inventory, so it stays a holder (source) instead of turning the unexplained part into an "internal" sweep.
     const deposit =
       !known &&
+      n.outflow <= n.inflow / TRACE_RULES.depositForwardShare &&
       [...(sweeps.get(n.address) ?? [])].find(
         ([, amount]) => amount >= n.inflow * TRACE_RULES.depositForwardShare,
       );

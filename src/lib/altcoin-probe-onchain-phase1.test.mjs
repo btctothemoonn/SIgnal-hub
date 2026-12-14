@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { buildProbeCase, shouldPush } from "./altcoin-probe-case.ts";
 import { ChainReader, lookupContracts } from "./altcoin-probe-chain.ts";
-import { attachFollowUps, detectDispersals, mergeDispersals, summarizeFollowUps } from "./altcoin-probe-dispersal.ts";
+import { attachFollowUps, detectDispersals, mergeDispersals, resolveDispersalWindows, summarizeFollowUps } from "./altcoin-probe-dispersal.ts";
 import { createLabelLookup, curatedExchangeLabel } from "./altcoin-probe-labels.ts";
 import { MULTISIG_RULES, buildClusters, clusterEntries, mergeClusterEntries, ownerKeyOf } from "./altcoin-probe-multisig.ts";
 import { traceTransfers } from "./altcoin-probe-trace.ts";
@@ -26,6 +26,10 @@ const caseInput = (extra) => ({
 function withLookup(fn) {
   const db = new DatabaseSync(":memory:");
   try { return fn(createLabelLookup(db)); } finally { db.close(); }
+}
+async function withLookupAsync(fn) {
+  const db = new DatabaseSync(":memory:");
+  try { return await fn(createLabelLookup(db)); } finally { db.close(); }
 }
 
 // ── 1. 地址与归集 (CAP) ────────────────────────────────────────────────────────────────────────────────────────────
@@ -203,7 +207,9 @@ test("O: withdrawal alone vs withdrawal + 292 small splits give two different ca
       [9_518_000, 1_460_000, 8_058_000, 292],
     );
     assert.equal(b.path[0].transfers[0].tx, withdrawal.tx);
-    assert.equal(b.path[1].transfers.length, 292);
+    // The card lists at most 200 legs; totals and the count still cover all 292.
+    assert.equal(b.path[1].transfers.length, 200);
+    assert.match(b.path[1].amountText, /292 笔/);
     assert.equal(shouldPush(a), false);
     assert.equal(shouldPush(b), false);
   });
@@ -226,17 +232,26 @@ test("O: 230 → 292 snapshots update one event; rescans never double count", ()
   });
 });
 
-test("O: untimed small legs from the reader and later actions attach to the original batch", () => {
+test("O: untimed small legs from the reader and later actions attach to the original batch", async () => {
+  const untimed = legs(292).map((t) => { const copy = { ...t }; delete copy.atMs; return copy; });
+  // Without log times the window is pinned by a few verified headers (here: block → time of the fixture).
+  const asked = [];
+  const getTimes = async (blocks) => { asked.push(...blocks.keys()); return new Map([...blocks.keys()].map(n => [n, O_AT + (n - 1000) * 2000])); };
+  const blockTimes = await withLookupAsync((lookup) => resolveDispersalWindows(
+    { chain: "base", contract: "token", trace: traceTransfers("base", [withdrawal], lookup), transfers: [withdrawal], small: untimed, lookup, nowMs: O_AT + 3600_000 }, getTimes));
+  assert.ok(asked.length <= 3, `only boundary headers are read (${asked.length})`);
   withLookup((lookup) => {
-    const untimed = legs(292).map((t) => { const copy = { ...t }; delete copy.atMs; return copy; });
-    const { dispersals: [event] } = oScan(lookup, [withdrawal], [
+    const trace = traceTransfers("base", [withdrawal], lookup);
+    const [event] = detectDispersals({ chain: "base", contract: "token", trace, transfers: [withdrawal], lookup, nowMs: O_AT + 3600_000, blockTimes, small: [
       ...untimed,
       // recipient 1 returns coins to Bitget, recipient 2 forwards them on
       { from: wallet("0x7e", 1), to: BITGET, amount: 5000, rawAmount: "5000", decimals: 0, blockNumber: 2000, blockHash: "0x" + "2".repeat(64), transactionIndex: 0, logIndex: 1, tx: "0x" + "b".repeat(64), inventoryOnly: true },
       { from: wallet("0x7e", 2), to: wallet("0x99", 1), amount: 4000, rawAmount: "4000", decimals: 0, blockNumber: 2001, blockHash: "0x" + "3".repeat(64), transactionIndex: 0, logIndex: 1, tx: "0x" + "c".repeat(64), inventoryOnly: true },
-    ]);
+    ]});
     assert.equal(event.recipients, 292);
-    assert.ok(event.legs.every(l => l.atMs === null));
+    // Leg times are known only where a header was read; the rest stay null (never 0 / 1970).
+    assert.ok(event.legs.some(l => l.atMs === null));
+    assert.ok(event.legs.every(l => l.atMs === null || l.atMs >= O_AT));
     assert.deepEqual(event.followUps.map(f => [f.kind, f.counterparty]), [["exchange_return", "Bitget"], ["secondary_transfer", wallet("0x99", 1)]]);
     const gas = (i) => ({ kind: "gas_topup", recipient: wallet("0x7e", i + 1), counterparty: wallet("0x6a", 1), amount: 0.0004, asset: "native", tx: "0x" + (5000 + i).toString(16).padStart(64, "0"), blockNumber: 3000 + i, logIndex: 0 });
     let linked = attachFollowUps(event, Array.from({ length: 200 }, (_, i) => gas(i)));
@@ -255,7 +270,7 @@ test("O: pools, exchanges and spread-out payouts are not batch distributions", (
     assert.deepEqual(oScan(lookup, [...manyIn, ...legs(50)]).dispersals, [], "a sender with many inbound counterparties looks like a pool");
     const fromExchange = legs(50).map(t => ({ ...t, from: BITGET }));
     assert.deepEqual(oScan(lookup, fromExchange).dispersals, [], "exchange payouts are withdrawals, not a batch");
-    const slow = legs(30).map((t, i) => ({ ...t, blockNumber: 1001 + i * 2000 }));
+    const slow = legs(30).map((t, i) => ({ ...t, blockNumber: 1001 + i * 2000, atMs: O_AT + (i + 1) * 4000_000 }));
     assert.deepEqual(oScan(lookup, [withdrawal, ...slow]).dispersals, [], "legs spread over days are not a short burst");
   });
 });
@@ -287,8 +302,15 @@ test("O: the reader keeps small fan-out logs without fetching any extra block he
   await reader.transfers("token", 0, O_AT - 1000, 20_000 / O_PRICE);
   assert.ok(withCollector.includes(1000));
   assert.deepEqual(withCollector.sort(), headerCalls.splice(0).sort(), "collecting the 292 small legs reads no extra header");
+  // Pinning the 6h window reads only boundary headers (first/last leg + origin), not one per small log.
+  const before = headerCalls.length;
+  const blockTimes = await withLookupAsync((lookup) => resolveDispersalWindows(
+    { chain: "base", contract: "token", trace: traceTransfers("base", transfers, lookup), transfers, small: collect.small, lookup, nowMs: O_AT + 3600_000 },
+    (blocks) => reader.verifiedTimes(blocks)));
+  assert.ok(headerCalls.length - before <= 2, `boundary headers only (${headerCalls.length - before})`);
   withLookup((lookup) => {
-    const { dispersals } = oScan(lookup, transfers, collect.small);
+    const trace = traceTransfers("base", transfers, lookup);
+    const dispersals = detectDispersals({ chain: "base", contract: "token", trace, transfers, small: collect.small, lookup, nowMs: O_AT + 3600_000, blockTimes });
     assert.equal(dispersals[0].distributed, 1_460_000);
   });
   const capped = { small: [], max: 100, minFanout: 20, truncated: false };
@@ -411,7 +433,9 @@ test("restart: ledger, Safe cache and cards survive a reopen; rescans add nothin
     assert.equal(store.safe("ethereum", wallet("0x12", 1), now + 1000), null, "cached: not a Safe");
     assert.equal(store.safe("ethereum", SAFES[0], now + MULTISIG_RULES.ownerCacheMs + 1), undefined, "stale cache is re-probed");
     store.pruneMeta(now + 49 * 3600_000);
-    assert.deepEqual(store.ledger("O-1"), { dispersals: [], clusterEntries: [] }, "closed case ledgers are pruned");
+    assert.equal(store.ledger("O-1").dispersals.length, 1, "ledgers outlive the case (72h), not the 48h case life");
+    store.pruneMeta(now + 73 * 3600_000);
+    assert.deepEqual(store.ledger("O-1"), { dispersals: [], clusterEntries: [] }, "ledger entries older than 72h are pruned");
     assert.equal(store.safe("ethereum", SAFES[0], now), undefined);
     store.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

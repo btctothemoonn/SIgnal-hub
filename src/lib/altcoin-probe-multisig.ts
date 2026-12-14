@@ -7,20 +7,23 @@ export const MULTISIG_RULES = {
   windowMs: 72 * 3600_000,
   /** A cluster card needs at least this many Safes; a single Safe stays on the ordinary withdrawal card. */
   minSafes: 2,
-  maxEntries: 500,
-  /** Cached Safe probes (owners + balance) are reused for this long, so rescans do not repeat the eth_calls. */
+  maxEntries: 2000,
+  /** Cached signer sets and token balances are reused for this long, so rescans do not repeat the eth_calls. */
   ownerCacheMs: 6 * 3600_000,
 } as const;
 
-/** Signer set observed for one Safe, read at scan time (normally ≤ 15 minutes after the transfer). */
+/** Signer set of one Safe. `ownersAt: "event"` means it was read at the withdrawal's block (historical state). */
 export type SafeOwnerSnapshot = {
   chain: ProbeChain;
   address: string;
   threshold: number;
   owners: string[];
-  /** balanceOf(safe) for the case's token at observedAtMs, when it was read with the probe. */
+  /** balanceOf(safe) for the case's token only (never shared across tokens), when it was read. */
   balance: number | null;
   observedAtMs: number;
+  /** "event": owners read at `block`; "current": only the latest state was readable. Absent means "current". */
+  ownersAt?: "event" | "current";
+  block?: number;
 };
 
 export type ClusterEntry = {
@@ -33,6 +36,8 @@ export type ClusterEntry = {
   /** Signer set (sorted) and threshold recorded when this withdrawal was first seen; later owner changes do not rewrite it. */
   ownerKey: string;
   threshold: number;
+  /** Whether the signer set is the historical one at this withdrawal ("event") or only the current one. */
+  ownersAt?: "event" | "current";
   transfer: ProbeTransferEvidence;
 };
 
@@ -46,6 +51,8 @@ export type MultisigCluster = {
   total: number;
   firstMs: number;
   lastMs: number;
+  /** True when every entry's signer set was read at its own withdrawal block. */
+  ownersVerified: boolean;
   entries: ClusterEntry[];
 };
 
@@ -59,11 +66,12 @@ export function clusterEntries(input: {
   safes: ReadonlyMap<string, SafeOwnerSnapshot>;
 }): ClusterEntry[] {
   return input.trace.withdrawals.flatMap((w) => {
-    const safe = input.safes.get(w.to.toLowerCase());
+    // A snapshot read at this withdrawal's block (`address@block`) wins over the address-level (current) one.
+    const safe = input.safes.get(`${w.to.toLowerCase()}@${w.transfer.blockNumber}`) ?? input.safes.get(w.to.toLowerCase());
     if (!safe) return [];
     return [{
       chain: input.chain, contract: input.contract, safe: w.to.toLowerCase(), exchange: w.exchange, amount: w.amount,
-      atMs: w.atMs, ownerKey: ownerKeyOf(safe.owners), threshold: safe.threshold,
+      atMs: w.atMs, ownerKey: ownerKeyOf(safe.owners), threshold: safe.threshold, ownersAt: safe.ownersAt ?? "current",
       transfer: { ...w.transfer, chain: input.chain, creditedAmount: w.amount },
     }];
   });
@@ -73,7 +81,11 @@ export function clusterEntries(input: {
 export function mergeClusterEntries(previous: readonly ClusterEntry[], current: readonly ClusterEntry[], nowMs: number): ClusterEntry[] {
   const key = (e: ClusterEntry) => `${e.chain}:${e.transfer.tx}:${e.transfer.logIndex}`;
   const out = new Map(previous.map((e) => [key(e), e]));
-  for (const e of current) if (!out.has(key(e))) out.set(key(e), e);
+  for (const e of current) {
+    const old = out.get(key(e));
+    // Keep the first-seen signer set, except that a set read at the event block replaces a current-only one.
+    if (!old || (old.ownersAt !== "event" && e.ownersAt === "event")) out.set(key(e), e);
+  }
   return [...out.values()]
     .filter((e) => nowMs - e.atMs <= MULTISIG_RULES.windowMs)
     .sort((a, b) => a.atMs - b.atMs || a.transfer.logIndex - b.transfer.logIndex)
@@ -109,6 +121,7 @@ export function buildClusters(entries: readonly ClusterEntry[], balances: Readon
         byExchange: [...exchanges.values()].sort((a, b) => b.amount - a.amount),
         total: list.reduce((sum, e) => sum + e.amount, 0),
         firstMs: list[0].atMs, lastMs: list.at(-1)!.atMs, entries: list,
+        ownersVerified: list.every((e) => e.ownersAt === "event"),
       };
     })
     .sort((a, b) => b.total - a.total);

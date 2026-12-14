@@ -35,8 +35,11 @@ let curatedIndex: Map<string, ProbeEntity> | null = null;
 export function curatedExchangeLabel(chain: ProbeChain, address: string): ProbeEntity | null {
   if (!curatedIndex) {
     const file = curated as unknown as CuratedFile;
+    // `:eoa` rows are listed for another chain and carried over by an EOA/nonce check: a cross-chain inference, not a
+    // label verified on this chain, so they keep the "inferred" grade and say so in the label.
     curatedIndex = new Map(file.rows.map(([c, a, exchange, label, role, source]) => [`${c}:${a}`, {
-      chain: c, address: a, label, role, exchange, source: "label_db" as const, labelSource: file.sources[source] ?? source,
+      chain: c, address: a, label: source.endsWith(":eoa") ? `${label}（跨链推断）` : label, role, exchange,
+      source: source.endsWith(":eoa") ? "inferred" as const : "label_db" as const, labelSource: file.sources[source] ?? source,
     }]));
   }
   return curatedIndex.get(`${chain}:${address.toLowerCase()}`) ?? null;

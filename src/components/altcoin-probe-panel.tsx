@@ -66,6 +66,7 @@ const TAG_STYLE: Record<ProbeTag, string> = {
   囤币: "border border-success/25 bg-success-soft text-success",
   交易所内部归集: "border border-line bg-workspace-surface-raised text-muted",
   集中提币后批量分发: "border border-blue-500/25 bg-blue-500/12 text-blue-600 dark:text-blue-400",
+  批量分发: "border border-line bg-workspace-surface-raised text-foreground",
   多签集中提币: "border border-success/25 bg-success-soft text-success",
 };
 
@@ -537,12 +538,15 @@ function CaseCard({
                             <ul className="mt-1 space-y-1 break-all">
                               {row.transfers.map(t => (
                                 <li key={t.tx + ":" + t.logIndex}>
-                                  <time dateTime={new Date(t.atMs).toISOString()}>{new Date(t.atMs).toISOString().replace("T", " ").slice(0, 19)} UTC</time>
+                                  {/* Unknown block time is stored as NaN/null: say so instead of rendering 1970. */}
+                                  {!t.timeUnknown && typeof t.atMs === "number" && Number.isFinite(t.atMs) && t.atMs > 0
+                                    ? <time dateTime={new Date(t.atMs).toISOString()}>{new Date(t.atMs).toISOString().replace("T", " ").slice(0, 19)} UTC</time>
+                                    : <span>时间未知</span>}
                                   {" · "}{tokenUnits(t.rawAmount, t.decimals)} {item.symbol}
                                   {t.creditedAmount < t.amount && <> · 其中按路径归因约 {t.creditedAmount.toLocaleString("zh-CN", {maximumSignificantDigits: 12})} 枚</>}
                                   {" · 区块 "}{t.blockNumber}
                                   {" · "}<a href={`${EXPLORERS[t.chain ?? item.chain]}/tx/${t.tx}#eventlog`} className="underline" target="_blank" rel="noreferrer">{t.tx}</a>
-                                  {" · 日志 "}{t.logIndex}
+                                  {" · 交易序号 "}{t.transactionIndex}{" · 日志 "}{t.logIndex}
                                 </li>
                               ))}
                             </ul>
