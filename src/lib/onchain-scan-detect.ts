@@ -159,7 +159,7 @@ export function contractClusters(store: ScanStore, chain: ProbeChain, contract: 
     sourceOf.set(`${r.tx}:${r.log_index}`, String(r.source));
     return {
       chain, contract, safe: String(r.to_addr), exchange: String(r.exchange), amount: Number(r.amount), atMs: Number(r.at_ms),
-      ownerKey: String(r.owner_key), threshold: Number(r.threshold),
+      ownerKey: String(r.owner_key), threshold: Number(r.threshold), ownersAt: r.source === "latest" ? "current" : "event",
       transfer: {
         chain, tx: String(r.tx), blockNumber: Number(r.block), blockHash: String(r.block_hash), transactionIndex: Number(r.tx_index),
         logIndex: Number(r.log_index), atMs: Number(r.at_ms), from: String(r.from_addr), to: String(r.to_addr), rawAmount: String(r.raw),

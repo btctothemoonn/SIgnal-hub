@@ -98,6 +98,7 @@ test("CT · Ethereum 2026-12-11…14: same-signer Safes withdrawing from several
   assert.equal(c.owners.length, 3);
   for (const s of c.safes) assert.equal(s.threshold, 2);
   assert.equal(c.signerSource, "event_block", "signer sets read at each withdrawal's block");
+  assert.equal(c.ownersVerified, true);
   // Fan's post: ~2,703万 CT from OKX, Gate, KuCoin and Bitget over three days. The scanner counts withdrawals ≥ $20k
   // (four test transfers of 1,000–10,000 CT, 30,990 CT in all, are below it): 26,998,309 CT.
   assert.deepEqual(c.byExchange.map((x) => x.exchange).sort(), ["Bitget", "Gate.io", "KuCoin", "OKX"]);
