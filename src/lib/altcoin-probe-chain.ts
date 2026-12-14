@@ -7,6 +7,13 @@ import { probeMarketData } from "./altcoin-probe-market-data.ts";
 
 export type FetchLike = typeof fetch;
 
+/** A copy without the block time: small logs are kept without fetching their block header. */
+function untimed(t: ProbeTransfer): Omit<ProbeTransfer, "atMs"> {
+  const copy: Partial<ProbeTransfer> = { ...t };
+  delete copy.atMs;
+  return copy as Omit<ProbeTransfer, "atMs">;
+}
+
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
 /** Public nodes first; BSC archive nodes (WATCH_COIN_BSC_RPC) are added because free BSC nodes keep ~1.5 days. */
@@ -150,7 +157,12 @@ export class ChainReader {
   async code(address: string) { return await this.rpc<string>("eth_getCode", [address, "latest"]); }
 
   /** Fetch the actual header once per qualifying block; fail the scan on incomplete evidence. */
-  async transfers(token: string, decimals: number, fromMs: number, minTokens: number): Promise<ProbeTransfer[]> {
+  /**
+   * `collect` receives the below-threshold logs that are not retained for tracing, without block headers (no extra RPC),
+   * up to `max` entries; batch-distribution detection orders them by block and log index.
+   */
+  async transfers(token: string, decimals: number, fromMs: number, minTokens: number,
+    collect?: { small: Omit<ProbeTransfer, "atMs">[]; max: number; minFanout: number; truncated?: boolean }): Promise<ProbeTransfer[]> {
     const latest = await this.latest();
     const latestMs = await this.blockTime(latest);
     const first = await this.blockAt(fromMs, latest, latestMs);
@@ -190,6 +202,28 @@ export class ChainReader {
     // Small movements at intermediaries consume/add inventory, but cannot seed a reportable path.
     const intermediaries = new Set([...largeReceivers].filter(a => largeSenders.has(a)));
     const retained = events.filter(t => !t.inventoryOnly || intermediaries.has(t.from) || intermediaries.has(t.to));
+    if (collect) {
+      // Keep only fan-out senders (≥ minFanout small transfers), large receivers first, then their recipients' next moves.
+      const small = events.filter(t => t.inventoryOnly && !intermediaries.has(t.from) && !intermediaries.has(t.to));
+      const fanout = new Map<string, number>();
+      for (const t of small) fanout.set(t.from, (fanout.get(t.from) ?? 0) + 1);
+      const senders = new Set([...fanout].filter(([, n]) => n >= collect.minFanout).map(([a]) => a));
+      const tiers = [
+        small.filter(t => senders.has(t.from) && largeReceivers.has(t.from)),
+        small.filter(t => senders.has(t.from) && !largeReceivers.has(t.from)),
+      ];
+      const kept = new Set<string>();
+      for (const tier of tiers) for (const t of tier) {
+        if (collect.small.length >= collect.max) { collect.truncated = true; break; }
+        collect.small.push(untimed(t));
+        kept.add(t.to);
+      }
+      for (const t of small) {
+        if (!kept.has(t.from) || senders.has(t.from)) continue;
+        if (collect.small.length >= collect.max) { collect.truncated = true; break; }
+        collect.small.push(untimed(t));
+      }
+    }
     const blocks = new Map<number,string>();
     for (const t of retained) {
       if (blocks.has(t.blockNumber) && blocks.get(t.blockNumber) !== t.blockHash) throw new Error(`${this.chain} inconsistent block hashes`);
@@ -202,7 +236,7 @@ export class ChainReader {
 
 const CHAIN_BY_PLATFORM: Record<string, ProbeChain> = { ethereum: "ethereum", "binance-smart-chain": "bsc", base: "base" };
 
-export type ContractInfo = { coingeckoId: string; contracts: { chain: ProbeChain; address: string }[] };
+export type ContractInfo = { coingeckoId: string; contracts: { chain: ProbeChain; address: string }[]; unsupported?: string[] };
 
 /**
  * Binance perp base asset → EVM contracts via CoinGecko search (exact symbol, best market-cap rank). Ambiguous
@@ -220,7 +254,8 @@ export async function lookupContracts(symbol: string, fetchImpl: FetchLike): Pro
   const contracts = Object.entries(platforms)
     .filter(([p, a]) => CHAIN_BY_PLATFORM[p] && /^0x[0-9a-fA-F]{40}$/.test(a))
     .map(([p, a]) => ({ chain: CHAIN_BY_PLATFORM[p], address: a.toLowerCase() }));
-  return { coingeckoId: hit.id, contracts };
+  const unsupported = Object.entries(platforms).filter(([p, a]) => p && a && !CHAIN_BY_PLATFORM[p]).map(([p]) => p);
+  return unsupported.length ? { coingeckoId: hit.id, contracts, unsupported } : { coingeckoId: hit.id, contracts };
 }
 
 /** Perp symbol → base asset (`1000PEPEUSDT` → PEPE with a 1000× price factor). */

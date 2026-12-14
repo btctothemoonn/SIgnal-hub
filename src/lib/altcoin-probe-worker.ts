@@ -9,8 +9,10 @@ import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
 import { buildProbeCase, CASE_RULES, shouldPush } from "./altcoin-probe-case.ts";
 import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike } from "./altcoin-probe-chain.ts";
 import { createLabelLookup, openProbeLabelDb } from "./altcoin-probe-labels.ts";
-import { probeSafe, sharedOwners, type SafeInfo } from "./altcoin-probe-safe.ts";
+import { probeSafe, sharedOwners } from "./altcoin-probe-safe.ts";
 import { traceTransfers, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
+import { DISPERSAL_RULES, detectDispersals, mergeDispersals, type DispersalEvent } from "./altcoin-probe-dispersal.ts";
+import { MULTISIG_RULES, buildClusters, clusterEntries, mergeClusterEntries, type ClusterEntry, type SafeOwnerSnapshot } from "./altcoin-probe-multisig.ts";
 import type { LabelLookup, ProbeCase, ProbeChain, ProbeEntity, ProbeSnapshot } from "./altcoin-probe-types.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
@@ -25,6 +27,10 @@ export const PROBE_RULES = {
   minTransferUsd: 20_000,
   maxNewCasesPerCycle: 4,
   maxCasesPerCycle: 8,
+  /** Safe probes per chain per case scan (flow sources first, then large withdrawal recipients); results are cached. */
+  maxSafeProbes: 6,
+  /** Below-threshold logs kept per chain scan for batch-distribution detection (no block headers are fetched for them). */
+  maxSmallTransfers: 5000,
   contractCacheMs: 7 * 24 * 3600_000,
   ruleVersion: PROBE_ATTRIBUTION_VERSION,
 } as const;
@@ -88,12 +94,36 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     saveContracts(symbol: string, list: { chain: ProbeChain; address: string }[] | null, nowMs: number) {
       db.prepare("INSERT OR REPLACE INTO probe_contracts (symbol,json,checked_at) VALUES (?,?,?)").run(symbol, list ? JSON.stringify(list) : null, nowMs);
     },
+    /** Per-case ledger (batch distributions + Safe withdrawals) that outlives the 24h log window; JSON in probe_meta. */
+    ledger(caseId: string): ProbeLedger {
+      const raw = (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(`ledger:${caseId}`) as { v: string } | undefined)?.v;
+      const parsed = raw ? JSON.parse(raw) as Partial<ProbeLedger> : {};
+      return { dispersals: parsed.dispersals ?? [], clusterEntries: parsed.clusterEntries ?? [] };
+    },
+    saveLedger(caseId: string, ledger: ProbeLedger) {
+      db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(`ledger:${caseId}`, JSON.stringify(ledger));
+    },
+    /** Safe probe result cache: a snapshot, or `null` for "not a Safe"; undefined when absent or older than the TTL. */
+    safe(chain: ProbeChain, address: string, nowMs: number): SafeOwnerSnapshot | null | undefined {
+      const raw = (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(`safe:${chain}:${address.toLowerCase()}`) as { v: string } | undefined)?.v;
+      if (!raw) return undefined;
+      const row = JSON.parse(raw) as { observedAtMs: number; snapshot: SafeOwnerSnapshot | null };
+      return nowMs - row.observedAtMs > MULTISIG_RULES.ownerCacheMs ? undefined : row.snapshot;
+    },
+    saveSafe(chain: ProbeChain, address: string, snapshot: SafeOwnerSnapshot | null, nowMs: number) {
+      db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(`safe:${chain}:${address.toLowerCase()}`, JSON.stringify({ observedAtMs: nowMs, snapshot }));
+    },
+    pruneMeta(nowMs: number) {
+      db.prepare(`DELETE FROM probe_meta WHERE k LIKE 'ledger:%' AND substr(k, 8) NOT IN (SELECT id FROM probe_cases WHERE opened_at > ?)`).run(nowMs - PROBE_RULES.caseTtlMs);
+      db.prepare(`DELETE FROM probe_meta WHERE k LIKE 'safe:%' AND json_extract(v, '$.observedAtMs') < ?`).run(nowMs - MULTISIG_RULES.ownerCacheMs);
+    },
     meta(k: string) { return (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(k) as { v: string } | undefined)?.v ?? null; },
     setMeta(k: string, v: string) { db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(k, v); },
     close() { db.close(); },
   };
 }
 export type ProbeStore = ReturnType<typeof openProbeStore>;
+export type ProbeLedger = { dispersals: DispersalEvent[]; clusterEntries: ClusterEntry[] };
 
 /** What the /alerts page renders. Cases without a card (nothing notable on chain) are left out. */
 export function readProbeSnapshot(nowMs = Date.now(), store?: ProbeStore): ProbeSnapshot {
@@ -105,6 +135,7 @@ export function readProbeSnapshot(nowMs = Date.now(), store?: ProbeStore): Probe
       generatedAtMs: Number(s.meta("generatedAt") ?? 0) || nowMs,
       dayVerdict: cases.length ? s.meta(PROBE_ATTRIBUTION_VERSION + ":dayVerdict") : null,
       cases, calendar: JSON.parse(s.meta("calendar") ?? "[]"), errors: JSON.parse(s.meta("errors") ?? "[]"),
+      coverage: JSON.parse(s.meta("coverage") ?? "[]"),
     };
   } finally { if (own) s.close(); }
 }
@@ -122,17 +153,36 @@ export function pickTriggers(board: { symbol: string; stage: string }[], tickers
   return [...out.values()];
 }
 
-/** Wrap the label DB with Safe probing for the few source addresses that matter. */
-async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: string[], fetchImpl: FetchLike, env: EnvLike): Promise<LabelLookup> {
-  const safes = new Map<string, SafeInfo>();
-  for (const a of addresses.slice(0, 6)) {
+/**
+ * Wrap the label DB with Safe probing for the few addresses that matter: flow sources first, then large withdrawal
+ * recipients, at most PROBE_RULES.maxSafeProbes per chain scan. Results (owners, threshold, token balance) are cached in
+ * probe_meta for MULTISIG_RULES.ownerCacheMs, so rescans every 15 minutes do not repeat the eth_calls.
+ */
+async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: string[], ctx: {
+  fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; nowMs: number; reader: ChainReader; token: string; decimals: number;
+}): Promise<{ lookup: LabelLookup; safes: Map<string, SafeOwnerSnapshot> }> {
+  const safes = new Map<string, SafeOwnerSnapshot>();
+  for (const a of addresses.slice(0, PROBE_RULES.maxSafeProbes)) {
     if (base(chain, a)?.walletSimple) continue;
+    const cached = ctx.store.safe(chain, a, ctx.nowMs);
+    if (cached !== undefined) { if (cached) safes.set(a, cached); continue; }
     try {
-      const info = await probeSafe(chain, a, { rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: fetchImpl });
-      if (info) safes.set(a, info);
-    } catch { /* not decisive; leave unlabelled */ }
+      const info = await probeSafe(chain, a, { rpcUrls: { [chain]: probeRpcUrls(chain, ctx.env)[0] }, fetcher: ctx.fetchImpl });
+      let snapshot: SafeOwnerSnapshot | null = null;
+      if (info) {
+        let balance: number | null = null;
+        try {
+          const raw = BigInt(await ctx.reader.rpc<string>("eth_call", [{ to: ctx.token, data: `0x70a08231${a.slice(2).padStart(64, "0")}` }, "latest"]));
+          const scale = BigInt(10) ** BigInt(ctx.decimals);
+          balance = Number(raw / scale) + Number(raw % scale) / Number(scale);
+        } catch { /* balance is optional */ }
+        snapshot = { chain, address: a, threshold: info.threshold, owners: info.owners, balance, observedAtMs: ctx.nowMs };
+        safes.set(a, snapshot);
+      }
+      ctx.store.saveSafe(chain, a, snapshot, ctx.nowMs);
+    } catch { /* not decisive; leave unlabelled and retry next scan */ }
   }
-  return (c, address) => {
+  const lookup: LabelLookup = (c, address) => {
     const known = base(c, address);
     const safe = safes.get(address);
     if (!safe) return known;
@@ -144,6 +194,7 @@ async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: st
     if (entity.role === "unknown") entity.role = "multisig";
     return entity;
   };
+  return { lookup, safes };
 }
 
 /** Activity can annotate a large receipt only after the exchange trace has found no qualifying deposit. */
@@ -164,15 +215,21 @@ export async function activeReceipts(reader: ChainReader, trace: TraceResult, tr
   return [];
 }
 
-async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number> }) {
+async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number>; ledger: ProbeLedger; notes: string[] }) {
   const { asset } = perpBase(row.perp);
   let contracts = ctx.store.contracts(asset, ctx.nowMs);
   if (contracts === undefined) {
     const info = await lookupContracts(asset, ctx.fetchImpl);
     contracts = info?.contracts.length ? info.contracts : null;
     ctx.store.saveContracts(asset, contracts, ctx.nowMs);
+    ctx.store.setMeta(`unsupported:${asset}`, JSON.stringify(info?.unsupported ?? []));
   }
-  if (!contracts) return null;
+  const unsupported = JSON.parse(ctx.store.meta(`unsupported:${asset}`) ?? "[]") as string[];
+  const unsupportedNote = unsupported.length ? `暂不支持的链：${unsupported.slice(0, 4).join("、")}，这些链上的转账未追踪` : null;
+  if (!contracts) {
+    ctx.notes.push(`${asset}：${unsupportedNote ?? "未找到 ETH/BSC/Base 合约"}，未做链上追踪`);
+    return null;
+  }
   const closes = await binanceCloses(row.perp, ctx.fetchImpl);
   const { factor } = perpBase(row.perp);
   const price = (closes.at(-1)?.[1] ?? 0) / factor;
@@ -185,18 +242,45 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
     const decimals = await reader.decimals(address);
     let totalSupply: number | null = null;
     try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }
-    const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price);
-    if (!transfers.length) continue;
+    const collect = { small: [] as Omit<ProbeTransfer, "atMs">[], max: PROBE_RULES.maxSmallTransfers, minFanout: DISPERSAL_RULES.minRecipients, truncated: false };
+    const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price, collect);
+    const stored = ctx.ledger.clusterEntries.some(e => e.chain === chain && e.contract === address)
+      || ctx.ledger.dispersals.some(d => d.chain === chain && d.contract === address);
+    if (!transfers.length && !stored) continue;
     const labelled = ctx.lookup;
     const first = traceTransfers(chain, transfers, labelled);
     const sources = first.flows.flatMap(f => f.sources);
-    const lookup = sources.length ? await enrichSources(chain, labelled, sources, ctx.fetchImpl, ctx.env) : labelled;
-    const trace = sources.length ? traceTransfers(chain, transfers, lookup) : first;
+    const recipients = first.withdrawals
+      .filter(w => !first.nodes.get(w.to)?.entity && w.amount * price >= CASE_RULES.minUsd / 2)
+      .sort((a, b) => b.amount - a.amount).map(w => w.to);
+    const candidates = [...new Set([...sources, ...recipients])];
+    const enriched = candidates.length
+      ? await enrichSources(chain, labelled, candidates, { ...ctx, reader, token: address, decimals })
+      : { lookup: labelled, safes: new Map<string, SafeOwnerSnapshot>() };
+    const lookup = enriched.lookup;
+    const trace = candidates.length ? traceTransfers(chain, transfers, lookup) : first;
+    // Batch distributions and same-signer Safe withdrawals accumulate in the case ledger (bounded, stored in SQLite).
+    ctx.ledger.dispersals = mergeDispersals(ctx.ledger.dispersals,
+      detectDispersals({ chain, contract: address, trace, transfers, small: collect.small, lookup, nowMs: ctx.nowMs }), ctx.nowMs);
+    ctx.ledger.clusterEntries = mergeClusterEntries(ctx.ledger.clusterEntries,
+      clusterEntries({ chain, contract: address, trace, safes: enriched.safes }), ctx.nowMs);
+    const entries = ctx.ledger.clusterEntries.filter(e => e.chain === chain && e.contract === address);
+    const balances = new Map<string, SafeOwnerSnapshot>();
+    for (const e of entries) {
+      const snap = enriched.safes.get(e.safe) ?? ctx.store.safe(chain, e.safe, ctx.nowMs);
+      if (snap) balances.set(e.safe, snap);
+    }
     const hl = sources[0] ? await hyperliquidPosition(sources[0], asset, ctx.fetchImpl) : null;
+    const coverage = [
+      ...(unsupportedNote ? [unsupportedNote] : []),
+      ...(collect.truncated ? [`小额转账超过 ${PROBE_RULES.maxSmallTransfers} 笔，批量分发只统计前 ${PROBE_RULES.maxSmallTransfers} 笔`] : []),
+    ];
     const card = buildProbeCase({
       symbol: asset, chain, contract: address, trigger: row.trigger, nowMs: ctx.nowMs, openedAtMs: row.openedAtMs, price,
       change24hPct: ctx.change24h.get(row.perp) ?? 0, totalSupply, closes: tokenCloses, trace, positioning, hlPosition: hl,
       activeReceipts: await activeReceipts(reader, trace, transfers, price),
+      dispersals: ctx.ledger.dispersals.filter(d => d.chain === chain && d.contract === address),
+      clusters: buildClusters(entries, balances), coverage,
     });
     if (!card) continue;
     if (!best) best = card;
@@ -207,9 +291,16 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
   return best;
 }
 
+/** Reason text for a failed case scan; rate limits and spent budgets keep the previous card. */
+export function describeScanError(symbol: string, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const limited = /budget used up|HTTP 429|rate.?limit|too many requests/i.test(message);
+  return `${symbol}: ${limited ? `节点限流或请求预算用尽（${message}），本轮保留上一版卡片` : message}`.slice(0, 200);
+}
+
 /** MiniMax rewrites verdict / why / next from the card's own facts; on any failure the rule text stays. */
 export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchLike): Promise<ProbeCase> {
-  if (card.tag === "大额转入") return card;
+  if (card.tag === "大额转入" || card.tag === "交易所内部归集") return card;
   const providers = getAlphaSummaryProviderCandidates(env);
   if (!providers.length) return card;
   const facts = { symbol: card.symbol, tag: card.tag, headline: card.headline, detail: card.detail, change24hPct: card.change24hPct,
@@ -265,6 +356,8 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
   let opened = 0, carded = 0, pushed = 0;
   try {
     store.headers.prune(nowMs - PROBE_RULES.windowMs);
+    store.pruneMeta(nowMs);
+    const notes: string[] = [];
     const signals = openMarketSignalsStore(marketSignalsDbPath(env));
     let board: { symbol: string; stage: string }[] = [];
     try { board = signals.readRunnerSnapshot()?.coins ?? []; } finally { signals.close(); }
@@ -283,7 +376,9 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
       const lookup = createLabelLookup(labelDb);
       for (const row of store.openCases(nowMs).slice(0, PROBE_RULES.maxCasesPerCycle)) {
         try {
-          let card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h });
+          const ledger = store.ledger(row.id);
+          let card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h, ledger, notes });
+          store.saveLedger(row.id, ledger);
           if (card) {
             card = row.card?.verdictSource === "minimax"
               && card.tag === row.card.tag
@@ -301,11 +396,12 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
             store.saveCard(row.id, card, row.pushed);
             pushed++;
           }
-        } catch (error) { errors.push(`${row.symbol}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200)); }
+        } catch (error) { errors.push(describeScanError(row.symbol, error)); }
       }
     } finally { labelDb.close(); }
     store.setMeta("generatedAt", String(nowMs));
     store.setMeta("errors", JSON.stringify(errors.slice(0, 5)));
+    store.setMeta("coverage", JSON.stringify(notes.slice(0, 8)));
   } finally { if (!input.store) store.close(); }
   return { opened, carded, pushed, errors };
 }

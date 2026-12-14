@@ -33,8 +33,21 @@ export type ExchangeFlow = {
   depositAddresses: string[];
   hops: number;
 };
+/** A deposit address (or hot wallet) moving coins into a hot wallet of the same exchange. Never an external inflow. */
+export type InternalSweep = {
+  exchange: string;
+  from: string;
+  to: string;
+  amount: number;
+  /** Part of this sweep traced back to an upstream sender; that part is already counted once in `flows`. */
+  attributed: number;
+  /** "已标注": the sending end carries an exchange label; "行为推断": inferred from observed deposit→sweep behaviour. */
+  fromStatus: "已标注" | "行为推断";
+  transfer: ProbeTransfer;
+};
 export type TraceResult = {
   nodes: Map<string, TraceNode>;
+  internalSweeps: InternalSweep[];
   flows: ExchangeFlow[];
   withdrawals: {
     exchange: string;
@@ -259,9 +272,16 @@ export function traceTransfers(
 
   const inventory: Inventory = new Map();
   const landings: Landing[] = [];
+  const internalSweeps: InternalSweep[] = [];
   for (const t of sorted) {
     const from = nodes.get(t.from)!,
       to = nodes.get(t.to)!;
+    const internal =
+      !t.inventoryOnly &&
+      to.kind === "exchange" &&
+      (from.kind === "deposit" || from.kind === "exchange") &&
+      from.exchange === to.exchange;
+    let attributed = 0;
     const receive = (path: ProbeTransfer[], amount: number) => {
       if (to.kind === "exchange" && path.length) landings.push({ exchange: to.exchange!, path, amount });
       if (to.kind === "relay" || to.kind === "deposit")
@@ -275,14 +295,33 @@ export function traceTransfers(
           lot.path.length > 0 &&
           lot.path.length < TRACE_RULES.maxHops &&
           !lot.path.some((p) => p.from === t.to);
+        if (follow) attributed += amount;
         receive(follow ? [...lot.path, t] : [], amount);
       });
       if (unfunded > 0) receive([], unfunded);
     }
+    if (internal)
+      internalSweeps.push({
+        exchange: to.exchange!,
+        from: t.from,
+        to: t.to,
+        amount: t.amount,
+        attributed,
+        fromStatus:
+          from.entity?.role === "exchange_deposit" || from.entity?.role === "exchange_hot" ? "已标注" : "行为推断",
+        transfer: t,
+      });
   }
   const groups = summarize(landings, nodes);
   const withdrawals = sorted
-    .filter((t) => !t.inventoryOnly && node(t.from).kind === "exchange" && node(t.to).kind !== "exchange")
+    // A move into another exchange's deposit address is exchange-bound, not a withdrawal to a holder.
+    .filter(
+      (t) =>
+        !t.inventoryOnly &&
+        node(t.from).kind === "exchange" &&
+        node(t.to).kind !== "exchange" &&
+        node(t.to).kind !== "deposit",
+    )
     .map((t) => ({
       exchange: node(t.from).exchange!,
       to: t.to,
@@ -293,6 +332,7 @@ export function traceTransfers(
     }));
   return {
     nodes,
+    internalSweeps,
     flows: groups.map((g) => g.flow),
     withdrawals,
     path: buildPath(groups[0]?.parts ?? [], nodes),

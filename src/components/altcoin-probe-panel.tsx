@@ -64,6 +64,9 @@ const TAG_STYLE: Record<ProbeTag, string> = {
   量化空军: "border border-warning/25 bg-warning-soft text-warning",
   做市商: "border border-line bg-workspace-surface-raised text-foreground",
   囤币: "border border-success/25 bg-success-soft text-success",
+  交易所内部归集: "border border-line bg-workspace-surface-raised text-muted",
+  集中提币后批量分发: "border border-blue-500/25 bg-blue-500/12 text-blue-600 dark:text-blue-400",
+  多签集中提币: "border border-success/25 bg-success-soft text-success",
 };
 
 const AMOUNT_TONE_CLASS: Record<ProbeCase["amountTone"], string> = {
@@ -440,6 +443,11 @@ function CaseCard({
             </span>
           </div>
           <p className="mt-1 break-words text-xs leading-relaxed text-muted">{item.detail}</p>
+          {item.coverage?.length ? (
+            <p data-probe-coverage className="mt-0.5 break-words text-[11px] leading-relaxed text-muted">
+              {item.coverage.join(" · ")}
+            </p>
+          ) : null}
         </div>
 
         {/* Right: amountTokens + approx USD + chevron */}
@@ -684,6 +692,11 @@ export function AltcoinProbePanel({ snapshot }: { snapshot: ProbeSnapshot }) {
       {snapshot.errors.length > 0 ? (
         <p data-probe-errors className="text-xs text-warning">
           部分尽调数据源异常：{snapshot.errors.join("；")}
+        </p>
+      ) : null}
+      {snapshot.coverage?.length ? (
+        <p data-probe-coverage className="text-xs text-muted">
+          未覆盖：{snapshot.coverage.join("；")}
         </p>
       ) : null}
 

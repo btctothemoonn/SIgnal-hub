@@ -26,6 +26,8 @@ export type ProbeEntity = {
   safe?: { threshold: number; owners: number; sharedOwnersWith?: string[] };
   walletSimple?: { threshold: number; owners: number };
   source: "label_db" | "own_db" | "arkham" | "inferred" | "safe_probe" | "nonce";
+  /** Where a label came from (source + verification), kept as evidence on internal sweeps. */
+  labelSource?: string;
 };
 
 export type LabelLookup = (chain: ProbeChain, address: string) => ProbeEntity | null;
@@ -61,7 +63,19 @@ export type ProbePathRow = {
   highlight: boolean;     // the hop that lands on an exchange / the key move
 };
 
-export type ProbeTag = "项目方充值" | "大户充值" | "名人买入" | "提币新地址" | "做市商" | "量化空军" | "囤币" | "大额转入";
+export type ProbeTag =
+  | "项目方充值" | "大户充值" | "名人买入" | "提币新地址" | "做市商" | "量化空军" | "囤币" | "大额转入"
+  | "交易所内部归集" | "集中提币后批量分发" | "多签集中提币";
+
+/** One deposit→hot-wallet sweep inside an exchange, with the label evidence for both ends. */
+export type ProbeInternalSweep = {
+  exchange: string;
+  from: { address: string; label: string; status: "已标注" | "行为推断"; source: string };
+  to: { address: string; label: string; source: string };
+  amount: number;
+  attributed: number;
+  transfer: ProbeTransferEvidence;
+};
 
 export type ProbeCase = {
   attributionVersion?: typeof PROBE_ATTRIBUTION_VERSION;
@@ -90,6 +104,14 @@ export type ProbeCase = {
   priceSeries: [number, number][];       // 1h closes [ms, price] over the case window
   markers: { atMs: number; amount: number; text: string }[]; // bubbles on the price line
   sources: string[];
+  /** Exchange-internal sweeps seen in this scan; never counted as external inflow. */
+  internalSweeps?: ProbeInternalSweep[];
+  /** Batch distribution summary for the 集中提币后批量分发 card (full event lives in the case ledger). */
+  dispersal?: { id: string; source: string; exchange: string | null; firstAmount: number | null; distributed: number; remaining: number | null; recipients: number; followUps: { gas: number; exchange: number; secondary: number }; scans: number; truncated: boolean };
+  /** Same-signer Safe cluster summary for the 多签集中提币 card. */
+  multisig?: { ownerKey: string; owners: number; safes: { address: string; threshold: number; withdrawn: number; balance: number | null }[]; byExchange: { exchange: string; amount: number; transfers: number }[]; total: number; firstMs: number; lastMs: number };
+  /** Why coverage is partial: missing circulating supply, rate-limited node, unsupported chain. */
+  coverage?: string[];
 };
 
 export type ProbeSnapshot = {
@@ -98,4 +120,6 @@ export type ProbeSnapshot = {
   cases: ProbeCase[];
   calendar: { atMs: number; text: string }[]; // 「接下来看」 FOMC/CPI/unlocks
   errors: string[];
+  /** Coins whose chains are not covered (e.g. Sui), shown next to errors. */
+  coverage?: string[];
 };

@@ -7,6 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
+| Claude Code | `claude/probe-onchain-phase1` | `../signal-hub-probe-onchain` | 山寨异动链上增强一期（只做免费部分）：交易所标签与内部归集（CAP）、集中提币后批量分发（O）、同签名人多签 72h 归并（CT） | `src/lib/altcoin-probe-{trace,case,labels,types,worker,chain,dispersal,multisig}.ts`、`altcoin-probe-exchange-labels.json`、`altcoin-probe-panel.tsx`（仅新标签样式与覆盖说明）、`docs/altcoin-probe.md` | 开发中：功能分支，未合并、未部署；不改库表结构，不新增 RPC 提供方。`altcoin-probe-{chain,worker}` 与 `codex/signal-reliability-dec12` 有重叠，合并时需要对齐 | 2026-12-14 UTC |
 | Codex | `codex/hub-web-cutover` | `../hub-web-cutover` | Web 切换、延时统计与后台错峰 | deploy、ops、部署脚本、后台定时与文档 | 第 1 轮五项修复待二审，真实 flock 并发、回滚与脱敏探针注入、手册状态和可选服务清单通过，未合并未部署。首版 Node 24 全量 323 文件、tsc、lint、生产构建、隔离故障与本地 Caddy 2.6.2 双端口 TLS 切换通过。旧版+独立 8 文件导出、撤销再接入与中断恢复已在本地复验（systemd 模拟）。合并前先按 [运维手册](web-cutover.md) 接入 | 2026-12-14 UTC |
 | Codex | `codex/openai-translation` | `signal-hub-openai-translation` | 按用户要求让 OpenAI 临时接手 X 与 Telegram 翻译 | translate.ts、翻译健康检查、测试及文档 | 独立开关复用首页密钥，GPT-5.4 mini 实测通过，首页总结及其他 AI 配置不变 | 2026-12-13 SGT |
 | Codex | `codex/signal-reliability-dec12` | `.worktrees/codex-signal-reliability-dec12` | 6551 定向订阅、985 复核轮转、持仓 OI、山寨尽调区块头续查、EQN、BlockBeats | `x-985-audit`、`holding-monitor-*`、`altcoin-probe-{chain,worker}`、`eqn-news-worker`、`daily-brief-independent-sources` 和相关测试 | 仅 6551 上游已按授权加入 sss_crypto，主帖、引用、回复均开启，本地名单放行，待新帖验证。其余为功能分支，未发布。Node 24.22.1 测试脚本 319 文件通过，Windows 跳过的模拟回滚另用 Git Bash 通过，两个 Linux 专用集成项未运行。Lint 和构建通过。 | 2026-12-12 |

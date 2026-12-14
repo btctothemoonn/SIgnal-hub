@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { LabelLookup, ProbeChain, ProbeEntity } from "./altcoin-probe-types.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
+import curated from "./altcoin-probe-exchange-labels.json" with { type: "json" };
 
 export type ProbeLabel = Omit<ProbeEntity, "source" | "safe" | "walletSimple"> & {
   source: "label_db" | "own_db";
@@ -23,6 +24,23 @@ const VERIFIED_ETHEREUM_LABELS = new Map<string, ProbeEntity>([
     label: "WalletSimple", role: "multisig", source: "label_db", walletSimple: { threshold: 2, owners: 3 },
   }],
 ]);
+
+type CuratedFile = { sources: Record<string, string>; rows: [ProbeChain, string, string, string, "exchange_hot" | "exchange_deposit", string][] };
+let curatedIndex: Map<string, ProbeEntity> | null = null;
+/**
+ * Exchange wallets prepared offline (scripts/offline-exchange-labels) from public sources: DefiLlama CEX adapters, the
+ * MIT dawsbot/eth-labels data and explorer name tags. Every row keeps its source key; the full text is in `labelSource`.
+ * The map holds ~1.6k rows and is built once per process, on first lookup.
+ */
+export function curatedExchangeLabel(chain: ProbeChain, address: string): ProbeEntity | null {
+  if (!curatedIndex) {
+    const file = curated as unknown as CuratedFile;
+    curatedIndex = new Map(file.rows.map(([c, a, exchange, label, role, source]) => [`${c}:${a}`, {
+      chain: c, address: a, label, role, exchange, source: "label_db" as const, labelSource: file.sources[source] ?? source,
+    }]));
+  }
+  return curatedIndex.get(`${chain}:${address.toLowerCase()}`) ?? null;
+}
 
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const EXCHANGES = [
@@ -110,11 +128,14 @@ export function createLabelLookup(db: DatabaseSync): LabelLookup {
   };
   return (chain, address) => {
     const own = read(chain, address);
-    if (chain === "ethereum") {
-      if (own?.source === "own_db") return own;
-      return VERIFIED_ETHEREUM_LABELS.get(address.toLowerCase()) ?? own;
-    }
+    if (own?.source === "own_db") return own;
+    const verified = chain === "ethereum" ? VERIFIED_ETHEREUM_LABELS.get(address.toLowerCase()) : undefined;
+    if (verified) return verified;
     if (own) return own;
+    // Curated exchange wallets fill the gaps of the bulk seed import (which keeps its more specific wallet names).
+    const listed = curatedExchangeLabel(chain, address);
+    if (listed) return listed;
+    if (chain === "ethereum") return null;
     // Exchanges run the same EOA hot wallets on every EVM chain, and the seed data is mostly Ethereum. Borrow only
     // exchange labels (a contract at the same address on another chain can be something else entirely).
     const eth = read("ethereum", address);

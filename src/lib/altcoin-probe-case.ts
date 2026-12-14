@@ -1,7 +1,9 @@
 // 山寨尽调: turn one coin's trace + market data into a ProbeCase card (pure; the AI only rewrites verdict/why/next).
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
-import type { ProbeCase, ProbeChain, ProbeTag } from "./altcoin-probe-types.ts";
+import type { ProbeCase, ProbeChain, ProbeInternalSweep, ProbeTag } from "./altcoin-probe-types.ts";
 import { short, wan, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
+import { summarizeFollowUps, type DispersalEvent } from "./altcoin-probe-dispersal.ts";
+import { MULTISIG_RULES, type MultisigCluster } from "./altcoin-probe-multisig.ts";
 
 export const CASE_RULES = {
   /** A flow into an exchange, or a withdrawal batch, must be worth this much to make a card. */
@@ -25,7 +27,30 @@ export type CaseInput = {
   activeReceipts?: ProbeTransfer[];
   positioning: { oiChange24hPct: number | null; retailLongShort: number | null; retailLongShortBefore: number | null; topLongShort: number | null };
   hlPosition: string | null;
+  /** Batch distributions from the case ledger (already merged across scans). */
+  dispersals?: DispersalEvent[];
+  /** Same-signer Safe clusters from the case ledger (rolling 72h). */
+  clusters?: MultisigCluster[];
+  /** Coverage gaps found by the worker (rate-limited node, unsupported chain). */
+  coverage?: string[];
 };
+
+const MAX_SWEEPS_ON_CARD = 20;
+
+function internalSweeps(trace: TraceResult): ProbeInternalSweep[] {
+  return (trace.internalSweeps ?? []).slice(0, MAX_SWEEPS_ON_CARD).map((s) => {
+    const from = trace.nodes.get(s.from)?.entity ?? null;
+    const to = trace.nodes.get(s.to)?.entity ?? null;
+    return {
+      exchange: s.exchange,
+      from: { address: s.from, label: from?.label ?? `${s.exchange} 充值地址 ${short(s.from)}`, status: s.fromStatus, source: from?.labelSource ?? (from ? from.source : "转入后 6 小时内归集（行为推断，待核实）") },
+      to: { address: s.to, label: to?.label ?? s.exchange, source: to?.labelSource ?? to?.source ?? "label_db" },
+      amount: s.amount,
+      attributed: s.attributed,
+      transfer: { ...s.transfer, chain: s.transfer.chain, creditedAmount: s.amount },
+    };
+  });
+}
 
 const pct = (v: number) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`;
 const usdWan = (v: number) => (v >= 1e8 ? `${(v / 1e8).toFixed(2)} 亿美元` : `${Math.max(1, Math.round(v / 1e4))} 万美元`);
@@ -36,6 +61,7 @@ const exchangeLabel = (trace: TraceResult, exchange: string) =>
 
 export function buildProbeCase(input: CaseInput): ProbeCase | null {
   const { trace, price } = input;
+  const sweeps = internalSweeps(trace);
   const flow = trace.flows.find(f => f.amount * price >= CASE_RULES.minUsd) ?? null;
   const supplyPct = (n: number) => (input.totalSupply ? ` · 约占总量 ${((100 * n) / input.totalSupply).toFixed(1)}%` : "");
   const high = input.closes.length ? Math.max(...input.closes.map(c => c[1])) : price;
@@ -47,6 +73,11 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
     openedAtMs: input.openedAtMs, updatedAtMs: input.nowMs, trigger: input.trigger, change24hPct: input.change24hPct, price,
     derivatives, priceSeries: input.closes, verdictSource: "rule" as const,
     sources: [`${chainName(input.chain)} 链上转账`, "地址标签库", "Safe 多签探测", "Binance 合约数据", ...(input.hlPosition ? ["Hyperliquid"] : [])],
+    coverage: [
+      input.totalSupply ? "流通量缺数据，占比按总供应量计算" : "总供应量读取失败，未计算占比",
+      ...(input.coverage ?? []),
+    ],
+    ...(sweeps.length ? { internalSweeps: sweeps } : {}),
   };
   const oiCard = { label: "币安 OI 24h", value: pos.oiChange24hPct === null ? "—" : pct(pos.oiChange24hPct), sub: pos.retailLongShort === null ? "散户多空比 —" : `散户多空比 ${pos.retailLongShort.toFixed(2)}`, tone: (pos.oiChange24hPct ?? 0) >= 0 ? "down" as const : "info" as const };
   const priceCard = { label: "币价 24h", value: pct(input.change24hPct), sub: `最高 ${fmtPrice(high)} · 现价 ${fmtPrice(price)}`, tone: input.change24hPct >= 0 ? "up" as const : "down" as const };
@@ -64,7 +95,9 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       : s0 ? `${s0.threshold}/${s0.owners} 多签 ${short(safes[0].address)}`
       : srcNodes.length > 1 ? `${srcNodes.length} 个大户地址`
       : walletSimpleText ? `${walletSimpleText} 多签 ${short(flow.sources[0])}`
-      : `${projectAttributed ? "项目方" : "大户"} ${short(flow.sources[0])}`;
+      : srcNodes[0]?.entity && srcNodes[0].entity.role !== "unknown"
+        ? `${projectAttributed ? "项目方" : srcNodes[0].entity.label} ${short(flow.sources[0])}`
+        : `未标注地址 ${short(flow.sources[0])}（身份待核实）`;
     const ex = exchangeLabel(trace, flow.exchange);
     const split = flow.depositAddresses.length > 1 ? `，拆成 ${flow.depositAddresses.length} 笔归集` : "";
     // Duration runs from the source's first send (path row 1), not from the first landing on the exchange.
@@ -100,14 +133,110 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
     };
   }
 
+  // Same-signer Safe clusters and batch distributions come from the case ledger; the larger one makes the card.
+  const cluster = (input.clusters ?? []).find(c => c.safes.length >= MULTISIG_RULES.minSafes && c.total * price >= CASE_RULES.minUsd);
+  const batch = (input.dispersals ?? []).find(d => d.chain === input.chain && (d.firstAmount ?? d.distributed) * price >= CASE_RULES.minUsd);
+  if (cluster && (!batch || cluster.total >= (batch.firstAmount ?? batch.distributed))) {
+    const amountUsd = cluster.total * price;
+    const exText = cluster.byExchange.map(x => `${x.exchange} ${wan(x.amount)}`).join("、");
+    const known = cluster.safes.filter(s => s.balance !== null);
+    const balance = known.reduce((sum, s) => sum + s.balance!, 0);
+    const headline = `${cluster.safes.length} 个签名人完全相同的多签 ${span(cluster.lastMs - cluster.firstMs)}内从 ${cluster.byExchange.length} 家交易所提出 ${wan(cluster.total)}枚`;
+    return {
+      ...common, tag: "多签集中提币", headline,
+      detail: `${exText} · ≈ ${usdWan(amountUsd)}${supplyPct(cluster.total)}`,
+      amountTokens: cluster.total, amountUsd, amountTone: "buy",
+      stats: [
+        { label: "72h 提币合计", value: `${wan(cluster.total)}枚`, sub: `约 ${usdWan(amountUsd)}${supplyPct(cluster.total)}`, tone: "up" },
+        { label: "多签余额", value: known.length ? `${wan(balance)}枚` : "—", sub: known.length === cluster.safes.length ? `${cluster.safes.length} 个 Safe · 探测时读取` : `${known.length}/${cluster.safes.length} 个 Safe 已读余额`, tone: "info" },
+        priceCard, oiCard,
+      ],
+      path: cluster.entries.map(e => ({ fromMs: e.atMs, toMs: e.atMs, from: e.exchange, to: `多签 ${short(e.safe)}`, amount: e.amount, amountText: wan(e.amount), highlight: true, transfers: [e.transfer] })),
+      markers: cluster.entries.slice(0, 8).map(e => ({ atMs: e.atMs, amount: e.amount, text: `${hm(e.atMs)} ${e.exchange} → 多签 ${short(e.safe)} ${wan(e.amount)}` })),
+      why: [
+        `${cluster.safes.length} 个 Safe 的 **${cluster.owners.length} 个签名人完全一致**（按首次观测时的签名人集合）`,
+        `72 小时内分别从 **${cluster.byExchange.map(x => x.exchange).join("、")}** 提币`,
+        "共用签名人不能单独证明是项目方，提币时价格也不等于真实成本",
+      ],
+      next: ["是否 **继续从交易所提币**", "多签余额会不会 **回流交易所**", "签名人集合有没有 **变更**"],
+      verdict: `${input.symbol} 有 ${cluster.safes.length} 个同签名人多签在 72 小时内从 ${cluster.byExchange.length} 家交易所提出 ${wan(cluster.total)}枚（约 ${usdWan(amountUsd)}）`,
+      multisig: {
+        ownerKey: cluster.ownerKey, owners: cluster.owners.length,
+        safes: cluster.safes.map(s => ({ address: s.address, threshold: s.threshold, withdrawn: s.withdrawn, balance: s.balance })),
+        byExchange: cluster.byExchange, total: cluster.total, firstMs: cluster.firstMs, lastMs: cluster.lastMs,
+      },
+    };
+  }
+  if (batch) {
+    const first = batch.firstAmount ?? batch.distributed;
+    const amountUsd = first * price;
+    const follow = summarizeFollowUps(batch);
+    const exchange = batch.origin?.exchange ?? null;
+    const headline = `${exchange ? `从 ${exchange} 提出 ${wan(first)}枚后` : `地址 ${short(batch.source)} `}向 ${batch.recipients} 个地址批量分发 ${wan(batch.distributed)}枚`;
+    const originRow = batch.origin ? [{ fromMs: batch.origin.atMs, toMs: batch.origin.atMs, from: batch.origin.exchange, to: `地址 ${short(batch.source)}`, amount: first, amountText: wan(first), highlight: false, transfers: [batch.origin] }] : [];
+    const legTimes = batch.legs.map(l => l.atMs).filter((t): t is number => t !== null);
+    const legAt = legTimes.length ? Math.min(...legTimes) : batch.origin?.atMs ?? input.nowMs;
+    return {
+      ...common, tag: "集中提币后批量分发", headline,
+      detail: `首笔 ${wan(first)}枚 · 已分发 ${wan(batch.distributed)}枚 · 剩余 ${batch.remaining === null ? "—" : wan(batch.remaining) + "枚"} · ≈ ${usdWan(amountUsd)}`,
+      amountTokens: first, amountUsd, amountTone: "neutral",
+      stats: [
+        { label: exchange ? `从 ${exchange} 首笔提币` : "分发来源", value: `${wan(first)}枚`, sub: `约 ${usdWan(amountUsd)}${supplyPct(first)}`, tone: "info" },
+        { label: "已分发", value: `${wan(batch.distributed)}枚`, sub: `剩余 ${batch.remaining === null ? "—" : wan(batch.remaining) + "枚"}`, tone: "warn" },
+        { label: "接收地址", value: `${batch.recipients} 个`, sub: `补 Gas ${follow.gas.recipients} · 回流交易所 ${follow.exchange.recipients}`, tone: "info" },
+        priceCard,
+      ],
+      path: [...originRow, {
+        fromMs: legAt, toMs: legAt, from: `地址 ${short(batch.source)}`, to: `${batch.recipients} 个未标注地址`,
+        amount: batch.distributed, amountText: `${wan(batch.distributed)}（${batch.legs.length} 笔）`, highlight: true,
+        transfers: batch.legs.map(l => ({ chain: batch.chain, tx: l.tx, blockNumber: l.blockNumber, blockHash: l.blockHash, transactionIndex: 0, logIndex: l.logIndex, atMs: l.atMs ?? 0, from: batch.source, to: l.to, rawAmount: l.rawAmount, decimals: batch.origin?.decimals ?? 0, amount: l.amount, creditedAmount: l.amount })),
+      }],
+      markers: batch.origin ? [{ atMs: batch.origin.atMs, amount: first, text: `${hm(batch.origin.atMs)} ${batch.origin.exchange} → ${short(batch.source)} ${wan(first)}` }] : [],
+      why: [
+        exchange ? `${short(batch.source)} 先从 **${exchange}** 一次提出 ${wan(first)}枚` : `${short(batch.source)} 向大量地址转出`,
+        `随后分发到 **${batch.recipients} 个未标注地址**（窗口内首次收到该币，是否新建钱包待核实）`,
+        "批量分发本身不能认定为吸筹或出货",
+      ],
+      next: ["接收地址会不会 **集中补 Gas**", "是否 **归集或回流交易所**", "剩余筹码是否继续分发"],
+      verdict: `${input.symbol} ${exchange ? `从 ${exchange} 提出 ${wan(first)}枚后` : ""}批量分发到 ${batch.recipients} 个地址，已分发 ${wan(batch.distributed)}枚`,
+      dispersal: {
+        id: batch.id, source: batch.source, exchange, firstAmount: batch.firstAmount, distributed: batch.distributed,
+        remaining: batch.remaining, recipients: batch.recipients, scans: batch.scans, truncated: batch.truncated,
+        followUps: { gas: follow.gas.recipients, exchange: follow.exchange.recipients, secondary: follow.secondary.recipients },
+      },
+    };
+  }
+
   // Withdrawals: coins leaving exchanges to unlabelled addresses (accumulation or OTC delivery).
   const receipts = input.activeReceipts ?? [];
   const activeAddress = receipts[0]?.to;
-  const big = trace.withdrawals.filter(w => w.amount * price >= CASE_RULES.minUsd / 2 && !trace.nodes.get(w.to)?.entity && w.to !== activeAddress);
+  const big = trace.withdrawals.filter(w => w.amount * price >= CASE_RULES.minUsd / 2 && holderLike(trace.nodes.get(w.to)?.entity?.role) && w.to !== activeAddress);
   const total = big.reduce((s, w) => s + w.amount, 0);
   if (!big.length || total * price < CASE_RULES.minUsd) {
     const amountTokens = receipts.reduce((sum, t) => sum + t.amount, 0);
     const amountUsd = amountTokens * price;
+    const swept = sweeps.reduce((sum, s) => sum + s.amount - s.attributed, 0);
+    if ((!activeAddress || amountUsd < CASE_RULES.minUsd) && swept * price >= CASE_RULES.minUsd) {
+      const exs = [...new Set(sweeps.map(s => s.exchange))];
+      const labelled = sweeps.filter(s => s.from.status === "已标注").length;
+      const sweptUsd = swept * price;
+      return {
+        ...common, tag: "交易所内部归集",
+        headline: `${exs.join("/")} 充值地址归集进热钱包 ${wan(swept)}枚（交易所内部，不计外部流入）`,
+        detail: `${sweeps.length} 笔 · 约 ${usdWan(sweptUsd)} · 充值端 ${labelled} 笔已标注、${sweeps.length - labelled} 笔行为推断`,
+        amountTokens: swept, amountUsd: sweptUsd, amountTone: "neutral",
+        stats: [
+          { label: "归集数量", value: `${wan(swept)}枚`, sub: `${sweeps.length} 笔`, tone: "info" },
+          { label: "两端标签", value: `${labelled}/${sweeps.length}`, sub: "充值地址 → 同所热钱包", tone: "info" },
+          priceCard, oiCard,
+        ],
+        path: sweeps.map(s => ({ fromMs: s.transfer.atMs, toMs: s.transfer.atMs, from: s.from.status === "已标注" ? s.from.label : `${s.from.label}（待核实）`, to: s.to.label, amount: s.amount, amountText: wan(s.amount), highlight: false, transfers: [s.transfer] })),
+        markers: [],
+        why: ["转出端是 **交易所充值地址**，收款端是 **同一交易所热钱包**", "这是交易所内部归集，真正的外部充值发生在更早转入充值地址时", "不计为新的外部流入"],
+        next: ["充值地址的上游来源", "热钱包后续是否大额转出"],
+        verdict: `${input.symbol} 的 ${wan(swept)}枚是 ${exs.join("/")} 内部归集，不是新的外部流入`,
+      };
+    }
     if (!activeAddress || amountUsd < CASE_RULES.minUsd) return null;
     const receiver = `未识别地址（高活跃） ${short(activeAddress)}`;
     const headline = `${receiver} 收到 ${wan(amountTokens)}枚`;
@@ -147,6 +276,11 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
     next: ["接收地址会不会 **再转回交易所**", "是否 **继续提币**", "解锁与项目方动向"],
     verdict: `${input.symbol} 有 ${wan(total)}枚（约 ${usdWan(amountUsd)}）从 ${exs.join("/")} 提到未标注地址，偏囤币信号`,
   };
+}
+
+/** Withdrawal receivers that still count as holders: unlabelled wallets and Safes found by the probe. */
+function holderLike(role: string | undefined) {
+  return role === undefined || role === "multisig" || role === "unknown" || role === "new_wallet";
 }
 
 export function shouldPush(c: ProbeCase) {
