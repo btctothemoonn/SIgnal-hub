@@ -19,9 +19,24 @@ try {
   const market = createEqnMarketClient({ fetch: async url => url.includes("exchangeInfo")
     ? Response.json({ symbols: [{ symbol: "DOGEUSDT", baseAsset: "DOGE", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] })
     : Response.json([{ universe: [{ name: "DOGE", isDelisted: true }] }, [{}]]) });
-  const env = { AI_SUMMARY_MODEL: "MiniMax-M3", AI_SUMMARY_API_KEY: "test", AI_SUMMARY_BASE_URL: "https://example.test" };
+  const shared = { AI_SUMMARY_MODEL: "MiniMax-M3", AI_SUMMARY_API_KEY: "test", AI_SUMMARY_BASE_URL: "https://example.test" };
+  const env = { ...shared, ALPHA_SUMMARY_MODEL: "gpt-6.2-sol", ALPHA_SUMMARY_API_KEY: "news-test",
+    ALPHA_SUMMARY_BASE_URL: "https://api.openai.com/v1/", ALPHA_SUMMARY_REASONING_EFFORT: "low" };
+  for (const config of [shared, { ...env, ALPHA_SUMMARY_BASE_URL: "https://example.test/v1" }, { ...env, ALPHA_SUMMARY_API_KEY: "" }]) {
+    assert.equal(await analyzeNewsPairs(store, { env: config, fetch: async () => assert.fail("Do not use shared or untrusted endpoints") }), null);
+  }
   const response = content => Response.json({ choices: [{ message: { content } }] });
-  const run = content => analyzeNewsPairs(store, { market, env, fetch: async () => response(content) });
+  const run = content => analyzeNewsPairs(store, { market, env, fetch: async (url, options) => {
+    assert.equal(url, "https://api.openai.com/v1/chat/completions");
+    assert.equal(options.headers.Authorization, "Bearer news-test");
+    const body = JSON.parse(options.body);
+    assert.equal(body.model, "gpt-6.2-sol");
+    assert.equal(body.reasoning_effort, "low");
+    assert.equal(body.response_format.type, "json_object");
+    assert.ok(body.max_completion_tokens > 0);
+    for (const key of ["temperature", "thinking", "max_tokens", "reasoning_split"]) assert.ok(!(key in body));
+    return response(content);
+  } });
   await assert.rejects(analyzeNewsPairs(store, {
     env, fetch: async () => new Response(null, { status: 402 }),
   }), { status: 402, retryAfterMs: 900000 });
