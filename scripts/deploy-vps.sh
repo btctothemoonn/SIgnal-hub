@@ -10,10 +10,20 @@ RELEASES_DIR="${SIGNAL_HUB_RELEASES_DIR:-${APP_DIR}-releases}"
 CURRENT_LINK="${SIGNAL_HUB_CURRENT_LINK:-${APP_DIR}-current}"
 
 cd "$APP_DIR"
-if [[ "${SIGNAL_HUB_DEPLOY_LOCK_HELD:-0}" != "1" ]]; then
-  exec 9>"$APP_DIR/.signal-hub-deploy.lock"
-  flock -n 9 || { echo "Another deployment is in progress" >&2; exit 75; }
+# A legacy re-exec and the timer both pass fd 9. Never trust the flag alone.
+# Reasserting flock on the same open file description never drops the lock.
+lock="$APP_DIR/.signal-hub-deploy.lock"
+if [[ "${SIGNAL_HUB_DEPLOY_LOCK_HELD:-0}" != 1 || ! /proc/$$/fd/9 -ef "$lock" ]]; then
+  exec 9>"$lock"
 fi
+flock -n -E 75 9 || {
+  status=$?
+  if (( status == 75 )); then echo "Another deployment is in progress" >&2
+  else echo "Deployment lock error (status $status)" >&2; fi
+  exit "$status"
+}
+journal="$APP_DIR/.signal-hub/web-transition"
+[[ ! -e "$journal" ]] || { echo "Unfinished web transition; see docs/web-cutover.md" >&2; exit 1; }
 "$NODE_BIN" -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 5)) { throw new Error("Signal Hub requires Node.js >=22.5.0 for node:sqlite"); } require("node:sqlite");'
 if [[ "${SIGNAL_HUB_DEPLOY_REEXEC:-0}" != "1" ]]; then
   previous_commit="$(git rev-parse HEAD)"
@@ -59,14 +69,14 @@ fi
 ln -s "$APP_DIR/.signal-hub" "$release/.signal-hub"
 
 services=(
-  signal-hub-web signal-hub-stocks-cache signal-hub-alpha-summary
+  signal-hub-stocks-cache signal-hub-alpha-summary
   signal-hub-daily-brief signal-hub-telegram
   signal-hub-monitor985 signal-hub-tiger-holdings signal-hub-holding-monitor
   signal-hub-market-volatility-rest signal-hub-market-volatility-ws
   signal-hub-market-squeeze signal-hub-market-opportunity signal-hub-watchdog
 )
 scripts=(
-  "" stocks-cache-worker.mjs alpha-summary-worker.mjs daily-brief-worker.mjs
+  stocks-cache-worker.mjs alpha-summary-worker.mjs daily-brief-worker.mjs
   telegram-pipeline-worker.mjs monitor985-worker.mjs
   tiger-holdings-worker.mjs holding-monitor-worker.mjs market-volatility-rest-worker.mjs
   market-volatility-ws-worker.mjs market-squeeze-worker.mjs market-opportunity-worker.mjs ops-watchdog-worker.mjs
@@ -109,7 +119,7 @@ fi
 activate() {
   local target="$1"
   local pending_link="${CURRENT_LINK}.pending-$$"
-  ln -s "$target" "$pending_link"
+  ln -s "$target" "$pending_link" || return 1
   mv -Tf "$pending_link" "$CURRENT_LINK"
 }
 
@@ -128,46 +138,68 @@ for service in signal-hub-douyin signal-hub-wecom-receiver signal-hub-x-hybrid; 
   fi
 done
 
+source "$APP_DIR/scripts/web-slots.sh"
+set +E  # Let failures bubble to the parent trap. Subshells must never roll back.
+candidate_started=0
+route_changed=0
+activation_started=0
 rollback() {
   local result="${1:-$?}"
-  trap - ERR
-  if [[ -n "$previous_release" ]]; then
+  trap - ERR EXIT
+  trap '' TERM INT HUP
+  local failed=0
+  if (( candidate_started )); then
+    echo "Rolling back web candidate $new_unit (status $result)" >&2
+    restore_web || { failed=1; echo "Web rollback incomplete; keep both slots and inspect $journal" >&2; }
+  else
+    echo "Web preflight interrupted before candidate startup (status $result)" >&2
+  fi
+  if (( activation_started )) && [[ -n "$previous_release" ]]; then
     echo "Deployment failed; restoring $previous_release" >&2
-    local -a rollback_services=(signal-hub-web)
+    local -a rollback_services=()
     local index service
     for index in "${!services[@]}"; do
       service="${services[$index]}"
-      if [[ "$service" == "signal-hub-web" ]]; then continue; fi
       if [[ "$service" == "signal-hub-x-pipeline" ]]; then
-        if [[ "$wss_was_enabled" == 0 ]]; then sudo systemctl disable "$service" || true; fi
+        if [[ "$wss_was_enabled" == 0 ]]; then sudo systemctl disable "$service" || failed=1; fi
         if [[ "$wss_was_active" == 0 ]]; then
-          sudo systemctl stop "$service" || true
+          sudo systemctl stop "$service" || failed=1
           continue
         fi
       fi
       if [[ -f "$previous_release/scripts/${scripts[$index]}" ]]; then
         rollback_services+=("$service")
       elif [[ "$service" == "signal-hub-eqn-news" ]]; then
-        sudo systemctl stop "$service" || true
+        sudo systemctl stop "$service" || failed=1
       else
-        sudo systemctl disable --now "$service" || true
+        sudo systemctl disable --now "$service" || failed=1
       fi
     done
     if [[ ! -f "$previous_release/scripts/web-push-worker.mjs" ]]; then
-      sudo systemctl disable --now signal-hub-web-push || true
+      sudo systemctl disable --now signal-hub-web-push || failed=1
     fi
-    activate "$previous_release"
-    sudo systemctl daemon-reload
-    sudo systemctl restart "${rollback_services[@]}" || true
-    if [[ "$retirement_started" == "1" ]]; then
-      if (( ${#retired_enabled[@]} )); then sudo systemctl enable "${retired_enabled[@]}" || true; fi
-      if (( ${#retired_active[@]} )); then sudo systemctl start "${retired_active[@]}" || true; fi
+    local current_restored=1
+    activate "$previous_release" || { failed=1; current_restored=0; }
+    sudo systemctl daemon-reload || { failed=1; current_restored=0; }
+    if (( current_restored && ${#rollback_services[@]} )); then
+      sudo systemctl restart "${rollback_services[@]}" || failed=1
     fi
+    if [[ "$current_restored" == 1 && "$retirement_started" == "1" ]]; then
+      if (( ${#retired_enabled[@]} )); then sudo systemctl enable "${retired_enabled[@]}" || failed=1; fi
+      if (( ${#retired_active[@]} )); then sudo systemctl start "${retired_active[@]}" || failed=1; fi
+    fi
+  fi
+  if (( failed )); then
+    echo "Rollback incomplete; retain web-transition for manual recovery" >&2
+  elif (( candidate_started )); then
+    rm -f "$journal"
   fi
   exit "$result"
 }
 trap rollback ERR
-trap 'rollback 143' TERM INT
+trap 'rollback 143' TERM INT HUP
+trap 'rollback 1' EXIT
+prepare_web
 
 # A final drop-in preserves existing environment, resource and security settings.
 for index in "${!services[@]}"; do
@@ -189,11 +221,7 @@ WantedBy=multi-user.target
 EOF
   fi
   sudo mkdir -p "/etc/systemd/system/$service.service.d"
-  if [[ "$service" == "signal-hub-web" ]]; then
-    command="$NODE_BIN node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3000"
-  else
-    command="$NODE_BIN --experimental-strip-types --experimental-transform-types scripts/${scripts[$index]}"
-  fi
+  command="$NODE_BIN --experimental-strip-types --experimental-transform-types scripts/${scripts[$index]}"
   sudo tee "/etc/systemd/system/$service.service.d/zz-release.conf" >/dev/null <<EOF
 [Service]
 WorkingDirectory=$CURRENT_LINK
@@ -231,6 +259,7 @@ EOF
 done
 
 deployment_activated_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+activation_started=1
 activate "$release"
 sudo systemctl daemon-reload
 if [[ "$wss_enabled" == "0" ]] && systemctl cat signal-hub-x-pipeline >/dev/null 2>&1; then
@@ -244,7 +273,7 @@ fi
 if [[ "$owned_reader_enabled" == "0" ]] && systemctl cat signal-hub-x-owned-reader >/dev/null 2>&1; then
   sudo systemctl disable --now signal-hub-x-owned-reader
 fi
-SIGNAL_HUB_DEPLOY_ACTIVATED_AT="$deployment_activated_at" "$NODE_BIN" --experimental-strip-types --experimental-transform-types scripts/check-deployment.mjs
+SIGNAL_HUB_CHECK_PORT="$new_port" SIGNAL_HUB_DEPLOY_ACTIVATED_AT="$deployment_activated_at" "$NODE_BIN" --experimental-strip-types --experimental-transform-types scripts/check-deployment.mjs
 wait_for_services() {
   local attempt service stable=0
   local -a pending
@@ -271,8 +300,16 @@ retirement_started=1
 for service in "${retired_services[@]}"; do
   sudo systemctl disable --now "$service"
 done
-trap - ERR
-trap - TERM INT
+web_probe "$new_port" "$release"
+route_changed=1
+route_web "$new_port"
+drain_web "$old_port"
+web_probe "$new_port" "$release"
+edge_probe "$new_port"
+# Commit point. Never attempt to switch traffic back to a stopped slot.
+trap - ERR EXIT TERM INT HUP
+sudo systemctl disable --now "$old_unit"
+mv -T "$journal" "$APP_DIR/.signal-hub/web-previous"
 
 # Keep the active release plus the newest older ones for rollback; never fail a live deploy over cleanup.
 keep_releases="${SIGNAL_HUB_KEEP_RELEASES:-3}"

@@ -1,3 +1,4 @@
+import { scheduleMediaSweep } from "./background-phase.mjs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Api, TelegramClient, utils } from "telegram";
@@ -662,8 +663,7 @@ async function main() {
       log("telegram_media_prune_failed", { error: String(error) });
     }
   };
-  void pruneMedia();
-  setInterval(() => { void pruneMedia(); }, TELEGRAM_MEDIA_RETENTION_INTERVAL_MS);
+  scheduleMediaSweep(pruneMedia, TELEGRAM_MEDIA_RETENTION_INTERVAL_MS);
 
   setInterval(async () => {
     try {

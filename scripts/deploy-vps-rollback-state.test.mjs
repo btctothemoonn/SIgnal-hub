@@ -13,8 +13,10 @@ try {
   mkdirSync(join(root, 'old', 'scripts'), { recursive: true });
   const fixture = `set -euo pipefail
 previous_release="$PWD/old"
-services=(signal-hub-web signal-hub-web-push)
-scripts=("" web-push-worker.mjs)
+candidate_started=0
+activation_started=1
+services=(signal-hub-web-push)
+scripts=(web-push-worker.mjs)
 retirement_started=0
 printf 1 > enabled
 printf 1 > active

@@ -14,7 +14,7 @@ assert.match(source, /set -euo pipefail/);
 assert.match(source, /require\("node:sqlite"\)/);
 assert.match(source, /git pull --ff-only origin/);
 assert.match(source, /SIGNAL_HUB_DEPLOY_REEXEC/);
-assert.ok(source.indexOf('flock -n 9') < source.indexOf('git pull --ff-only'), "lock must precede all checkout changes");
+assert.ok(source.includes('flock -n -E 75 9') && source.indexOf('flock -n -E 75 9') < source.indexOf('git pull --ff-only'), "lock must precede all checkout changes");
 assert.match(source, /SIGNAL_HUB_DEPLOY_LOCK_HELD=1/);
 assert.match(source, /\.release-commit/);
 assert.match(source, /exec env SIGNAL_HUB_DEPLOY_REEXEC=1 SIGNAL_HUB_PREVIOUS_COMMIT=/);

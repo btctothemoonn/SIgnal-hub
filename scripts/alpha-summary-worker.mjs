@@ -1,3 +1,4 @@
+import { startPrewarm } from "./background-phase.mjs";
 import { readFile } from "node:fs/promises";
 import { analyzeNewsPairs } from "../src/lib/eqn-news-ai.ts";
 import { getEqnNewsStore } from "../src/lib/eqn-news-store.ts";
@@ -121,7 +122,7 @@ async function runNewsAnalysis() {
 }
 
 if (!once && process.env.EQN_NEWS_AI_ENABLED !== "false") void runNewsAnalysis();
-await runPrewarm("startup");
+await startPrewarm(once, () => stopRequested, runPrewarm);
 
 if (once) {
   process.exit(0);

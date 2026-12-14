@@ -1,3 +1,4 @@
+import { physicalUnit } from "./web-unit.ts";
 import { execFile } from "node:child_process";
 import type { SystemdServiceState } from "./system-health.ts";
 import { SIGNAL_HUB_SYSTEMD_SERVICES } from "./signal-hub-services.ts";
@@ -15,7 +16,7 @@ function systemctl(args: string[]) {
 export async function readSystemdServiceStates(): Promise<SystemdServiceState[]> {
   if (process.platform !== "linux") return [];
   const regular = SIGNAL_HUB_SYSTEMD_SERVICES.map(async ({ name, label }) => ({
-    name, label, activeState: await systemctl(["is-active", name]) || "unknown",
+    name, label, activeState: await systemctl(["is-active", physicalUnit(name)]) || "unknown",
   }));
   return Promise.all([
     ...regular,
