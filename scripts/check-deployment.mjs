@@ -7,7 +7,9 @@ import { getXPipelineHealth } from "../src/lib/x-pipeline-store.ts";
 import { evaluateOwnedReaderReadiness } from "./owned-reader-readiness.mjs";
 
 if (existsSync(".env.local")) process.loadEnvFile(".env.local");
-const base = "http://127.0.0.1:3000";
+const port = process.env.SIGNAL_HUB_CHECK_PORT || "3000";
+if (!["3000", "3001"].includes(port)) throw new Error("Unknown web port");
+const base = "http://127.0.0.1:" + port;
 const cookie = `${ADMIN_SESSION_COOKIE}=${createAdminSessionToken()}`;
 const ownedEnabled = ["1", "true", "yes", "on"].includes((process.env.X_OWNED_READER_ENABLED || "").trim().toLowerCase());
 const activatedAt = process.env.SIGNAL_HUB_DEPLOY_ACTIVATED_AT || new Date().toISOString();

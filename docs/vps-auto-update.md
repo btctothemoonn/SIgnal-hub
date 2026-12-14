@@ -1,5 +1,6 @@
 # VPS 自动更新
 
+> 首次启用双端口前先按 [香港 VPS 接入与回滚](web-cutover.md) 预装 Caddy 和 Web unit。遇到 web-transition 必须先恢复，切勿直接触发更新。
 由 VPS systemd timer 每 5 分钟检查 GitHub `origin/main`，不依赖本机、Codex 或 AI API。PR 未合并不更新。
 
 - 只查询最新提交号；与正在运行的 release 相同就结束，不安装依赖或构建。

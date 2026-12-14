@@ -9,6 +9,7 @@ cd "$APP_DIR"
 exec 8>"$APP_DIR/.signal-hub-auto-update.lock"
 flock -n 8 || { echo "Auto update already running; skipped"; exit 0; }
 export GIT_TERMINAL_PROMPT=0
+[[ ! -e "$APP_DIR/.signal-hub/web-transition" ]] || { echo "Interrupted web transition; see docs/web-cutover.md" >&2; exit 1; }
 
 remote="$(timeout 45 git ls-remote --exit-code origin refs/heads/main)"
 read -r latest ref <<< "$remote"

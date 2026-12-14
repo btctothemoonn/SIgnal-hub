@@ -38,6 +38,14 @@ git rev-parse HEAD > "$SIGNAL_HUB_CURRENT_LINK/.release-commit"
     });
   const count=()=>existsSync(calls)?readFileSync(calls,"utf8").trim().split("\n").length:0;
   let result=run(); assert.equal(result.status,0,result.stderr); assert.match(result.stdout,/no build/); assert.equal(count(),0);
+  mkdirSync(join(app, ".signal-hub"));
+  const journal = join(app, ".signal-hub/web-transition");
+  writeFileSync(journal, "interrupted");
+  result=run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Interrupted web transition/);
+  assert.equal(count(), 0);
+  rmSync(journal);
   git("commit","--allow-empty","-qm","new version");
   result=run("success","20000000",true); assert.equal(result.status,0); assert.match(result.stdout,/already running/); assert.equal(count(),0);
   result=run("success","1000"); assert.equal(result.status,1); assert.equal(count(),0);

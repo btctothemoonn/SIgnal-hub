@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { physicalUnit } from "../src/lib/web-unit.ts";
 
 import { execFile } from "node:child_process";
 import {
@@ -15,7 +16,7 @@ function systemctlIsActive({ label, name }) {
   return new Promise((resolve) => {
     execFile(
       "systemctl",
-      ["is-active", name],
+      ["is-active", physicalUnit(name)],
       { timeout: 1200 },
       (error, stdout, stderr) => {
         const activeState = stdout.trim() || (error ? "unknown" : "active");

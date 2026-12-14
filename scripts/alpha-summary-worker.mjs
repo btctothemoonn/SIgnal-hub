@@ -1,3 +1,4 @@
+import { startPrewarm } from "./background-phase.mjs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -90,7 +91,7 @@ await loadEnv();
 installShutdownHandlers();
 
 const once = process.argv.includes("--once");
-await runPrewarm("startup");
+await startPrewarm(once, () => stopRequested, runPrewarm);
 
 if (once) {
   process.exit(0);
