@@ -12,7 +12,7 @@ const source = readFileSync(new URL("./deploy-vps.sh", import.meta.url), "utf8")
 const slots = readFileSync(new URL("./web-slots.sh", import.meta.url), "utf8");
 const retired = ["signal-hub-douyin", "signal-hub-wecom-receiver", "signal-hub-x-hybrid"];
 for (const [failure, pushEnabled, oldPush, wssEnabled = "0"] of [["none", "1", false, "1"], ["none", "0", false], ["build", "1", false], ["readiness", "1", false, "1"], ["readiness", "1", true], ["transient-service", "1", false], ["failed-service", "1", false], ["retirement", "1", false],
-  ...["timeout", "post-drain", "chunk", "busy", "wrong-version", "reload", "edge", "signal", "locked", "reverse", "recovery", "pending"].map(name => [name, "0", false])]) {
+  ...["rollback-link","rollback-reload","slot-failed","edge-status","edge-timeout","timeout", "post-drain", "chunk", "busy", "wrong-version", "reload", "edge", "signal", "locked", "reverse", "recovery", "pending"].map(name => [name, "0", false])]) {
   const root = mkdtempSync(join(tmpdir(), "signal-release-test-"));
   try {
     const app = join(root, "app");
@@ -58,6 +58,8 @@ for (const [failure, pushEnabled, oldPush, wssEnabled = "0"] of [["none", "1", f
     run("git", ["add", "scripts"]);
     run("git", ["-c", "user.name=Release Test", "-c", "user.email=release@test.invalid", "commit", "-qm", "fixture"]);
     const executable = (name, body) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\nset -e\n${body}\n`, { mode: 0o755 });
+    executable("mv", `if [[ "$TEST_FAILURE" == rollback-link && "$3" == "$SIGNAL_HUB_CURRENT_LINK" && "$(readlink "$2")" == "$TEST_OLD_RELEASE" ]]; then exit 12; fi
+exec /usr/bin/mv "$@"`);
     executable("pnpm", "exit 0");
     executable("sleep", "exit 0");
     executable("ss", `case "$1" in
@@ -66,6 +68,8 @@ for (const [failure, pushEnabled, oldPush, wssEnabled = "0"] of [["none", "1", f
   -Htn) echo drain >> "$TEST_SERVICES_LOG" ;;
 esac`);
     executable("curl", `port=$(readlink "${live}"); port=\${port#hub-}
+if [[ "$TEST_FAILURE" == edge-status ]]; then echo 'HTTP/2 502 PRIVATE'; exit 0; fi
+if [[ "$TEST_FAILURE" == edge-timeout ]]; then echo PRIVATE >&2; exit 28; fi
 if [[ "$TEST_FAILURE" == edge && "$port" == "${green}" ]]; then exit 1; fi
 if [[ "$*" == *old.js ]]; then printf old; exit 0; fi
 if [[ "$*" == *new.js ]]; then [[ "$TEST_FAILURE" != chunk ]] || exit 1; printf new; exit 0; fi
@@ -73,9 +77,12 @@ printf 'HTTP/2 200 \r\nX-Hub-Port: %s\r\n' "$port"`);
     executable("systemctl", `printf "%s\\n" "$*" >> "$TEST_SERVICES_LOG"
 case "$1" in
   show)
-    if [[ "$3" == ActiveState ]]; then echo inactive
+    if [[ "$3" == ActiveState && "$TEST_FAILURE" == slot-failed ]]; then echo failed
+    elif [[ "$3" == ActiveState ]]; then echo inactive
     elif [[ "$5" == "$TEST_OLD_UNIT" ]]; then echo 11
     else echo 22; fi ;;
+  daemon-reload)
+    if [[ "$TEST_FAILURE" == rollback-reload && "$(grep -cx daemon-reload "$TEST_SERVICES_LOG")" == 2 ]]; then exit 12; fi ;;
   reload)
     if [[ "$TEST_FAILURE" == signal && "$(readlink "${live}")" == hub-${green} ]]; then kill -TERM "$PPID"; fi
     if [[ "$TEST_FAILURE" == reload && "$(readlink "${live}")" == hub-${green} ]] || [[ "$TEST_FAILURE" == recovery ]]; then exit 1; fi ;;
@@ -121,7 +128,7 @@ case "$*" in
       if [[ "$TEST_FAILURE" == post-drain ]] && grep -qx drain "$TEST_SERVICES_LOG"; then exit 1; fi
       [[ "$TEST_FAILURE" != timeout && "$TEST_FAILURE" != wrong-version ]] || exit 1
     fi ;;
-  *"check-deployment.mjs"*) [[ "$SIGNAL_HUB_CHECK_PORT" == "${green}" ]] || exit 44; [[ "$TEST_FAILURE" != "readiness" ]] || exit 9 ;;
+  *"check-deployment.mjs"*) [[ "$SIGNAL_HUB_CHECK_PORT" == "${green}" ]] || exit 44; [[ "$TEST_FAILURE" != "readiness" && "$TEST_FAILURE" != rollback-* ]] || exit 9 ;;
 esac`);
     mkdirSync(join(root, 'enabled'));
     writeFileSync(join(root, 'enabled/signal-hub-web-push'), oldPush ? '1' : '0');
@@ -141,18 +148,32 @@ esac`);
     });
     const success = ["none", "transient-service", "reverse"].includes(failure);
     const calls = existsSync(join(root,"services.log")) ? readFileSync(join(root,"services.log"),"utf8") : "";
-    const expected = { "post-drain": 1, chunk: 1, locked: 75, signal: 143, pending: 1, busy: 1, timeout: 1, "wrong-version": 1, reload: 1, recovery: 1, edge: 1 };
+    const expected = { "rollback-link": 9, "rollback-reload": 9, "slot-failed": 1, "edge-status": 1, "edge-timeout": 1, "post-drain": 1, chunk: 1, locked: 75, signal: 143, pending: 1, busy: 1, timeout: 1, "wrong-version": 1, reload: 1, recovery: 1, edge: 1 };
     assert.equal(readlinkSync(live), "hub-" + (success ? green : blue), result.stderr);
     assert.equal(readFileSync(join(root,"enabled",oldUnit),"utf8"), success ? "0" : "1", result.stderr);
     assert.ok(!calls.split("\n").some(line => line.startsWith("restart ") && line.split(" ").includes(oldUnit)));
-    assert.equal(existsSync(join(app,".signal-hub/web-transition")), ["recovery","pending"].includes(failure), result.stderr);
+    assert.equal(existsSync(join(app,".signal-hub/web-transition")), ["recovery","pending","rollback-link","rollback-reload"].includes(failure), result.stderr);
     if (success) {
       assert.ok(calls.indexOf("drain") > calls.indexOf("reload caddy") && calls.indexOf("disable --now " + oldUnit + "\n") > calls.indexOf("drain"));
       assert.equal(readFileSync(join(root,"enabled",newUnit),"utf8"), "1");
     }
     if (failure in expected) {
       assert.equal(result.status, expected[failure], result.stdout + result.stderr + calls);
-      assert.equal(realpathSync(current), old);
+      if (failure === "rollback-link") assert.notEqual(realpathSync(current), old);
+      else assert.equal(realpathSync(current), old);
+      if (failure.startsWith("rollback-")) {
+        assert.match(result.stderr, /Rollback incomplete/);
+        assert.equal(calls.split("daemon-reload").length - 1, 2);
+        assert.equal(calls.split("\n").filter(s => s.startsWith("restart ")).length, 1);
+      }
+      const reason = { "slot-failed": /web-green failed/, busy: /port 3001 occupied/,
+        "edge-status": /Caddy login HTTP 502/, "edge-timeout": /Caddy login timeout/ }[failure];
+      if (reason) {
+        assert.match(result.stderr, reason);
+        assert.match(result.stderr, /before candidate startup/);
+        assert.doesNotMatch(result.stderr, /PRIVATE/);
+        assert.doesNotMatch(calls, /^restart |^reload |^enable --now/m);
+      }
       if (["locked","pending","busy","timeout","wrong-version"].includes(failure)) assert.doesNotMatch(calls, /^restart |^reload /m);
       if (failure === "timeout") assert.equal(calls.split("candidate-probe").length - 1, 15);
       if (failure === "recovery") assert.equal(readFileSync(join(root,"enabled",newUnit),"utf8"), "1");

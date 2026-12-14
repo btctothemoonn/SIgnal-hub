@@ -46,10 +46,16 @@ sudo -n grep -l signal-hub /etc/crontab /etc/cron.d/* || true
 ```bash
 git diff 02b0a41...HEAD -- deploy scripts src docs
 for f in scripts/{auto-update-vps,deploy-vps,web-slots}.sh; do bash -n "$f" || exit; done
-for t in scripts/{deploy-vps,deploy-vps-rollback-state,deploy-vps.integration,auto-update-vps,auto-update-vps.integration,background-phase,web-timing}.test.mjs; do
+for t in scripts/{deploy-vps,deploy-vps-rollback-state,deploy-vps.integration,deployment-lock,auto-update-vps,auto-update-vps.integration,probe-web,background-phase,web-timing}.test.mjs; do
   node --experimental-strip-types --experimental-transform-types "$t" || exit
 done
 ```
+
+## 维护窗口的共同前提
+
+接入、回滚和撤销都先停止 timer，查询 oneshot 的 ActiveState 并取得部署锁。只有查询成功且状态为 inactive 或 failed 才可继续。若为 failed，先查看 journal 确认原因，保留事故记录，经确认需要清除 systemd 的失败状态或启动速率限制时才用 `sudo -n systemctl reset-failed signal-hub-auto-update.service`。它不会删除 .signal-hub-auto-update-attempt（抑制相同 SHA 重试）或 .signal-hub/web-transition（中断恢复保护）。不要清标记绕过检查。若候选 Web 槽本身 failed，先检查对应 unit 的日志和端口，排障并另行批准后再对该空闲槽 reset-failed，绝不能把 failed 槽当成可直接复用的 inactive 槽。
+
+更新器持有自身锁和部署锁之后才判断中断记录与当前版本。手动发布期间的 timer 检查会正常跳过。继承的文件描述符 9 在拉取、脚本重新执行和切换时保持同一把锁。首次从旧版拉取时仍由旧入口先取得部署锁，新版接管并复核。第一次更新前应严格执行下节维护窗口，避免旧版检查和手动操作并发。
 
 ## 首次接入（仅获发布授权后）
 
@@ -74,7 +80,11 @@ set -euo pipefail
 cd /home/ubuntu/signal-hub
 R=/home/ubuntu/hub-reviewed
 sudo -n systemctl stop signal-hub-auto-update.timer
-test "$(systemctl show -p ActiveState --value signal-hub-auto-update)" = inactive
+update_state=$(systemctl show -p ActiveState --value signal-hub-auto-update) || { echo "Cannot query updater" >&2; exit 1; }
+case "$update_state" in
+  inactive|failed) ;;
+  *) echo "Updater busy or unknown" >&2; exit 1 ;;
+esac
 exec 9>.signal-hub-deploy.lock
 flock -n 9
 old=$(readlink -f ../signal-hub-current)
@@ -164,13 +174,17 @@ test ! -e .signal-hub/web-transition
 
 ## 中断恢复或退回上一版
 
-先停 timer 并确认更新进程退出，禁止和自动回滚并发。以下为本次 18 服务拓扑，16 个后台单元原来都 active，trader 独立不动。以下命令还需 sudo 只读核对各 MainPID 的工作目录，应全部指向 release 实体。若开关、凭据、工作目录约定、worker 清单或数据库变更，先独立审查恢复范围。核对记录里的目标 SHA、链接和目录仍存在，失败重试可能已复用槽位，校验不符不能强切。恢复入口使用当前检出中的工具，回退的是运行版本。不要回退 Git main 或清理失败标记。
+先停 timer 并确认更新进程退出，禁止和自动回滚并发。trader 独立不动。以原部署清单、.env.local 与 unit 实际状态共同决定恢复范围。web-push 仅 WEB_PUSH_ENABLED 严格为 true，x-pipeline 看 X_6551_WS_ENABLED，x-owned-reader 看 X_OWNED_READER_ENABLED（后两者接受 1、true、yes、on）。eqn-news 由独立配置管理，仅恢复原先在运行的单元。三项环境开关以本机 .env.local 为准，若另有环境覆盖则停下人工复核。四个可选项都须确认此前已启用且需要运行，脚本再筛选当前 enabled 且 active 的单元。禁用、缺失或停机的可选项不会被拉起。若与原清单不一致，在恢复前人工查明原因；涉及配置或启停变更另行审批。以下命令还需 sudo 只读核对各 MainPID 的工作目录，应全部指向 release 实体。若开关、凭据、工作目录约定、worker 清单或数据库变更，先独立审查恢复范围。核对记录里的目标 SHA、链接和目录仍存在，失败重试可能已复用槽位，校验不符不能强切。恢复入口使用当前检出中的工具，回退的是运行版本。不要回退 Git main 或清理失败标记。
 
 ```bash
 set -euo pipefail
 cd /home/ubuntu/signal-hub
 sudo -n systemctl stop signal-hub-auto-update.timer
-test "$(systemctl show -p ActiveState --value signal-hub-auto-update)" = inactive
+update_state=$(systemctl show -p ActiveState --value signal-hub-auto-update) || { echo "Cannot query updater" >&2; exit 1; }
+case "$update_state" in
+  inactive|failed) ;;
+  *) echo "Updater busy or unknown" >&2; exit 1 ;;
+esac
 exec 9>.signal-hub-deploy.lock; flock -n 9
 APP_DIR=$PWD; NODE_BIN=/usr/bin/node
 source scripts/web-slots.sh
@@ -186,7 +200,7 @@ test "$(readlink -f "$APP_DIR-web-$q")" = "$new"
 active=$(readlink -f ../signal-hub-current)
 [[ "$old" != "$new" && ( "$active" == "$old" || "$active" == "$new" ) ]]
 cat "$old/.release-commit" "$new/.release-commit"
-# 核对 old 是批准回退的版本，核实 16 个单元仍应运行。普通回滚也先写入中断保护
+# 核对 old 是批准回退的版本，核实旧版后台清单及开关。普通回滚也先写入中断保护
 if [[ "$j" == .signal-hub/web-previous ]]; then
   mv -T "$j" .signal-hub/web-transition
   j=.signal-hub/web-transition
@@ -199,25 +213,49 @@ drain_web "$q"
 edge_probe "$p"
 ln -s "$old" "../signal-hub-current.restore-$$"
 mv -Tf "../signal-hub-current.restore-$$" ../signal-hub-current
-# 包括恢复命令本身在换回 current 后中断的情形。仅恢复不在旧目录的单元
-workers=(signal-hub-{stocks-cache,alpha-summary,daily-brief,telegram,monitor985,tiger-holdings,holding-monitor,market-volatility-rest,market-volatility-ws,market-squeeze,market-opportunity,watchdog,web-push,x-pipeline,x-owned-reader,eqn-news})
-on_old() {
-  local pid
+# 恢复清单。只打印 unit 名，避免读取或打印其他配置值
+workers=(signal-hub-{stocks-cache,alpha-summary,daily-brief,telegram,monitor985,tiger-holdings,holding-monitor,market-volatility-rest,market-volatility-ws,market-squeeze,market-opportunity,watchdog})
+optional=$(env -i "$NODE_BIN" --env-file=.env.local -e '
+  const env = process.env;
+  const on = value => ["1","true","yes","on"].includes((value || "").trim().toLowerCase());
+  if (env.WEB_PUSH_ENABLED === "true") console.log("signal-hub-web-push");
+  if (on(env.X_6551_WS_ENABLED)) console.log("signal-hub-x-pipeline");
+  if (on(env.X_OWNED_READER_ENABLED)) console.log("signal-hub-x-owned-reader");
+  console.log("signal-hub-eqn-news");
+') || exit 1
+while read -r worker; do
+  enabled=$(systemctl show -p UnitFileState --value "$worker") || exit 1
+  running=$(systemctl show -p ActiveState --value "$worker") || exit 1
+  if [[ "$enabled" == enabled && "$running" == active ]]; then
+    workers+=("$worker")
+  else
+    printf 'Skip optional unit, verify manually: %s\n' "$worker"
+  fi
+done <<< "$optional"
+check_worker() {
+  local pid enabled
+  enabled=$(systemctl show -p UnitFileState --value "$1") || return 1
+  [[ "$enabled" == enabled ]] && systemctl is-active --quiet "$1" || return 1
   pid=$(systemctl show -p MainPID --value "$1") || return 1
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$1" &&
-    [[ "$(sudo -n readlink -f "/proc/$pid/cwd")" == "$old" ]]
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  worker_dir=$(sudo -n readlink -e "/proc/$pid/cwd") || return 1
+  [[ "$worker_dir" == "$old" || "$worker_dir" == "$new" ]]
 }
 restore=()
 for worker in "${workers[@]}"; do
-  on_old "$worker" || restore+=("$worker")
+  check_worker "$worker" || exit 1
+  if [[ "$worker_dir" != "$old" ]]; then restore+=("$worker"); fi
 done
 if (( ${#restore[@]} )); then
   printf 'Review restart list: %s\n' "${restore[@]}"
   read -r -p '确认清单与权限后键入 RESTORE 继续 ' answer
   test "$answer" = RESTORE
-  sudo -n systemctl restart "${restore[@]}"
+  for worker in "${restore[@]}"; do check_worker "$worker" || exit 1; done
+  sudo -n systemctl try-restart "${restore[@]}"
 fi
-for worker in "${workers[@]}"; do on_old "$worker" || exit 1; done
+for worker in "${workers[@]}"; do
+  check_worker "$worker" && [[ "$worker_dir" == "$old" ]] || exit 1
+done
 web_probe "$p" "$old"
 edge_probe "$p"
 sudo -n systemctl disable --now "$v"
@@ -227,7 +265,7 @@ mv -T "$j" .signal-hub/web-restored
 exec 9>&-
 ```
 
-回滚后保持 timer 停止，直至修复获批。若恢复中断，保留 web-transition，排除问题后从本节开头重新核验。不要在未经核实的情况下重启清单内的单元。
+回滚后保持 timer 停止，直至修复获批。如回滚日志中有 daemon-reload 失败，先查明原因，经批准后重新执行 `sudo -n systemctl daemon-reload` 并核实单元定义生效，再继续。若恢复中断，保留 web-transition，排除问题后从本节开头重新核验。不要在未经核实的情况下重启清单内的单元。
 
 ## 撤销接入及再次接入
 
@@ -237,7 +275,11 @@ exec 9>&-
 set -euo pipefail
 cd /home/ubuntu/signal-hub
 sudo -n systemctl stop signal-hub-auto-update.timer
-test "$(systemctl show -p ActiveState --value signal-hub-auto-update)" = inactive
+update_state=$(systemctl show -p ActiveState --value signal-hub-auto-update) || { echo "Cannot query updater" >&2; exit 1; }
+case "$update_state" in
+  inactive|failed) ;;
+  *) echo "Updater busy or unknown" >&2; exit 1 ;;
+esac
 exec 9>.signal-hub-deploy.lock; flock -n 9
 test ! -e .signal-hub/web-transition
 R=/home/ubuntu/hub-reviewed
@@ -275,6 +317,8 @@ exec 9>&-
 ```
 
 撤销不删除 release、.signal-hub 或 R。归档中断时先按打印的备份路径核对已移动项目，确保 Caddy 已使用原配置、3000 正常，再补齐归档并 daemon-reload。再次接入可复用经校验的相同 R，若版本变化需另建目录并相应改 R。重新从首次接入的暂停 timer、加锁和路径预检开始，不能直接恢复 timer。
+
+若要**彻底放弃双端口并恢复自动更新**，必须在 timer 保持停止时先经批准在 main 提交 revert，撤回双端口发布依赖，并核验远端 main 和 VPS 将执行的更新入口均已恢复单端口兼容。仅撤销 Caddy 和 unit 会让后续双端口预检失败。完成上述归档、复验 3000 与静态文件、核对版本和失败记录后，才可另行批准恢复 timer。本手册没有执行 revert 或授权发布。
 
 ## 响应耗时
 

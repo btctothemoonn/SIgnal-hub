@@ -10,10 +10,18 @@ RELEASES_DIR="${SIGNAL_HUB_RELEASES_DIR:-${APP_DIR}-releases}"
 CURRENT_LINK="${SIGNAL_HUB_CURRENT_LINK:-${APP_DIR}-current}"
 
 cd "$APP_DIR"
-if [[ "${SIGNAL_HUB_DEPLOY_LOCK_HELD:-0}" != "1" ]]; then
-  exec 9>"$APP_DIR/.signal-hub-deploy.lock"
-  flock -n 9 || { echo "Another deployment is in progress" >&2; exit 75; }
+# A legacy re-exec and the timer both pass fd 9. Never trust the flag alone.
+# Reasserting flock on the same open file description never drops the lock.
+lock="$APP_DIR/.signal-hub-deploy.lock"
+if [[ "${SIGNAL_HUB_DEPLOY_LOCK_HELD:-0}" != 1 || ! /proc/$$/fd/9 -ef "$lock" ]]; then
+  exec 9>"$lock"
 fi
+flock -n -E 75 9 || {
+  status=$?
+  if (( status == 75 )); then echo "Another deployment is in progress" >&2
+  else echo "Deployment lock error (status $status)" >&2; fi
+  exit "$status"
+}
 journal="$APP_DIR/.signal-hub/web-transition"
 [[ ! -e "$journal" ]] || { echo "Unfinished web transition; see docs/web-cutover.md" >&2; exit 1; }
 "$NODE_BIN" -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 5)) { throw new Error("Signal Hub requires Node.js >=22.5.0 for node:sqlite"); } require("node:sqlite");'
@@ -111,7 +119,7 @@ fi
 activate() {
   local target="$1"
   local pending_link="${CURRENT_LINK}.pending-$$"
-  ln -s "$target" "$pending_link"
+  ln -s "$target" "$pending_link" || return 1
   mv -Tf "$pending_link" "$CURRENT_LINK"
 }
 
@@ -143,6 +151,8 @@ rollback() {
   if (( candidate_started )); then
     echo "Rolling back web candidate $new_unit (status $result)" >&2
     restore_web || { failed=1; echo "Web rollback incomplete; keep both slots and inspect $journal" >&2; }
+  else
+    echo "Web preflight interrupted before candidate startup (status $result)" >&2
   fi
   if (( activation_started )) && [[ -n "$previous_release" ]]; then
     echo "Deployment failed; restoring $previous_release" >&2
@@ -168,17 +178,22 @@ rollback() {
     if [[ ! -f "$previous_release/scripts/web-push-worker.mjs" ]]; then
       sudo systemctl disable --now signal-hub-web-push || failed=1
     fi
-    activate "$previous_release"
-    sudo systemctl daemon-reload
-    if (( ${#rollback_services[@]} )); then
+    local current_restored=1
+    activate "$previous_release" || { failed=1; current_restored=0; }
+    sudo systemctl daemon-reload || { failed=1; current_restored=0; }
+    if (( current_restored && ${#rollback_services[@]} )); then
       sudo systemctl restart "${rollback_services[@]}" || failed=1
     fi
-    if [[ "$retirement_started" == "1" ]]; then
+    if [[ "$current_restored" == 1 && "$retirement_started" == "1" ]]; then
       if (( ${#retired_enabled[@]} )); then sudo systemctl enable "${retired_enabled[@]}" || failed=1; fi
       if (( ${#retired_active[@]} )); then sudo systemctl start "${retired_active[@]}" || failed=1; fi
     fi
   fi
-  if (( candidate_started && !failed )); then rm -f "$journal"; fi
+  if (( failed )); then
+    echo "Rollback incomplete; retain web-transition for manual recovery" >&2
+  elif (( candidate_started )); then
+    rm -f "$journal"
+  fi
   exit "$result"
 }
 trap rollback ERR
