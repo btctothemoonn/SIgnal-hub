@@ -1,0 +1,53 @@
+// 独立链上扫描 worker — runs on the Orca compute node only (never on the HK VPS).
+// Loop: every 30 s check which chains are due (BSC/ETH 15 min, Base 3 min by default), scan, detect, track sub-wallets,
+// push a signed snapshot to the VPS. Settings: ~/.config/signal-hub/onchain-scan.env (or ONCHAIN_SCAN_ENV_FILE).
+//   node --experimental-strip-types --experimental-transform-types scripts/onchain-scan-worker.mjs [--once] [--no-push]
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { createLabelLookup, openProbeLabelDb } from "../src/lib/altcoin-probe-labels.ts";
+import { scanDataDir } from "../src/lib/onchain-scan-config.ts";
+import { runOnchainScanTick, safeMessage } from "../src/lib/onchain-scan-runner.ts";
+import { openScanStore } from "../src/lib/onchain-scan-store.ts";
+import { installWorkerShutdown, logWorker, waitFor } from "./market-alerts-worker-runtime.mjs";
+
+async function loadEnv(path) {
+  try {
+    for (const line of (await readFile(path, "utf8")).split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t || t.startsWith("#") || !t.includes("=")) continue;
+      const key = t.slice(0, t.indexOf("=")).trim();
+      if (!process.env[key]) process.env[key] = t.slice(t.indexOf("=") + 1).trim().replace(/^["']|["']$/g, "");
+    }
+  } catch {}
+}
+
+await loadEnv(process.env.ONCHAIN_SCAN_ENV_FILE?.trim() || join(homedir(), ".config", "signal-hub", "onchain-scan.env"));
+const once = process.argv.includes("--once");
+const push = !process.argv.includes("--no-push");
+const controller = new AbortController();
+installWorkerShutdown(controller, "onchain.scan");
+const store = openScanStore();
+// Labels: the curated exchange list ships with the code; an optional copy of the VPS label DB can sit next to the store.
+const labelDb = openProbeLabelDb(process.env.ONCHAIN_SCAN_LABEL_DB?.trim() || join(scanDataDir(process.env), "probe-labels.sqlite"));
+createLabelLookup(labelDb);
+logWorker("onchain.scan.start", { db: store.path, once, push });
+do {
+  try {
+    const summary = await runOnchainScanTick({ env: process.env, fetchImpl: fetch, store, labelDb, push, force: once });
+    const scanned = summary.chains.filter((c) => c.scanned || c.error);
+    if (scanned.length || summary.push || summary.subwallets) {
+      logWorker("onchain.scan.tick", {
+        chains: scanned.map((c) => ({ chain: c.chain, logs: c.result?.logs, added: c.result?.added, from: c.result?.fromBlock, to: c.result?.toBlock, behind: c.result?.behind, cards: c.cards, dispersals: c.dispersals, clusters: c.clusters, error: c.error })),
+        prices: summary.prices, subwallets: summary.subwallets, push: summary.push,
+        usage: { day: summary.usage.day, cu: summary.usage.cu, cap: summary.usage.capCu, usd: Number(summary.usage.usd.toFixed(4)), headers: summary.usage.headerCalls, breaker: summary.usage.breaker },
+      });
+    }
+  } catch (error) {
+    logWorker("onchain.scan.error", { error: safeMessage(error) });
+    if (once) process.exitCode = 1;
+  }
+  if (!once) await waitFor(30_000, controller.signal);
+} while (!once && !controller.signal.aborted);
+labelDb.close();
+store.close();
