@@ -114,4 +114,38 @@ assert.equal(
   15000,
 );
 
+{
+  let fetches = 0;
+  let reads = 0;
+  const writes = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const cache = createTigerHoldingDataCache({
+    ttlMs: 60_000,
+    fetcher: async () => {
+      const attempt = ++fetches;
+      if (attempt === 1) throw new Error("upstream unavailable");
+      await gate;
+      return buildData("fresh");
+    },
+    readData: async () => {
+      reads++;
+      return buildData("old");
+    },
+    writeData: async (data) => { writes.push(data); },
+  });
+
+  await assert.rejects(cache.get({ force: true }), /upstream unavailable/);
+  const first = cache.get({ force: true });
+  const second = cache.get({ force: true });
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.snapshot.updatedAt, "fresh");
+  assert.equal(a, b);
+  assert.equal(await cache.get(), a);
+  assert.equal(fetches, 2);
+  assert.deepEqual(writes, [a]);
+  assert.equal(reads, 0, "a forced refresh never consumes a persisted snapshot");
+}
+
 console.log("ok - tiger holdings cache");
