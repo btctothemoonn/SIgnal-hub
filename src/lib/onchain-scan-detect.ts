@@ -473,7 +473,7 @@ export function batchRecipients(store: ScanStore, batchId: string): { address: s
 
 /** The latest exchange withdrawal into `source` within 72h before a position (the batch's origin). */
 function originBefore(store: ScanStore, chain: ProbeChain, contract: string, source: string, pos: { blockNumber: number; logIndex: number; atMs: number }) {
-  return (store.db.prepare(`SELECT * FROM withdrawal WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND (block<? OR (block=? AND log_index<?))
+  return (store.db.prepare(`SELECT * FROM withdrawal INDEXED BY withdrawal_to WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND (block<? OR (block=? AND log_index<?))
     ORDER BY block DESC, log_index DESC LIMIT 1`).get(chain, contract, source, pos.atMs - SCAN_RULES.batchLifeMs, pos.blockNumber, pos.blockNumber, pos.logIndex) as Record<string, unknown> | undefined) ?? null;
 }
 
@@ -493,7 +493,9 @@ export function openBatches(store: ScanStore, input: { chain: ProbeChain; contra
   const window = SCAN_RULES.dispersalWindowMs;
   const senders = store.db.prepare(`SELECT from_addr, MIN(at_ms) AS lo, MAX(at_ms) AS hi FROM transfer_log WHERE chain=? AND contract=? AND block>? AND block<=?
     GROUP BY from_addr`).all(chain, contract, from, upTo) as { from_addr: string; lo: number; hi: number }[];
-  const distinct = store.db.prepare(`SELECT COUNT(DISTINCT to_addr) AS n FROM transfer_log WHERE chain=? AND contract=? AND from_addr=? AND at_ms>=? AND at_ms<=? AND block<=?`);
+  // INDEXED BY: without table statistics SQLite picks the (chain, at_ms) index for "one address within a time range"
+  // and scans every log of the chain in that range, once per sender (minutes per run on a busy token).
+  const distinct = store.db.prepare(`SELECT COUNT(DISTINCT to_addr) AS n FROM transfer_log INDEXED BY transfer_log_from WHERE chain=? AND contract=? AND from_addr=? AND at_ms>=? AND at_ms<=? AND block<=?`);
   const latest = store.db.prepare("SELECT start_ms FROM batch WHERE chain=? AND contract=? AND source=? ORDER BY start_ms DESC LIMIT 1");
   let opened = 0;
   for (const s of senders) {
@@ -520,7 +522,7 @@ export function openBatches(store: ScanStore, input: { chain: ProbeChain; contra
       }
       if (!start) break;
       // A pool or router receives from many counterparties; a distributing wallet from a few.
-      const inbound = store.db.prepare(`SELECT COUNT(DISTINCT from_addr) AS n FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND at_ms<=?`)
+      const inbound = store.db.prepare(`SELECT COUNT(DISTINCT from_addr) AS n FROM transfer_log INDEXED BY transfer_log_to WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND at_ms<=?`)
         .get(chain, contract, source, start.atMs - SCAN_RULES.batchLifeMs, start.atMs + window) as { n: number };
       if (Number(inbound.n) > SCAN_RULES.maxInboundCounterparties) { skipThrough = start.atMs + window; continue; }
       const origin = originBefore(store, chain, contract, source, start);
@@ -587,7 +589,7 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
   const distributed = legs.reduce((s, l) => s + Number(l.amount), 0);
   const recipients = batchRecipients(store, batch.id);
   // Inflows to the source after the start (the origin itself is the start position and is excluded).
-  const inflows = store.db.prepare(`SELECT tx, log_index, block, amount, from_addr, at_ms FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND block>=? AND at_ms<=?`)
+  const inflows = store.db.prepare(`SELECT tx, log_index, block, amount, from_addr, at_ms FROM transfer_log INDEXED BY transfer_log_to WHERE chain=? AND contract=? AND to_addr=? AND block>=? AND at_ms<=?`)
     .all(chain, contract, source, batch.startBlock, endMs) as Record<string, unknown>[];
   let moreWithdrawn = 0, otherIn = 0;
   for (const r of inflows) {

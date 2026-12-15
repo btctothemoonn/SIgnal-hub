@@ -70,10 +70,13 @@ export function updateProfiles(store: ScanStore, chain: ProbeChain, contract: st
     applied++;
   };
   store.tx(() => {
-    const byFrom = store.db.prepare("SELECT * FROM transfer_log WHERE chain=? AND contract=? AND block<=? AND (from_addr=? OR to_addr=?) ORDER BY block, log_index");
+    // Two indexed lookups instead of "(from_addr=? OR to_addr=?)", which SQLite answers by scanning the whole contract.
+    const byFrom = store.db.prepare(`SELECT * FROM transfer_log INDEXED BY transfer_log_from WHERE chain=? AND contract=? AND from_addr=? AND block<=?
+      UNION ALL SELECT * FROM transfer_log INDEXED BY transfer_log_to WHERE chain=? AND contract=? AND to_addr=? AND block<=? AND from_addr<>?
+      ORDER BY block, log_index`);
     for (const f of focus) {
       if (f.backfilled) continue;
-      for (const r of byFrom.all(chain, contract, mark, f.address, f.address) as Record<string, unknown>[]) {
+      for (const r of byFrom.all(chain, contract, f.address, mark, chain, contract, f.address, mark, f.address) as Record<string, unknown>[]) {
         apply({ from: String(r.from_addr), to: String(r.to_addr), atMs: Number(r.at_ms), amount: Number(r.amount) } as StoredLog, f.address);
       }
       store.db.prepare("UPDATE focus_addr SET backfilled=1 WHERE chain=? AND contract=? AND address=?").run(chain, contract, f.address);

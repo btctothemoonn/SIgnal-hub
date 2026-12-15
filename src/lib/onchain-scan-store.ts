@@ -198,7 +198,7 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     logsFrom(chain: ProbeChain, contract: string, senders: readonly string[], afterBlock: number, upToBlock = Number.MAX_SAFE_INTEGER): StoredLog[] {
       if (!senders.length) return [];
       const out: StoredLog[] = [];
-      const q = db.prepare(`SELECT * FROM transfer_log WHERE chain=? AND contract=? AND block>? AND block<=? AND from_addr IN (SELECT value FROM json_each(?))
+      const q = db.prepare(`SELECT * FROM transfer_log INDEXED BY transfer_log_from WHERE chain=? AND contract=? AND block>? AND block<=? AND from_addr IN (SELECT value FROM json_each(?))
         ORDER BY block, log_index`);
       for (let i = 0; i < senders.length; i += 500) {
         out.push(...(q.all(chain, contract, afterBlock, upToBlock, JSON.stringify(senders.slice(i, i + 500))) as Record<string, unknown>[]).map(toLog));

@@ -1111,3 +1111,27 @@ test("r3 #4: the first scan past a recipient's cutoff still counts its last retu
   assert.equal(b.summary.throughMs, T0 + 145 * H);
   store.close();
 });
+
+test("query plans: every lookup of one address uses an address index, never a chain-wide time or contract scan", async () => {
+  // Shadow run 2026-12-14: without table statistics SQLite chose the (chain, at_ms) index for "this sender within 6h",
+  // so openBatches scanned the whole chain once per sender (BSC LAB: 600 senders × 0.35 s; the first run never finished).
+  const store = openScanStore(":memory:");
+  const seen = new Set();
+  const prepare = store.db.prepare.bind(store.db);
+  store.db.prepare = (sql) => { seen.add(sql); return prepare(sql); };
+  const labelDb = new DatabaseSync(":memory:");
+  const { fetchImpl } = recordedFetch("o-base-20261214.json.gz");
+  const env = { ...quietEnv, ...replayEnv, ONCHAIN_SCAN_BASE_RPC: "https://base-rpc.publicnode.com" };
+  await replayRange({ chain: "base", fromBlock: 70_300_000, toBlock: 70_345_000, prices: { O: 0.836 }, store, labelDb, fetchImpl, env });
+  const [b] = batches(store, "base", O_BASE);
+  store.focus("base", O_BASE, b.source, "test", null, Date.now());
+  updateProfiles(store, "base", O_BASE, lookup());
+  const single = [...seen].filter((sql) => /\b(transfer_log|withdrawal)\b/.test(sql) && /^\s*SELECT/i.test(sql) && /\b(from_addr|to_addr)\s*(=\s*\?|IN\s*\()/.test(sql));
+  assert.ok(single.length >= 6, `captured ${single.length} address lookups`);
+  for (const sql of single) {
+    const plan = store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => r.detail).join(" | ");
+    assert.doesNotMatch(plan, /transfer_log_time|withdrawal_time|SCAN (transfer_log|withdrawal)\b/, `${sql.replace(/\s+/g, " ")}\n  → ${plan}`);
+    assert.doesNotMatch(plan, /transfer_log_contract \(chain=\? AND contract=\?( AND block[<>]\?)*( AND block[<>]\?)?\)/, `${sql.replace(/\s+/g, " ")}\n  → ${plan}`);
+  }
+  store.close();
+});
