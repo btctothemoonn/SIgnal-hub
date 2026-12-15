@@ -7,12 +7,10 @@ import { DatabaseSync } from "node:sqlite";
 import { runWithAiProviderFallback } from "./ai-provider-fallback.ts";
 import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
 import { buildProbeCase, CASE_RULES, shouldPush } from "./altcoin-probe-case.ts";
-import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike, type TransferCollector } from "./altcoin-probe-chain.ts";
+import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike } from "./altcoin-probe-chain.ts";
 import { createLabelLookup, openProbeLabelDb } from "./altcoin-probe-labels.ts";
-import { probeSafe, sharedOwners } from "./altcoin-probe-safe.ts";
+import { probeSafe, sharedOwners, type SafeInfo } from "./altcoin-probe-safe.ts";
 import { traceTransfers, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
-import { DISPERSAL_RULES, batchRecipients, detectDispersals, mergeDispersals, resolveDispersalWindows, trackFollowUps, type DispersalEvent } from "./altcoin-probe-dispersal.ts";
-import { MULTISIG_RULES, buildClusters, clusterEntries, mergeClusterEntries, type ClusterEntry, type SafeOwnerSnapshot } from "./altcoin-probe-multisig.ts";
 import type { LabelLookup, ProbeCase, ProbeChain, ProbeEntity, ProbeSnapshot } from "./altcoin-probe-types.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
@@ -27,14 +25,6 @@ export const PROBE_RULES = {
   minTransferUsd: 20_000,
   maxNewCasesPerCycle: 4,
   maxCasesPerCycle: 8,
-  /** Safe probes per chain per case scan (flow sources first, then large withdrawal recipients); results are cached. */
-  maxSafeProbes: 6,
-  /** Below-threshold logs kept per chain scan for batch-distribution detection (no block headers are fetched for them). */
-  maxSmallTransfers: 5000,
-  /** After an outage, resume from the last fully scanned block, reading at most this many getLogs pages extra. */
-  maxBackfillPages: 40,
-  /** Ledgers, scan progress and gaps are kept this long (the multisig window). */
-  ledgerMs: 72 * 3600_000,
   contractCacheMs: 7 * 24 * 3600_000,
   ruleVersion: PROBE_ATTRIBUTION_VERSION,
 } as const;
@@ -61,12 +51,6 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     const card = json ? JSON.parse(String(json)) as ProbeCase : null;
     return card?.attributionVersion === PROBE_ATTRIBUTION_VERSION ? card : null;
   };
-  function cached<T>(k: string, nowMs: number, field: string): T | undefined {
-    const raw = (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(k) as { v: string } | undefined)?.v;
-    if (!raw) return undefined;
-    const row = JSON.parse(raw) as { observedAtMs: number } & Record<string, unknown>;
-    return nowMs - row.observedAtMs > MULTISIG_RULES.ownerCacheMs ? undefined : row[field] as T;
-  }
   const toRow = (r: Record<string, unknown>): CaseRow => ({
     id: String(r.id), symbol: String(r.symbol), perp: String(r.perp), trigger: r.trig as CaseRow["trigger"], openedAtMs: Number(r.opened_at),
     card: readCard(r.card_json), pushed: JSON.parse(String(r.pushed_json)) as string[],
@@ -83,16 +67,8 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
       },
       prune(before: number) { db.prepare("DELETE FROM probe_headers WHERE at_ms < ?").run(before); },
     },
-    /** Open cases: opened within the TTL, or renewed within it because the coin kept triggering. */
     openCases(nowMs: number) {
-      const cutoff = nowMs - PROBE_RULES.caseTtlMs;
-      return (db.prepare(`SELECT * FROM probe_cases WHERE opened_at > ?
-        OR id IN (SELECT substr(k, 9) FROM probe_meta WHERE k LIKE 'renewed:%' AND CAST(v AS INTEGER) > ?)
-        ORDER BY opened_at DESC`).all(cutoff, cutoff) as Record<string, unknown>[]).map(toRow);
-    },
-    /** Keep an open case alive instead of opening a second card for the same coin. */
-    renew(id: string, nowMs: number) {
-      db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(`renewed:${id}`, String(nowMs));
+      return (db.prepare("SELECT * FROM probe_cases WHERE opened_at > ? ORDER BY opened_at DESC").all(nowMs - PROBE_RULES.caseTtlMs) as Record<string, unknown>[]).map(toRow);
     },
     lastOpened(symbol: string) {
       const r = db.prepare("SELECT MAX(opened_at) AS t FROM probe_cases WHERE symbol=?").get(symbol) as { t: number | null };
@@ -112,79 +88,19 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     saveContracts(symbol: string, list: { chain: ProbeChain; address: string }[] | null, nowMs: number) {
       db.prepare("INSERT OR REPLACE INTO probe_contracts (symbol,json,checked_at) VALUES (?,?,?)").run(symbol, list ? JSON.stringify(list) : null, nowMs);
     },
-    /**
-     * Per-coin ledger (batch distributions + Safe withdrawals), independent of case life: a reopened case continues it.
-     * JSON in probe_meta; entries older than PROBE_RULES.ledgerMs are pruned.
-     */
-    ledger(key: string): ProbeLedger {
-      const raw = (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(`ledger:${key}`) as { v: string } | undefined)?.v;
-      const parsed = raw ? JSON.parse(raw) as Partial<ProbeLedger> : {};
-      return { dispersals: parsed.dispersals ?? [], clusterEntries: parsed.clusterEntries ?? [] };
-    },
-    saveLedger(key: string, ledger: ProbeLedger) {
-      db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(`ledger:${key}`, JSON.stringify(ledger));
-    },
-    /** Signer-set cache: `address` (current state) or `address@block` (state at that block); null means "not a Safe". */
-    safe(chain: ProbeChain, address: string, nowMs: number): SafeOwnerSnapshot | null | undefined {
-      return cached<SafeOwnerSnapshot | null>(`safe:${chain}:${address.toLowerCase()}`, nowMs, "snapshot");
-    },
-    saveSafe(chain: ProbeChain, address: string, snapshot: SafeOwnerSnapshot | null, nowMs: number) {
-      db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(`safe:${chain}:${address.toLowerCase()}`, JSON.stringify({ observedAtMs: nowMs, snapshot }));
-    },
-    /** Token balance cache, keyed by chain, token contract and holder (never shared across tokens). */
-    balance(chain: ProbeChain, token: string, address: string, nowMs: number): { balance: number; block: number; observedAtMs: number } | undefined {
-      return cached(`bal:${chain}:${token.toLowerCase()}:${address.toLowerCase()}`, nowMs, "value") ?? undefined;
-    },
-    saveBalance(chain: ProbeChain, token: string, address: string, value: { balance: number; block: number }, nowMs: number) {
-      db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(`bal:${chain}:${token.toLowerCase()}:${address.toLowerCase()}`,
-        JSON.stringify({ observedAtMs: nowMs, value: { ...value, observedAtMs: nowMs } }));
-    },
-    /** Last fully scanned block per chain and contract, plus gaps that could not be backfilled. */
-    progress(chain: ProbeChain, contract: string): ScanProgress | null {
-      const raw = (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(`progress:${chain}:${contract.toLowerCase()}`) as { v: string } | undefined)?.v;
-      return raw ? JSON.parse(raw) as ScanProgress : null;
-    },
-    saveProgress(chain: ProbeChain, contract: string, progress: ScanProgress) {
-      db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(`progress:${chain}:${contract.toLowerCase()}`, JSON.stringify(progress));
-    },
-    pruneMeta(nowMs: number) {
-      const cutoff = nowMs - PROBE_RULES.ledgerMs;
-      for (const { k, v } of db.prepare("SELECT k, v FROM probe_meta WHERE k LIKE 'ledger:%'").all() as { k: string; v: string }[]) {
-        const ledger = JSON.parse(v) as ProbeLedger;
-        const kept = {
-          dispersals: (ledger.dispersals ?? []).filter(e => e.updatedMs > cutoff),
-          clusterEntries: (ledger.clusterEntries ?? []).filter(e => e.atMs > cutoff),
-        };
-        if (!kept.dispersals.length && !kept.clusterEntries.length) db.prepare("DELETE FROM probe_meta WHERE k=?").run(k);
-        else db.prepare("UPDATE probe_meta SET v=? WHERE k=?").run(JSON.stringify(kept), k);
-      }
-      db.prepare(`DELETE FROM probe_meta WHERE (k LIKE 'safe:%' OR k LIKE 'bal:%') AND json_extract(v, '$.observedAtMs') < ?`).run(nowMs - MULTISIG_RULES.ownerCacheMs);
-      // Scan cursors are tiny (one per contract) and outlive the ledger, so a long outage still leaves a recorded gap.
-      db.prepare(`DELETE FROM probe_meta WHERE k LIKE 'progress:%' AND json_extract(v, '$.atMs') < ?`).run(nowMs - PROBE_RULES.contractCacheMs);
-      db.prepare(`DELETE FROM probe_meta WHERE k LIKE 'renewed:%' AND CAST(v AS INTEGER) < ?`).run(nowMs - PROBE_RULES.caseTtlMs);
-    },
     meta(k: string) { return (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(k) as { v: string } | undefined)?.v ?? null; },
     setMeta(k: string, v: string) { db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(k, v); },
     close() { db.close(); },
   };
 }
 export type ProbeStore = ReturnType<typeof openProbeStore>;
-export type ProbeLedger = { dispersals: DispersalEvent[]; clusterEntries: ClusterEntry[] };
-export type ScanProgress = { block: number; hash: string | null; atMs: number; gaps: { fromMs: number; toMs: number; fromBlock: number; toBlock: number }[] };
 
 /** What the /alerts page renders. Cases without a card (nothing notable on chain) are left out. */
 export function readProbeSnapshot(nowMs = Date.now(), store?: ProbeStore): ProbeSnapshot {
   const own = !store;
   const s = store ?? openProbeStore();
   try {
-    // One card per coin: overlapping cases from before case renewal keep only the most recently updated card.
-    const latest = new Map<string, ProbeCase>();
-    for (const card of s.openCases(nowMs).map(r => r.card)) {
-      if (!card) continue;
-      const prev = latest.get(card.symbol);
-      if (!prev || card.updatedAtMs > prev.updatedAtMs) latest.set(card.symbol, card);
-    }
-    const cases = [...latest.values()].sort((a, b) => b.amountUsd - a.amountUsd);
+    const cases = s.openCases(nowMs).map(r => r.card).filter((c): c is ProbeCase => !!c).sort((a, b) => b.amountUsd - a.amountUsd);
     return {
       generatedAtMs: Number(s.meta("generatedAt") ?? 0) || nowMs,
       dayVerdict: cases.length ? s.meta(PROBE_ATTRIBUTION_VERSION + ":dayVerdict") : null,
@@ -207,69 +123,22 @@ export function pickTriggers(board: { symbol: string; stage: string }[], tickers
   return [...out.values()];
 }
 
-export type SafeProbeOutcome = { cached: number; probed: number; unprobed: number; failed: string[]; historicalFallback: number };
-
-/** State that a public (pruned) node cannot serve for an old block; the current state is used and marked as such. */
-const HISTORY_UNAVAILABLE = /missing trie node|header not found|state .*(?:not available|pruned|unavailable)|historical state|archive|block not found|old data/i;
-
-/**
- * Wrap the label DB with Safe probing. Candidates are flow sources and withdrawal recipients, each with the block of
- * its first withdrawal in this scan (signers are read at that block when the node still has the state). Cached results
- * do not use the per-scan probe allowance, so the next scan reaches candidates beyond the first PROBE_RULES.maxSafeProbes.
- * Signer sets and token balances are cached separately; balances are keyed by token. Calls count against the reader budget.
- */
-async function enrichSources(chain: ProbeChain, base: LabelLookup, candidates: { address: string; block?: number }[], ctx: {
-  env: EnvLike; store: ProbeStore; nowMs: number; reader: ChainReader; token: string; decimals: number;
-}): Promise<{ lookup: LabelLookup; safes: Map<string, SafeOwnerSnapshot>; outcome: SafeProbeOutcome }> {
-  const safes = new Map<string, SafeOwnerSnapshot>();
-  const outcome: SafeProbeOutcome = { cached: 0, probed: 0, unprobed: 0, failed: [], historicalFallback: 0 };
-  const rpcUrls = { [chain]: probeRpcUrls(chain, ctx.env)[0] };
-  const probe = (address: string, blockTag?: string) => probeSafe(chain, address, { rpcUrls, blockTag, fetcher: ctx.reader.budgetedFetch });
-  for (const { address: a, block } of candidates) {
+/** Wrap the label DB with Safe probing for the few source addresses that matter. */
+async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: string[], fetchImpl: FetchLike, env: EnvLike): Promise<LabelLookup> {
+  // Safe probes go through the chain reader's budgeted fetch, so they count against its request budget.
+  const safes = new Map<string, SafeInfo>();
+  for (const a of addresses.slice(0, 6)) {
     if (base(chain, a)?.walletSimple) continue;
-    const key = block === undefined ? a : `${a}@${block}`;
-    let snapshot = ctx.store.safe(chain, key, ctx.nowMs);
-    if (snapshot !== undefined) outcome.cached++;
-    else if (outcome.probed >= PROBE_RULES.maxSafeProbes) { outcome.unprobed++; continue; }
-    else {
-      outcome.probed++;
-      try {
-        let ownersAt: "event" | "current" = "current";
-        let info = null;
-        if (block !== undefined) {
-          try { info = await probe(a, `0x${block.toString(16)}`); ownersAt = "event"; }
-          catch (error) {
-            if (!HISTORY_UNAVAILABLE.test(error instanceof Error ? error.message : String(error))) throw error;
-            outcome.historicalFallback++;
-            info = await probe(a);
-          }
-        } else info = await probe(a);
-        snapshot = info ? { chain, address: a, threshold: info.threshold, owners: info.owners, balance: null, observedAtMs: ctx.nowMs, ownersAt, ...(block !== undefined && ownersAt === "event" ? { block } : {}) } : null;
-        ctx.store.saveSafe(chain, key, snapshot, ctx.nowMs);
-      } catch (error) {
-        outcome.failed.push(error instanceof Error ? error.message : String(error));
-        continue; // not cached: retried next scan
-      }
-    }
-    if (!snapshot) continue;
-    let balance = ctx.store.balance(chain, ctx.token, a, ctx.nowMs);
-    if (!balance) {
-      try {
-        const raw = BigInt(await ctx.reader.rpc<string>("eth_call", [{ to: ctx.token, data: `0x70a08231${a.slice(2).padStart(64, "0")}` }, "latest"]));
-        const scale = BigInt(10) ** BigInt(ctx.decimals);
-        balance = { balance: Number(raw / scale) + Number(raw % scale) / Number(scale), block: ctx.reader.lastScan?.toBlock ?? 0, observedAtMs: ctx.nowMs };
-        ctx.store.saveBalance(chain, ctx.token, a, balance, ctx.nowMs);
-      } catch { /* balance is optional */ }
-    }
-    const withBalance = { ...snapshot, balance: balance?.balance ?? null, observedAtMs: balance?.observedAtMs ?? snapshot.observedAtMs };
-    safes.set(key, withBalance);
-    if (!safes.has(a) || key === a) safes.set(a, withBalance);
+    try {
+      const info = await probeSafe(chain, a, { rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: fetchImpl });
+      if (info) safes.set(a, info);
+    } catch { /* not decisive; leave unlabelled */ }
   }
-  const lookup: LabelLookup = (c, address) => {
+  return (c, address) => {
     const known = base(c, address);
     const safe = safes.get(address);
     if (!safe) return known;
-    const shared = [...safes].filter(([o]) => o !== address && !o.includes("@")).flatMap(([, s]) => sharedOwners(safe, s));
+    const shared = [...safes].filter(([o]) => o !== address).flatMap(([, s]) => sharedOwners(safe, s));
     const entity: ProbeEntity = {
       ...(known ?? { address, chain: c, label: "多签", role: "multisig" as const, source: "safe_probe" as const }),
       safe: { threshold: safe.threshold, owners: safe.owners.length, sharedOwnersWith: [...new Set(shared)] },
@@ -277,7 +146,6 @@ async function enrichSources(chain: ProbeChain, base: LabelLookup, candidates: {
     if (entity.role === "unknown") entity.role = "multisig";
     return entity;
   };
-  return { lookup, safes, outcome };
 }
 
 /** Activity can annotate a large receipt only after the exchange trace has found no qualifying deposit. */
@@ -298,8 +166,7 @@ export async function activeReceipts(reader: ChainReader, trace: TraceResult, tr
   return [];
 }
 
-type ProgressUpdate = { chain: ProbeChain; contract: string; value: ScanProgress };
-async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number>; ledger: ProbeLedger; notes: string[]; warnings: string[]; progress: ProgressUpdate[] }) {
+async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number>; notes: string[] }) {
   const { asset } = perpBase(row.perp);
   let contracts = ctx.store.contracts(asset, ctx.nowMs);
   if (contracts === undefined) {
@@ -326,81 +193,19 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
     const decimals = await reader.decimals(address);
     let totalSupply: number | null = null;
     try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }
-    // Resume from the last fully scanned block (bounded backfill); anything older than the bound is recorded as a gap.
-    const progress = ctx.store.progress(chain, address);
-    const stale = progress !== null && progress.atMs <= ctx.nowMs - PROBE_RULES.ledgerMs;
-    const resume = progress && !stale ? progress.block + 1 : undefined;
-    const watch = batchRecipients(ctx.ledger.dispersals, chain, address);
-    const collect: TransferCollector = { small: [], max: PROBE_RULES.maxSmallTransfers, minFanout: DISPERSAL_RULES.minRecipients, watch, truncated: false };
-    const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price, collect,
-      { fromBlock: resume, maxBlocks: CHAIN_SPAN[chain] * PROBE_RULES.maxBackfillPages });
-    const scan = reader.lastScan!;
-    const gaps = (progress?.gaps ?? []).filter(g => g.toMs > ctx.nowMs - PROBE_RULES.ledgerMs);
-    // Heights between the last completed scan and this one that were not read (beyond the backfill bound or the 72h
-    // ledger) stay recorded as gaps and are shown on the card.
-    if (progress && scan.fromBlock > progress.block + 1) {
-      gaps.push({ fromBlock: progress.block + 1, toBlock: scan.fromBlock - 1, fromMs: progress.atMs, toMs: await reader.blockTime(scan.fromBlock) });
-    }
-    ctx.progress.push({ chain, contract: address, value: { block: scan.toBlock, hash: scan.toHash, atMs: scan.toMs, gaps } });
-    const stored = ctx.ledger.clusterEntries.some(e => e.chain === chain && e.contract === address)
-      || ctx.ledger.dispersals.some(d => d.chain === chain && d.contract === address);
-    if (!transfers.length && !collect.small.length && !stored) continue;
+    const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price);
+    if (!transfers.length) continue;
     const labelled = ctx.lookup;
     const first = traceTransfers(chain, transfers, labelled);
     const sources = first.flows.flatMap(f => f.sources);
-    // Every tracked withdrawal (≥ the log threshold) to an unlabelled holder is a Safe candidate, at its first block.
-    const firstBlock = new Map<string, number>();
-    for (const w of first.withdrawals) {
-      if (first.nodes.get(w.to)?.entity) continue;
-      firstBlock.set(w.to, Math.min(firstBlock.get(w.to) ?? Infinity, w.transfer.blockNumber));
-    }
-    const recipients = [...firstBlock].sort((a, b) =>
-      first.withdrawals.filter(w => w.to === b[0]).reduce((s, w) => s + w.amount, 0) - first.withdrawals.filter(w => w.to === a[0]).reduce((s, w) => s + w.amount, 0));
-    const candidates = [
-      ...sources.filter(a => !firstBlock.has(a)).map(address => ({ address })),
-      ...recipients.map(([address, block]) => ({ address, block })),
-    ];
-    const enriched = candidates.length
-      ? await enrichSources(chain, labelled, candidates, { ...ctx, reader, token: address, decimals })
-      : { lookup: labelled, safes: new Map<string, SafeOwnerSnapshot>(), outcome: null };
-    const lookup = enriched.lookup;
-    const traceAll = candidates.length ? traceTransfers(chain, transfers, lookup) : first;
-    // A resumed scan may reach below the 24h window (backfill); the ledger takes all of it, the card only the window.
-    const inWindow = transfers.filter(t => t.atMs >= ctx.nowMs - PROBE_RULES.windowMs);
-    const trace = inWindow.length === transfers.length ? traceAll : traceTransfers(chain, inWindow, lookup);
-    // Batch distributions and same-signer Safe withdrawals accumulate in the per-coin ledger (bounded, in SQLite).
-    const scanned = [...transfers, ...collect.small];
-    const detectInput = { chain, contract: address, trace: traceAll, transfers, small: collect.small, lookup, nowMs: ctx.nowMs };
-    const blockTimes = await resolveDispersalWindows(detectInput, blocks => reader.verifiedTimes(blocks));
-    ctx.ledger.dispersals = mergeDispersals(ctx.ledger.dispersals, detectDispersals({ ...detectInput, blockTimes }), ctx.nowMs)
-      .map(e => e.chain === chain && e.contract === address ? trackFollowUps(e, scanned, lookup) : e);
-    ctx.ledger.clusterEntries = mergeClusterEntries(ctx.ledger.clusterEntries,
-      clusterEntries({ chain, contract: address, trace: traceAll, safes: enriched.safes }), ctx.nowMs);
-    const entries = ctx.ledger.clusterEntries.filter(e => e.chain === chain && e.contract === address);
-    const balances = new Map<string, SafeOwnerSnapshot>();
-    // Balances come only from this token's balance cache (keyed by chain, token and Safe), with their read time.
-    for (const e of entries) {
-      const held = ctx.store.balance(chain, address, e.safe, ctx.nowMs);
-      if (held) balances.set(e.safe, { chain, address: e.safe, threshold: e.threshold, owners: [], balance: held.balance, observedAtMs: held.observedAtMs });
-    }
+    const lookup = sources.length ? await enrichSources(chain, labelled, sources, reader.budgetedFetch, ctx.env) : labelled;
+    const trace = sources.length ? traceTransfers(chain, transfers, lookup) : first;
     const hl = sources[0] ? await hyperliquidPosition(sources[0], asset, ctx.fetchImpl) : null;
-    const outcome = enriched.outcome;
-    if (outcome?.failed.length) ctx.warnings.push(`${asset}: 多签探测失败 ${outcome.failed.length} 个（${outcome.failed[0].slice(0, 60)}），下轮重试`);
-    const coverage = [
-      ...(unsupportedNote ? [unsupportedNote] : []),
-      ...(collect.truncated ? [`小额转账超过 ${PROBE_RULES.maxSmallTransfers} 笔，批量分发只统计前 ${PROBE_RULES.maxSmallTransfers} 笔`] : []),
-      ...(outcome?.unprobed ? [`多签探测：还有 ${outcome.unprobed} 个提币地址本轮未探测（每轮上限 ${PROBE_RULES.maxSafeProbes}，下轮继续），多签合计可能偏低`] : []),
-      ...(outcome?.failed.length ? [`多签探测失败 ${outcome.failed.length} 个（节点限流或报错），多签合计可能偏低`] : []),
-      ...(outcome?.historicalFallback ? [`${outcome.historicalFallback} 个多签取不到事件发生时的签名人，只按当前签名人比对`] : []),
-      ...(entries.length >= MULTISIG_RULES.maxEntries ? [`多签记录超过 ${MULTISIG_RULES.maxEntries} 条，合计为至少`] : []),
-      ...gaps.map(g => `节点中断：${fmtUtc8(g.fromMs)}–${fmtUtc8(g.toMs)} 的转账未扫描，合计可能偏低`),
-    ];
     const card = buildProbeCase({
       symbol: asset, chain, contract: address, trigger: row.trigger, nowMs: ctx.nowMs, openedAtMs: row.openedAtMs, price,
       change24hPct: ctx.change24h.get(row.perp) ?? 0, totalSupply, closes: tokenCloses, trace, positioning, hlPosition: hl,
-      activeReceipts: await activeReceipts(reader, trace, inWindow, price),
-      dispersals: ctx.ledger.dispersals.filter(d => d.chain === chain && d.contract === address),
-      clusters: buildClusters(entries, balances), coverage,
+      activeReceipts: await activeReceipts(reader, trace, transfers, price),
+      coverage: unsupportedNote ? [unsupportedNote] : [],
     });
     if (!card) continue;
     if (!best) best = card;
@@ -411,9 +216,6 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
   return best;
 }
 
-const fmtUtc8 = (ms: number) => new Date(ms + 8 * 3600_000).toISOString().slice(5, 16).replace("T", " ");
-const CHAIN_SPAN: Record<ProbeChain, number> = { ethereum: 2_000, base: 5_000, bsc: 5_000 };
-
 /** Reason text for a failed case scan; rate limits and spent budgets keep the previous card. */
 export function describeScanError(symbol: string, error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
@@ -423,8 +225,8 @@ export function describeScanError(symbol: string, error: unknown) {
 
 /** MiniMax rewrites verdict / why / next from the card's own facts; on any failure the rule text stays. */
 export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchLike): Promise<ProbeCase> {
-  // Rule text is enough for the new on-chain cards; only the original inflow/withdrawal cards spend a model call.
-  if (["大额转入", "交易所内部归集", "集中提币后批量分发", "批量分发", "多签集中提币"].includes(card.tag)) return card;
+  // Internal-sweep cards keep their rule text: no model call.
+  if (card.tag === "大额转入" || card.tag === "交易所内部归集") return card;
   const providers = getAlphaSummaryProviderCandidates(env);
   if (!providers.length) return card;
   const facts = { symbol: card.symbol, tag: card.tag, headline: card.headline, detail: card.detail, change24hPct: card.change24hPct,
@@ -480,7 +282,6 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
   let opened = 0, carded = 0, pushed = 0;
   try {
     store.headers.prune(nowMs - PROBE_RULES.windowMs);
-    store.pruneMeta(nowMs);
     const notes: string[] = [];
     const signals = openMarketSignalsStore(marketSignalsDbPath(env));
     let board: { symbol: string; stage: string }[] = [];
@@ -488,16 +289,11 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
     const tickersRes = await fetchImpl("https://fapi.binance.com/fapi/v1/ticker/24hr", { signal: AbortSignal.timeout(20_000) });
     const tickers = tickersRes.ok ? await tickersRes.json() as { symbol: string; priceChangePercent: string }[] : [];
     const change24h = new Map(tickers.map(t => [t.symbol, Number(t.priceChangePercent)]));
-    const open = store.openCases(nowMs);
     for (const t of pickTriggers(board, tickers)) {
-      const symbol = perpBase(t.perp).asset;
-      // A coin that keeps triggering keeps its one case (and card) alive rather than opening a duplicate.
-      const current = open.find(r => r.symbol === symbol);
-      if (current) { store.renew(current.id, nowMs); continue; }
-      if (opened >= PROBE_RULES.maxNewCasesPerCycle) continue;
-      const last = store.lastOpened(symbol);
+      if (opened >= PROBE_RULES.maxNewCasesPerCycle) break;
+      const last = store.lastOpened(perpBase(t.perp).asset);
       if (last && nowMs - last < PROBE_RULES.reopenAfterMs) continue;
-      store.open({ id: `${symbol}-${nowMs}`, symbol, perp: t.perp, trigger: t.trigger, openedAtMs: nowMs });
+      store.open({ id: `${perpBase(t.perp).asset}-${nowMs}`, symbol: perpBase(t.perp).asset, perp: t.perp, trigger: t.trigger, openedAtMs: nowMs });
       opened++;
     }
     const labelDb = openProbeLabelDb();
@@ -505,15 +301,7 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
       const lookup = createLabelLookup(labelDb);
       for (const row of store.openCases(nowMs).slice(0, PROBE_RULES.maxCasesPerCycle)) {
         try {
-          // Ledgers are per coin, so a renewed or reopened case keeps the batches and Safe withdrawals already seen.
-          const key = `coin:${row.symbol}`;
-          const ledger = store.ledger(key);
-          const warnings: string[] = [], progress: ProgressUpdate[] = [];
-          let card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h, ledger, notes, warnings, progress });
-          store.saveLedger(key, ledger);
-          // Advance the scan cursor only once the ledger built from that scan is stored.
-          for (const p of progress) store.saveProgress(p.chain, p.contract, p.value);
-          errors.push(...warnings);
+          let card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h, notes });
           if (card) {
             card = row.card?.verdictSource === "minimax"
               && card.tag === row.card.tag

@@ -65,9 +65,6 @@ const TAG_STYLE: Record<ProbeTag, string> = {
   做市商: "border border-line bg-workspace-surface-raised text-foreground",
   囤币: "border border-success/25 bg-success-soft text-success",
   交易所内部归集: "border border-line bg-workspace-surface-raised text-muted",
-  集中提币后批量分发: "border border-blue-500/25 bg-blue-500/12 text-blue-600 dark:text-blue-400",
-  批量分发: "border border-line bg-workspace-surface-raised text-foreground",
-  多签集中提币: "border border-success/25 bg-success-soft text-success",
 };
 
 const AMOUNT_TONE_CLASS: Record<ProbeCase["amountTone"], string> = {
@@ -444,6 +441,11 @@ function CaseCard({
             </span>
           </div>
           <p className="mt-1 break-words text-xs leading-relaxed text-muted">{item.detail}</p>
+          {item.pending ? (
+            <p data-probe-pending className="mt-0.5 break-words text-[11px] leading-relaxed text-warning">
+              待核实 {item.pending.amount.toLocaleString("zh-CN", { maximumFractionDigits: 0 })} 枚（{item.pending.reasons.join("、")}），不计入外部流入
+            </p>
+          ) : null}
           {item.coverage?.length ? (
             <p data-probe-coverage className="mt-0.5 break-words text-[11px] leading-relaxed text-muted">
               {item.coverage.join(" · ")}
@@ -538,10 +540,7 @@ function CaseCard({
                             <ul className="mt-1 space-y-1 break-all">
                               {row.transfers.map(t => (
                                 <li key={t.tx + ":" + t.logIndex}>
-                                  {/* Unknown block time is stored as NaN/null: say so instead of rendering 1970. */}
-                                  {!t.timeUnknown && typeof t.atMs === "number" && Number.isFinite(t.atMs) && t.atMs > 0
-                                    ? <time dateTime={new Date(t.atMs).toISOString()}>{new Date(t.atMs).toISOString().replace("T", " ").slice(0, 19)} UTC</time>
-                                    : <span>时间未知</span>}
+                                  <time dateTime={new Date(t.atMs).toISOString()}>{new Date(t.atMs).toISOString().replace("T", " ").slice(0, 19)} UTC</time>
                                   {" · "}{tokenUnits(t.rawAmount, t.decimals)} {item.symbol}
                                   {t.creditedAmount < t.amount && <> · 其中按路径归因约 {t.creditedAmount.toLocaleString("zh-CN", {maximumSignificantDigits: 12})} 枚</>}
                                   {" · 区块 "}{t.blockNumber}

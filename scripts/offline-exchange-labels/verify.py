@@ -13,20 +13,24 @@ def call(url, payload):
     raise SystemExit('rpc failed')
 blocks = {}
 for chain, url in RPC.items():
-    # Record the height the checks ran against, so the result can be re-checked later.
-    blocks[chain] = int(call(url, {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []})['result'], 16)
     addrs = [c['address'] for c in cands]
     for i in range(0, len(addrs), 25):
         batch = addrs[i:i+25]
+        # Pin each batch to one fresh height (pruned public nodes keep only recent state) and record it, so every
+        # result names the block it was checked at and can be re-checked later.
+        height = int(call(url, {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []})['result'], 16)
+        tag = hex(height)
+        lo, hi = blocks.get(chain, (height, height))
+        blocks[chain] = (min(lo, height), max(hi, height))
         payload = []
         for j, a in enumerate(batch):
-            payload.append({'jsonrpc': '2.0', 'id': 2*j, 'method': 'eth_getCode', 'params': [a, 'latest']})
-            payload.append({'jsonrpc': '2.0', 'id': 2*j+1, 'method': 'eth_getTransactionCount', 'params': [a, 'latest']})
+            payload.append({'jsonrpc': '2.0', 'id': 2*j, 'method': 'eth_getCode', 'params': [a, tag]})
+            payload.append({'jsonrpc': '2.0', 'id': 2*j+1, 'method': 'eth_getTransactionCount', 'params': [a, tag]})
         res = {r['id']: r.get('result') for r in call(url, payload)}
         for j, a in enumerate(batch):
             code, nonce = res.get(2*j), res.get(2*j+1)
             # A missing result stays None; build.py skips it (never read as "no contract").
-            out.setdefault(a, {})[chain] = {'contract': None if code is None else code not in ('0x', '0x0'), 'nonce': None if nonce is None else int(nonce, 16)}
+            out.setdefault(a, {})[chain] = {'contract': None if code is None else code not in ('0x', '0x0'), 'nonce': None if nonce is None else int(nonce, 16), 'block': height}
         time.sleep(0.3)
     print(chain, 'done', file=sys.stderr)
 json.dump({'blocks': blocks, 'addresses': out}, open(f'{S}/verify.json', 'w'))

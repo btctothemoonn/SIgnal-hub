@@ -2,19 +2,10 @@
 // Binance perp closes and positioning. Every read is bounded so one slow coin cannot stall the cycle.
 import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { ProbeTransfer } from "./altcoin-probe-trace.ts";
-import type { UntimedTransfer } from "./altcoin-probe-dispersal.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { probeMarketData } from "./altcoin-probe-market-data.ts";
 
 export type FetchLike = typeof fetch;
-
-/** Small logs are kept without fetching their block header; the time is known only if the log carried it. */
-function untimed(t: ProbeTransfer & { logMs?: number }): UntimedTransfer {
-  const copy: Partial<ProbeTransfer> & { logMs?: number } = { ...t };
-  delete copy.atMs;
-  delete copy.logMs;
-  return t.logMs !== undefined ? { ...(copy as UntimedTransfer), atMs: t.logMs } : copy as UntimedTransfer;
-}
 
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
@@ -159,31 +150,22 @@ export class ChainReader {
   async code(address: string) { return await this.rpc<string>("eth_getCode", [address, "latest"]); }
 
   /**
-   * Fetch the actual header once per tracked block; fail the scan on incomplete or inconsistent evidence.
-   *
-   * `collect` receives below-threshold logs that are not retained for tracing, without block headers (no extra RPC):
-   * the transfers of fan-out senders (≥ minFanout small transfers, large receivers first), then the next moves of their
-   * recipients and of `watch` addresses (recipients of batches stored by earlier scans). `atMs` is filled only from a
-   * `blockTimestamp` the node returned with the log. `fromBlock` resumes from the last fully scanned height.
+   * Fetch the actual header once per qualifying block; fail the scan on incomplete or inconsistent evidence: every log
+   * of one height (small ones included) must name the same block hash, and so must any header already read for it.
    */
-  async transfers(token: string, decimals: number, fromMs: number, minTokens: number,
-    collect?: TransferCollector, range?: { fromBlock?: number; maxBlocks?: number }): Promise<ProbeTransfer[]> {
+  async transfers(token: string, decimals: number, fromMs: number, minTokens: number): Promise<ProbeTransfer[]> {
     const latest = await this.latest();
     const latestMs = await this.blockTime(latest);
-    const windowStart = await this.blockAt(fromMs, latest, latestMs);
-    let first = range?.fromBlock !== undefined ? Math.min(windowStart, Math.max(0, range.fromBlock)) : windowStart;
-    // Backfill below the window is bounded; the caller records the skipped heights as a coverage gap.
-    if (range?.maxBlocks && first < windowStart) first = Math.max(first, Math.min(windowStart, latest - range.maxBlocks + 1));
+    const first = await this.blockAt(fromMs, latest, latestMs);
     const { span } = CHAIN_SPEC[this.chain];
     const scale = BigInt(10) ** BigInt(decimals);
-    const events: (ProbeTransfer & { logMs?: number })[] = [];
+    const events: ProbeTransfer[] = [];
     const seen = new Map<string, string>();
     const hashes = new Map<number, string>();
-    const logTimes = new Map<number, number>();
     const largeSenders = new Set<string>(), largeReceivers = new Set<string>();
     for (let from = first; from <= latest; from += span) {
       const to = Math.min(latest, from + span - 1);
-      const logs = await this.rpc<{ topics: string[]; data: string; blockNumber: string; blockHash: string; blockTimestamp?: string; transactionHash: string; transactionIndex: string; logIndex: string; removed?: boolean }[]>("eth_getLogs", [
+      const logs = await this.rpc<{ topics: string[]; data: string; blockNumber: string; blockHash: string; transactionHash: string; transactionIndex: string; logIndex: string; removed?: boolean }[]>("eth_getLogs", [
         { address: token, topics: [TRANSFER_TOPIC], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` },
       ]);
       for (const log of logs) {
@@ -195,16 +177,9 @@ export class ChainReader {
             ![log.transactionIndex,log.logIndex].every(v => /^0x[0-9a-f]+$/i.test(v)) ||
             !Number.isSafeInteger(block) || block < from || block > to) throw new Error(`${this.chain} invalid transfer log`);
         const blockHash = log.blockHash.toLowerCase(), key = `${block}:${logIndex}`;
-        // Every log of one height must name the same block, small ones included; a mixed response is re-read next scan.
-        if (hashes.has(block) && hashes.get(block) !== blockHash) throw new Error(`${this.chain} inconsistent block hashes at ${block}`);
+        const known = hashes.get(block) ?? this.blockHashes.get(block);
+        if (known && known !== blockHash) throw new Error(`${this.chain} inconsistent block hashes at ${block}`);
         hashes.set(block, blockHash);
-        let logMs: number | undefined;
-        if (log.blockTimestamp !== undefined) {
-          if (!/^0x[0-9a-f]+$/i.test(log.blockTimestamp)) throw new Error(`${this.chain} invalid log timestamp`);
-          logMs = Number(log.blockTimestamp) * 1000;
-          if (logTimes.has(block) && logTimes.get(block) !== logMs) throw new Error(`${this.chain} inconsistent log timestamps at ${block}`);
-          logTimes.set(block, logMs);
-        }
         if (seen.has(key)) {
           if (seen.get(key) !== blockHash) throw new Error(`${this.chain} inconsistent transfer logs`);
           continue;
@@ -215,49 +190,21 @@ export class ChainReader {
         const amount = Number(raw/scale) + Number(raw%scale)/Number(scale);
         const inventoryOnly = amount < minTokens;
         if (!inventoryOnly) {largeSenders.add(sender); largeReceivers.add(receiver);}
-        events.push({chain:this.chain, from:sender,to:receiver, amount, inventoryOnly, atMs:0, logMs, blockNumber:block, blockHash, transactionIndex:Number(log.transactionIndex),
+        events.push({chain:this.chain, from:sender,to:receiver, amount, inventoryOnly, atMs:0, blockNumber:block, blockHash, transactionIndex:Number(log.transactionIndex),
           logIndex, rawAmount:raw.toString(), decimals, tx:log.transactionHash});
       }
     }
     // Small movements at intermediaries consume/add inventory, but cannot seed a reportable path.
     const intermediaries = new Set([...largeReceivers].filter(a => largeSenders.has(a)));
-    const keep = (t: ProbeTransfer) => !t.inventoryOnly || intermediaries.has(t.from) || intermediaries.has(t.to);
-    const retained = events.filter(keep);
-    if (collect) {
-      const smallAll = events.filter(t => t.inventoryOnly);
-      const fanout = new Map<string, number>();
-      for (const t of smallAll) fanout.set(t.from, (fanout.get(t.from) ?? 0) + 1);
-      const senders = new Set([...fanout].filter(([, n]) => n >= collect.minFanout).map(([a]) => a));
-      const followed = new Set(collect.watch ?? []);
-      for (const t of smallAll) if (senders.has(t.from)) followed.add(t.to);
-      const notRetained = smallAll.filter(t => !keep(t));
-      const tiers = [
-        notRetained.filter(t => senders.has(t.from) && largeReceivers.has(t.from)),
-        notRetained.filter(t => senders.has(t.from) && !largeReceivers.has(t.from)),
-        notRetained.filter(t => !senders.has(t.from) && followed.has(t.from)),
-      ];
-      outer: for (const tier of tiers) for (const t of tier) {
-        if (collect.small.length >= collect.max) { collect.truncated = true; break outer; }
-        collect.small.push(untimed(t));
-      }
+    const retained = events.filter(t => !t.inventoryOnly || intermediaries.has(t.from) || intermediaries.has(t.to));
+    const blocks = new Map<number,string>();
+    for (const t of retained) {
+      if (blocks.has(t.blockNumber) && blocks.get(t.blockNumber) !== t.blockHash) throw new Error(`${this.chain} inconsistent block hashes`);
+      blocks.set(t.blockNumber,t.blockHash);
     }
-    await this.loadHeaders(new Map(retained.map(t => [t.blockNumber, t.blockHash])));
-    this.lastScan = { fromBlock: first, toBlock: latest, toHash: this.blockHashes.get(latest) ?? null, toMs: latestMs };
-    return retained.map(t => {
-      const { logMs: _logMs, ...rest } = t;
-      void _logMs;
-      return { ...rest, atMs: this.blockTimes.get(t.blockNumber)! };
-    }).filter(t => t.atMs >= fromMs || range?.fromBlock !== undefined);
-  }
-
-  /** Verified chain times for (block, hash) pairs; reuses the shared header cache and counts against the budget. */
-  async verifiedTimes(blocks: Map<number, string>): Promise<Map<number, number>> {
     await this.loadHeaders(blocks);
-    return new Map([...blocks.keys()].map(n => [n, this.blockTimes.get(n)!]));
+    return retained.map(t => ({...t,atMs:this.blockTimes.get(t.blockNumber)!})).filter(t=>t.atMs >= fromMs);
   }
-
-  /** Range covered by the last successful `transfers` call (inclusive), for resumable scanning. */
-  lastScan: { fromBlock: number; toBlock: number; toHash: string | null; toMs: number } | null = null;
 
   /** A fetch that counts against this reader's request budget (used for Safe probes). */
   readonly budgetedFetch: FetchLike = async (input, init) => {
@@ -266,15 +213,6 @@ export class ChainReader {
     return this.fetchImpl(input, init);
   };
 }
-
-export type TransferCollector = {
-  small: UntimedTransfer[];
-  max: number;
-  minFanout: number;
-  /** Addresses whose small outgoing transfers are kept (recipients of batches found earlier). */
-  watch?: Iterable<string>;
-  truncated?: boolean;
-};
 
 const CHAIN_BY_PLATFORM: Record<string, ProbeChain> = { ethereum: "ethereum", "binance-smart-chain": "bsc", base: "base" };
 

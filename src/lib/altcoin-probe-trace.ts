@@ -32,7 +32,10 @@ export type ExchangeFlow = {
   lastMs: number;
   depositAddresses: string[];
   hops: number;
-  /** Part that went straight from an unlabelled address into the exchange (no upstream, may be the exchange's own). */
+  /**
+   * Part whose source or destination is not verified: sent straight from an unlabelled address (no upstream, may be the
+   * exchange's own deposit address), or landing on an exchange wallet known only by cross-chain inference.
+   */
   unverifiedAmount?: number;
 };
 /** A deposit address (or hot wallet) moving coins into a hot wallet of the same exchange. Never an external inflow. */
@@ -43,13 +46,30 @@ export type InternalSweep = {
   amount: number;
   /** Part of this sweep traced back to an upstream sender; that part is already counted once in `flows`. */
   attributed: number;
-  /** "已标注": the sending end carries an exchange label; "行为推断": inferred from observed deposit→sweep behaviour. */
-  fromStatus: "已标注" | "行为推断";
+  /**
+   * "已标注": both ends carry an exchange label for this chain; "行为推断": the sending end was inferred from observed
+   * deposit→sweep behaviour; "跨链推断": an end is labelled only by cross-chain inference. Only "已标注" sweeps are
+   * confirmed internal; the untraced part of the others is pending (待核实).
+   */
+  fromStatus: "已标注" | "行为推断" | "跨链推断";
+  transfer: ProbeTransfer;
+};
+/**
+ * Coins that landed on an exchange but are neither traced to an upstream sender nor a confirmed internal sweep (待核实).
+ * For every landing: traced external (flows) + confirmed internal + pending = the amount that actually arrived.
+ */
+export type PendingLanding = {
+  exchange: string;
+  from: string;
+  to: string;
+  amount: number;
+  reason: "来源未追溯" | "推断充值地址" | "跨链推断标签";
   transfer: ProbeTransfer;
 };
 export type TraceResult = {
   nodes: Map<string, TraceNode>;
   internalSweeps: InternalSweep[];
+  pending: PendingLanding[];
   flows: ExchangeFlow[];
   withdrawals: {
     exchange: string;
@@ -132,7 +152,8 @@ function summarize(landings: Landing[], nodes: Map<string, TraceNode>) {
         depositAddresses: [...group.via].filter((a) => nodes.get(a)?.kind === "deposit"),
         hops: Math.max(...parts.map((p) => p.path.length)),
         unverifiedAmount: parts
-          .filter((p) => p.path.length === 1 && unlabelledNode(nodes.get(p.path[0].from)))
+          .filter((p) => (p.path.length === 1 && unlabelledNode(nodes.get(p.path[0].from)))
+            || nodes.get(p.path.at(-1)!.to)?.entity?.source === "inferred")
           .reduce((n, p) => n + p.amount, 0),
       };
       return { flow, parts };
@@ -286,6 +307,7 @@ export function traceTransfers(
   const inventory: Inventory = new Map();
   const landings: Landing[] = [];
   const internalSweeps: InternalSweep[] = [];
+  const pending: PendingLanding[] = [];
   for (const t of sorted) {
     const from = nodes.get(t.from)!,
       to = nodes.get(t.to)!;
@@ -313,16 +335,21 @@ export function traceTransfers(
       });
       if (unfunded > 0) receive([], unfunded);
     }
+    const crossChain = from.entity?.source === "inferred" || to.entity?.source === "inferred";
+    const status: InternalSweep["fromStatus"] = crossChain
+      ? "跨链推断"
+      : from.entity?.role === "exchange_deposit" || from.entity?.role === "exchange_hot" ? "已标注" : "行为推断";
     if (internal)
-      internalSweeps.push({
-        exchange: to.exchange!,
-        from: t.from,
-        to: t.to,
-        amount: t.amount,
-        attributed,
-        fromStatus:
-          from.entity?.role === "exchange_deposit" || from.entity?.role === "exchange_hot" ? "已标注" : "行为推断",
-        transfer: t,
+      internalSweeps.push({ exchange: to.exchange!, from: t.from, to: t.to, amount: t.amount, attributed, fromStatus: status, transfer: t });
+    // Whatever reached the exchange without an upstream path and is not a confirmed internal sweep stays pending.
+    // Transfers between two different exchanges' wallets are exchange business and are left out.
+    const untraced = t.amount - attributed;
+    const interExchange = from.kind === "exchange" && from.exchange !== to.exchange;
+    if (!t.inventoryOnly && to.kind === "exchange" && from.kind !== "source" && !interExchange && untraced > 1e-9
+        && !(internal && status === "已标注"))
+      pending.push({
+        exchange: to.exchange!, from: t.from, to: t.to, amount: untraced, transfer: t,
+        reason: crossChain ? "跨链推断标签" : internal ? "推断充值地址" : "来源未追溯",
       });
   }
   const groups = summarize(landings, nodes);
@@ -346,6 +373,7 @@ export function traceTransfers(
   return {
     nodes,
     internalSweeps,
+    pending,
     flows: groups.map((g) => g.flow),
     withdrawals,
     path: buildPath(groups[0]?.parts ?? [], nodes),

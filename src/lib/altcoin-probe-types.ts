@@ -42,9 +42,7 @@ export type ProbeTransferEvidence = {
   blockHash: string;
   transactionIndex: number;
   logIndex: number;
-  /** Block time. NaN (stored as null) together with `timeUnknown` when the log's block time was not read. */
   atMs: number;
-  timeUnknown?: boolean;
   from: string;
   to: string;
   rawAmount: string;
@@ -67,12 +65,13 @@ export type ProbePathRow = {
 
 export type ProbeTag =
   | "项目方充值" | "大户充值" | "名人买入" | "提币新地址" | "做市商" | "量化空军" | "囤币" | "大额转入"
-  | "交易所内部归集" | "集中提币后批量分发" | "批量分发" | "多签集中提币";
+  | "交易所内部归集";
 
 /** One deposit→hot-wallet sweep inside an exchange, with the label evidence for both ends. */
 export type ProbeInternalSweep = {
   exchange: string;
-  from: { address: string; label: string; status: "已标注" | "行为推断"; source: string };
+  /** "跨链推断": an end is labelled only by cross-chain inference; only "已标注" sweeps count as confirmed internal. */
+  from: { address: string; label: string; status: "已标注" | "行为推断" | "跨链推断"; source: string };
   to: { address: string; label: string; source: string };
   amount: number;
   attributed: number;
@@ -108,27 +107,12 @@ export type ProbeCase = {
   sources: string[];
   /** Exchange-internal sweeps seen in this scan; never counted as external inflow. */
   internalSweeps?: ProbeInternalSweep[];
-  /** Batch distribution summary for the 集中提币后批量分发 card (full event lives in the case ledger). */
-  dispersal?: {
-    id: string; source: string; exchange: string | null; firstAmount: number | null;
-    /** Other coins the sender received after the origin, and outflow neither of them covers (inventory never seen). */
-    otherIn: number; unattributed: number;
-    distributed: number; remaining: number | null; recipients: number;
-    /** Recipients with no earlier receipt of this token in the scanned logs (wallet age not checked). */
-    freshRecipients: number;
-    /** Gas top-ups are not collected yet, so only token follow-ups are counted. */
-    followUps: { exchange: number; secondary: number; swap: number; truncated: boolean };
-    scans: number; truncated: boolean;
-  };
-  /** Same-signer Safe cluster summary for the 多签集中提币 card. */
-  multisig?: {
-    ownerKey: string; owners: number;
-    safes: { address: string; threshold: number; withdrawn: number; balance: number | null; balanceAtMs?: number | null }[];
-    byExchange: { exchange: string; amount: number; transfers: number }[]; total: number; firstMs: number; lastMs: number;
-    /** False when some signer set could only be read at the current block (「仅当前签名人相同」). */
-    ownersVerified: boolean;
-  };
-  /** The source was not identified (single hop from an unlabelled address straight into a hot wallet): never pushed. */
+  /** Coins that reached an exchange without a traced upstream or a confirmed internal sweep (待核实); never pushed. */
+  pending?: { amount: number; transfers: number; reasons: string[] };
+  /**
+   * The verified part is below the push threshold: the rest came straight from an unlabelled address, or landed on an
+   * exchange wallet known only by cross-chain inference. Shown, never pushed.
+   */
   unverifiedSource?: boolean;
   /** Why coverage is partial: missing circulating supply, rate-limited node, unsupported chain. */
   coverage?: string[];
