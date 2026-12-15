@@ -109,7 +109,7 @@ export async function scanChain(input: {
     const to = Math.min(target, from + span - 1);
     let raw: RawLog[];
     try {
-      raw = await reader.rpc<RawLog[]>("eth_getLogs", [{ address: [...byAddress.keys()], topics: [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }]);
+      raw = await reader.rpc<RawLog[]>("eth_getLogs", [{ address: [...byAddress.keys()], topics: [TRANSFER_TOPIC], fromBlock: hex(from), toBlock: hex(to) }], Array.isArray);
     } catch (error) {
       if (isRangeError(error) && span > 10) {
         span = Math.max(10, Math.floor(span / 2));

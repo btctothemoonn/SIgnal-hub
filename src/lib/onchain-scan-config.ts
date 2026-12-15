@@ -99,6 +99,8 @@ export const SCAN_RULES = {
   /** Signers read only at "latest" (node had no state for the event block) are re-read at the event block later. */
   historyRetryMs: 6 * 3600_000,
   historyMaxAttempts: 8,
+  /** After historyMaxAttempts: state at the event block still unknown → re-read daily (shown as a coverage gap). */
+  historyUnknownRetryMs: 24 * 3600_000,
   /** Raw logs kept locally (batch legs and sub-wallet follow-ups need 72h; profiles keep their own daily roll-up). */
   logRetentionMs: 7 * 24 * 3600_000,
   /** 90-day address profiles (重点地址档案). */

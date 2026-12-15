@@ -38,7 +38,7 @@ export function classifyRpcError(code: number | null, message: string): RpcError
 
 export type RpcReader = {
   readonly chain: ProbeChain;
-  rpc<T>(method: string, params: unknown[]): Promise<T>;
+  rpc<T>(method: string, params: unknown[], valid?: (result: unknown) => boolean): Promise<T>;
   latest(): Promise<number>;
 };
 

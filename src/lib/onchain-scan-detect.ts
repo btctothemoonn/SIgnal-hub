@@ -105,6 +105,9 @@ export async function readSafe(reader: RpcReader, address: string, blockTag: str
   return typeof owners === "string" ? decodeSafe(threshold, owners) : null;
 }
 
+/** A getCode answer must be hex: null or junk is a failure (retried), never "no code". */
+const isHex = (r: unknown) => typeof r === "string" && /^0x[0-9a-f]*$/i.test(r);
+
 type CodeAt = "code" | "none" | "code_now_unknown_then" | "none_now_unknown_then";
 
 /**
@@ -122,13 +125,13 @@ async function codeAt(store: ScanStore, reader: RpcReader, chain: ProbeChain, ad
     nocode_to=CASE WHEN excluded.nocode_to IS NULL THEN nocode_to WHEN nocode_to IS NULL THEN excluded.nocode_to ELSE MAX(nocode_to, excluded.nocode_to) END, checked_ms=excluded.checked_ms`)
     .run(chain, address, codeFrom, nocodeTo, nowMs);
   try {
-    const code = await reader.rpc<string>("eth_getCode", [address, hex(block)]);
+    const code = await reader.rpc<string>("eth_getCode", [address, hex(block)], isHex);
     const has = typeof code === "string" && code.length > 2;
     save(has ? block : null, has ? null : block);
     return has ? "code" : "none";
   } catch (error) {
     if (!(error instanceof RpcError) || error.kind !== "history") throw error;
-    const code = await reader.rpc<string>("eth_getCode", [address, "latest"]);
+    const code = await reader.rpc<string>("eth_getCode", [address, "latest"], isHex);
     return typeof code === "string" && code.length > 2 ? "code_now_unknown_then" : "none_now_unknown_then";
   }
 }
@@ -181,11 +184,13 @@ export async function checkSafes(store: ScanStore, input: { chain: ProbeChain; r
       }
       const code = await codeAt(store, reader, chain, item.address, block, nowMs);
       // Unknown at the event block and not a Safe now: no verdict yet; re-read at the event block later.
+      // After historyMaxAttempts re-reads it stays unknown (never "not a Safe" without evidence) and is re-read once a
+      // day, so a node that regains the state still gets it checked; the status shows it as a coverage gap.
       const historyUnknown = (reason: string) => {
         const n = historyAttempts + 1;
-        const final = n >= SCAN_RULES.historyMaxAttempts;
-        setStatus.run(final ? "not_safe" : "pending", attempts + 1, n, final ? 0 : nowMs + SCAN_RULES.historyRetryMs, final ? `${reason}; gave up` : reason, nowMs, chain, item.address, block);
-        if (final) run.notSafe++; else run.retrying++;
+        const slow = n >= SCAN_RULES.historyMaxAttempts;
+        setStatus.run("pending", attempts + 1, n, nowMs + (slow ? SCAN_RULES.historyUnknownRetryMs : SCAN_RULES.historyRetryMs), slow ? `${reason}; daily re-check` : reason, nowMs, chain, item.address, block);
+        run.retrying++;
       };
       if (code === "none_now_unknown_then") { historyUnknown("no state at event block, no code now"); continue; }
       if (code === "none") {
@@ -244,26 +249,36 @@ const episodeId = (chain: ProbeChain, contract: string, key: string, basis: stri
 
 /**
  * Re-derive one episode from the entries it still holds: an episode whose members lost their evidence may now have a
- * gap > 72h. The first run of entries (gaps ≤ 72h) keeps the id; every later run becomes its own episode (id from its
- * first entry, as for any new episode). No entries left → empty (never shown).
+ * gap > 72h. It is cut into runs of entries with gaps ≤ 72h. The run holding the withdrawal the id was made from keeps
+ * the id (the first run if that withdrawal left); every other run becomes its own episode with an id of its own (from
+ * its first entry, made unique if that would repeat an id still in use). No entries left → empty (never shown).
  */
 function rebuildEpisode(store: ScanStore, id: string, nowMs: number) {
   const ep = store.db.prepare("SELECT chain, contract, owner_key, basis FROM safe_episode WHERE id=?").get(id) as { chain: ProbeChain; contract: string; owner_key: string; basis: string } | undefined;
   if (!ep) return;
   const entries = store.db.prepare(`SELECT e.tx, e.log_index, w.at_ms FROM safe_episode_entry e JOIN withdrawal w ON w.chain=e.chain AND w.tx=e.tx AND w.log_index=e.log_index
     WHERE e.episode_id=? ORDER BY w.at_ms, w.block, w.log_index`).all(id) as { tx: string; log_index: number; at_ms: number }[];
-  let current = id;
+  const runs: (typeof entries)[] = [];
+  for (const [i, e] of entries.entries()) {
+    if (!i || Number(e.at_ms) - Number(entries[i - 1].at_ms) > SCAN_RULES.episodeGapMs) runs.push([]);
+    runs.at(-1)!.push(e);
+  }
   const touched = [id];
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    if (i > 0 && Number(e.at_ms) - Number(entries[i - 1].at_ms) > SCAN_RULES.episodeGapMs) {
-      current = episodeId(ep.chain, ep.contract, ep.owner_key, ep.basis, String(e.tx), Number(e.log_index));
+  if (runs.length > 1) {
+    const tail = id.split(":").slice(-2).join(":");
+    const keep = Math.max(0, runs.findIndex((run) => run.some((e) => `${e.tx}:${e.log_index}` === tail)));
+    const inUse = (candidate: string) => candidate === id || !!store.db.prepare("SELECT 1 FROM safe_episode_entry WHERE episode_id=? LIMIT 1").get(candidate);
+    for (const [r, run] of runs.entries()) {
+      if (r === keep) continue;
+      const base = episodeId(ep.chain, ep.contract, ep.owner_key, ep.basis, String(run[0].tx), Number(run[0].log_index));
+      let next = base;
+      for (let n = 1; inUse(next); n++) next = `${base}:split${n}`;
       store.db.prepare(`INSERT OR IGNORE INTO safe_episode (id, chain, contract, owner_key, basis, first_ms, last_ms, status, created_ms, updated_ms)
-        VALUES (?,?,?,?,?,?,?, 'open', ?, ?)`).run(current, ep.chain, ep.contract, ep.owner_key, ep.basis, Number(e.at_ms), Number(e.at_ms), nowMs, nowMs);
-      store.db.prepare("UPDATE safe_episode SET status='open', merged_into=NULL WHERE id=?").run(current);
-      touched.push(current);
+        VALUES (?,?,?,?,?,?,?, 'open', ?, ?)`).run(next, ep.chain, ep.contract, ep.owner_key, ep.basis, Number(run[0].at_ms), Number(run.at(-1)!.at_ms), nowMs, nowMs);
+      store.db.prepare("UPDATE safe_episode SET status='open', merged_into=NULL WHERE id=?").run(next);
+      for (const e of run) store.db.prepare("UPDATE safe_episode_entry SET episode_id=? WHERE chain=? AND tx=? AND log_index=?").run(next, ep.chain, String(e.tx), Number(e.log_index));
+      touched.push(next);
     }
-    if (current !== id) store.db.prepare("UPDATE safe_episode_entry SET episode_id=? WHERE chain=? AND tx=? AND log_index=?").run(current, ep.chain, String(e.tx), Number(e.log_index));
   }
   for (const t of touched) refreshEpisode(store, t, nowMs);
 }
@@ -430,6 +445,8 @@ export type BatchSummary = {
   /** Recipient count per run while it changed (same event id across snapshots: e.g. 230 → 292 → 500). */
   growth: { atMs: number; recipients: number }[];
   timesInterpolated: number;
+  /** Chain time this summary was computed at (follow-ups are complete up to here). */
+  throughMs?: number | null;
 };
 
 const toBatch = (r: Record<string, unknown>): BatchRow => ({
@@ -465,7 +482,7 @@ function originBefore(store: ScanStore, chain: ProbeChain, contract: string, sou
  * recorded before the batch it funds). A sender qualifies with ≥ minRecipients distinct unlabelled recipients within 6h
  * of chain time; the look-back reaches 6h before the new blocks, so legs split across runs or found during a catch-up
  * are counted together. Each batch takes legs for 72h from its start; a leg after that window can start the source's
- * next batch. Batches are opened in chain order, as many as the range holds, before the mark moves (a catch-up over
+ * next batch. A window that fails the pool/router check is skipped and the search goes on after it. Batches are opened in chain order, as many as the range holds, before the mark moves (a catch-up over
  * two batches of one source finds both).
  */
 export function openBatches(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; nowMs: number }) {
@@ -486,9 +503,11 @@ export function openBatches(store: ScanStore, input: { chain: ProbeChain; contra
     if (Number((distinct.get(chain, contract, source, lo, hi, upTo) as { n: number }).n) < SCAN_RULES.minRecipients) continue;
     const legs = store.logsFrom(chain, contract, [source], -1, upTo)
       .filter((l) => l.atMs >= lo && l.atMs <= hi && l.to !== source && unlabelled(lookup, chain, l.to));
+    // A rejected window (pool/router check) is skipped, never the rest of the range: later windows are still examined.
+    let skipThrough = -Infinity;
     for (;;) {
       const previous = latest.get(chain, contract, source) as { start_ms: number } | undefined;
-      const notBefore = previous ? Number(previous.start_ms) + SCAN_RULES.batchLifeMs : -Infinity;
+      const notBefore = Math.max(previous ? Number(previous.start_ms) + SCAN_RULES.batchLifeMs : -Infinity, skipThrough);
       const outs = legs.filter((l) => l.atMs > notBefore);
       // Earliest leg whose next 6h of chain time reach the recipient threshold (two pointers, distinct-recipient counts).
       let start: StoredLog | null = null;
@@ -503,7 +522,7 @@ export function openBatches(store: ScanStore, input: { chain: ProbeChain; contra
       // A pool or router receives from many counterparties; a distributing wallet from a few.
       const inbound = store.db.prepare(`SELECT COUNT(DISTINCT from_addr) AS n FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND at_ms<=?`)
         .get(chain, contract, source, start.atMs - SCAN_RULES.batchLifeMs, start.atMs + window) as { n: number };
-      if (Number(inbound.n) > SCAN_RULES.maxInboundCounterparties) break;
+      if (Number(inbound.n) > SCAN_RULES.maxInboundCounterparties) { skipThrough = start.atMs + window; continue; }
       const origin = originBefore(store, chain, contract, source, start);
       const id = origin ? `${chain}:${contract}:${origin.tx}:${origin.log_index}` : `${chain}:${contract}:${source}:${start.tx}:${start.logIndex}`;
       const r = store.db.prepare(`INSERT OR IGNORE INTO batch (id, chain, contract, source, origin_tx, origin_log, origin_block, origin_exchange, origin_amount,
@@ -549,7 +568,12 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
   }
   const startPos = { blockNumber: batch.startBlock, logIndex: batch.startLog };
   const endMs = batch.startMs + SCAN_RULES.batchLifeMs;
-  const sourceLogs = store.logsFrom(chain, contract, [source], batch.startBlock - 1).filter((l) => after(l, startPos) && l.atMs <= endMs);
+  // Batches of one source never share a leg: a later batch (whose origin may lie inside the earlier window) takes only
+  // the source's transfers after the earlier batches' windows; the other batches' origins are not this batch's inflows.
+  const siblings = store.db.prepare("SELECT start_ms, origin_tx, origin_log FROM batch WHERE chain=? AND contract=? AND source=? AND id<>?").all(chain, contract, source, batch.id) as { start_ms: number; origin_tx: string | null; origin_log: number | null }[];
+  const prevEnd = siblings.filter((b) => Number(b.start_ms) < batch.startMs).reduce((m, b) => Math.max(m, Number(b.start_ms) + SCAN_RULES.batchLifeMs), -Infinity);
+  const otherOrigins = new Set(siblings.filter((b) => b.origin_tx).map((b) => `${b.origin_tx}:${b.origin_log}`));
+  const sourceLogs = store.logsFrom(chain, contract, [source], batch.startBlock - 1).filter((l) => after(l, startPos) && l.atMs <= endMs && l.atMs > prevEnd);
   const insertLeg = store.db.prepare(`INSERT OR IGNORE INTO batch_leg (batch_id, tx, log_index, block, at_ms, at_exact, to_addr, amount, raw)
     VALUES (?,?,?,?,?,?,?,?,?)`);
   let toExchange = 0, otherOut = 0;
@@ -567,7 +591,7 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
     .all(chain, contract, source, batch.startBlock, endMs) as Record<string, unknown>[];
   let moreWithdrawn = 0, otherIn = 0;
   for (const r of inflows) {
-    if (!after({ blockNumber: Number(r.block), logIndex: Number(r.log_index) }, startPos)) continue;
+    if (!after({ blockNumber: Number(r.block), logIndex: Number(r.log_index) }, startPos) || otherOrigins.has(`${r.tx}:${r.log_index}`)) continue;
     if (exchangeOf(lookup, chain, String(r.from_addr), true)) moreWithdrawn += Number(r.amount); else otherIn += Number(r.amount);
   }
   // Fresh recipients: no inbound of this token before their first leg in the stored logs.
@@ -602,18 +626,23 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
     freshRecipients, moreWithdrawn, otherIn, toExchange, otherOut,
     remaining: remaining === null ? null : Math.max(0, remaining), usedPriorHoldings: remaining !== null && remaining < -1e-9,
     followUps, growth: growth.slice(-24), timesInterpolated: legs.filter((l) => Number(l.at_exact) !== 1).length,
+    throughMs: chainNowMs,
   };
   const status = chainNowMs !== null && chainNowMs > endMs ? "closed" : "active";
   store.db.prepare("UPDATE batch SET summary=?, status=?, updated_ms=? WHERE id=?").run(JSON.stringify(summary), status, nowMs, batch.id);
   return { ...batch, summary, status, updatedMs: nowMs };
 }
 
-/** A closed batch still updates follow-ups until 72h (chain time) after its last recipient's first leg. */
+/**
+ * A closed batch still updates follow-ups until they are settled through 72h (chain time) after its last recipient's
+ * first leg. Decided by how far the summary was computed (throughMs), not by the new cursor: the first scan past the
+ * cutoff still gets one final pass, which counts the logs up to each recipient's own cutoff.
+ */
 export function followUpOpen(b: BatchRow, chainNowMs: number | null) {
   if (b.status === "active") return true;
   if (chainNowMs === null) return false;
-  const last = b.summary?.lastLegMs ?? b.startMs + SCAN_RULES.batchLifeMs;
-  return chainNowMs <= last + SCAN_RULES.subwalletTrackMs;
+  const cutoff = (b.summary?.lastLegMs ?? b.startMs + SCAN_RULES.batchLifeMs) + SCAN_RULES.subwalletTrackMs;
+  return (b.summary?.throughMs ?? -Infinity) < cutoff;
 }
 
 export type ContractDetect = { withdrawals: number; opened: number; batches: BatchRow[]; clusters: ClusterView[]; waitingForPrice: boolean };

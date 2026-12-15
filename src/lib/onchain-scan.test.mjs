@@ -939,7 +939,7 @@ test("r2 B3: no state at the event block and a negative answer now is not a verd
   await checkSafes(store, { chain: "bsc", reader, nowMs: now });
   for (const a of [gone, notNow]) assert.equal(q(a).status, "done", "a Safe at its event block after all");
   assert.equal(contractClusters(store, "bsc", LAB, T0 + 2 * H)[0].basis, "event");
-  // Without history ever, it gives up after historyMaxAttempts re-reads.
+  // Without history ever: after historyMaxAttempts re-reads it stays unknown (never "not a Safe"), re-read daily, shown as a gap.
   const s2 = openScanStore(":memory:");
   history = false;
   seed(s2, [[T0, 100, 0, OKX, gone, 300_000]]);
@@ -947,7 +947,14 @@ test("r2 B3: no state at the event block and a negative answer now is not a verd
   let t = T0 + H;
   const r2 = rpcFor(s2, n, { ...quietEnv, ONCHAIN_SCAN_BREAKER_FAILURES: "100" }, () => t);
   for (let i = 0; i < SCAN_RULES.historyMaxAttempts; i++) { await checkSafes(s2, { chain: "bsc", reader: r2, nowMs: t }); t += SCAN_RULES.historyRetryMs + 1; }
-  assert.equal(s2.db.prepare("SELECT status FROM safe_queue").get().status, "not_safe");
+  const gap = s2.db.prepare("SELECT status, next_ms, updated_ms FROM safe_queue").get();
+  assert.equal(gap.status, "pending");
+  assert.equal(gap.next_ms - gap.updated_ms, SCAN_RULES.historyUnknownRetryMs, "re-read once a day");
+  assert.ok(buildPushPayload(s2, meterFor(s2), quietEnv, t).status.coverage.some((x) => /无法判定，每天重查/.test(x)));
+  history = true;
+  t = gap.next_ms;
+  await checkSafes(s2, { chain: "bsc", reader: r2, nowMs: t });
+  assert.equal(s2.db.prepare("SELECT status FROM safe_queue").get().status, "done", "checked once the node has the state again");
   store.close(); s2.close();
 });
 
@@ -1007,4 +1014,95 @@ test("r2 S1/S2: a long live episode keeps its first withdrawal after pruning; un
   for (let i = 0; i < 5; i++) await assert.rejects(rpc.latest(), /bad height/);
   assert.ok(meter.breaker(), "five unusable heights open the breaker");
   store.close(); m.close();
+});
+
+// ── round 3 (phase-2 final review: blockers 1–4) ──────────────────────────────────────────────────────────────────
+test("r3 #1: a first window rejected by the pool/router check does not swallow the source's later batch (two runs and one cold pass)", () => {
+  const L = lookup();
+  // 1h: SRC fans out to 20 wallets but received from 5 counterparties just before (pool-like): rejected. 80h: a 2M
+  // withdrawal from OKX, 81h: 20 new wallets. That second batch must be found however the blocks are read.
+  const first = [...Array.from({ length: 5 }, (_, i) => [T0 + i * 1000, 90 + i, 0, wallet(0xc000 + i), SRC, 10_000]), ...dispersal(T0 + H, SRC, 0x5000, 200, 2_000)];
+  const second = [[T0 + 80 * H, 5_000, 0, OKX, SRC, 2_000_000], ...dispersal(T0 + 81 * H, SRC, 0x6000, 5_100)];
+  const check = (store, label) => {
+    const list = batches(store, "bsc", LAB);
+    assert.equal(list.length, 1, label);
+    assert.equal(list[0].originAmount, 2_000_000, label);
+    assert.equal(list[0].summary.legs, 20, label);
+  };
+  const a = openScanStore(":memory:");
+  seed(a, first); detectContract(a, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  assert.equal(batches(a, "bsc", LAB).length, 0, "the pool-like window is rejected");
+  seed(a, second); detectContract(a, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 82 * H });
+  check(a, "two runs");
+  const b = openScanStore(":memory:");
+  seed(b, [...first, ...second]);
+  detectContract(b, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 82 * H });
+  check(b, "cold pass");
+  a.close(); b.close();
+});
+
+test("r3 #2: overlapping batches of one source never share a leg or an inflow", () => {
+  const L = lookup();
+  const store = openScanStore(":memory:");
+  // 0h withdrawal, 1h 20 legs; 70h another withdrawal and a 71h leg (still inside batch one's window); 81h 20 legs.
+  seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H, SRC, 0x5000, 200),
+    [T0 + 70 * H, 4_900, 0, OKX, SRC, 2_000_000], [T0 + 71 * H, 4_950, 1, SRC, wallet(0x5900), 7_000],
+    ...dispersal(T0 + 81 * H, SRC, 0x6000, 5_100)]);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 82 * H });
+  const [one, two] = batches(store, "bsc", LAB);
+  assert.deepEqual([one.originAmount, two.originAmount], [1_000_000, 2_000_000]);
+  assert.deepEqual([one.summary.legs, two.summary.legs], [21, 20], "the 71h leg belongs to batch one only");
+  const shared = store.db.prepare("SELECT tx, log_index, COUNT(*) AS n FROM batch_leg GROUP BY tx, log_index HAVING n > 1").all();
+  assert.deepEqual(shared, [], "no leg recorded twice");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM batch_leg").get().n, 41);
+  assert.equal(one.summary.moreWithdrawn, 0, "batch two's origin is not batch one's inflow");
+  store.close();
+});
+
+test("r3 #3: evidence arriving out of order: the split pieces get distinct ids and the displayed card has no 120h gap", () => {
+  const owners = [wallet(0xe1), wallet(0xe2)];
+  const key = [...owners].sort().join(",");
+  const store = openScanStore(":memory:");
+  safeWithdrawal(store, { at: T0 + 120 * H, block: 4_120, to: wallet(0x8a3), owners, source: "latest" });
+  safeWithdrawal(store, { at: T0 + 121 * H, block: 4_121, to: wallet(0x8a4), owners, source: "latest" });
+  const [shown] = contractClusters(store, "bsc", LAB, T0 + 122 * H);
+  safeWithdrawal(store, { at: T0 + 60 * H, block: 4_060, to: wallet(0x8a2), owners, source: "latest" });
+  contractClusters(store, "bsc", LAB, T0 + 122 * H);
+  safeWithdrawal(store, { at: T0, block: 4_000, to: wallet(0x8a1), owners, source: "latest" });
+  const [bridged] = contractClusters(store, "bsc", LAB, T0 + 122 * H);
+  assert.equal(bridged.id, shown.id);
+  assert.equal(bridged.firstMs, T0);
+  store.db.prepare("DELETE FROM safe_signers WHERE address=?").run(wallet(0x8a2));
+  const now = contractClusters(store, "bsc", LAB, T0 + 122 * H).filter((c) => c.ownerKey === key);
+  assert.equal(now.length, 1);
+  assert.equal(now[0].firstMs, T0 + 120 * H, "no longer bridged back to 0h");
+  assert.equal(now[0].id, shown.id, "the card keeps the id it was shown with");
+  const pieces = store.db.prepare("SELECT id, first_ms, last_ms FROM safe_episode WHERE status='open' AND owner_key=? ORDER BY first_ms").all(key);
+  assert.deepEqual(pieces.map((p) => [p.first_ms, p.last_ms]), [[T0, T0], [T0 + 120 * H, T0 + 121 * H]]);
+  assert.equal(new Set(pieces.map((p) => p.id)).size, 2, "distinct ids");
+  store.close();
+});
+
+test("r3 #4: the first scan past a recipient's cutoff still counts its last return inside the window", () => {
+  const L = lookup();
+  const store = openScanStore(":memory:");
+  const late = wallet(0x5f00);
+  seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H), [T0 + 71 * H, 7_000, 1, SRC, late, 7_000]]);
+  advance(store, T0 + 73 * H);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 73 * H });
+  advance(store, T0 + 142.75 * H);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 142.75 * H });
+  // The late recipient (tracked to 143h) returns 500 at 142.9h; the next scan's cursor is already at 145h.
+  seed(store, [[T0 + 142.9 * H, 9_000, 0, late, OKX, 500], [T0 + 143.5 * H, 9_010, 0, late, OKX, 300]]);
+  advance(store, T0 + 145 * H);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 145 * H });
+  let [b] = batches(store, "bsc", LAB);
+  assert.equal(b.summary.followUps.exchange_return.amount, 500, "inside the window counted, the 143.5h one not");
+  assert.equal(b.summary.throughMs, T0 + 145 * H);
+  // Settled: later runs leave it alone.
+  advance(store, T0 + 150 * H);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 150 * H });
+  [b] = batches(store, "bsc", LAB);
+  assert.equal(b.summary.throughMs, T0 + 145 * H);
+  store.close();
 });

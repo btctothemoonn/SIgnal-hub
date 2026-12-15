@@ -220,15 +220,16 @@ export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike
   });
   const usage = meter.status();
   const modes = new Set(chains.map((c) => c.mode));
-  const queue = store.db.prepare(`SELECT chain, status, SUM(CASE WHEN attempts>=5 THEN 1 ELSE 0 END) AS retrying, COUNT(*) AS n FROM safe_queue
-    WHERE status IN ('pending','inferred') GROUP BY chain, status`).all() as { chain: string; status: string; retrying: number; n: number }[];
+  const queue = store.db.prepare(`SELECT chain, status, SUM(CASE WHEN attempts>=5 AND history_attempts=0 THEN 1 ELSE 0 END) AS retrying,
+    SUM(CASE WHEN status='pending' AND history_attempts>=? THEN 1 ELSE 0 END) AS unknown, COUNT(*) AS n FROM safe_queue
+    WHERE status IN ('pending','inferred') GROUP BY chain, status`).all(SCAN_RULES.historyMaxAttempts) as { chain: string; status: string; retrying: number; unknown: number; n: number }[];
   const coverage = [
     ...(modes.has("public") ? ["部分链在用公共节点（小样本模式），可能限流或缺历史"] : []),
     ...(usage.breaker ? [`RPC 熔断中：${usage.breaker.reason}`] : []),
     ...chains.filter((c) => c.lastError).map((c) => `${c.chain} 本轮扫描失败：${c.lastError}（断点保留，恢复后从断点续扫）`),
     ...chains.filter((c) => (c.lagBlocks ?? 0) > CHAIN_SPECS[c.chain].span * 2).map((c) => `${c.chain} 落后 ${c.lagBlocks} 块，追赶中（事件按链上时间判定，不会漏判）`),
     ...queue.map((q) => q.status === "pending"
-      ? `${q.chain} 多签识别待查 ${q.n} 个${Number(q.retrying) ? `（其中 ${q.retrying} 个多次失败，退避重试中）` : ""}`
+      ? `${q.chain} 多签识别待查 ${q.n} 个${Number(q.retrying) ? `（其中 ${q.retrying} 个多次失败，退避重试中）` : ""}${Number(q.unknown) ? `（其中 ${q.unknown} 个节点一直缺当时状态，无法判定，每天重查）` : ""}`
       : `${q.chain} ${q.n} 个多签只能按当前签名人推断（节点缺当时状态），稍后按当时区块重查`),
     ...priceNotes(store, nowMs),
     ...SCAN_CHAINS.flatMap((chain) => { const v = JSON.parse(store.meta(`coverageStart:${chain}`) ?? "null") as { atMs: number } | null; return v ? [`${chain} 自 ${new Date(v.atMs).toISOString().slice(0, 16)}Z 起连续覆盖`] : []; }),
