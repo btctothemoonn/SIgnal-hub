@@ -12,7 +12,7 @@ import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { createLabelLookup } from "./altcoin-probe-labels.ts";
 import { readAlchemyKey, scanBudget, scanRpc, chainIntervalMs, contractsOn, SCAN_RULES } from "./onchain-scan-config.ts";
-import { batches, checkSafes, contractClusters, detectContract, refreshSafeBalances, updateBatch } from "./onchain-scan-detect.ts";
+import { batches, checkSafes, contractClusters, detectContract, recordWithdrawals, refreshSafeBalances, updateBatch } from "./onchain-scan-detect.ts";
 import { applyOnchainIngest, readOnchainSnapshot, verifyPush } from "./onchain-scan-ingest.ts";
 import { RpcMeter, ScanBudgetError } from "./onchain-scan-meter.ts";
 import { MULTICALL3, decodeAggregate3, decodeAggregate3Request, encodeAggregate3, encodeAggregate3Result } from "./onchain-scan-multicall.ts";
@@ -1133,5 +1133,63 @@ test("query plans: every lookup of one address uses an address index, never a ch
     assert.doesNotMatch(plan, /transfer_log_time|withdrawal_time|SCAN (transfer_log|withdrawal)\b/, `${sql.replace(/\s+/g, " ")}\n  → ${plan}`);
     assert.doesNotMatch(plan, /transfer_log_contract \(chain=\? AND contract=\?( AND block[<>]\?)*( AND block[<>]\?)?\)/, `${sql.replace(/\s+/g, " ")}\n  → ${plan}`);
   }
+  store.close();
+});
+
+test("r4: one source's overlapping batches: every inflow and outflow has one owner; rounds and one pass give the same amounts and push", () => {
+  const L = lookup();
+  const X = wallet(0x7100);
+  // 0h OKX 1M, 1h 20 legs; 70h OKX 2M (batch two's origin, inside batch one's window); 71h an ordinary 4,000 inflow and
+  // a 3,000 transfer to OKX (both inside batch one's window); 81h 20 legs; 90h a 1,000 transfer to OKX (batch two only).
+  const part1 = [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H, SRC, 0x5000, 200),
+    [T0 + 70 * H, 4_900, 0, OKX, SRC, 2_000_000], [T0 + 71 * H, 4_950, 0, X, SRC, 4_000], [T0 + 71 * H + 60_000, 4_951, 0, SRC, OKX, 3_000]];
+  const part2 = [...dispersal(T0 + 81 * H, SRC, 0x6000, 5_100), [T0 + 90 * H, 5_500, 0, SRC, OKX, 1_000]];
+  const run = (store, at) => detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: at });
+  const view = (store, label) => {
+    const list = batches(store, "bsc", LAB);
+    assert.equal(list.length, 2, label);
+    const meter = new RpcMeter(store, scanBudget(quietEnv), () => T0 + 200 * H);
+    const pushed = buildPushPayload(store, meter, quietEnv, T0 + 200 * H).events.filter((e) => e.kind === "dispersal" && e.contract === LAB)
+      .map((e) => [e.id, e.facts.originAmount, e.facts.legs, e.facts.distributed, e.facts.moreWithdrawn, e.facts.otherIn, e.facts.toExchange, e.facts.otherOut, e.facts.remaining]);
+    return { funds: list.map((b) => [b.id, b.originAmount, b.summary.legs, b.summary.distributed, b.summary.moreWithdrawn, b.summary.otherIn, b.summary.toExchange, b.summary.otherOut, b.summary.remaining]), pushed };
+  };
+  // One pass straight to 82h (then settled at 200h).
+  const a = openScanStore(":memory:");
+  seed(a, [...part1, ...part2]); run(a, T0 + 91 * H); advance(a, T0 + 200 * H); run(a, T0 + 200 * H);
+  // Rounds: 2h, 74h (batch one is past its last recipient's cutoff and settles), 82h, 91h, 200h.
+  const b = openScanStore(":memory:");
+  seed(b, part1.filter((r) => r[0] <= T0 + 2 * H)); run(b, T0 + 2 * H);
+  seed(b, part1.filter((r) => r[0] > T0 + 2 * H)); advance(b, T0 + 74 * H); run(b, T0 + 74 * H);
+  assert.equal(batches(b, "bsc", LAB).length, 1);
+  assert.equal(batches(b, "bsc", LAB)[0].summary.moreWithdrawn, 2_000_000, "before batch two exists the 70h withdrawal is batch one's inflow");
+  seed(b, part2.filter((r) => r[0] <= T0 + 82 * H)); run(b, T0 + 82 * H);
+  seed(b, part2.filter((r) => r[0] > T0 + 82 * H)); advance(b, T0 + 91 * H); run(b, T0 + 91 * H);
+  advance(b, T0 + 200 * H); run(b, T0 + 200 * H);
+  const one = view(a, "one pass"), rounds = view(b, "rounds");
+  assert.deepEqual(rounds.funds, one.funds, "same amounts per batch");
+  assert.deepEqual(rounds.pushed, one.pushed, "same pushed facts");
+  const [first, second] = one.funds;
+  // [id, origin, legs, distributed, moreWithdrawn, otherIn, toExchange, otherOut, remaining]
+  assert.deepEqual(first.slice(1), [1_000_000, 20, 140_000, 0, 4_000, 3_000, 0, 1_000_000 + 4_000 - 140_000 - 3_000]);
+  assert.deepEqual(second.slice(1), [2_000_000, 20, 140_000, 0, 0, 1_000, 0, 2_000_000 - 140_000 - 1_000]);
+  const owners = a.db.prepare("SELECT tx, log_index, COUNT(*) AS n FROM batch_flow GROUP BY tx, log_index HAVING n > 1").all();
+  assert.deepEqual(owners, [], "no flow owned twice");
+  for (const x of [a, b]) x.close();
+});
+
+test("r4 suggestion: a pending Safe re-check stops once every withdrawal it was queued for has been pruned", () => {
+  const store = openScanStore(":memory:");
+  const L = lookup();
+  const safe = wallet(0x7300);
+  seed(store, [[T0, 100, 0, OKX, safe, 1_000_000]]);
+  recordWithdrawals(store, { chain: "bsc", contract: LAB, lookup: L, minTokens: 1, nowMs: T0 });
+  store.db.prepare("UPDATE safe_queue SET history_attempts=8, next_ms=? WHERE address=?").run(T0 + 91 * 24 * H, safe);
+  const kept = wallet(0x7301);
+  seed(store, [[T0 + 89 * 24 * H, 200, 0, OKX, kept, 1_000_000]]);
+  recordWithdrawals(store, { chain: "bsc", contract: LAB, lookup: L, minTokens: 1, nowMs: T0 + 89 * 24 * H });
+  store.prune(T0 + 91 * 24 * H, ["bsc"]);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM withdrawal WHERE to_addr=?").get(safe).n, 0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM safe_queue WHERE address=?").get(safe).n, 0, "orphaned re-check removed");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM safe_queue WHERE address=?").get(kept).n, 1, "a queued check with its withdrawal stays");
   store.close();
 });

@@ -471,6 +471,34 @@ export function batchRecipients(store: ScanStore, batchId: string): { address: s
     }, { seen: new Set(), out: [] }).out;
 }
 
+/** A batch's funds from its own stored legs and flows (each transfer has one owner; pruned logs never shrink them). */
+function batchFunds(store: ScanStore, batchId: string) {
+  const sums = new Map((store.db.prepare("SELECT kind, SUM(amount) AS a FROM batch_flow WHERE batch_id=? GROUP BY kind").all(batchId) as { kind: string; a: number }[])
+    .map((r) => [r.kind, Number(r.a)]));
+  const distributed = Number((store.db.prepare("SELECT COALESCE(SUM(amount), 0) AS a FROM batch_leg WHERE batch_id=?").get(batchId) as { a: number }).a);
+  return { distributed, moreWithdrawn: sums.get("exchange_in") ?? 0, otherIn: sums.get("other_in") ?? 0, toExchange: sums.get("to_exchange") ?? 0, otherOut: sums.get("other_out") ?? 0 };
+}
+
+function withFunds(summary: BatchSummary, originAmount: number | null, f: ReturnType<typeof batchFunds>): BatchSummary {
+  const remaining = originAmount === null ? null : originAmount + f.moreWithdrawn + f.otherIn - f.distributed - f.toExchange - f.otherOut;
+  return { ...summary, moreWithdrawn: f.moreWithdrawn, otherIn: f.otherIn, toExchange: f.toExchange, otherOut: f.otherOut,
+    remaining: remaining === null ? null : Math.max(0, remaining), usedPriorHoldings: remaining !== null && remaining < -1e-9 };
+}
+
+/**
+ * A batch takes `tx:log` as its origin: if an earlier batch of the source had already counted that withdrawal as an
+ * inflow (it was settled before the later batch existed), the flow leaves it and its funds are summed again.
+ */
+function claimOrigin(store: ScanStore, chain: ProbeChain, tx: string, logIndex: number, owner: string) {
+  const held = store.db.prepare("SELECT batch_id FROM batch_flow WHERE chain=? AND tx=? AND log_index=? AND batch_id<>?").get(chain, tx, logIndex, owner) as { batch_id: string } | undefined;
+  if (!held) return;
+  store.db.prepare("DELETE FROM batch_flow WHERE chain=? AND tx=? AND log_index=?").run(chain, tx, logIndex);
+  const row = store.db.prepare("SELECT summary, origin_amount FROM batch WHERE id=?").get(held.batch_id) as { summary: string | null; origin_amount: number | null } | undefined;
+  if (!row?.summary) return;
+  const summary = withFunds(JSON.parse(row.summary) as BatchSummary, row.origin_amount === null ? null : Number(row.origin_amount), batchFunds(store, held.batch_id));
+  store.db.prepare("UPDATE batch SET summary=? WHERE id=?").run(JSON.stringify(summary), held.batch_id);
+}
+
 /** The latest exchange withdrawal into `source` within 72h before a position (the batch's origin). */
 function originBefore(store: ScanStore, chain: ProbeChain, contract: string, source: string, pos: { blockNumber: number; logIndex: number; atMs: number }) {
   return (store.db.prepare(`SELECT * FROM withdrawal INDEXED BY withdrawal_to WHERE chain=? AND contract=? AND to_addr=? AND at_ms>=? AND (block<? OR (block=? AND log_index<?))
@@ -534,6 +562,7 @@ export function openBatches(store: ScanStore, input: { chain: ProbeChain; contra
         origin ? Number(origin.block) : start.blockNumber, origin ? Number(origin.log_index) : start.logIndex - 1,
         origin ? Number(origin.at_ms) : start.atMs, nowMs, nowMs);
       if (!Number(r.changes)) break;
+      if (origin) claimOrigin(store, chain, String(origin.tx), Number(origin.log_index), id);
       opened++;
     }
   }
@@ -566,36 +595,42 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
         .run(String(origin.tx), Number(origin.log_index), Number(origin.block), String(origin.exchange), Number(origin.amount), Number(origin.block), Number(origin.log_index), Number(origin.at_ms), batch.id);
       batch = { ...batch, originTx: String(origin.tx), originLog: Number(origin.log_index), originBlock: Number(origin.block), originExchange: String(origin.exchange),
         originAmount: Number(origin.amount), startBlock: Number(origin.block), startLog: Number(origin.log_index), startMs: Number(origin.at_ms) };
+      claimOrigin(store, chain, String(origin.tx), Number(origin.log_index), batch.id);
     }
   }
   const startPos = { blockNumber: batch.startBlock, logIndex: batch.startLog };
   const endMs = batch.startMs + SCAN_RULES.batchLifeMs;
-  // Batches of one source never share a leg: a later batch (whose origin may lie inside the earlier window) takes only
-  // the source's transfers after the earlier batches' windows; the other batches' origins are not this batch's inflows.
+  // Batches of one source never share a transfer: a later batch (whose origin may lie inside the earlier window) takes
+  // only the source's transfers (legs, inflows, outflows) after the earlier batches' windows; the other batches' origins
+  // are never this batch's inflows. Every non-leg transfer is stored once in batch_flow with its owner.
   const siblings = store.db.prepare("SELECT start_ms, origin_tx, origin_log FROM batch WHERE chain=? AND contract=? AND source=? AND id<>?").all(chain, contract, source, batch.id) as { start_ms: number; origin_tx: string | null; origin_log: number | null }[];
   const prevEnd = siblings.filter((b) => Number(b.start_ms) < batch.startMs).reduce((m, b) => Math.max(m, Number(b.start_ms) + SCAN_RULES.batchLifeMs), -Infinity);
   const otherOrigins = new Set(siblings.filter((b) => b.origin_tx).map((b) => `${b.origin_tx}:${b.origin_log}`));
   const sourceLogs = store.logsFrom(chain, contract, [source], batch.startBlock - 1).filter((l) => after(l, startPos) && l.atMs <= endMs && l.atMs > prevEnd);
   const insertLeg = store.db.prepare(`INSERT OR IGNORE INTO batch_leg (batch_id, tx, log_index, block, at_ms, at_exact, to_addr, amount, raw)
     VALUES (?,?,?,?,?,?,?,?,?)`);
-  let toExchange = 0, otherOut = 0;
+  // Flows are rebuilt from the logs that are still stored (chain time within the log retention); older rows stay.
+  const rebuildFrom = chainNowMs === null ? Infinity : chainNowMs - SCAN_RULES.logRetentionMs;
+  store.db.prepare("DELETE FROM batch_flow WHERE batch_id=? AND at_ms>=?").run(batch.id, rebuildFrom);
+  const insertFlow = store.db.prepare("INSERT OR IGNORE INTO batch_flow (chain, tx, log_index, batch_id, kind, amount, at_ms) VALUES (?,?,?,?,?,?,?)");
   for (const l of sourceLogs) {
     if (l.to === source) continue;
     if (unlabelled(lookup, chain, l.to)) insertLeg.run(batch.id, l.tx, l.logIndex, l.blockNumber, l.atMs, l.atExact ? 1 : 0, l.to, l.amount, l.rawAmount);
-    else if (exchangeOf(lookup, chain, l.to)) toExchange += l.amount;
-    else otherOut += l.amount;
+    else if (l.atMs >= rebuildFrom) insertFlow.run(chain, l.tx, l.logIndex, batch.id, exchangeOf(lookup, chain, l.to) ? "to_exchange" : "other_out", l.amount, l.atMs);
   }
   const legs = store.db.prepare("SELECT to_addr, amount, at_ms, at_exact, block, log_index FROM batch_leg WHERE batch_id=? ORDER BY block, log_index").all(batch.id) as Record<string, unknown>[];
-  const distributed = legs.reduce((s, l) => s + Number(l.amount), 0);
   const recipients = batchRecipients(store, batch.id);
-  // Inflows to the source after the start (the origin itself is the start position and is excluded).
+  // Inflows to the source after the start (the origin itself is the start position and is excluded), inside this
+  // batch's own part of the window (after earlier batches' windows), never another batch's origin.
   const inflows = store.db.prepare(`SELECT tx, log_index, block, amount, from_addr, at_ms FROM transfer_log INDEXED BY transfer_log_to WHERE chain=? AND contract=? AND to_addr=? AND block>=? AND at_ms<=?`)
     .all(chain, contract, source, batch.startBlock, endMs) as Record<string, unknown>[];
-  let moreWithdrawn = 0, otherIn = 0;
   for (const r of inflows) {
-    if (!after({ blockNumber: Number(r.block), logIndex: Number(r.log_index) }, startPos) || otherOrigins.has(`${r.tx}:${r.log_index}`)) continue;
-    if (exchangeOf(lookup, chain, String(r.from_addr), true)) moreWithdrawn += Number(r.amount); else otherIn += Number(r.amount);
+    if (!after({ blockNumber: Number(r.block), logIndex: Number(r.log_index) }, startPos) || Number(r.at_ms) <= prevEnd || Number(r.at_ms) < rebuildFrom) continue;
+    if (otherOrigins.has(`${r.tx}:${r.log_index}`) || String(r.from_addr) === source) continue;
+    insertFlow.run(chain, String(r.tx), Number(r.log_index), batch.id, exchangeOf(lookup, chain, String(r.from_addr), true) ? "exchange_in" : "other_in", Number(r.amount), Number(r.at_ms));
   }
+  const funds = batchFunds(store, batch.id);
+  const distributed = funds.distributed;
   // Fresh recipients: no inbound of this token before their first leg in the stored logs.
   const priorIn = store.db.prepare("SELECT 1 FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND (block<? OR (block=? AND log_index<?)) LIMIT 1");
   const freshRecipients = recipients.filter((r) => !priorIn.get(chain, contract, r.address, r.blockNumber, r.blockNumber, r.logIndex)).length;
@@ -618,18 +653,16 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
     who.set(kind, set);
   }
   for (const [kind, set] of who) followUps[kind].recipients = set.size;
-  const remaining = batch.originAmount === null ? null : batch.originAmount + moreWithdrawn + otherIn - distributed - toExchange - otherOut;
   const prev = batch.summary;
   const growth = [...(prev?.growth ?? [])];
   if (!growth.length || growth.at(-1)!.recipients !== recipients.length) growth.push({ atMs: chainNowMs ?? nowMs, recipients: recipients.length });
-  const summary: BatchSummary = {
+  const summary = withFunds({
     recipients: recipients.length, legs: legs.length, distributed,
     firstLegMs: legs.length ? Number(legs[0].at_ms) : null, lastLegMs: legs.length ? Number(legs.at(-1)!.at_ms) : null,
-    freshRecipients, moreWithdrawn, otherIn, toExchange, otherOut,
-    remaining: remaining === null ? null : Math.max(0, remaining), usedPriorHoldings: remaining !== null && remaining < -1e-9,
+    freshRecipients, moreWithdrawn: 0, otherIn: 0, toExchange: 0, otherOut: 0, remaining: null, usedPriorHoldings: false,
     followUps, growth: growth.slice(-24), timesInterpolated: legs.filter((l) => Number(l.at_exact) !== 1).length,
     throughMs: chainNowMs,
-  };
+  }, batch.originAmount, funds);
   const status = chainNowMs !== null && chainNowMs > endMs ? "closed" : "active";
   store.db.prepare("UPDATE batch SET summary=?, status=?, updated_ms=? WHERE id=?").run(JSON.stringify(summary), status, nowMs, batch.id);
   return { ...batch, summary, status, updatedMs: nowMs };

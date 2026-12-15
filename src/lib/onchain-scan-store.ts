@@ -109,6 +109,11 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     CREATE TABLE IF NOT EXISTS batch_leg (batch_id TEXT NOT NULL, tx TEXT NOT NULL, log_index INTEGER NOT NULL, block INTEGER NOT NULL,
       at_ms INTEGER NOT NULL, at_exact INTEGER NOT NULL, to_addr TEXT NOT NULL, amount REAL NOT NULL, raw TEXT NOT NULL,
       PRIMARY KEY (batch_id, tx, log_index)) WITHOUT ROWID;
+    -- The source's other transfers of a batch (inflows, and outflows that are not legs), one owner per transfer.
+    -- kind: exchange_in | other_in | to_exchange | other_out. Funds are summed from here, so pruned logs never shrink them.
+    CREATE TABLE IF NOT EXISTS batch_flow (chain TEXT NOT NULL, tx TEXT NOT NULL, log_index INTEGER NOT NULL, batch_id TEXT NOT NULL,
+      kind TEXT NOT NULL, amount REAL NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY (chain, tx, log_index)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS batch_flow_batch ON batch_flow(batch_id);
     CREATE TABLE IF NOT EXISTS subwallet (event_id TEXT NOT NULL, chain TEXT NOT NULL, contract TEXT NOT NULL, address TEXT NOT NULL,
       since_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, native_wei TEXT, token_raw TEXT, first_native_wei TEXT,
       gas_seen_ms INTEGER, checked_ms INTEGER, PRIMARY KEY (event_id, address));
@@ -123,6 +128,12 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       cex_in REAL NOT NULL DEFAULT 0, cex_out REAL NOT NULL DEFAULT 0, PRIMARY KEY (chain, contract, address, day)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS price (coin TEXT NOT NULL, at_ms INTEGER NOT NULL, usd REAL NOT NULL, change24h REAL, PRIMARY KEY (coin, at_ms));
     CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+  // Databases from before batch_flow (shadow trial): settle every batch once more, so its funds are rebuilt from the
+  // stored logs under the one-owner rule (followUpOpen re-opens a batch whose throughMs is null).
+  if (!db.prepare("SELECT 1 FROM meta WHERE k='batchFlowV1'").get()) {
+    db.exec(`UPDATE batch SET summary=json_set(summary, '$.throughMs', json('null')) WHERE summary IS NOT NULL;
+      INSERT OR REPLACE INTO meta (k, v) VALUES ('batchFlowV1', '1');`);
+  }
 
   const insertLog = db.prepare(`INSERT OR IGNORE INTO transfer_log (chain, tx, log_index, contract, block, block_hash, tx_index, at_ms,
     at_exact, decimals, from_addr, to_addr, raw, amount) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -341,8 +352,12 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       db.prepare(`DELETE FROM withdrawal WHERE at_ms < ? AND NOT EXISTS (SELECT 1 FROM safe_episode_entry e JOIN safe_episode s ON s.id=e.episode_id
         WHERE e.chain=withdrawal.chain AND e.tx=withdrawal.tx AND e.log_index=withdrawal.log_index AND s.status='open' AND s.last_ms >= ?)`).run(keep, keep);
       db.prepare("DELETE FROM batch_leg WHERE batch_id IN (SELECT id FROM batch WHERE start_ms < ?)").run(keep);
+      db.prepare("DELETE FROM batch_flow WHERE batch_id IN (SELECT id FROM batch WHERE start_ms < ?)").run(keep);
       db.prepare("DELETE FROM batch WHERE start_ms < ?").run(keep);
       db.prepare("DELETE FROM safe_queue WHERE updated_ms < ? AND status IN ('done','not_safe')").run(keep);
+      // A re-check (e.g. the daily one for a node without history) ends once every withdrawal it was queued for is gone.
+      db.prepare(`DELETE FROM safe_queue WHERE status IN ('pending','inferred') AND NOT EXISTS (SELECT 1 FROM withdrawal w
+        WHERE w.chain=safe_queue.chain AND w.to_addr=safe_queue.address AND w.block=safe_queue.block)`).run();
     },
     close() { db.close(); },
   };
