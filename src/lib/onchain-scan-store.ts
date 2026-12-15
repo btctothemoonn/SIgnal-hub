@@ -114,6 +114,8 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     CREATE TABLE IF NOT EXISTS batch_flow (chain TEXT NOT NULL, tx TEXT NOT NULL, log_index INTEGER NOT NULL, batch_id TEXT NOT NULL,
       kind TEXT NOT NULL, amount REAL NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY (chain, tx, log_index)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS batch_flow_batch ON batch_flow(batch_id);
+    -- Local migration journal. An incomplete settlement stays readable exactly as recorded, including throughMs.
+    CREATE TABLE IF NOT EXISTS batch_rebuild (batch_id TEXT PRIMARY KEY, status TEXT NOT NULL CHECK(status IN ('pending','incomplete')));
     CREATE TABLE IF NOT EXISTS subwallet (event_id TEXT NOT NULL, chain TEXT NOT NULL, contract TEXT NOT NULL, address TEXT NOT NULL,
       since_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, native_wei TEXT, token_raw TEXT, first_native_wei TEXT,
       gas_seen_ms INTEGER, checked_ms INTEGER, PRIMARY KEY (event_id, address));
@@ -128,12 +130,6 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       cex_in REAL NOT NULL DEFAULT 0, cex_out REAL NOT NULL DEFAULT 0, PRIMARY KEY (chain, contract, address, day)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS price (coin TEXT NOT NULL, at_ms INTEGER NOT NULL, usd REAL NOT NULL, change24h REAL, PRIMARY KEY (coin, at_ms));
     CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
-  // Databases from before batch_flow (shadow trial): settle every batch once more, so its funds are rebuilt from the
-  // stored logs under the one-owner rule (followUpOpen re-opens a batch whose throughMs is null).
-  if (!db.prepare("SELECT 1 FROM meta WHERE k='batchFlowV1'").get()) {
-    db.exec(`UPDATE batch SET summary=json_set(summary, '$.throughMs', json('null')) WHERE summary IS NOT NULL;
-      INSERT OR REPLACE INTO meta (k, v) VALUES ('batchFlowV1', '1');`);
-  }
 
   const insertLog = db.prepare(`INSERT OR IGNORE INTO transfer_log (chain, tx, log_index, contract, block, block_hash, tx_index, at_ms,
     at_exact, decimals, from_addr, to_addr, raw, amount) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -153,8 +149,24 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
   const setMeta = (k: string, v: string) => db.prepare("INSERT OR REPLACE INTO meta (k,v) VALUES (?,?)").run(k, v);
   const tx = <T>(fn: () => T): T => {
     db.exec("BEGIN IMMEDIATE");
-    try { const out = fn(); db.exec("COMMIT"); return out; } catch (error) { db.exec("ROLLBACK"); throw error; }
+    try {
+      const out = fn();
+      db.exec("COMMIT");
+      return out;
+    } catch (error) {
+      // A SQLite ROLLBACK conflict can already have ended the transaction. Preserve the initiating error.
+      if (!("isTransaction" in db) || db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
   };
+  // Both pre-flow databases and an interrupted V1 claim need reconciliation. Opening the store only schedules it.
+  // Advance the version and queue the affected rows together, without invalidating a single historical summary.
+  if (!meta("batchFlowV2") || !meta("batchFlowV1")) tx(() => {
+    if (meta("batchFlowV2") && meta("batchFlowV1")) return;
+    db.exec("INSERT OR IGNORE INTO batch_rebuild SELECT id, 'pending' FROM batch");
+    setMeta("batchFlowV1", "1");
+    setMeta("batchFlowV2", "1");
+  });
   const cursorOf = (chain: ProbeChain): Cursor | null => {
     const r = db.prepare("SELECT * FROM scan_cursor WHERE chain=?").get(chain) as Record<string, unknown> | undefined;
     return r ? { block: Number(r.block), hash: (r.hash as string | null) ?? null, atMs: r.at_ms === null ? null : Number(r.at_ms), atExact: Number(r.at_exact) === 1, updatedMs: Number(r.updated_ms) } : null;
@@ -224,7 +236,10 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     processedThrough(chain: ProbeChain) {
       let low = Number.MAX_SAFE_INTEGER;
       for (const c of contractsOn(chain)) for (const kind of MARK_KINDS) low = Math.min(low, Number(meta(`${kind}:${chain}:${c.address}`) ?? -1));
-      return low;
+      // Another chain may trigger cleanup between upgrade and the first detection pass on this chain.
+      const pending = db.prepare(`SELECT MIN(b.start_block) AS start FROM batch_rebuild r JOIN batch b ON b.id=r.batch_id
+        WHERE b.chain=? AND r.status='pending'`).get(chain) as { start: number | null };
+      return pending.start === null ? low : Math.min(low, pending.start - 1);
     },
     // ── single instance ───────────────────────────────────────────────────────────────────────────────────────────
     /**
@@ -351,9 +366,12 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       // Withdrawals of an episode that is still live stay (its first date and total must not shrink while it runs).
       db.prepare(`DELETE FROM withdrawal WHERE at_ms < ? AND NOT EXISTS (SELECT 1 FROM safe_episode_entry e JOIN safe_episode s ON s.id=e.episode_id
         WHERE e.chain=withdrawal.chain AND e.tx=withdrawal.tx AND e.log_index=withdrawal.log_index AND s.status='open' AND s.last_ms >= ?)`).run(keep, keep);
-      db.prepare("DELETE FROM batch_leg WHERE batch_id IN (SELECT id FROM batch WHERE start_ms < ?)").run(keep);
-      db.prepare("DELETE FROM batch_flow WHERE batch_id IN (SELECT id FROM batch WHERE start_ms < ?)").run(keep);
-      db.prepare("DELETE FROM batch WHERE start_ms < ?").run(keep);
+      tx(() => {
+        for (const table of ["batch_leg", "batch_flow", "batch_rebuild"]) {
+          db.prepare(`DELETE FROM ${table} WHERE batch_id IN (SELECT id FROM batch WHERE start_ms < ?)`).run(keep);
+        }
+        db.prepare("DELETE FROM batch WHERE start_ms < ?").run(keep);
+      });
       db.prepare("DELETE FROM safe_queue WHERE updated_ms < ? AND status IN ('done','not_safe')").run(keep);
       // A re-check (e.g. the daily one for a node without history) ends once every withdrawal it was queued for is gone.
       db.prepare(`DELETE FROM safe_queue WHERE status IN ('pending','inferred') AND NOT EXISTS (SELECT 1 FROM withdrawal w

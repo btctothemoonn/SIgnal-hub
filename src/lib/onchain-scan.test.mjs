@@ -1136,14 +1136,19 @@ test("query plans: every lookup of one address uses an address index, never a ch
   store.close();
 });
 
-test("r4: one source's overlapping batches: every inflow and outflow has one owner; rounds and one pass give the same amounts and push", () => {
-  const L = lookup();
+function overlappingBatches() {
   const X = wallet(0x7100);
   // 0h OKX 1M, 1h 20 legs; 70h OKX 2M (batch two's origin, inside batch one's window); 71h an ordinary 4,000 inflow and
   // a 3,000 transfer to OKX (both inside batch one's window); 81h 20 legs; 90h a 1,000 transfer to OKX (batch two only).
   const part1 = [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H, SRC, 0x5000, 200),
     [T0 + 70 * H, 4_900, 0, OKX, SRC, 2_000_000], [T0 + 71 * H, 4_950, 0, X, SRC, 4_000], [T0 + 71 * H + 60_000, 4_951, 0, SRC, OKX, 3_000]];
   const part2 = [...dispersal(T0 + 81 * H, SRC, 0x6000, 5_100), [T0 + 90 * H, 5_500, 0, SRC, OKX, 1_000]];
+  return { part1, part2 };
+}
+
+test("r4: one source's overlapping batches: every inflow and outflow has one owner; rounds and one pass give the same amounts and push", () => {
+  const L = lookup();
+  const { part1, part2 } = overlappingBatches();
   const run = (store, at) => detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: at });
   const view = (store, label) => {
     const list = batches(store, "bsc", LAB);
@@ -1192,4 +1197,279 @@ test("r4 suggestion: a pending Safe re-check stops once every withdrawal it was 
   assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM safe_queue WHERE address=?").get(safe).n, 0, "orphaned re-check removed");
   assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM safe_queue WHERE address=?").get(kept).n, 1, "a queued check with its withdrawal stays");
   store.close();
+});
+
+// Round 5: real file-backed reopen, with fault injection at each multi-statement boundary.
+function diskScan(t) {
+  const dir = mkdtempSync(join(tmpdir(), "scan-history-"));
+  const file = join(dir, "scan.sqlite");
+  let store = openScanStore(file);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  return { store, reopen() { store.close(); store = openScanStore(file); return store; } };
+}
+
+const atHour = (h) => T0 + h * H;
+function runLab(store, h, price = 0.1) {
+  advance(store, atHour(h));
+  return detectContract(store, { chain: "bsc", contract: LAB, lookup: lookup(), price, nowMs: atHour(h) });
+}
+
+function pushedAmounts(store, h) {
+  const meter = meterFor(store, quietEnv, () => atHour(h));
+  return buildPushPayload(store, meter, quietEnv, atHour(h)).events
+    .filter((e) => e.kind === "dispersal" && e.contract === LAB)
+    .map(({ id, facts: f }) => [id, f.originAmount, f.legs, f.distributed, f.moreWithdrawn, f.otherIn, f.toExchange, f.remaining])
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
+function checkBothBatches(store) {
+  const [first, second] = batches(store, "bsc", LAB);
+  const expected = [
+    [first.id, 1_000_000, 20, 140_000, 0, 4_000, 3_000, 861_000],
+    [second.id, 2_000_000, 20, 140_000, 0, 0, 1_000, 1_859_000],
+  ];
+  assert.deepEqual(pushedAmounts(store, 91), expected, "both batches still visible, matched by id");
+  runLab(store, 92);
+  assert.deepEqual(pushedAmounts(store, 92), expected);
+  assert.equal(store.db.prepare(`SELECT COUNT(*) AS n FROM batch_flow f JOIN batch b
+    ON b.chain=f.chain AND b.origin_tx=f.tx AND b.origin_log=f.log_index`).get().n, 0);
+  runLab(store, 200);
+  assert.deepEqual(pushedAmounts(store, 200), [expected[1]], "only the second batch is still visible");
+  assert.deepEqual(batches(store, "bsc", LAB).map((b) => b.summary.remaining), [861_000, 1_859_000]);
+}
+
+for (const [step, trigger] of [
+  ["take the origin", "BEFORE DELETE ON batch_flow WHEN OLD.amount=2000000"],
+  ["reprice the settled batch", "BEFORE UPDATE OF summary ON batch WHEN OLD.origin_amount=1000000"],
+  ["write the new summary", "BEFORE UPDATE OF summary ON batch WHEN OLD.origin_amount=2000000"],
+]) {
+  test("r5: roll back opening, claim, flows and progress together on failure to " + step, (t) => {
+    const disk = diskScan(t);
+    const { store } = disk;
+    const { part1, part2 } = overlappingBatches();
+    seed(store, part1);
+    const [first] = runLab(store, 74).batches;
+    assert.equal(first.summary.moreWithdrawn, 2_000_000);
+    const mark = store.meta("batchMark:bsc:" + LAB);
+    seed(store, part2.slice(0, -1));
+    store.db.exec(`CREATE TEMP TRIGGER interrupted ${trigger} BEGIN SELECT RAISE(ABORT, 'test interruption'); END`);
+    assert.throws(() => runLab(store, 82), /test interruption/);
+    assert.equal(store.db.isTransaction, false);
+    const resumed = disk.reopen();
+    assert.deepEqual(batches(resumed, "bsc", LAB), [first]);
+    assert.equal(resumed.meta("batchMark:bsc:" + LAB), mark);
+    assert.equal(resumed.db.prepare("SELECT batch_id FROM batch_flow WHERE amount=2000000").get()?.batch_id, first.id);
+    seed(resumed, part2.slice(-1));
+    runLab(resumed, 91);
+    checkBothBatches(resumed);
+  });
+}
+
+test("r5: an old caller cannot reopen a settled batch or overwrite a later claim", (t) => {
+  const { store } = diskScan(t);
+  const { part1, part2 } = overlappingBatches();
+  seed(store, part1);
+  const [stale] = runLab(store, 74).batches;
+  seed(store, part2);
+  const [latest] = runLab(store, 91).batches;
+  assert.equal(latest.summary.remaining, 861_000);
+  assert.equal(latest.updatedMs, atHour(91));
+  assert.deepEqual(updateBatch(store, stale, lookup(), atHour(72)), latest);
+  assert.deepEqual(batches(store, "bsc", LAB)[0], latest);
+  checkBothBatches(store);
+});
+
+for (const hasFlow of [true, false]) {
+  test("r5: repair pre-existing interrupted claim, old flow present = " + hasFlow, (t) => {
+    const disk = diskScan(t);
+    const { store } = disk;
+    const { part1, part2 } = overlappingBatches();
+    seed(store, part1);
+    const [first] = runLab(store, 74).batches;
+    const oldFlow = store.db.prepare("SELECT * FROM batch_flow WHERE amount=2000000").get();
+    seed(store, part2);
+    runLab(store, 91);
+    // b64a1d6 may have committed the opening, with or without the deletion, before it could update the old summary.
+    store.db.prepare("UPDATE batch SET summary=? WHERE id=?").run(JSON.stringify(first.summary), first.id);
+    if (hasFlow) store.db.prepare("INSERT INTO batch_flow VALUES (?,?,?,?,?,?,?)").run(...Object.values(oldFlow));
+    store.db.exec("DELETE FROM meta WHERE k LIKE 'batchFlowV2%'");
+    const resumed = disk.reopen();
+    runLab(resumed, 91);
+    checkBothBatches(resumed);
+  });
+}
+
+const oldTransfers = () => [
+  [T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(atHour(1)),
+  [atHour(2), 300, 0, wallet(0x7100), SRC, 4_000], [atHour(3), 400, 0, SRC, OKX, 3_000],
+  [atHour(4), 500, 0, wallet(0x5000), OKX, 500],
+];
+
+function assertHistory(store) {
+  const [b] = batches(store, "bsc", LAB);
+  assert.equal(b.status, "closed");
+  const s = b.summary;
+  assert.deepEqual([s.legs, s.otherIn, s.toExchange, s.remaining, s.followUps.exchange_return.amount], [20, 4_000, 3_000, 861_000, 500]);
+}
+
+// Let all other marks advance so the contract under test is the only possible reason to keep old logs.
+function pruneHistory(store, h) {
+  advance(store, atHour(h));
+  for (const coin of contractsOn("bsc")) {
+    for (const kind of ["profileBlock", "batchMark", "withdrawalMark"]) {
+      if (coin.address !== LAB || kind === "profileBlock") store.setMeta(kind + ":bsc:" + coin.address, String(store.cursor("bsc").block));
+    }
+  }
+  store.prune(atHour(h), ["bsc"]);
+}
+
+test("r5: a price gap past seven days preserves and then books all retained transfers exactly once", (t) => {
+  const disk = diskScan(t);
+  seed(disk.store, oldTransfers());
+  assert.equal(runLab(disk.store, 200, null).waitingForPrice, true);
+  pruneHistory(disk.store, 200);
+  assert.equal(disk.store.logCount("bsc"), 24);
+  const store = disk.reopen();
+  runLab(store, 200);
+  assertHistory(store);
+  runLab(store, 201);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM batch_flow").get().n, 2);
+  pruneHistory(store, 201);
+  assert.equal(store.logCount("bsc"), 0);
+  runLab(store, 202);
+  assertHistory(store);
+});
+
+function legacyScan(t) {
+  const disk = diskScan(t);
+  seed(disk.store, oldTransfers());
+  runLab(disk.store, 74);
+  assertHistory(disk.store);
+  advance(disk.store, atHour(200));
+  // Recreate a pre-batch_flow database, whose only durable money/return evidence may be the old summary.
+  disk.store.db.exec("DROP TABLE batch_flow; DELETE FROM meta WHERE k LIKE 'batchFlowV%'");
+  return disk;
+}
+
+test("r5: legacy migration rebuilds still-retained logs older than a week, even after reopening twice", (t) => {
+  const disk = legacyScan(t);
+  disk.reopen();
+  const store = disk.reopen();
+  pruneHistory(store, 200);
+  assert.equal(store.logCount("bsc"), 24, "cleanup cannot run ahead of pending migration");
+  const prepare = store.db.prepare.bind(store.db);
+  const plans = [];
+  store.db.prepare = (sql) => {
+    if (sql.includes("batch_leg") && sql.includes("transfer_log")) {
+      plans.push(prepare("EXPLAIN QUERY PLAN " + sql).all().map((r) => r.detail).join(" | "));
+    }
+    return prepare(sql);
+  };
+  runLab(store, 200);
+  assertHistory(store);
+  assert.ok(plans.length);
+  for (const plan of plans) {
+    assert.doesNotMatch(plan, /transfer_log_time|SCAN (transfer_log|t)\b/);
+    assert.match(plan, /chain=\? AND tx=\? AND log_index=\?/);
+  }
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM batch_flow").get().n, 2);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM batch_rebuild").get().n, 0);
+  pruneHistory(store, 200);
+  assert.equal(store.logCount("bsc"), 0);
+  const resumed = disk.reopen();
+  runLab(resumed, 201);
+  assertHistory(resumed);
+});
+
+for (const [gap, sql] of [
+  ["all raw logs", "DELETE FROM transfer_log"],
+  ["a pruned prefix", "DELETE FROM transfer_log WHERE block<=300"],
+  ["the only ordinary inflow", "DELETE FROM transfer_log WHERE block=300"],
+  ["the only recipient return", "DELETE FROM transfer_log WHERE block=500"],
+  ["the prefix after V1 reset", `DELETE FROM transfer_log WHERE block<=300;
+    INSERT INTO meta VALUES ('batchFlowV1','1'); UPDATE batch SET summary=json_set(summary, '$.throughMs', NULL)`],
+]) {
+  test("r5: preserve legacy settlement byte-for-byte when missing " + gap, (t) => {
+    const disk = legacyScan(t);
+    disk.store.db.exec(sql);
+    const row = (s) => s.db.prepare("SELECT id,summary,updated_ms,status FROM batch").get();
+    const original = row(disk.store);
+    for (const h of [200, 201]) {
+      const store = disk.reopen();
+      assert.deepEqual(row(store), original, "opening a database must not invalidate a settlement");
+      runLab(store, h);
+      assertHistory(store);
+      assert.deepEqual(row(store), original);
+      assert.equal(store.db.prepare("SELECT status FROM batch_rebuild WHERE batch_id=?").get(original.id)?.status, "incomplete");
+    }
+  });
+}
+
+test("r5: interrupted migration leaves the previous settlement and retries its full rebuild", (t) => {
+  const disk = legacyScan(t);
+  const original = batches(disk.store, "bsc", LAB);
+  const store = disk.reopen();
+  store.db.exec("CREATE TEMP TRIGGER fail_flow BEFORE INSERT ON batch_flow BEGIN SELECT RAISE(ABORT,'stop migration'); END");
+  assert.throws(() => runLab(store, 200), /stop migration/);
+  assert.deepEqual(batches(store, "bsc", LAB), original);
+  const resumed = disk.reopen();
+  runLab(resumed, 201);
+  assertHistory(resumed);
+  assert.equal(resumed.db.prepare("SELECT COUNT(*) AS n FROM batch_flow").get().n, 2);
+});
+
+test("r5: a late origin fill and the earlier settlement also roll back as one unit", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk, { part1, part2 } = overlappingBatches();
+  seed(store, part1.filter((r) => r[0] < atHour(70)));
+  runLab(store, 2);
+  seed(store, part1.filter((r) => r[0] >= atHour(70)));
+  runLab(store, 74, 0.001); // Below the withdrawal threshold but already a source wallet inflow.
+  seed(store, part2.slice(0, -1));
+  const [first, second] = runLab(store, 82).batches;
+  assert.equal(first.summary.moreWithdrawn, 2_000_000);
+  assert.equal(second.originTx, null);
+  store.setMeta("withdrawalMark:bsc:" + LAB, "4899");
+  recordWithdrawals(store, { chain: "bsc", contract: LAB, lookup: lookup(), minTokens: 1, nowMs: atHour(83) });
+  store.db.exec(`CREATE TEMP TRIGGER late BEFORE UPDATE OF summary ON batch WHEN OLD.origin_amount=1000000
+    BEGIN SELECT RAISE(ROLLBACK, 'late claim interrupted'); END`);
+  assert.throws(() => updateBatch(store, second, lookup(), atHour(83)), /late claim interrupted/);
+  const resumed = disk.reopen();
+  assert.deepEqual(batches(resumed, "bsc", LAB), [first, second]);
+  seed(resumed, part2.slice(-1));
+  const result = runLab(resumed, 91);
+  assert.deepEqual(result.batches, batches(resumed, "bsc", LAB), "return the corrected sibling, not the pre-claim snapshot");
+  assert.equal(result.batches[1].id, second.id);
+  checkBothBatches(resumed);
+});
+
+test("r5: a direct refresh of a fully settled batch cannot erase its returns after ordinary cleanup", (t) => {
+  const { store } = diskScan(t);
+  seed(store, oldTransfers());
+  const [old] = runLab(store, 74).batches;
+  pruneHistory(store, 200);
+  assert.equal(store.logCount(), 0);
+  assert.deepEqual(updateBatch(store, old, lookup(), atHour(200)), old);
+  assertHistory(store);
+});
+
+test("r5: a migration can remove verified overlapping credits without treating them as missing evidence", (t) => {
+  const disk = diskScan(t), { part1, part2 } = overlappingBatches();
+  seed(disk.store, [...part1, ...part2]);
+  runLab(disk.store, 91);
+  // Results written by 63e382b before batch_flow: both owners included the same ordinary inflow.
+  disk.store.db.exec(`DROP TABLE batch_flow; DELETE FROM meta WHERE k LIKE 'batchFlowV%';
+    UPDATE batch SET summary=json_set(summary,'$.moreWithdrawn',2000000,'$.remaining',2861000) WHERE origin_amount=1000000;
+    UPDATE batch SET summary=json_set(summary,'$.otherIn',4000,'$.remaining',1863000) WHERE origin_amount=2000000`);
+  // The retained range is now entirely older than seven days. The old age filter would zero all non-leg amounts.
+  advance(disk.store, atHour(300));
+  const store = disk.reopen();
+  runLab(store, 300);
+  const expected = [[4_000, 3_000, 0, 861_000], [0, 1_000, 0, 1_859_000]];
+  const amounts = (s) => batches(s, "bsc", LAB).map(({ summary: b }) => [b.otherIn, b.toExchange, b.moreWithdrawn, b.remaining]);
+  assert.deepEqual(amounts(store), expected);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM batch_rebuild").get().n, 0);
+  const reopened = disk.reopen();
+  runLab(reopened, 301);
+  assert.deepEqual(amounts(reopened), expected);
 });

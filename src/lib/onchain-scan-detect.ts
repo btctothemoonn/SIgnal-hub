@@ -489,14 +489,17 @@ function withFunds(summary: BatchSummary, originAmount: number | null, f: Return
  * A batch takes `tx:log` as its origin: if an earlier batch of the source had already counted that withdrawal as an
  * inflow (it was settled before the later batch existed), the flow leaves it and its funds are summed again.
  */
-function claimOrigin(store: ScanStore, chain: ProbeChain, tx: string, logIndex: number, owner: string) {
+function claimOrigin(store: ScanStore, chain: ProbeChain, tx: string, logIndex: number, owner: string, nowMs: number) {
   const held = store.db.prepare("SELECT batch_id FROM batch_flow WHERE chain=? AND tx=? AND log_index=? AND batch_id<>?").get(chain, tx, logIndex, owner) as { batch_id: string } | undefined;
   if (!held) return;
   store.db.prepare("DELETE FROM batch_flow WHERE chain=? AND tx=? AND log_index=?").run(chain, tx, logIndex);
-  const row = store.db.prepare("SELECT summary, origin_amount FROM batch WHERE id=?").get(held.batch_id) as { summary: string | null; origin_amount: number | null } | undefined;
+  // A pending legacy settlement is checked against raw evidence separately within this same pass. Never price a
+  // protected historical batch from a partial flow table.
+  const row = store.db.prepare(`SELECT summary, origin_amount FROM batch WHERE id=?
+    AND NOT EXISTS (SELECT 1 FROM batch_rebuild WHERE batch_id=batch.id)`).get(held.batch_id) as { summary: string | null; origin_amount: number | null } | undefined;
   if (!row?.summary) return;
   const summary = withFunds(JSON.parse(row.summary) as BatchSummary, row.origin_amount === null ? null : Number(row.origin_amount), batchFunds(store, held.batch_id));
-  store.db.prepare("UPDATE batch SET summary=? WHERE id=?").run(JSON.stringify(summary), held.batch_id);
+  store.db.prepare("UPDATE batch SET summary=?, updated_ms=MAX(updated_ms,?) WHERE id=?").run(JSON.stringify(summary), nowMs, held.batch_id);
 }
 
 /** The latest exchange withdrawal into `source` within 72h before a position (the batch's origin). */
@@ -513,7 +516,7 @@ function originBefore(store: ScanStore, chain: ProbeChain, contract: string, sou
  * next batch. A window that fails the pool/router check is skipped and the search goes on after it. Batches are opened in chain order, as many as the range holds, before the mark moves (a catch-up over
  * two batches of one source finds both).
  */
-export function openBatches(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; nowMs: number }) {
+function openBatchesInTx(store: ScanStore, input: BatchInput) {
   const { chain, contract, lookup, nowMs } = input;
   const from = mark(store, "batchMark", chain, contract);
   const upTo = Math.min(store.cursor(chain)?.block ?? -1, mark(store, "withdrawalMark", chain, contract));
@@ -562,7 +565,7 @@ export function openBatches(store: ScanStore, input: { chain: ProbeChain; contra
         origin ? Number(origin.block) : start.blockNumber, origin ? Number(origin.log_index) : start.logIndex - 1,
         origin ? Number(origin.at_ms) : start.atMs, nowMs, nowMs);
       if (!Number(r.changes)) break;
-      if (origin) claimOrigin(store, chain, String(origin.tx), Number(origin.log_index), id);
+      if (origin) claimOrigin(store, chain, String(origin.tx), Number(origin.log_index), id, nowMs);
       opened++;
     }
   }
@@ -583,7 +586,20 @@ function classify(lookup: LabelLookup, chain: ProbeChain, source: string, to: st
  * of it, each log once. The batch stops taking legs 72h after its start in CHAIN time (`chainNowMs`, status closed);
  * its follow-ups keep updating until the last recipient's 72h have passed (see followUpOpen).
  */
-export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLookup, chainNowMs: number | null, nowMs = chainNowMs ?? 0): BatchRow {
+function updateBatchInTx(store: ScanStore, input: BatchRow, lookup: LabelLookup, chainNowMs: number | null, nowMs: number): BatchRow {
+  const through = input.summary?.throughMs;
+  if (through != null && (chainNowMs === null || chainNowMs < through)) return input;
+  const job = store.db.prepare("SELECT status FROM batch_rebuild WHERE batch_id=?").get(input.id);
+  // Even an explicit refresh cannot reconstruct settled follow-ups from logs that have since expired.
+  if (!job && !followUpOpen(input, chainNowMs)) return input;
+  if (job) {
+    if (job.status === "incomplete") return input;
+    if (!historyCovered(store, input, lookup)) {
+      store.db.prepare("UPDATE batch_rebuild SET status='incomplete' WHERE batch_id=?").run(input.id);
+      return input;
+    }
+    store.db.prepare("DELETE FROM batch_rebuild WHERE batch_id=?").run(input.id);
+  }
   let batch = input;
   const { chain, contract, source } = batch;
   if (batch.originTx === null) {
@@ -595,7 +611,7 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
         .run(String(origin.tx), Number(origin.log_index), Number(origin.block), String(origin.exchange), Number(origin.amount), Number(origin.block), Number(origin.log_index), Number(origin.at_ms), batch.id);
       batch = { ...batch, originTx: String(origin.tx), originLog: Number(origin.log_index), originBlock: Number(origin.block), originExchange: String(origin.exchange),
         originAmount: Number(origin.amount), startBlock: Number(origin.block), startLog: Number(origin.log_index), startMs: Number(origin.at_ms) };
-      claimOrigin(store, chain, String(origin.tx), Number(origin.log_index), batch.id);
+      claimOrigin(store, chain, String(origin.tx), Number(origin.log_index), batch.id, nowMs);
     }
   }
   const startPos = { blockNumber: batch.startBlock, logIndex: batch.startLog };
@@ -609,23 +625,22 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
   const sourceLogs = store.logsFrom(chain, contract, [source], batch.startBlock - 1).filter((l) => after(l, startPos) && l.atMs <= endMs && l.atMs > prevEnd);
   const insertLeg = store.db.prepare(`INSERT OR IGNORE INTO batch_leg (batch_id, tx, log_index, block, at_ms, at_exact, to_addr, amount, raw)
     VALUES (?,?,?,?,?,?,?,?,?)`);
-  // Flows are rebuilt from the logs that are still stored (chain time within the log retention); older rows stay.
-  const rebuildFrom = chainNowMs === null ? Infinity : chainNowMs - SCAN_RULES.logRetentionMs;
-  store.db.prepare("DELETE FROM batch_flow WHERE batch_id=? AND at_ms>=?").run(batch.id, rebuildFrom);
+  // Retention is a cleanup policy, not a read boundary. Replace only rows that can actually be replayed. This also
+  // repairs older retained rows after a price backlog, without dropping flows for which the source log is gone.
+  store.db.prepare(`DELETE FROM batch_flow AS f WHERE batch_id=? AND EXISTS (
+    SELECT 1 FROM transfer_log l WHERE l.chain=f.chain AND l.tx=f.tx AND l.log_index=f.log_index)`).run(batch.id);
   const insertFlow = store.db.prepare("INSERT OR IGNORE INTO batch_flow (chain, tx, log_index, batch_id, kind, amount, at_ms) VALUES (?,?,?,?,?,?,?)");
   for (const l of sourceLogs) {
     if (l.to === source) continue;
     if (unlabelled(lookup, chain, l.to)) insertLeg.run(batch.id, l.tx, l.logIndex, l.blockNumber, l.atMs, l.atExact ? 1 : 0, l.to, l.amount, l.rawAmount);
-    else if (l.atMs >= rebuildFrom) insertFlow.run(chain, l.tx, l.logIndex, batch.id, exchangeOf(lookup, chain, l.to) ? "to_exchange" : "other_out", l.amount, l.atMs);
+    else insertFlow.run(chain, l.tx, l.logIndex, batch.id, exchangeOf(lookup, chain, l.to) ? "to_exchange" : "other_out", l.amount, l.atMs);
   }
   const legs = store.db.prepare("SELECT to_addr, amount, at_ms, at_exact, block, log_index FROM batch_leg WHERE batch_id=? ORDER BY block, log_index").all(batch.id) as Record<string, unknown>[];
   const recipients = batchRecipients(store, batch.id);
   // Inflows to the source after the start (the origin itself is the start position and is excluded), inside this
   // batch's own part of the window (after earlier batches' windows), never another batch's origin.
-  const inflows = store.db.prepare(`SELECT tx, log_index, block, amount, from_addr, at_ms FROM transfer_log INDEXED BY transfer_log_to WHERE chain=? AND contract=? AND to_addr=? AND block>=? AND at_ms<=?`)
-    .all(chain, contract, source, batch.startBlock, endMs) as Record<string, unknown>[];
-  for (const r of inflows) {
-    if (!after({ blockNumber: Number(r.block), logIndex: Number(r.log_index) }, startPos) || Number(r.at_ms) <= prevEnd || Number(r.at_ms) < rebuildFrom) continue;
+  for (const r of sourceInflows(store, batch, endMs)) {
+    if (Number(r.at_ms) <= prevEnd) continue;
     if (otherOrigins.has(`${r.tx}:${r.log_index}`) || String(r.from_addr) === source) continue;
     insertFlow.run(chain, String(r.tx), Number(r.log_index), batch.id, exchangeOf(lookup, chain, String(r.from_addr), true) ? "exchange_in" : "other_in", Number(r.amount), Number(r.at_ms));
   }
@@ -634,25 +649,7 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
   // Fresh recipients: no inbound of this token before their first leg in the stored logs.
   const priorIn = store.db.prepare("SELECT 1 FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND (block<? OR (block=? AND log_index<?)) LIMIT 1");
   const freshRecipients = recipients.filter((r) => !priorIn.get(chain, contract, r.address, r.blockNumber, r.blockNumber, r.logIndex)).length;
-  const followUps: BatchSummary["followUps"] = {
-    exchange_return: { recipients: 0, amount: 0, transfers: 0 }, swap: { recipients: 0, amount: 0, transfers: 0 },
-    secondary_transfer: { recipients: 0, amount: 0, transfers: 0 }, back_to_source: { recipients: 0, amount: 0, transfers: 0 },
-  };
-  const firstLeg = new Map(recipients.map((r) => [r.address, r]));
-  const who = new Map<FollowUpKind, Set<string>>();
-  const minBlock = recipients.reduce((m, r) => Math.min(m, r.blockNumber), Number.MAX_SAFE_INTEGER);
-  for (const l of store.logsFrom(chain, contract, recipients.map((r) => r.address), minBlock - 1)) {
-    // Each recipient is followed for 72h from its own first leg (also after the batch stops taking new legs).
-    const own = firstLeg.get(l.from)!;
-    if (!after(l, own) || l.atMs > own.atMs + SCAN_RULES.subwalletTrackMs) continue;
-    const kind = classify(lookup, chain, source, l.to);
-    followUps[kind].amount += l.amount;
-    followUps[kind].transfers++;
-    const set = who.get(kind) ?? new Set<string>();
-    set.add(l.from);
-    who.set(kind, set);
-  }
-  for (const [kind, set] of who) followUps[kind].recipients = set.size;
+  const followUps = recipientActivity(store, batch, recipients, lookup);
   const prev = batch.summary;
   const growth = [...(prev?.growth ?? [])];
   if (!growth.length || growth.at(-1)!.recipients !== recipients.length) growth.push({ atMs: chainNowMs ?? nowMs, recipients: recipients.length });
@@ -664,8 +661,86 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
     throughMs: chainNowMs,
   }, batch.originAmount, funds);
   const status = chainNowMs !== null && chainNowMs > endMs ? "closed" : "active";
-  store.db.prepare("UPDATE batch SET summary=?, status=?, updated_ms=? WHERE id=?").run(JSON.stringify(summary), status, nowMs, batch.id);
-  return { ...batch, summary, status, updatedMs: nowMs };
+  const updatedMs = Math.max(nowMs, batch.updatedMs);
+  store.db.prepare("UPDATE batch SET summary=?, status=?, updated_ms=? WHERE id=?").run(JSON.stringify(summary), status, updatedMs, batch.id);
+  return { ...batch, summary, status, updatedMs };
+}
+
+function sourceInflows(store: ScanStore, b: BatchRow, endMs: number) {
+  return store.db.prepare(`SELECT tx, log_index, amount, from_addr, at_ms FROM transfer_log INDEXED BY transfer_log_to
+    WHERE chain=? AND contract=? AND to_addr=? AND block>=? AND (block>? OR log_index>?) AND at_ms<=?`)
+    .all(b.chain, b.contract, b.source, b.startBlock, b.startBlock, b.startLog, endMs);
+}
+
+function recipientActivity(store: ScanStore, batch: BatchRow, recipients: ReturnType<typeof batchRecipients>, lookup: LabelLookup, until = Infinity) {
+  const { chain, contract, source } = batch;
+  const followUps: BatchSummary["followUps"] = {
+    exchange_return: { recipients: 0, amount: 0, transfers: 0 }, swap: { recipients: 0, amount: 0, transfers: 0 },
+    secondary_transfer: { recipients: 0, amount: 0, transfers: 0 }, back_to_source: { recipients: 0, amount: 0, transfers: 0 },
+  };
+  const firstLeg = new Map(recipients.map((r) => [r.address, r]));
+  const who = new Map<FollowUpKind, Set<string>>();
+  const minBlock = recipients.reduce((m, r) => Math.min(m, r.blockNumber), Number.MAX_SAFE_INTEGER);
+  for (const l of store.logsFrom(chain, contract, recipients.map((r) => r.address), minBlock - 1)) {
+    // Each recipient is followed for 72h from its own first leg (also after the batch stops taking new legs).
+    const own = firstLeg.get(l.from)!;
+    if (!after(l, own) || l.atMs > until || l.atMs > own.atMs + SCAN_RULES.subwalletTrackMs) continue;
+    const kind = classify(lookup, chain, source, l.to);
+    followUps[kind].amount += l.amount;
+    followUps[kind].transfers++;
+    const set = who.get(kind) ?? new Set<string>();
+    set.add(l.from);
+    who.set(kind, set);
+  }
+  for (const [kind, set] of who) followUps[kind].recipients = set.size;
+  return followUps;
+}
+
+/**
+ * A legacy settlement outlives its raw evidence (90 vs 7 days). Check the raw origin, legs and individual flows,
+ * then account for the historical totals BEFORE excluding overlaps. An earlier owner can legitimately lose money
+ * during reconciliation, but only if the underlying transfer can actually be observed. Never infer coverage by age.
+ */
+function historyCovered(store: ScanStore, b: BatchRow, lookup: LabelLookup) {
+  const s = b.summary;
+  if (!s) return true;
+  const { db } = store;
+  if (b.originTx && !db.prepare("SELECT 1 FROM transfer_log WHERE chain=? AND tx=? AND log_index=?")
+    .get(b.chain, b.originTx, b.originLog)) return false;
+  // Start with this batch's legs. An inner join lets SQLite walk the entire chain's time index for every batch.
+  const legs = db.prepare(`SELECT COUNT(*) AS n, COUNT(t.log_index) AS matched FROM batch_leg l LEFT JOIN transfer_log t
+    ON t.chain=? AND t.tx=l.tx AND t.log_index=l.log_index WHERE l.batch_id=?`).get(b.chain, b.id);
+  if (!legs?.n || legs.matched !== legs.n || Number(legs.n) < s.legs) return false;
+  if (db.prepare(`SELECT 1 FROM batch_flow f WHERE batch_id=? AND NOT EXISTS (
+    SELECT 1 FROM transfer_log t WHERE t.chain=f.chain AND t.tx=f.tx AND t.log_index=f.log_index) LIMIT 1`).get(b.id)) return false;
+
+  const until = s.throughMs ?? Infinity;
+  const end = Math.min(b.startMs + SCAN_RULES.batchLifeMs, until);
+  const observed = { moreWithdrawn: 0, otherIn: 0, toExchange: 0, otherOut: 0 };
+  for (const r of sourceInflows(store, b, end)) {
+    observed[exchangeOf(lookup, b.chain, String(r.from_addr), true) ? "moreWithdrawn" : "otherIn"] += Number(r.amount);
+  }
+  for (const l of store.logsFrom(b.chain, b.contract, [b.source], b.startBlock - 1)) {
+    if (!after(l, { blockNumber: b.startBlock, logIndex: b.startLog }) || l.atMs > end || l.to === b.source || unlabelled(lookup, b.chain, l.to)) continue;
+    observed[exchangeOf(lookup, b.chain, l.to) ? "toExchange" : "otherOut"] += l.amount;
+  }
+  // SQLite SUM and JS addition can round in different orders.
+  const covers = (actual: number, recorded: number) => actual >= recorded * (1 - 1e-12);
+  for (const key of Object.keys(observed) as (keyof typeof observed)[]) if (!covers(observed[key], s[key])) return false;
+  const activity = recipientActivity(store, b, batchRecipients(store, b.id), lookup, until);
+  return (Object.keys(activity) as FollowUpKind[]).every((kind) => {
+    const prev = s.followUps[kind], raw = activity[kind];
+    return raw.transfers >= prev.transfers && raw.recipients >= prev.recipients && covers(raw.amount, prev.amount);
+  });
+}
+
+/** Single-batch callers must not use a snapshot read before another transaction committed a claim. */
+export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLookup, chainNowMs: number | null, nowMs = chainNowMs ?? 0) {
+  return store.tx(() => {
+    const row = store.db.prepare("SELECT * FROM batch WHERE id=?").get(input.id);
+    if (!row) throw new Error("Batch no longer exists");
+    return updateBatchInTx(store, toBatch(row), lookup, chainNowMs, nowMs);
+  });
 }
 
 /**
@@ -682,12 +757,33 @@ export function followUpOpen(b: BatchRow, chainNowMs: number | null) {
 
 export type ContractDetect = { withdrawals: number; opened: number; batches: BatchRow[]; clusters: ClusterView[]; waitingForPrice: boolean };
 
+type BatchInput = { chain: ProbeChain; contract: string; lookup: LabelLookup; nowMs: number };
+
+/** One synchronous write unit for opening, origin ownership, both summaries, legs/flows and the detector mark. */
+function refreshBatches(store: ScanStore, input: BatchInput) {
+  const { chain, contract, lookup, nowMs } = input;
+  return store.tx(() => {
+    const chainNow = store.chainNow(chain);
+    const opened = openBatchesInTx(store, input);
+    const rows = store.db.prepare(`SELECT b.*, r.status AS rebuild FROM batch b LEFT JOIN batch_rebuild r ON r.batch_id=b.id
+      WHERE b.chain=? AND b.contract=? ORDER BY b.start_ms`).all(chain, contract);
+    for (const row of rows) {
+      const b = toBatch(row);
+      if (row.rebuild === "pending" || followUpOpen(b, chainNow)) updateBatchInTx(store, b, lookup, chainNow, nowMs);
+    }
+    // A later batch can acquire an origin while updating, which changes an already visited sibling.
+    return { chainNow, opened, list: batches(store, chain, contract) };
+  });
+}
+
+export function openBatches(store: ScanStore, input: BatchInput) {
+  return refreshBatches(store, input).opened;
+}
+
 /** All event work for one contract after a scan (pure local work; Safe checks and balances run in the runner). */
 export function detectContract(store: ScanStore, input: { chain: ProbeChain; contract: string; lookup: LabelLookup; price: number | null; nowMs: number }): ContractDetect {
   const { chain, contract, lookup, nowMs } = input;
-  const chainNow = store.chainNow(chain);
   const w = recordWithdrawals(store, { chain, contract, lookup, minTokens: input.price ? SCAN_RULES.minTransferUsd / input.price : null, nowMs });
-  const opened = openBatches(store, { chain, contract, lookup, nowMs });
-  const list = batches(store, chain, contract).map((b) => (followUpOpen(b, chainNow) ? updateBatch(store, b, lookup, chainNow, nowMs) : b));
+  const { chainNow, opened, list } = refreshBatches(store, input);
   return { withdrawals: w.added, opened, batches: list, clusters: contractClusters(store, chain, contract, chainNow, nowMs), waitingForPrice: w.waiting };
 }
