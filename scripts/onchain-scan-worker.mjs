@@ -37,12 +37,21 @@ if (!lock.ok) {
 const labelDb = openProbeLabelDb(process.env.ONCHAIN_SCAN_LABEL_DB?.trim() || join(scanDataDir(process.env), "probe-labels.sqlite"));
 createLabelLookup(labelDb);
 logWorker("onchain.scan.start", { db: store.path, once, push });
+// The lease is renewed every minute, also during a long tick; if another process took the lock, stop at once.
+const lease = setInterval(() => {
+  if (!store.refreshLock(owner, Date.now())) {
+    logWorker("onchain.scan.lock_lost", {});
+    clearInterval(lease);
+    controller.abort();
+    process.exit(1);
+  }
+}, 60_000);
+lease.unref();
 try {
   do {
-    store.refreshLock(owner, Date.now());
+    if (!store.refreshLock(owner, Date.now())) { logWorker("onchain.scan.lock_lost", {}); process.exitCode = 1; break; }
     try {
       const summary = await runOnchainScanTick({ env: process.env, fetchImpl: fetch, store, labelDb, push, force: once });
-      store.refreshLock(owner, Date.now());
       const scanned = summary.chains.filter((c) => c.scanned || c.error);
       if (scanned.length || summary.push || summary.subwallets) {
         logWorker("onchain.scan.tick", {
@@ -59,6 +68,7 @@ try {
     if (!once) await waitFor(30_000, controller.signal);
   } while (!once && !controller.signal.aborted);
 } finally {
+  clearInterval(lease);
   store.releaseLock(owner);
   labelDb.close();
   store.close();

@@ -61,20 +61,20 @@ export class ScanRpc implements RpcReader {
   }
 
   async latest() {
-    const hex = await this.rpc<string>("eth_blockNumber", []);
-    const n = Number(hex);
-    if (!Number.isSafeInteger(n) || n <= 0) throw new RpcError("bad_response", `${this.chain} eth_blockNumber: bad height`);
-    return n;
+    // An unusable height counts as a failure (towards the breaker), even though the HTTP exchange itself succeeded.
+    const valid = (r: unknown) => typeof r === "string" && Number.isSafeInteger(Number(r)) && Number(r) > 0;
+    return Number(await this.rpc<string>("eth_blockNumber", [], valid));
   }
 
-  async rpc<T>(method: string, params: unknown[]): Promise<T> {
+  /** `valid` (optional) checks the result before it counts as a success; a failed check is a bad_response failure. */
+  async rpc<T>(method: string, params: unknown[], valid?: (result: unknown) => boolean): Promise<T> {
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
     let last: RpcError | null = null;
     for (let attempt = 0; attempt < this.opts.attempts; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, this.opts.backoffMs * attempt));
       this.meter.reserve(this.chain, [method]);
       try {
-        return await this.once<T>(method, body);
+        return await this.once<T>(method, body, valid);
       } catch (error) {
         if (!(error instanceof RpcError) || !error.transient) throw error;
         last = error;
@@ -98,7 +98,7 @@ export class ScanRpc implements RpcReader {
     return new RpcError(kind, `${this.chain} ${method} ${kind}: ${detail}`, code);
   }
 
-  private async once<T>(method: string, body: string): Promise<T> {
+  private async once<T>(method: string, body: string, valid?: (result: unknown) => boolean): Promise<T> {
     let res: Response;
     try {
       res = await this.fetchImpl(this.url, { method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(this.opts.timeoutMs) });
@@ -120,6 +120,7 @@ export class ScanRpc implements RpcReader {
     if (!json || typeof json !== "object") throw this.fail(method, "bad_response", "bad JSON");
     if (json.error) throw this.answer(method, json.error);
     if (!("result" in json)) throw this.fail(method, "bad_response", "no result");
+    if (valid && !valid(json.result)) throw this.fail(method, "bad_response", method === "eth_blockNumber" ? "bad height" : "bad result");
     this.meter.success();
     return json.result as T;
   }

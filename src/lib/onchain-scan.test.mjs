@@ -700,6 +700,8 @@ console.log(admitted); store.close();`);
     assert.equal(store.acquireLock({ owner: "b", pid: 2, host: "h", atMs: t + 60_000 }, 15 * 60_000).ok, false);
     assert.equal(store.acquireLock({ owner: "b", pid: 2, host: "h", atMs: t + 60_000 }, 15 * 60_000, () => false).ok, true, "dead holder");
     assert.equal(store.acquireLock({ owner: "c", pid: 3, host: "h", atMs: t + 30 * 60_000 }, 15 * 60_000).ok, true, "stale holder");
+    assert.equal(store.refreshLock("b", t + 31 * 60_000), false, "the old holder learns it lost the lock (and stops)");
+    assert.equal(store.refreshLock("c", t + 31 * 60_000), true);
     store.releaseLock("c");
     assert.equal(store.acquireLock({ owner: "d", pid: 4, host: "h", atMs: t + 30 * 60_000 }, 15 * 60_000).ok, true, "released");
     store.close();
@@ -776,7 +778,7 @@ test("sub-wallet registration: recipients of active batches, each tracked from i
   const L = lookup();
   seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H)]);
   const { batches: list } = detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
-  registerSubwallets(store, list);
+  registerSubwallets(store, list, store.chainNow("bsc"));
   const rows = store.subwallets(list[0].id);
   assert.equal(rows.length, 20);
   assert.equal(rows.find((r) => r.address === wallet(0x5000 + 19)).sinceMs, T0 + H + 19_000);
@@ -825,4 +827,184 @@ test("batch lifetime: legs after 72h are not counted and the batch closes with i
   assert.equal(SCAN_RULES.batchLifeMs, 72 * H);
   assert.equal(updateBatch(store, b, L, T0 + 75 * H).summary.legs, 20, "a closed batch keeps its final summary");
   store.close();
+});
+
+// ── round 2 (phase-2 review r2: B1–B5, small suggestions S1–S3) ─────────────────────────────────────────────────────
+const twoBatches = () => [
+  [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H, SRC, 0x5000, 200)],
+  [[T0 + 80 * H, 5_000, 0, OKX, SRC, 2_000_000], ...dispersal(T0 + 81 * H, SRC, 0x6000, 5_100)],
+];
+
+test("r2 B1: one source, two batches 80h apart: found by a normal run, a catch-up after a stop, one cold pass, and after a missing price", () => {
+  const L = lookup();
+  const check = (store, label) => {
+    const list = batches(store, "bsc", LAB);
+    assert.equal(list.length, 2, label);
+    assert.deepEqual(list.map((b) => b.originAmount), [1_000_000, 2_000_000], label);
+    assert.deepEqual(list.map((b) => b.summary.legs), [20, 20], label);
+  };
+  const [first, second] = twoBatches();
+  // Normal: runs at 2h and 82h.
+  const a = openScanStore(":memory:");
+  seed(a, first); detectContract(a, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  seed(a, second); detectContract(a, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 82 * H });
+  check(a, "normal");
+  // Stopped after 2h, the next run reads up to 82h at once (the first batch is still "active" when it starts).
+  const b = openScanStore(":memory:");
+  seed(b, first); detectContract(b, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  seed(b, [...second]); advance(b, T0 + 82 * H);
+  detectContract(b, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 200 * H });
+  check(b, "catch-up");
+  // Cold start over both.
+  const c = openScanStore(":memory:");
+  seed(c, [...first, ...second]);
+  detectContract(c, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 82 * H });
+  check(c, "cold pass");
+  // Price missing for the whole range, then available.
+  const d = openScanStore(":memory:");
+  seed(d, [...first, ...second]);
+  detectContract(d, { chain: "bsc", contract: LAB, lookup: L, price: null, nowMs: T0 + 82 * H });
+  assert.equal(batches(d, "bsc", LAB).length, 0);
+  detectContract(d, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 83 * H });
+  check(d, "price backlog");
+  for (const x of [a, b, c, d]) x.close();
+});
+
+test("r2 B2: when the bridging withdrawal loses its signer evidence, an episode with a 120h gap is split again", () => {
+  const owners = [wallet(0xe1), wallet(0xe2)];
+  const key = [...owners].sort().join(",");
+  const build = () => {
+    const store = openScanStore(":memory:");
+    safeWithdrawal(store, { at: T0, block: 4_000, to: wallet(0x8a1), owners, source: "latest" });
+    safeWithdrawal(store, { at: T0 + 60 * H, block: 4_060, to: wallet(0x8a2), owners, source: "latest" });
+    safeWithdrawal(store, { at: T0 + 120 * H, block: 4_120, to: wallet(0x8a3), owners, source: "latest" });
+    safeWithdrawal(store, { at: T0 + 121 * H, block: 4_121, to: wallet(0x8a4), owners, source: "latest" });
+    const [ep] = contractClusters(store, "bsc", LAB, T0 + 122 * H);
+    assert.equal(ep.safes.length, 4);
+    assert.equal(ep.firstMs, T0);
+    return { store, id: ep.id };
+  };
+  const after = (store, id, label) => {
+    const shown = contractClusters(store, "bsc", LAB, T0 + 122 * H).filter((c) => c.ownerKey === key);
+    assert.equal(shown.length, 1, label);
+    assert.equal(shown[0].firstMs, T0 + 120 * H, `${label}: no longer bridged back to 0h`);
+    assert.deepEqual(shown[0].safes.map((x) => x.address).sort(), [wallet(0x8a3), wallet(0x8a4)].sort());
+    assert.notEqual(shown[0].id, id, "the later run is its own episode");
+    const old = store.db.prepare("SELECT first_ms, last_ms, status FROM safe_episode WHERE id=?").get(id);
+    assert.deepEqual([old.first_ms, old.last_ms, old.status], [T0, T0, "open"], `${label}: the old id keeps only the 0h entry`);
+  };
+  // (a) Re-read at its block with another signer set.
+  const a = build();
+  a.store.db.prepare("UPDATE safe_signers SET owners=?, owner_key=?, source='event_block' WHERE address=?").run(JSON.stringify([wallet(0xf1), wallet(0xf2)]), [wallet(0xf1), wallet(0xf2)].sort().join(","), wallet(0x8a2));
+  after(a.store, a.id, "re-read");
+  // (b) Proved not to be a Safe: its signer row is deleted.
+  const b = build();
+  b.store.db.prepare("DELETE FROM safe_signers WHERE address=?").run(wallet(0x8a2));
+  after(b.store, b.id, "not a Safe");
+  a.store.close(); b.store.close();
+});
+
+test("r2 B3: no state at the event block and a negative answer now is not a verdict: re-read at the event block later", async () => {
+  const L = lookup();
+  const owners = [wallet(0xa1), wallet(0xb2)];
+  const [gone, notNow] = [wallet(0x5c1), wallet(0x5c2)]; // no code now / code now but no Safe interface now
+  let history = false;
+  const n = node({
+    head: 1_000,
+    code: (addr, tag, id) => {
+      if (tag !== "latest" && !history) return rpcError(id, -32000, "missing trie node");
+      if (tag === "latest") return ok(id, addr === gone ? "0x" : "0x6080");
+      return ok(id, "0x6080");
+    },
+    call: (tx, tag, id) => {
+      if (tag !== "latest" && !history) return rpcError(id, -32000, "missing trie node");
+      if (tag === "latest") return ok(id, "0x");
+      return ok(id, tx.data === "0xe75235b8" ? `0x${word(2)}` : safeOwners(owners));
+    },
+  });
+  const store = openScanStore(":memory:");
+  seed(store, [[T0, 100, 0, OKX, gone, 300_000], [T0 + H, 110, 0, GATE, notNow, 300_000]]);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  let now = T0 + 2 * H;
+  const reader = rpcFor(store, n, { ...quietEnv, ONCHAIN_SCAN_BREAKER_FAILURES: "100" }, () => now);
+  await checkSafes(store, { chain: "bsc", reader, nowMs: now });
+  const q = (a) => store.db.prepare("SELECT status, history_attempts, next_ms FROM safe_queue WHERE address=?").get(a);
+  for (const a of [gone, notNow]) {
+    assert.equal(q(a).status, "pending", "not judged from the current state");
+    assert.equal(q(a).next_ms, now + SCAN_RULES.historyRetryMs);
+  }
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM addr_code").get().n, 0, "nothing cached from latest");
+  history = true;
+  now += SCAN_RULES.historyRetryMs + 1;
+  await checkSafes(store, { chain: "bsc", reader, nowMs: now });
+  for (const a of [gone, notNow]) assert.equal(q(a).status, "done", "a Safe at its event block after all");
+  assert.equal(contractClusters(store, "bsc", LAB, T0 + 2 * H)[0].basis, "event");
+  // Without history ever, it gives up after historyMaxAttempts re-reads.
+  const s2 = openScanStore(":memory:");
+  history = false;
+  seed(s2, [[T0, 100, 0, OKX, gone, 300_000]]);
+  detectContract(s2, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + H });
+  let t = T0 + H;
+  const r2 = rpcFor(s2, n, { ...quietEnv, ONCHAIN_SCAN_BREAKER_FAILURES: "100" }, () => t);
+  for (let i = 0; i < SCAN_RULES.historyMaxAttempts; i++) { await checkSafes(s2, { chain: "bsc", reader: r2, nowMs: t }); t += SCAN_RULES.historyRetryMs + 1; }
+  assert.equal(s2.db.prepare("SELECT status FROM safe_queue").get().status, "not_safe");
+  store.close(); s2.close();
+});
+
+test("r2 B4: a replay on a custom (possibly paid) node cannot skip the budget; it bills the production meter", async () => {
+  let sent = 0;
+  const fetchImpl = async () => { sent++; return ok(1, "0x1"); };
+  const env = { ...quietEnv, ONCHAIN_SCAN_BSC_RPC: "https://paid.example/v2/abc" };
+  const store = openScanStore(":memory:");
+  await assert.rejects(replayRange({ chain: "bsc", fromBlock: 1_000, toBlock: 3_000, prices: {}, store, labelDb: new DatabaseSync(":memory:"), fetchImpl, env }), /production budget/);
+  assert.equal(sent, 0);
+  const prod = openScanStore(":memory:");
+  const budget = new RpcMeter(prod, { dailyCu: 1, monthlyCu: 1, dailyHeaderCalls: 1, failureThreshold: 5, cooldownMs: 60_000 }, Date.now);
+  await assert.rejects(replayRange({ chain: "bsc", fromBlock: 1_000, toBlock: 3_000, prices: {}, store, labelDb: new DatabaseSync(":memory:"), fetchImpl, env, budget }),
+    (e) => e instanceof ScanBudgetError);
+  assert.equal(sent, 0, "refused by the production caps before sending");
+  assert.ok(prod.db.prepare("SELECT SUM(blocked) AS n FROM rpc_usage").get().n >= 1);
+  store.close(); prod.close();
+});
+
+test("r2 B5: a late leg before the batch stops is tracked, and follow-ups count for 72h from each recipient's own leg", () => {
+  const L = lookup();
+  const store = openScanStore(":memory:");
+  seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(T0 + H)]);
+  let r = detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 2 * H });
+  registerSubwallets(store, r.batches, store.chainNow("bsc"));
+  const late = wallet(0x5f00), mid = wallet(0x5000 + 3);
+  // Read after a stop: a new recipient at 71h (inside the 72h window), the batch's window ends at 72h, resumed at 73h.
+  seed(store, [[T0 + 71 * H, 7_000, 1, SRC, late, 7_000]]);
+  advance(store, T0 + 73 * H);
+  r = detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 73 * H });
+  registerSubwallets(store, r.batches, store.chainNow("bsc"));
+  const [b] = batches(store, "bsc", LAB);
+  assert.equal(b.status, "closed");
+  assert.equal(b.summary.recipients, 21);
+  assert.equal(store.subwallets(b.id).length, 21, "the late recipient is tracked too");
+  assert.equal(store.subwallets(b.id).find((x) => x.address === late).untilMs, T0 + 143 * H);
+  // After the batch closed: the late recipient returns coins at 75h, an early one at 72.5h (inside its own 72h), another at 80h (outside).
+  seed(store, [[T0 + 72.5 * H, 7_100, 0, mid, OKX, 1_000], [T0 + 75 * H, 7_200, 0, late, OKX, 7_000], [T0 + 80 * H, 7_300, 0, wallet(0x5000 + 4), OKX, 500]]);
+  detectContract(store, { chain: "bsc", contract: LAB, lookup: L, price: 0.1, nowMs: T0 + 81 * H });
+  const f = batches(store, "bsc", LAB)[0].summary.followUps.exchange_return;
+  assert.deepEqual([f.transfers, f.recipients, f.amount], [2, 2, 8_000]);
+  assert.equal(batches(store, "bsc", LAB)[0].summary.legs, 21, "no new legs after the window");
+  store.close();
+});
+
+test("r2 S1/S2: a long live episode keeps its first withdrawal after pruning; unusable answers count towards the breaker", async () => {
+  const store = openScanStore(":memory:");
+  const owners = [wallet(0xa1), wallet(0xb2)];
+  for (let d = 0; d <= 92; d++) safeWithdrawal(store, { at: T0 + d * DAY, block: 6_000 + d, to: d % 2 ? wallet(0x9a2) : wallet(0x9a1), owners });
+  const [before] = contractClusters(store, "bsc", LAB, T0 + 92 * DAY);
+  store.prune(T0 + 92 * DAY, ["bsc"]);
+  const [kept] = contractClusters(store, "bsc", LAB, T0 + 92 * DAY);
+  assert.deepEqual([kept.id, kept.firstMs, kept.total], [before.id, T0, 93 * 100_000]);
+  const m = openScanStore(":memory:");
+  const meter = new RpcMeter(m, scanBudget(quietEnv), () => T0);
+  const rpc = new ScanRpc("bsc", "https://x", async () => ok(1, null), meter);
+  for (let i = 0; i < 5; i++) await assert.rejects(rpc.latest(), /bad height/);
+  assert.ok(meter.breaker(), "five unusable heights open the breaker");
+  store.close(); m.close();
 });

@@ -229,10 +229,13 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
         return { ok: true as const };
       });
     },
+    /** Renew the lease; false when another process holds the lock now (the caller must stop). */
     refreshLock(owner: string, atMs: number) {
-      tx(() => {
+      return tx(() => {
         const current = JSON.parse(meta("lock") ?? "null") as LockHolder | null;
-        if (current?.owner === owner) setMeta("lock", JSON.stringify({ ...current, atMs }));
+        if (current?.owner !== owner) return false;
+        setMeta("lock", JSON.stringify({ ...current, atMs }));
+        return true;
       });
     },
     releaseLock(owner: string) {
@@ -334,7 +337,9 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       db.prepare("DELETE FROM price WHERE at_ms < ?").run(nowMs - 7 * DAY_MS);
       db.prepare("DELETE FROM safe_episode_entry WHERE episode_id IN (SELECT id FROM safe_episode WHERE last_ms < ?)").run(keep);
       db.prepare("DELETE FROM safe_episode WHERE last_ms < ?").run(keep);
-      db.prepare("DELETE FROM withdrawal WHERE at_ms < ?").run(keep);
+      // Withdrawals of an episode that is still live stay (its first date and total must not shrink while it runs).
+      db.prepare(`DELETE FROM withdrawal WHERE at_ms < ? AND NOT EXISTS (SELECT 1 FROM safe_episode_entry e JOIN safe_episode s ON s.id=e.episode_id
+        WHERE e.chain=withdrawal.chain AND e.tx=withdrawal.tx AND e.log_index=withdrawal.log_index AND s.status='open' AND s.last_ms >= ?)`).run(keep, keep);
       db.prepare("DELETE FROM batch_leg WHERE batch_id IN (SELECT id FROM batch WHERE start_ms < ?)").run(keep);
       db.prepare("DELETE FROM batch WHERE start_ms < ?").run(keep);
       db.prepare("DELETE FROM safe_queue WHERE updated_ms < ? AND status IN ('done','not_safe')").run(keep);

@@ -88,7 +88,7 @@ export async function scanAndDetect(input: {
   const found = new Map<string, BatchRow[]>();
   for (const c of contracts) {
     const detected = detectContract(store, { chain, contract: c.address, lookup, price: priceOf(c.symbol), nowMs });
-    registerSubwallets(store, detected.batches);
+    registerSubwallets(store, detected.batches, store.chainNow(chain));
     tick.withdrawals += detected.withdrawals;
     tick.batchesOpened += detected.opened;
     if (detected.waitingForPrice) tick.waitingForPrice!.push(c.symbol);

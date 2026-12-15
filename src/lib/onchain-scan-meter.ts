@@ -35,8 +35,10 @@ export class RpcMeter {
   private store: ScanStore;
   private budget: ScanBudget;
   readonly now: () => number;
-  constructor(store: ScanStore, budget: ScanBudget, now: () => number = Date.now) {
-    this.store = store; this.budget = budget; this.now = now;
+  /** Optional second budget every request must also pass (a replay on a paid node bills the production budget too). */
+  private parent: RpcMeter | null;
+  constructor(store: ScanStore, budget: ScanBudget, now: () => number = Date.now, opts: { parent?: RpcMeter } = {}) {
+    this.store = store; this.budget = budget; this.now = now; this.parent = opts.parent ?? null;
   }
 
   private tx<T>(fn: () => T): T {
@@ -97,6 +99,7 @@ export class RpcMeter {
    * be sent. Batch bodies are billed item by item.
    */
   reserve(chain: ProbeChain, methods: readonly string[]) {
+    this.parent?.reserve(chain, methods);
     const list = methods.length ? methods : ["unknown"];
     const refusal = this.tx((): ScanBudgetError | null => {
       const refuse = (code: ScanBudgetError["code"], message: string) => {
@@ -131,6 +134,7 @@ export class RpcMeter {
 
   /** One failed request (`category` is a fixed description such as "HTTP 429" or "rpc 429"; never raw error text). */
   failure(chain: ProbeChain, methods: readonly string[], category: string) {
+    this.parent?.failure(chain, methods, category);
     this.tx(() => {
       for (const m of methods.length ? methods : ["unknown"]) {
         this.store.db.prepare("UPDATE rpc_usage SET failures=failures+1 WHERE day=? AND chain=? AND method=?").run(utcDay(this.now()), chain, m);
@@ -145,6 +149,7 @@ export class RpcMeter {
   }
 
   success() {
+    this.parent?.success();
     if ((this.store.meta("failureStreak") ?? "0") !== "0") this.store.setMeta("failureStreak", "0");
   }
 

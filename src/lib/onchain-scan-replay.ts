@@ -2,10 +2,13 @@
 // ledgers evolve exactly as they would have live. Used by scripts/onchain-scan-replay.mjs (public nodes) and by the
 // acceptance test (recorded responses of that same run). Every request, the start header and every retry included,
 // goes through the meter; the returned usage covers ALL simulated UTC days of the range, not only the last one.
+// Budget: the simulated meter has no caps only on a free public node or offline (recorded responses). On any other
+// node (custom URL, Alchemy) every request must also pass `budget`, the production meter (real clock, production DB),
+// so a replay can never spend past the daily or monthly cap.
 import type { DatabaseSync } from "node:sqlite";
 import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { EnvLike } from "./important-push-types.ts";
-import { CHAIN_SPECS, chainIntervalMs, scanBudget } from "./onchain-scan-config.ts";
+import { CHAIN_SPECS, chainIntervalMs, isFreeRpc, scanBudget, scanRpc } from "./onchain-scan-config.ts";
 import { RpcMeter, usageBetween } from "./onchain-scan-meter.ts";
 import { readerFor, scanAndDetect, type ChainTick } from "./onchain-scan-runner.ts";
 import type { FetchLike } from "./onchain-scan-rpc.ts";
@@ -14,6 +17,10 @@ import { utcDay, type ScanStore } from "./onchain-scan-store.ts";
 export async function replayRange(input: {
   chain: ProbeChain; fromBlock: number; toBlock: number; prices: Record<string, number>;
   store: ScanStore; labelDb: DatabaseSync; fetchImpl: FetchLike; env: EnvLike;
+  /** Responses served from a recording (no network). */
+  offline?: boolean;
+  /** Production meter; required unless the node is free or the replay is offline. */
+  budget?: RpcMeter;
   /** Blocks per step; default = the chain's scan interval. */
   stepBlocks?: number;
   onStep?: (tick: ChainTick, nowMs: number) => void;
@@ -21,7 +28,9 @@ export async function replayRange(input: {
   const { chain, store } = input;
   const spec = CHAIN_SPECS[chain];
   let nowMs = 0;
-  const meter = new RpcMeter(store, { ...scanBudget(input.env), dailyCu: 1e12, monthlyCu: 1e13 }, () => nowMs);
+  const free = input.offline === true || isFreeRpc(scanRpc(chain, input.env).url);
+  if (!free && !input.budget) throw new Error("replay on a custom or paid node needs the production budget (budget meter)");
+  const meter = new RpcMeter(store, { ...scanBudget(input.env), dailyCu: 1e12, monthlyCu: 1e13 }, () => nowMs, free ? {} : { parent: input.budget });
   const { reader } = readerFor(chain, input.env, input.fetchImpl, meter);
   // The start header is fetched before the simulated clock exists; it is billed to the first simulated day below.
   const header = await reader.rpc<{ timestamp: string; hash: string }>("eth_getBlockByNumber", [`0x${(input.fromBlock - 1).toString(16)}`, false]);

@@ -186,6 +186,12 @@ export function scanRpc(chain: ProbeChain, env: EnvLike, key = readAlchemyKey(en
   return { url: CHAIN_SPECS[chain].publicUrl, mode: "public" };
 }
 
+/** Free public nodes (no key, no bill): only replays on these, or offline replays, may skip the CU budget. */
+const FREE_RPC_HOSTS = new Set([...Object.values(CHAIN_SPECS).map((s) => new URL(s.publicUrl).host), "rpc.mevblocker.io"]);
+export function isFreeRpc(url: string) {
+  try { const u = new URL(url); return u.protocol === "https:" && !u.username && FREE_RPC_HOSTS.has(u.host); } catch { return false; }
+}
+
 /** URL text for logs and the pushed status: host only, never the key path. */
 export function redactUrl(url: string) {
   try { return new URL(url).host; } catch { return "invalid-url"; }
