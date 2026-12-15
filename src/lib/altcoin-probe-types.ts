@@ -32,7 +32,9 @@ export type ProbeEntity = {
 
 export type LabelLookup = (chain: ProbeChain, address: string) => ProbeEntity | null;
 
-export const PROBE_ATTRIBUTION_VERSION = "altcoin-probe-v2";
+// v3 (2026-12-14): 待核实 split out of external inflow, cross-exchange rule, baseline withdrawal filter. Bumping the
+// version drops older cards on read and stops older queued pushes at send time; the per-case pushed history is kept.
+export const PROBE_ATTRIBUTION_VERSION = "altcoin-probe-v3";
 
 /** Evidence for one mined Transfer log. Raw units preserve ERC-20 precision. */
 export type ProbeTransferEvidence = {

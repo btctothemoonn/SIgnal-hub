@@ -10,7 +10,7 @@ import { buildProbeCase, CASE_RULES, shouldPush } from "./altcoin-probe-case.ts"
 import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike } from "./altcoin-probe-chain.ts";
 import { createLabelLookup, openProbeLabelDb } from "./altcoin-probe-labels.ts";
 import { probeSafe, sharedOwners, type SafeInfo } from "./altcoin-probe-safe.ts";
-import { traceTransfers, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
+import { traceTransfers, wan, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
 import type { LabelLookup, ProbeCase, ProbeChain, ProbeEntity, ProbeSnapshot } from "./altcoin-probe-types.ts";
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
@@ -207,13 +207,17 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
       activeReceipts: await activeReceipts(reader, trace, transfers, price),
       coverage: unsupportedNote ? [unsupportedNote] : [],
     });
-    if (!card) continue;
-    if (!best) best = card;
-    else if ((card.tag === "大额转入") === (best.tag === "大额转入")) {
-      if (card.amountUsd > best.amountUsd) best = card;
-    } else if (best.tag === "大额转入") best = card;
+    if (card && (!best || betterProbeCard(card, best))) best = card;
   }
   return best;
+}
+
+/** Across chains: a pushable card first, then non-大额转入, then verified over 待核实-only, then the bigger amount. */
+export function betterProbeCard(a: ProbeCase, b: ProbeCase) {
+  const key = (c: ProbeCase) => [Number(shouldPush(c)), Number(c.tag !== "大额转入"), Number(!c.unverifiedSource), c.amountUsd];
+  const ka = key(a), kb = key(b);
+  for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i] > kb[i];
+  return false;
 }
 
 /** Reason text for a failed case scan; rate limits and spent budgets keep the previous card. */
@@ -225,8 +229,8 @@ export function describeScanError(symbol: string, error: unknown) {
 
 /** MiniMax rewrites verdict / why / next from the card's own facts; on any failure the rule text stays. */
 export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchLike): Promise<ProbeCase> {
-  // Internal-sweep cards keep their rule text: no model call.
-  if (card.tag === "大额转入" || card.tag === "交易所内部归集") return card;
+  // Internal-sweep and 待核实-only cards keep their rule text: no model call.
+  if (card.tag === "大额转入" || card.tag === "交易所内部归集" || card.unverifiedSource) return card;
   const providers = getAlphaSummaryProviderCandidates(env);
   if (!providers.length) return card;
   const facts = { symbol: card.symbol, tag: card.tag, headline: card.headline, detail: card.detail, change24hPct: card.change24hPct,
@@ -266,7 +270,9 @@ export function buildProbePush(card: ProbeCase, nowMs: number): PushEvent {
   const at = new Date(nowMs).toISOString();
   return {
     id: `probe:${card.id}:${card.tag}`.slice(0, 200), source: "signals", episodeId: `probe:${card.id}`.slice(0, 200),
-    stage: "altcoin_probe", priority: 1, title: `${card.symbol} 尽调：${card.tag}`, body: `${card.headline}\n${card.verdict}`,
+    stage: "altcoin_probe", priority: 1, title: `${card.symbol} 尽调：${card.tag}`,
+    // The pushed amount is the verified external inflow only; 待核实 coins are named apart and never added to it.
+    body: `${card.headline}\n${card.verdict}${card.pending ? `\n另有 ${wan(card.pending.amount)}枚待核实（${card.pending.reasons.join("、")}），未计入上面的金额` : ""}`,
     target: "/alerts", occurredAt: at, expiresAt: new Date(nowMs + 6 * 3600_000).toISOString(), sourcePublishedAt: at,
     ruleVersion: PROBE_RULES.ruleVersion, evidence: card.path.slice(0, 5).map(p => `${p.from}->${p.to}:${p.amountText}`),
   };

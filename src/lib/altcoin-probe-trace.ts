@@ -32,11 +32,6 @@ export type ExchangeFlow = {
   lastMs: number;
   depositAddresses: string[];
   hops: number;
-  /**
-   * Part whose source or destination is not verified: sent straight from an unlabelled address (no upstream, may be the
-   * exchange's own deposit address), or landing on an exchange wallet known only by cross-chain inference.
-   */
-  unverifiedAmount?: number;
 };
 /** A deposit address (or hot wallet) moving coins into a hot wallet of the same exchange. Never an external inflow. */
 export type InternalSweep = {
@@ -77,6 +72,8 @@ export type TraceResult = {
     amount: number;
     atMs: number;
     newWallet: boolean;
+    /** The sending exchange wallet is known only by cross-chain inference. */
+    inferred: boolean;
     transfer: ProbeTransfer;
   }[];
   path: ProbePathRow[];
@@ -151,14 +148,16 @@ function summarize(landings: Landing[], nodes: Map<string, TraceNode>) {
         lastMs: Math.max(...times),
         depositAddresses: [...group.via].filter((a) => nodes.get(a)?.kind === "deposit"),
         hops: Math.max(...parts.map((p) => p.path.length)),
-        unverifiedAmount: parts
-          .filter((p) => (p.path.length === 1 && unlabelledNode(nodes.get(p.path[0].from)))
-            || nodes.get(p.path.at(-1)!.to)?.entity?.source === "inferred")
-          .reduce((n, p) => n + p.amount, 0),
       };
       return { flow, parts };
     })
     .sort((a, b) => b.flow.amount - a.flow.amount);
+}
+
+/** An exchange hot wallet or deposit address labelled for this chain (not by cross-chain inference). */
+function localExchange(n: TraceNode) {
+  const e = n.entity;
+  return !!e && (e.role === "exchange_hot" || e.role === "exchange_deposit") && e.source !== "inferred";
 }
 
 function unlabelledNode(n: TraceNode | undefined) {
@@ -311,42 +310,49 @@ export function traceTransfers(
   for (const t of sorted) {
     const from = nodes.get(t.from)!,
       to = nodes.get(t.to)!;
+    const toExchange = !t.inventoryOnly && to.kind === "exchange";
+    // Any end known only by cross-chain inference keeps the whole landing 待核实, traced or not.
+    const crossChain = from.entity?.source === "inferred" || to.entity?.source === "inferred";
+    // Exchange business between two different exchanges is left out, but only when both ends carry a label for this
+    // chain (a deposit address or hot wallet of one exchange sending into another exchange's hot wallet).
+    const interExchange = toExchange && !crossChain && localExchange(from) && from.exchange !== to.exchange;
     const internal =
-      !t.inventoryOnly &&
-      to.kind === "exchange" &&
-      (from.kind === "deposit" || from.kind === "exchange") &&
-      from.exchange === to.exchange;
-    let attributed = 0;
+      toExchange && (from.kind === "deposit" || from.kind === "exchange") && from.exchange === to.exchange;
+    // External inflow only counts verified landings: never across exchanges, never onto/from an inferred wallet.
+    const countable = toExchange && !crossChain && !interExchange;
+    let landed = 0;
     const receive = (path: ProbeTransfer[], amount: number) => {
-      if (to.kind === "exchange" && path.length) landings.push({ exchange: to.exchange!, path, amount });
+      if (countable && path.length) {
+        landings.push({ exchange: to.exchange!, path, amount });
+        landed += amount;
+      }
       if (to.kind === "relay" || to.kind === "deposit")
         credit(inventory, t.to, { received: t, amount, path });
     };
-    if (from.kind === "source") receive(t.inventoryOnly ? [] : [t], t.amount);
-    else {
+    if (from.kind === "source") {
+      // An unlabelled holder sending straight into a hot wallet may be that exchange's own unlabelled deposit address:
+      // with no upstream, the landing is 待核实. Its sends into relays still start a path.
+      const unverifiedDirect = toExchange && unlabelledNode(from);
+      receive(t.inventoryOnly || unverifiedDirect ? [] : [t], t.amount);
+    } else {
       const unfunded = spend(inventory, t, (lot, amount) => {
         const follow =
           !t.inventoryOnly &&
           lot.path.length > 0 &&
           lot.path.length < TRACE_RULES.maxHops &&
           !lot.path.some((p) => p.from === t.to);
-        if (follow) attributed += amount;
         receive(follow ? [...lot.path, t] : [], amount);
       });
       if (unfunded > 0) receive([], unfunded);
     }
-    const crossChain = from.entity?.source === "inferred" || to.entity?.source === "inferred";
     const status: InternalSweep["fromStatus"] = crossChain
       ? "跨链推断"
-      : from.entity?.role === "exchange_deposit" || from.entity?.role === "exchange_hot" ? "已标注" : "行为推断";
+      : localExchange(from) ? "已标注" : "行为推断";
     if (internal)
-      internalSweeps.push({ exchange: to.exchange!, from: t.from, to: t.to, amount: t.amount, attributed, fromStatus: status, transfer: t });
-    // Whatever reached the exchange without an upstream path and is not a confirmed internal sweep stays pending.
-    // Transfers between two different exchanges' wallets are exchange business and are left out.
-    const untraced = t.amount - attributed;
-    const interExchange = from.kind === "exchange" && from.exchange !== to.exchange;
-    if (!t.inventoryOnly && to.kind === "exchange" && from.kind !== "source" && !interExchange && untraced > 1e-9
-        && !(internal && status === "已标注"))
+      internalSweeps.push({ exchange: to.exchange!, from: t.from, to: t.to, amount: t.amount, attributed: landed, fromStatus: status, transfer: t });
+    // traced external (landed) + confirmed internal + pending = what arrived. Inter-exchange moves are in none of them.
+    const untraced = t.amount - landed;
+    if (toExchange && !interExchange && untraced > 1e-9 && !(internal && status === "已标注"))
       pending.push({
         exchange: to.exchange!, from: t.from, to: t.to, amount: untraced, transfer: t,
         reason: crossChain ? "跨链推断标签" : internal ? "推断充值地址" : "来源未追溯",
@@ -368,6 +374,7 @@ export function traceTransfers(
       amount: t.amount,
       atMs: t.atMs,
       newWallet: node(t.to).entity?.role === "new_wallet",
+      inferred: node(t.from).entity?.source === "inferred",
       transfer: t,
     }));
   return {

@@ -30,6 +30,11 @@ export type CaseInput = {
 };
 
 const MAX_SWEEPS_ON_CARD = 20;
+const PENDING_REASON_TEXT: Record<TraceResult["pending"][number]["reason"], string> = {
+  来源未追溯: "来源未追溯：发送方可能是交易所未标注的充值地址（内部归集），也可能是持有旧库存的大户",
+  推断充值地址: "推断充值地址：充值地址按转入后转出的行为推断，没追到上游",
+  跨链推断标签: "跨链推断标签：交易所地址只在其他链上有标签，本链未核实",
+};
 
 function internalSweeps(trace: TraceResult): ProbeInternalSweep[] {
   return (trace.internalSweeps ?? []).map((s) => {
@@ -111,16 +116,11 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
     const shared = s0?.sharedOwnersWith?.length ? `两个多签共用 ${s0.sharedOwnersWith.length} 个签名人 · ` : "";
     const priceAtFirst = nearestClose(input.closes, flow.firstMs);
     const after = priceAtFirst ? (price >= priceAtFirst ? "到账后币价没被砸" : `到账后币价 ${pct((100 * (price - priceAtFirst)) / priceAtFirst)}`) : "";
+    // Flows hold only verified external inflow; 待核实 coins never enter flow.amount and are listed apart.
     const amountUsd = flow.amount * price;
-    // An unlabelled address sending straight into a hot wallet may itself be an unlabelled deposit address of that
-    // exchange (an internal sweep). Without an upstream, the inflow is shown but never pushed.
-    // Only the part with an upstream (or a labelled sender) counts toward a push.
-    const unverified = flow.unverifiedAmount ?? 0;
-    const unverifiedSource = unverified > 0 && (flow.amount - unverified) * price < CASE_RULES.pushUsd;
     return {
       ...common, tag, headline,
-      ...(unverifiedSource ? { unverifiedSource: true } : {}),
-      detail: `${shared}${wan(flow.amount)}枚 ≈ ${usdWan(amountUsd)}${supplyPct(flow.amount)}${after ? ` · ${after}` : ""}`,
+      detail: `${shared}${wan(flow.amount)}枚 ≈ ${usdWan(amountUsd)}${supplyPct(flow.amount)}${after ? ` · ${after}` : ""}${pending ? ` · 另有待核实 ${wan(pending.amount)}枚（不计入）` : ""}`,
       amountTokens: flow.amount, amountUsd, amountTone: "sell",
       stats: [
         { label: `进 ${flow.exchange}`, value: `${wan(flow.amount)}枚`, sub: `现价约 ${usdWan(amountUsd)}${supplyPct(flow.amount)}`, tone: "warn" },
@@ -134,7 +134,6 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
         flow.depositAddresses.length > 1 ? `拆成 **${flow.depositAddresses.length} 个充值地址** 归集，常见于分批出货或做市备货`
           : flow.hops > 1 ? "资金经中间地址归集进交易所" : "资金直接进入交易所地址",
         after ? `${after}` : "币价反应待观察",
-        ...(unverified > 0 ? [`其中 ${wan(unverified)}枚 **来源或交易所地址未核实**（未标注地址直接打入、没有上游，可能是该交易所未标注的充值地址；或交易所地址仅为跨链推断）${unverifiedSource ? "，暂不推送" : ""}`] : []),
         ...pendingLine,
       ],
       next: [
@@ -149,8 +148,8 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
   // Withdrawals: coins leaving exchanges to unlabelled addresses (accumulation or OTC delivery).
   const receipts = input.activeReceipts ?? [];
   const activeAddress = receipts[0]?.to;
-  // Every tracked withdrawal counts (the reader already drops transfers under the $20k log threshold).
-  const big = trace.withdrawals.filter(w => holderLike(trace.nodes.get(w.to)?.entity?.role) && w.to !== activeAddress);
+  // Baseline filter: each withdrawal worth at least half the card threshold, to an address with no label at all.
+  const big = trace.withdrawals.filter(w => w.amount * price >= CASE_RULES.minUsd / 2 && !trace.nodes.get(w.to)?.entity && w.to !== activeAddress);
   const total = big.reduce((s, w) => s + w.amount, 0);
   if (!big.length || total * price < CASE_RULES.minUsd) {
     const amountTokens = receipts.reduce((sum, t) => sum + t.amount, 0);
@@ -163,9 +162,10 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       const exs = [...new Set(confirmed.map(s => s.exchange))];
       const sweptUsd = swept * price;
       const other = sweeps.length - confirmed.length;
+      const hotOnly = confirmed.every(s => trace.nodes.get(s.from.address)?.entity?.role === "exchange_hot");
       return {
         ...common, tag: "交易所内部归集",
-        headline: `${exs.join("/")} 充值地址归集进热钱包 ${wan(swept)}枚（交易所内部，不计外部流入）`,
+        headline: `${exs.join("/")} ${hotOnly ? "热钱包之间互转" : "充值地址归集进热钱包"} ${wan(swept)}枚（交易所内部，不计外部流入）`,
         detail: `${confirmed.length} 笔两端已标注 · 约 ${usdWan(sweptUsd)}${other ? ` · 另有 ${other} 笔推断归集` : ""}${pending ? ` · 待核实 ${wan(pending.amount)}枚` : ""}${sweeps.length > MAX_SWEEPS_ON_CARD ? `（明细只列前 ${MAX_SWEEPS_ON_CARD} 笔）` : ""}`,
         amountTokens: swept, amountUsd: sweptUsd, amountTone: "neutral",
         stats: [
@@ -175,7 +175,7 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
         ],
         path: sweeps.slice(0, MAX_SWEEPS_ON_CARD).map(s => ({ fromMs: s.transfer.atMs, toMs: s.transfer.atMs, from: s.from.status === "已标注" ? s.from.label : `${s.from.label}（${s.from.status}，待核实）`, to: s.to.label, amount: s.amount, amountText: wan(s.amount), highlight: false, transfers: [s.transfer] })),
         markers: [],
-        why: ["转出端是 **交易所充值地址**，收款端是 **同一交易所热钱包**，两端都有本链标签", "这是交易所内部归集，真正的外部充值发生在更早转入充值地址时", "不计为新的外部流入", ...pendingLine],
+        why: [`转出端是 **交易所${hotOnly ? "热钱包" : "充值地址"}**，收款端是 **同一交易所热钱包**，两端都有本链标签`, "这是交易所内部归集，真正的外部充值发生在更早转入充值地址时", "不计为新的外部流入", ...pendingLine],
         next: ["充值地址的上游来源", "热钱包后续是否大额转出"],
         verdict: `${input.symbol} 的 ${wan(swept)}枚是 ${exs.join("/")} 内部归集，不是新的外部流入`,
       };
@@ -188,7 +188,7 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       const pendingUsd = pending.amount * price;
       return {
         ...common, tag: "大户充值", unverifiedSource: true,
-        headline: `${senders.length > 1 ? `${senders.length} 个地址` : `未标注地址 ${short(senders[0])}`}打进 ${exs.join("/")} ${wan(pending.amount)}枚（来源待核实）`,
+        headline: `${senders.length > 1 ? `${senders.length} 个地址` : senderName(trace, senders[0])}打进 ${exs.join("/")} ${wan(pending.amount)}枚（来源待核实）`,
         detail: `${pending.transfers} 笔 · 约 ${usdWan(pendingUsd)} · ${pending.reasons.join("、")}`,
         amountTokens: pending.amount, amountUsd: pendingUsd, amountTone: "sell",
         stats: [
@@ -196,15 +196,16 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
           { label: "原因", value: `${pending.transfers} 笔`, sub: pending.reasons.join("、"), tone: "info" },
           priceCard, oiCard,
         ],
-        path: top.slice(0, MAX_SWEEPS_ON_CARD).map(p => {
+        // The biggest 20 rows, shown in time order.
+        path: top.slice(0, MAX_SWEEPS_ON_CARD).sort((a, b) => a.transfer.atMs - b.transfer.atMs || a.transfer.logIndex - b.transfer.logIndex).map(p => {
           const fromLabel = trace.nodes.get(p.from)?.entity?.label ?? `未标注地址 ${short(p.from)}`;
           const toLabel = trace.nodes.get(p.to)?.entity?.label ?? p.exchange;
           return { fromMs: p.transfer.atMs, toMs: p.transfer.atMs, from: `${fromLabel}（待核实）`, to: toLabel, amount: p.amount, amountText: wan(p.amount), highlight: true, transfers: [{ ...p.transfer, creditedAmount: p.amount }] };
         }),
         markers: [],
         why: [
-          "这些币进了交易所，但 **追不到上游来源**，也不是两端已标注的内部归集",
-          "发送方可能是交易所未标注的充值地址（内部归集），也可能是持有旧库存的大户",
+          `这些币进了交易所，但 **待核实**（${pending.reasons.join("、")}），也不是两端已标注的内部归集`,
+          ...pending.reasons.map(r => PENDING_REASON_TEXT[r]),
           "只作提示，**不计入外部流入，不推送**",
         ],
         next: ["发送方更早的转入来源", "是否继续有同类转入"],
@@ -231,7 +232,10 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       verdict: headline, sources: [`${chainName(input.chain)} 链上转账`, "链上交易计数"],
     };
   }
-  const exs = [...new Set(big.map(w => w.exchange))];
+  // An exchange wallet known only by cross-chain inference keeps that grade on every line of the card.
+  const inferred = new Set(big.filter(w => w.inferred).map(w => w.exchange));
+  const exName = (e: string) => (inferred.has(e) ? `${e}（跨链推断）` : e);
+  const exs = [...new Set(big.map(w => exName(w.exchange)))];
   const addrs = [...new Set(big.map(w => w.to))];
   const amountUsd = total * price;
   return {
@@ -244,21 +248,22 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       { label: "接收地址", value: `${addrs.length} 个`, sub: exs.join(" / "), tone: "info" },
       priceCard, oiCard,
     ],
-    path: big.map(w => ({ transfers: [{...w.transfer, creditedAmount: w.amount}], fromMs: w.atMs, toMs: w.atMs, from: w.exchange, to: `地址 ${short(w.to)}`, amount: w.amount, amountText: wan(w.amount), highlight: true })),
-    markers: big.slice(0, 8).map(w => ({ atMs: w.atMs, amount: w.amount, text: `${hm(w.atMs)} ${w.exchange} → ${short(w.to)} ${wan(w.amount)}` })),
-    why: ["币从交易所 **提到未标注地址**", addrs.length > 1 ? `分散到 **${addrs.length} 个地址**` : "集中到 **一个地址**", "提币通常是囤币或场外交割，不是直接卖压"],
+    path: big.map(w => ({ transfers: [{...w.transfer, creditedAmount: w.amount}], fromMs: w.atMs, toMs: w.atMs, from: exName(w.exchange), to: `地址 ${short(w.to)}`, amount: w.amount, amountText: wan(w.amount), highlight: true })),
+    markers: big.slice(0, 8).map(w => ({ atMs: w.atMs, amount: w.amount, text: `${hm(w.atMs)} ${exName(w.exchange)} → ${short(w.to)} ${wan(w.amount)}` })),
+    why: ["币从交易所 **提到未标注地址**", addrs.length > 1 ? `分散到 **${addrs.length} 个地址**` : "集中到 **一个地址**", "提币通常是囤币或场外交割，不是直接卖压",
+      ...(inferred.size ? [`转出的交易所地址只有 **跨链推断** 标签（${[...inferred].join("、")}），交易所身份待核实`] : [])],
     next: ["接收地址会不会 **再转回交易所**", "是否 **继续提币**", "解锁与项目方动向"],
     verdict: `${input.symbol} 有 ${wan(total)}枚（约 ${usdWan(amountUsd)}）从 ${exs.join("/")} 提到未标注地址，偏囤币信号`,
   };
 }
 
-/** Withdrawal receivers that still count as holders: unlabelled wallets and Safes found by the probe. */
-function holderLike(role: string | undefined) {
-  return role === undefined || role === "multisig" || role === "unknown" || role === "new_wallet";
-}
-
 export function shouldPush(c: ProbeCase) {
   return (c.tag === "项目方充值" || c.tag === "大户充值") && !c.unverifiedSource && c.amountUsd >= CASE_RULES.pushUsd;
+}
+
+function senderName(trace: TraceResult, address: string) {
+  const e = trace.nodes.get(address)?.entity;
+  return e && e.role !== "unknown" && e.role !== "new_wallet" ? `${e.label} ${short(address)} ` : `未标注地址 ${short(address)}`;
 }
 
 function nearestClose(closes: [number, number][], ms: number) {

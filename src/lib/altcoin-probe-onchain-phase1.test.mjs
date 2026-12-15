@@ -111,7 +111,8 @@ test("CAP without reliable labels stays 待核实: no exchange guessed, no inter
   const partial = traceTransfers("ethereum", transfers, hotOnly);
   assert.deepEqual(partial.internalSweeps, []);
   const inflow = buildProbeCase(caseInput({ trace: partial, price: 1 }));
-  assert.match(inflow.headline, /未标注地址 0x5cbd（身份待核实）/);
+  assert.match(inflow.headline, /未标注地址 0x5cbd.*来源待核实/);
+  assert.equal(inflow.unverifiedSource, true);
 });
 
 test("labels are matched on the full address only, per chain", () => {
@@ -220,7 +221,8 @@ test("hot-only inflow without an upstream is shown but never pushed; a traced de
     const card = buildProbeCase(caseInput({ trace: hotOnly, price: 1 }));
     assert.equal(card.tag, "大户充值");
     assert.equal(card.unverifiedSource, true);
-    assert.match(card.headline, /未标注地址.*身份待核实/);
+    assert.match(card.headline, /未标注地址.*来源待核实/);
+    assert.deepEqual(hotOnly.flows, [], "no upstream: never counted as external inflow");
     assert.equal(shouldPush(card), false);
     const traced = traceTransfers("ethereum", [tr(USER, CAP.from, 1, 300000), tr(CAP.from, CAP.to, 2, 300000)], lookup);
     assert.equal(sum(traced.flows), 300000);
