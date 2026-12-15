@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { PROBE_ATTRIBUTION_VERSION } from './altcoin-probe-types.ts';
 import { getRuntimeDataPath } from './runtime-storage.ts';
 import { initializeTriggerReceipts } from './market-trigger-snapshots.ts';
 import { decodePushKey, validatePushSubscription, type ValidatedPushSubscription } from './web-push-config.ts';
@@ -84,11 +85,16 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
         if (cursor !== expectedCursor) return { cursor, enqueued: 0 };
         let latest = cursor, enqueued = 0;
         const devices = db.prepare('SELECT * FROM push_devices WHERE enabled=1').all() as DeviceRow[];
-        for (const { sequence, event } of [...events].sort((a, b) => a.sequence - b.sequence)) {
-          if (!Number.isSafeInteger(sequence) || sequence <= latest || event.source !== source) throw new Error('invalid_source_batch');
-          const occurred = Date.parse(event.occurredAt), expires = Date.parse(event.expiresAt);
+        for (const { sequence, event: incoming } of [...events].sort((a, b) => a.sequence - b.sequence)) {
+          if (!Number.isSafeInteger(sequence) || sequence <= latest || incoming.source !== source) throw new Error('invalid_source_batch');
+          const occurred = Date.parse(incoming.occurredAt), expires = Date.parse(incoming.expiresAt);
           if (!Number.isFinite(occurred) || !Number.isFinite(expires) || expires <= occurred || occurred > nowMs + 1000) throw new Error('invalid_event_time');
           latest = sequence;
+          const probe = source === 'signals' && incoming.stage === 'altcoin_probe';
+          // Consume obsolete probe rows without reserving a device stage. Older v3 outboxes also used
+          // a case-only episode. The stable case + tag event ID leaves legacy rows and sent history intact.
+          if (probe && (incoming.ruleVersion !== PROBE_ATTRIBUTION_VERSION || expires <= nowMs)) continue;
+          const event = probe && incoming.episodeId !== incoming.id ? { ...incoming, episodeId: incoming.id } : incoming;
           for (const device of devices) {
             const baseline = JSON.parse(device.baseline_json) as DeviceBaseline;
             const baselineSequence = source === "ops" ? 0 : baseline.sources[source] ?? 0;

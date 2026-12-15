@@ -1,6 +1,7 @@
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 // 山寨尽调 worker: open a case when the runner board flags a coin (主升中 / 庄撤退) or it gains ≥ 40% in 24h, then
 // every cycle re-read its last 24h of large transfers on ETH/BSC/Base, trace them, and write a ProbeCase card.
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -25,11 +26,14 @@ export const PROBE_RULES = {
   minTransferUsd: 20_000,
   maxNewCasesPerCycle: 4,
   maxCasesPerCycle: 8,
+  maxSafeProbesPerChain: 6,
   contractCacheMs: 7 * 24 * 3600_000,
   ruleVersion: PROBE_ATTRIBUTION_VERSION,
 } as const;
 
-type CaseRow = { id: string; symbol: string; perp: string; trigger: ProbeCase["trigger"]; openedAtMs: number; card: ProbeCase | null; pushed: string[] };
+// Stored with model text in card_json. Older v3 cards without a digest must not supply a cached explanation.
+type StoredCard = ProbeCase & { verdictEvidence?: string };
+type CaseRow = { id: string; symbol: string; perp: string; trigger: ProbeCase["trigger"]; openedAtMs: number; card: ProbeCase | null; verdictEvidence?: string; pushed: string[] };
 
 export function openProbeStore(path = getRuntimeDataPath(process.env, "market-alerts", "altcoin-probe.sqlite")) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -48,12 +52,14 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
   const saveHeaders = db.prepare(`INSERT OR REPLACE INTO probe_headers(chain,height,hash,at_ms)
     SELECT ?, value->>0, value->>1, value->>2 FROM json_each(?)`);
   const readCard = (json: unknown) => {
-    const card = json ? JSON.parse(String(json)) as ProbeCase : null;
-    return card?.attributionVersion === PROBE_ATTRIBUTION_VERSION ? card : null;
+    const saved = json ? JSON.parse(String(json)) as StoredCard : null;
+    if (saved?.attributionVersion !== PROBE_ATTRIBUTION_VERSION) return { card: null };
+    const { verdictEvidence, ...card } = saved;
+    return { card, verdictEvidence };
   };
   const toRow = (r: Record<string, unknown>): CaseRow => ({
     id: String(r.id), symbol: String(r.symbol), perp: String(r.perp), trigger: r.trig as CaseRow["trigger"], openedAtMs: Number(r.opened_at),
-    card: readCard(r.card_json), pushed: JSON.parse(String(r.pushed_json)) as string[],
+    ...readCard(r.card_json), pushed: JSON.parse(String(r.pushed_json)) as string[],
   });
   return {
     db,
@@ -77,7 +83,7 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     open(row: Omit<CaseRow, "card" | "pushed">) {
       db.prepare("INSERT OR IGNORE INTO probe_cases (id,symbol,perp,trig,opened_at) VALUES (?,?,?,?,?)").run(row.id, row.symbol, row.perp, row.trigger, row.openedAtMs);
     },
-    saveCard(id: string, card: ProbeCase | null, pushed: string[]) {
+    saveCard(id: string, card: StoredCard | null, pushed: string[]) {
       db.prepare("UPDATE probe_cases SET card_json=?, pushed_json=? WHERE id=?").run(card ? JSON.stringify(card) : null, JSON.stringify(pushed), id);
     },
     contracts(symbol: string, nowMs: number) {
@@ -123,17 +129,32 @@ export function pickTriggers(board: { symbol: string; stage: string }[], tickers
   return [...out.values()];
 }
 
+/** A direct sender can be identifiable even when it has no second route through a relay. */
+function safeCandidates(trace: TraceResult) {
+  const amounts = new Map<string, number>();
+  for (const node of trace.nodes.values()) {
+    if (node.creditedToExchange && !node.entity?.walletSimple) amounts.set(node.address, node.creditedToExchange);
+  }
+  for (const p of trace.pending) {
+    // Probing a relay, an inferred destination or a sweep cannot verify the missing upstream.
+    if (p.reason !== "来源未追溯" || trace.nodes.get(p.from)?.kind !== "source") continue;
+    amounts.set(p.from, (amounts.get(p.from) ?? 0) + p.amount);
+  }
+  return [...amounts].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))
+    .slice(0, PROBE_RULES.maxSafeProbesPerChain).map(([address]) => address);
+}
+
 /** Wrap the label DB with Safe probing for the few source addresses that matter. */
-async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: string[], fetchImpl: FetchLike, env: EnvLike): Promise<LabelLookup> {
+async function enrichSources(chain: ProbeChain, base: LabelLookup, trace: TraceResult, fetchImpl: FetchLike, env: EnvLike): Promise<LabelLookup> {
   // Safe probes go through the chain reader's budgeted fetch, so they count against its request budget.
   const safes = new Map<string, SafeInfo>();
-  for (const a of addresses.slice(0, 6)) {
-    if (base(chain, a)?.walletSimple) continue;
+  for (const a of safeCandidates(trace)) {
     try {
       const info = await probeSafe(chain, a, { rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: fetchImpl });
       if (info) safes.set(a, info);
     } catch { /* not decisive; leave unlabelled */ }
   }
+  if (!safes.size) return base;
   return (c, address) => {
     const known = base(c, address);
     const safe = safes.get(address);
@@ -143,7 +164,7 @@ async function enrichSources(chain: ProbeChain, base: LabelLookup, addresses: st
       ...(known ?? { address, chain: c, label: "多签", role: "multisig" as const, source: "safe_probe" as const }),
       safe: { threshold: safe.threshold, owners: safe.owners.length, sharedOwnersWith: [...new Set(shared)] },
     };
-    if (entity.role === "unknown") entity.role = "multisig";
+    if (entity.role === "unknown" || entity.role === "new_wallet") entity.role = "multisig";
     return entity;
   };
 }
@@ -166,7 +187,9 @@ export async function activeReceipts(reader: ChainReader, trace: TraceResult, tr
   return [];
 }
 
-async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number>; notes: string[] }) {
+async function buildCard(row: CaseRow, ctx: {
+  nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number>; notes: string[];
+}): Promise<StoredCard | null> {
   const { asset } = perpBase(row.perp);
   let contracts = ctx.store.contracts(asset, ctx.nowMs);
   if (contracts === undefined) {
@@ -187,7 +210,8 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
   if (!(price > 0)) return null;
   const tokenCloses = closes.map(([t, p]) => [t, p / factor] as [number, number]);
   const positioning = await binancePositioning(row.perp, ctx.fetchImpl);
-  let best: ProbeCase | null = null;
+  const needsEvidence = row.card?.verdictSource === "minimax" || getAlphaSummaryProviderCandidates(ctx.env).length > 0;
+  let best: { card: ProbeCase; evidence?: string } | null = null;
   for (const { chain, address } of contracts) {
     const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers);
     const decimals = await reader.decimals(address);
@@ -197,19 +221,30 @@ async function buildCard(row: CaseRow, ctx: { nowMs: number; fetchImpl: FetchLik
     if (!transfers.length) continue;
     const labelled = ctx.lookup;
     const first = traceTransfers(chain, transfers, labelled);
-    const sources = first.flows.flatMap(f => f.sources);
-    const lookup = sources.length ? await enrichSources(chain, labelled, sources, reader.budgetedFetch, ctx.env) : labelled;
-    const trace = sources.length ? traceTransfers(chain, transfers, lookup) : first;
-    const hl = sources[0] ? await hyperliquidPosition(sources[0], asset, ctx.fetchImpl) : null;
+    const lookup = await enrichSources(chain, labelled, first, reader.budgetedFetch, ctx.env);
+    const trace = lookup === labelled ? first : traceTransfers(chain, transfers, lookup);
+    const source = trace.flows[0]?.sources[0];
+    const hl = source ? await hyperliquidPosition(source, asset, ctx.fetchImpl) : null;
     const card = buildProbeCase({
       symbol: asset, chain, contract: address, trigger: row.trigger, nowMs: ctx.nowMs, openedAtMs: row.openedAtMs, price,
       change24hPct: ctx.change24h.get(row.perp) ?? 0, totalSupply, closes: tokenCloses, trace, positioning, hlPosition: hl,
       activeReceipts: await activeReceipts(reader, trace, transfers, price),
       coverage: unsupportedNote ? [unsupportedNote] : [],
     });
-    if (card && (!best || betterProbeCard(card, best))) best = card;
+    if (card && (!best || betterProbeCard(card, best.card))) {
+      // Do not retain one chain's full trace while reading the next chain or awaiting the model.
+      best = { card, evidence: needsEvidence ? modelEvidence(card, trace) : undefined };
+    }
   }
-  return best;
+  if (!best) return null;
+  const { card, evidence: verdictEvidence } = best;
+  if (!verdictEvidence) return card;
+  const previous = row.card;
+  if (previous?.verdictSource === "minimax" && row.verdictEvidence === verdictEvidence) {
+    return { ...card, verdict: previous.verdict, why: previous.why, next: previous.next, verdictSource: "minimax", verdictEvidence };
+  }
+  const explained = await aiRewrite(card, ctx.env, ctx.fetchImpl);
+  return explained.verdictSource === "minimax" ? { ...explained, verdictEvidence } : card;
 }
 
 /** Across chains: a pushable card first, then non-大额转入, then verified over 待核实-only, then the bigger amount. */
@@ -227,10 +262,30 @@ export function describeScanError(symbol: string, error: unknown) {
   return `${symbol}: ${limited ? `节点限流或请求预算用尽（${message}），本轮保留上一版卡片` : message}`.slice(0, 200);
 }
 
+function canRewrite(card: ProbeCase) {
+  return card.tag !== "大额转入" && card.tag !== "交易所内部归集" && !card.unverifiedSource;
+}
+
+function modelEvidence(card: ProbeCase, trace: TraceResult) {
+  if (!canRewrite(card)) return;
+  // The per-wallet qualification must survive the model layer, including mixed-grade withdrawals.
+  if (card.tag === "提币新地址" && card.path.some(leg =>
+    leg.transfers?.some(t => trace.nodes.get(t.from)?.entity?.source === "inferred"))) return;
+
+  // Compare exact chain evidence, not a rounded headline. The mixed card only displays pending totals,
+  // so include the underlying senders, recipients, reasons and log identities before discarding the trace.
+  const hash = createHash("sha256").update(JSON.stringify([
+    card.chain, card.contract, card.tag, card.headline, card.amountTokens, card.pending, card.stats[1],
+  ]));
+  for (const leg of card.path) hash.update(JSON.stringify(leg));
+  for (const landing of trace.pending) hash.update(JSON.stringify(landing));
+  return hash.digest("hex");
+}
+
 /** MiniMax rewrites verdict / why / next from the card's own facts; on any failure the rule text stays. */
 export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchLike): Promise<ProbeCase> {
   // Internal-sweep and 待核实-only cards keep their rule text: no model call.
-  if (card.tag === "大额转入" || card.tag === "交易所内部归集" || card.unverifiedSource) return card;
+  if (!canRewrite(card)) return card;
   const providers = getAlphaSummaryProviderCandidates(env);
   if (!providers.length) return card;
   const facts = { symbol: card.symbol, tag: card.tag, headline: card.headline, detail: card.detail, change24hPct: card.change24hPct,
@@ -268,11 +323,16 @@ export function parseAi(content: string) {
 
 export function buildProbePush(card: ProbeCase, nowMs: number): PushEvent {
   const at = new Date(nowMs).toISOString();
+  // One notification per case and tag, including the browser's notification replacement key.
+  const id = `probe:${card.id}:${card.tag}`.slice(0, 200);
+  // Use this scan's structured amounts. The detail and model text can both mention pending transfers.
+  const lines = card.pending
+    ? [card.headline, card.stats?.[0]?.sub, `另有 ${wan(card.pending.amount)}枚待核实（${card.pending.reasons.join("、")}），未计入上面的金额`]
+    : [card.headline, card.verdictSource === "minimax" ? card.detail : card.verdict];
   return {
-    id: `probe:${card.id}:${card.tag}`.slice(0, 200), source: "signals", episodeId: `probe:${card.id}`.slice(0, 200),
+    id, source: "signals", episodeId: id,
     stage: "altcoin_probe", priority: 1, title: `${card.symbol} 尽调：${card.tag}`,
-    // The pushed amount is the verified external inflow only; 待核实 coins are named apart and never added to it.
-    body: `${card.headline}\n${card.verdict}${card.pending ? `\n另有 ${wan(card.pending.amount)}枚待核实（${card.pending.reasons.join("、")}），未计入上面的金额` : ""}`,
+    body: lines.filter(Boolean).join("\n"),
     target: "/alerts", occurredAt: at, expiresAt: new Date(nowMs + 6 * 3600_000).toISOString(), sourcePublishedAt: at,
     ruleVersion: PROBE_RULES.ruleVersion, evidence: card.path.slice(0, 5).map(p => `${p.from}->${p.to}:${p.amountText}`),
   };
@@ -307,16 +367,8 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
       const lookup = createLabelLookup(labelDb);
       for (const row of store.openCases(nowMs).slice(0, PROBE_RULES.maxCasesPerCycle)) {
         try {
-          let card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h, notes });
-          if (card) {
-            card = row.card?.verdictSource === "minimax"
-              && card.tag === row.card.tag
-              && card.headline === row.card.headline
-              && Math.round(card.amountTokens) === Math.round(row.card.amountTokens)
-              ? { ...card, verdict: row.card.verdict, why: row.card.why, next: row.card.next, verdictSource: "minimax" }
-              : await aiRewrite(card, env, fetchImpl);
-            carded++;
-          }
+          const card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h, notes });
+          if (card) carded++;
           store.saveCard(row.id, card, row.pushed);
           if (pushEnabled && card && shouldPush(card) && !row.pushed.includes(card.tag)) {
             const signals = openMarketSignalsStore(marketSignalsDbPath(env));

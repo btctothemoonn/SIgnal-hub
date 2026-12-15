@@ -55,8 +55,18 @@ const pct = (v: number) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`;
 const usdWan = (v: number) => (v >= 1e8 ? `${(v / 1e8).toFixed(2)} 亿美元` : `${Math.max(1, Math.round(v / 1e4))} 万美元`);
 const hm = (ms: number) => new Date(ms + 8 * 3600_000).toISOString().slice(11, 16);
 const span = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60_000))} 分钟` : `${Math.round(ms / 3600_000)} 小时`);
-const exchangeLabel = (trace: TraceResult, exchange: string) =>
-  [...trace.nodes.values()].find(n => n.kind === "exchange" && n.exchange === exchange)?.entity?.label ?? exchange;
+function exchangeLabel(trace: TraceResult, exchange: string) {
+  // The highlighted legs belong to the selected flow. A same-name wallet elsewhere may be inferred.
+  const labels = new Set<string>();
+  for (const leg of trace.path) {
+    if (!leg.highlight) continue;
+    for (const { to } of leg.transfers ?? []) {
+      const node = trace.nodes.get(to);
+      if (node?.kind === "exchange" && node.exchange === exchange && node.entity) labels.add(node.entity.label);
+    }
+  }
+  return labels.size ? [...labels].sort().join("、") : exchange;
+}
 
 export function buildProbeCase(input: CaseInput): ProbeCase | null {
   const { trace, price } = input;
@@ -232,28 +242,39 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
       verdict: headline, sources: [`${chainName(input.chain)} 链上转账`, "链上交易计数"],
     };
   }
-  // An exchange wallet known only by cross-chain inference keeps that grade on every line of the card.
-  const inferred = new Set(big.filter(w => w.inferred).map(w => w.exchange));
-  const exName = (e: string) => (inferred.has(e) ? `${e}（跨链推断）` : e);
-  const exs = [...new Set(big.map(w => exName(w.exchange)))];
+  // Grade each sending wallet before grouping for display. One exchange can have both grades.
+  const exName = (w: TraceResult["withdrawals"][number]) => w.inferred ? `${w.exchange}（跨链推断）` : w.exchange;
+  const amounts = new Map<string, number>();
+  let inferredAmount = 0;
+  for (const w of big) {
+    const name = exName(w);
+    amounts.set(name, (amounts.get(name) ?? 0) + w.amount);
+    if (w.inferred) inferredAmount += w.amount;
+  }
+  const mixed = inferredAmount > 0 && big.some(w => !w.inferred);
+  const exchanges = mixed
+    ? [...amounts.keys()].sort().map(name => `${name} ${wan(amounts.get(name)!)}枚`).join("、")
+    : [...amounts.keys()].join("/");
   const addrs = [...new Set(big.map(w => w.to))];
   const amountUsd = total * price;
+  const recipients = addrs.length > 1 ? `${addrs.length} 个地址` : `地址 ${short(addrs[0])}`;
   return {
     ...common, tag: "提币新地址",
-    headline: `${addrs.length > 1 ? `${addrs.length} 个地址` : `地址 ${short(addrs[0])}`}从 ${exs.join("/")} 提出 ${wan(total)}枚`,
+    headline: mixed ? `${recipients}共提出 ${wan(total)}枚（${exchanges}）` : `${recipients}从 ${exchanges} 提出 ${wan(total)}枚`,
     detail: `${big.length} 笔 · ≈ ${usdWan(amountUsd)}${supplyPct(total)}`,
     amountTokens: total, amountUsd, amountTone: "neutral",
     stats: [
       { label: "从交易所提出", value: `${wan(total)}枚`, sub: `约 ${usdWan(amountUsd)}${supplyPct(total)}`, tone: "info" },
-      { label: "接收地址", value: `${addrs.length} 个`, sub: exs.join(" / "), tone: "info" },
+      { label: "接收地址", value: `${addrs.length} 个`, sub: exchanges, tone: "info" },
       priceCard, oiCard,
     ],
-    path: big.map(w => ({ transfers: [{...w.transfer, creditedAmount: w.amount}], fromMs: w.atMs, toMs: w.atMs, from: exName(w.exchange), to: `地址 ${short(w.to)}`, amount: w.amount, amountText: wan(w.amount), highlight: true })),
-    markers: big.slice(0, 8).map(w => ({ atMs: w.atMs, amount: w.amount, text: `${hm(w.atMs)} ${exName(w.exchange)} → ${short(w.to)} ${wan(w.amount)}` })),
+    path: big.map(w => ({ transfers: [{...w.transfer, creditedAmount: w.amount}], fromMs: w.atMs, toMs: w.atMs, from: exName(w), to: `地址 ${short(w.to)}`, amount: w.amount, amountText: wan(w.amount), highlight: true })),
+    markers: big.slice(0, 8).map(w => ({ atMs: w.atMs, amount: w.amount, text: `${hm(w.atMs)} ${exName(w)} → ${short(w.to)} ${wan(w.amount)}` })),
     why: ["币从交易所 **提到未标注地址**", addrs.length > 1 ? `分散到 **${addrs.length} 个地址**` : "集中到 **一个地址**", "提币通常是囤币或场外交割，不是直接卖压",
-      ...(inferred.size ? [`转出的交易所地址只有 **跨链推断** 标签（${[...inferred].join("、")}），交易所身份待核实`] : [])],
+      ...(inferredAmount ? [`其中 **${wan(inferredAmount)}枚** 的转出钱包仅有 **跨链推断** 标签，交易所身份待核实`] : [])],
     next: ["接收地址会不会 **再转回交易所**", "是否 **继续提币**", "解锁与项目方动向"],
-    verdict: `${input.symbol} 有 ${wan(total)}枚（约 ${usdWan(amountUsd)}）从 ${exs.join("/")} 提到未标注地址，偏囤币信号`,
+    verdict: mixed ? `${input.symbol} 有 ${wan(total)}枚转到未标注地址（${exchanges}），推断部分待核实`
+      : `${input.symbol} 有 ${wan(total)}枚（约 ${usdWan(amountUsd)}）从 ${exchanges} 提到未标注地址，偏囤币信号`,
   };
 }
 

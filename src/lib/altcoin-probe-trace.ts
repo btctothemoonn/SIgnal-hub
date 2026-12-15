@@ -23,6 +23,8 @@ export type TraceNode = {
   exchange: string | null;
   inflow: number;
   outflow: number;
+  /** Only this source's credited share, even when several senders share a relay. */
+  creditedToExchange?: number;
 };
 export type ExchangeFlow = {
   exchange: string;
@@ -324,6 +326,8 @@ export function traceTransfers(
     const receive = (path: ProbeTransfer[], amount: number) => {
       if (countable && path.length) {
         landings.push({ exchange: to.exchange!, path, amount });
+        const source = nodes.get(path[0].from)!;
+        source.creditedToExchange = (source.creditedToExchange ?? 0) + amount;
         landed += amount;
       }
       if (to.kind === "relay" || to.kind === "deposit")

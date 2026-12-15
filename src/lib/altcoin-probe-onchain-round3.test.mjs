@@ -2,40 +2,18 @@
 // review package (fixture.mjs / edges.mjs / worker-cases.mjs / upgrade.mjs / amounts.mjs) with the same addresses and
 // amounts. Price is 1 USD per token: card threshold $100k, push threshold $1M.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { buildProbeCase, shouldPush } from "./altcoin-probe-case.ts";
 import { createLabelLookup } from "./altcoin-probe-labels.ts";
+import { addr, baseMs, binance, chain, cycle, dep, hot, iby, infer, real, real2, token, tr, u, v, ws } from "./altcoin-probe-test-fixtures.mjs";
 import { traceTransfers } from "./altcoin-probe-trace.ts";
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 import {
-  aiRewrite, betterProbeCard, buildProbePush, openProbeStore, readProbeSnapshot, runAltcoinProbeCycle,
+  aiRewrite, betterProbeCard, buildProbePush, openProbeStore, readProbeSnapshot,
 } from "./altcoin-probe-worker.ts";
 import { openMarketSignalsStore } from "./market-signals.ts";
 
-const chain = "ethereum";
-const baseMs = Date.UTC(2026, 11, 12);
-const { rows } = JSON.parse(readFileSync(new URL("./altcoin-probe-exchange-labels.json", import.meta.url), "utf8"));
-const hots = (exchange, inferred) =>
-  rows.filter(r => r[0] === chain && r[2] === exchange && r[4] === "exchange_hot" && r[5].endsWith(":eoa") === inferred).map(r => r[1]);
-const [real, real2] = hots("OKX", false); // OKX hot wallets labelled on Ethereum
-const [infer] = hots("OKX", true); // OKX hot wallet known only by cross-chain inference
-const [iby] = hots("Bybit", true);
-const hot = "0xf89d7b9c864f589bbf53a82105107622b35eaa40"; // Bybit: Hot Wallet (Etherscan)
-const dep = "0x5cbd15d48ac85035f57736dffd3f279f923d267d"; // ByBit Deposit (Etherscan)
-const ws = "0x7e65bb7ae3e7bf4fc08fbf9ecf06816cb1882320"; // 2/3 WalletSimple multisig
-const binance = "0x690c3eebf6ee237f00fc96f9766282f096c191cc"; // Binance 151
-const addr = (i) => "0x" + i.toString(16).padStart(40, "0");
-const hash = (i) => "0x" + BigInt(i).toString(16).padStart(64, "0");
-const hex = (i) => "0x" + i.toString(16);
-const u = addr(100), v = addr(101), token = addr(5500);
-const tr = (from, to, i, amount) => ({
-  chain, from, to, amount, tx: hash(100000 + i), blockNumber: 100000 + i, blockHash: hash(100000 + i), transactionIndex: 7,
-  logIndex: i, rawAmount: String(BigInt(amount) * 10n ** 18n), decimals: 18, atMs: baseMs + i * 12000,
-});
 const input = (trace) => ({
   trace, chain, contract: token, symbol: "DEMO", trigger: "exit", nowMs: baseMs + 3600_000, openedAtMs: baseMs, price: 1,
   change24hPct: 0, totalSupply: 1e9, closes: [],
@@ -56,56 +34,6 @@ function examine(list) {
   const confirmed = trace.internalSweeps.reduce((s, f) => s + (f.fromStatus === "已标注" ? f.amount - f.attributed : 0), 0);
   const pending = sum(trace.pending);
   return { trace, card, incoming, external, confirmed, pending, push: !!card && shouldPush(card) };
-}
-
-/** The full worker cycle against a mock node, a fresh probe store and a local signals outbox (reviewer harness). */
-async function cycle(txs) {
-  const dir = mkdtempSync(join(tmpdir(), "probe-round3-"));
-  const store = openProbeStore(join(dir, "probe.sqlite"));
-  const env = { MARKET_SIGNALS_DB: join(dir, "signals.sqlite"), ALTCOIN_PROBE_PUSH: "1" };
-  const previousLabelDb = process.env.PROBE_LABEL_DB;
-  process.env.PROBE_LABEL_DB = ":memory:";
-  const header = (b) => ({ number: hex(b), timestamp: hex(baseMs / 1000 + 12 * (b - 100000)), hash: hash(b) });
-  const topic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-  const fetchImpl = async (url, request = {}) => {
-    if (url.includes("/ticker/24hr") || url.includes("/futures/data/")) return Response.json([]);
-    if (url.includes("/klines")) return Response.json([[baseMs, "0", "0", "0", "1"]]);
-    if (url.includes("hyperliquid")) return Response.json({});
-    const p = JSON.parse(request.body);
-    if (Array.isArray(p)) return Response.json(p.map(b => ({ id: b.id, result: header(Number(b.params[0])) })));
-    const ok = (result) => Response.json({ id: p.id, result });
-    if (p.method === "eth_blockNumber") return ok(hex(100300));
-    if (p.method === "eth_getBlockByNumber") return ok(header(Number(p.params[0])));
-    if (p.method === "eth_getTransactionCount") return ok("0x0");
-    if (p.method === "eth_getLogs") {
-      const f = p.params[0];
-      return ok(txs.filter(t => t.blockNumber >= Number(f.fromBlock) && t.blockNumber <= Number(f.toBlock)).map(t => ({
-        blockNumber: hex(t.blockNumber), blockHash: t.blockHash, transactionHash: t.tx, transactionIndex: hex(t.transactionIndex),
-        logIndex: hex(t.logIndex), data: hash(t.rawAmount), topics: [topic, hash(t.from), hash(t.to)],
-      })));
-    }
-    if (p.method === "eth_call") return ok(p.params[0].data === "0x313ce567" ? hex(18) : p.params[0].data === "0x18160ddd" ? hash(10n ** 27n) : "0x");
-    throw new Error("unknown mock " + p.method);
-  };
-  try {
-    store.open({ id: "DEMO-" + baseMs, symbol: "DEMO", perp: "DEMOUSDT", trigger: "exit", openedAtMs: baseMs });
-    store.saveContracts("DEMO", [{ chain, address: token }], baseMs);
-    const nowMs = baseMs + 3600_000;
-    const run = await runAltcoinProbeCycle({ env, fetchImpl, nowMs, store });
-    const card = readProbeSnapshot(nowMs, store).cases[0] ?? null;
-    const signals = openMarketSignalsStore(env.MARKET_SIGNALS_DB);
-    try {
-      const events = signals.readAfter(0, 20).map(r => r.event);
-      assert.deepEqual(run.errors, []);
-      assert.equal(events.length, run.pushed);
-      return { card, events };
-    } finally { signals.close(); }
-  } finally {
-    if (previousLabelDb === undefined) delete process.env.PROBE_LABEL_DB;
-    else process.env.PROBE_LABEL_DB = previousLabelDb;
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
 }
 
 test("fixture addresses resolve to the labels the review used", () => {
