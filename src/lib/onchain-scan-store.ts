@@ -54,6 +54,39 @@ export const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 /** Per-contract progress marks of the detectors (blocks fully processed); logs above any of them are never pruned. */
 export const MARK_KINDS = ["withdrawalMark", "batchMark", "profileBlock"] as const;
 
+/** The contract mark can pass a batch waiting for missing evidence. Pin just its source and follow-up logs,
+ * including candidates not yet in batch_leg. Never hold the entire chain at a permanently missing prefix. */
+function pruneLogs(db: DatabaseSync, chain: ProbeChain, before: number, through: number) {
+  const remove = "DELETE FROM transfer_log WHERE chain=$chain AND at_ms < $before AND block <= $through";
+  const bounds = { $chain: chain, $before: before, $through: through };
+  if (!db.prepare(`SELECT 1 FROM batch_rebuild r JOIN batch b ON b.id=r.batch_id
+    WHERE r.status='incomplete' AND b.chain=? LIMIT 1`).get(chain)) {
+    db.prepare(remove).run(bounds);
+    return;
+  }
+  // Drive both indexed lookups from the few gaps. A reordered join can visit every sender on the chain.
+  db.prepare(`WITH gaps AS MATERIALIZED (
+      SELECT b.id, b.contract, b.source, b.start_block, b.start_ms + $life AS end_ms
+      FROM batch_rebuild r JOIN batch b ON b.id=r.batch_id
+      WHERE b.chain=$chain AND r.status='incomplete' AND (b.status='active' OR
+        COALESCE(json_extract(b.summary, '$.throughMs'),-1) < COALESCE(json_extract(b.summary, '$.lastLegMs'), b.start_ms + $life) + $track)
+    ), recipients AS MATERIALIZED (
+      SELECT g.contract, l.to_addr AS addr, l.block, l.at_ms + $track AS end_ms
+        FROM gaps g CROSS JOIN batch_leg l WHERE l.batch_id=g.id
+      UNION ALL
+      SELECT g.contract, t.to_addr, t.block, t.at_ms + $track
+        FROM gaps g CROSS JOIN transfer_log t INDEXED BY transfer_log_from WHERE t.chain=$chain AND t.contract=g.contract
+          AND t.from_addr=g.source AND t.block>=g.start_block AND t.at_ms<=g.end_ms
+          AND NOT EXISTS (SELECT 1 FROM batch_flow f WHERE f.chain=t.chain AND f.tx=t.tx AND f.log_index=t.log_index)
+    )
+    ${remove}
+    AND NOT EXISTS (SELECT 1 FROM gaps g WHERE g.contract=transfer_log.contract AND transfer_log.block>=g.start_block
+      AND transfer_log.at_ms<=g.end_ms AND g.source IN (transfer_log.from_addr, transfer_log.to_addr))
+    AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.contract=transfer_log.contract AND r.addr=transfer_log.from_addr
+      AND transfer_log.block>=r.block AND transfer_log.at_ms<=r.end_ms)`)
+    .run({ ...bounds, $life: SCAN_RULES.batchLifeMs, $track: SCAN_RULES.subwalletTrackMs });
+}
+
 export function openScanStore(path?: string, env: EnvLike = process.env) {
   const file = path ?? (env.ONCHAIN_SCAN_DB?.trim() || join(scanDataDir(env), "onchain-scan.sqlite"));
   if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -351,7 +384,7 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       for (const chain of chains) {
         const t = this.chainNow(chain);
         if (t === null) continue;
-        db.prepare("DELETE FROM transfer_log WHERE chain=? AND at_ms < ? AND block <= ?").run(chain, t - SCAN_RULES.logRetentionMs, this.processedThrough(chain));
+        pruneLogs(db, chain, t - SCAN_RULES.logRetentionMs, this.processedThrough(chain));
       }
       const keep = nowMs - SCAN_RULES.profileRetentionDays * DAY_MS;
       db.prepare("DELETE FROM profile_daily WHERE day < ?").run(utcDay(keep));

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
-import { createLabelLookup } from "./altcoin-probe-labels.ts";
+import { createLabelLookup, importProbeLabels } from "./altcoin-probe-labels.ts";
 import { readAlchemyKey, scanBudget, scanRpc, chainIntervalMs, contractsOn, SCAN_RULES } from "./onchain-scan-config.ts";
 import { batches, checkSafes, contractClusters, detectContract, recordWithdrawals, refreshSafeBalances, updateBatch } from "./onchain-scan-detect.ts";
 import { applyOnchainIngest, readOnchainSnapshot, verifyPush } from "./onchain-scan-ingest.ts";
@@ -1472,4 +1472,294 @@ test("r5: a migration can remove verified overlapping credits without treating t
   const reopened = disk.reopen();
   runLab(reopened, 301);
   assert.deepEqual(amounts(reopened), expected);
+});
+
+// A label update is independent of the scanner DB. Use the real lookup, including own_db precedence, across reopens.
+function upgradeSample(t, h, rows = oldTransfers()) {
+  const disk = diskScan(t);
+  const labels = new DatabaseSync(":memory:");
+  t.after(() => labels.close());
+  const read = createLabelLookup(labels);
+  const label = (address, role = "exchange_hot") => importProbeLabels(labels, [
+    { chain: "bsc", address, label: "New label", role, exchange: "Bybit", source: "own_db" },
+  ]);
+  const detect = (store, hour) => {
+    advance(store, atHour(hour));
+    return detectContract(store, { chain: "bsc", contract: LAB, lookup: read, price: 0.1, nowMs: atHour(hour) }).batches[0];
+  };
+  seed(disk.store, rows);
+  const before = detect(disk.store, h);
+  // A V1 file already has batch_flow, but has not registered the V2 reconciliation pass.
+  disk.store.db.exec("DELETE FROM meta WHERE k LIKE 'batchFlowV%' AND k<>'batchFlowV1'");
+  return { ...disk, before, label, read, detect, clear: () => labels.exec("DELETE FROM probe_labels") };
+}
+
+const duplicateOuts = (store) => store.db.prepare(`SELECT COUNT(*) AS n FROM batch_flow f JOIN batch_leg l
+  ON l.batch_id=f.batch_id AND l.tx=f.tx AND l.log_index=f.log_index`).get().n;
+const rebuild = (store) => store.db.prepare("SELECT status FROM batch_rebuild").get()?.status;
+
+for (const role of ["exchange_hot", "dex"]) {
+  test("r6: a settled leg survives a new " + role + " label exactly once across migrations", (t) => {
+    const sample = upgradeSample(t, 74);
+    assertHistory(sample.store);
+    const original = pushedAmounts(sample.store, 74);
+    sample.label(wallet(0x5000), role);
+    for (const h of [91, 92, 93]) {
+      const store = sample.reopen();
+      if (h === 92) sample.clear();
+      if (h === 93) sample.label(wallet(0x5000), role);
+      sample.detect(store, h);
+      assert.deepEqual(pushedAmounts(store, h), original);
+      assertHistory(store);
+      assert.equal(duplicateOuts(store), 0);
+      assert.equal(rebuild(store), undefined);
+    }
+  });
+}
+
+test("r6: ownership is per log, including two logs of one transaction and a later transfer to the same recipient", (t) => {
+  const sample = upgradeSample(t, 6);
+  const addr = wallet(0x5000);
+  sample.label(addr);
+  const store = sample.reopen();
+  // Use the same tx as an existing leg but another log index.
+  seed(store, [[atHour(1), 200, 2, SRC, addr, 1_200], [atHour(8), 600, 0, SRC, addr, 2_300]]);
+  store.db.exec("UPDATE transfer_log SET tx=(SELECT tx FROM batch_leg WHERE block=200) WHERE block=200 AND log_index=2");
+  for (const h of [10, 11, 80]) {
+    const { summary: s } = sample.detect(store, h);
+    assert.deepEqual([s.legs, s.distributed, s.toExchange, s.remaining], [20, 140_000, 6_500, 857_500]);
+    assert.equal(duplicateOuts(store), 0);
+  }
+});
+
+test("r6: an ordinary active refresh also honors stored legs after labels change", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.label(wallet(0x5000));
+  // No migration queued until reopening.
+  const b = sample.detect(sample.store, 8);
+  assert.equal(duplicateOuts(sample.store), 0);
+  assert.equal(b.summary.remaining, 861_000);
+  sample.clear();
+  assert.equal(sample.detect(sample.store, 9).summary.remaining, 861_000);
+});
+
+for (const prune of [false, true]) {
+  test("r6: remove a persisted V2 double debit on a settled batch " + (prune ? "after cleanup" : "with raw logs"), (t) => {
+    const sample = upgradeSample(t, 74);
+    // Reproduce a V2 file after its old migration already ran and cleared the queue.
+    sample.store.setMeta("batchFlowV2", "1");
+    sample.store.db.exec(`INSERT INTO batch_flow SELECT 'bsc',tx,log_index,batch_id,'to_exchange',amount,at_ms FROM batch_leg WHERE block=200;
+      UPDATE batch SET summary=json_set(summary,'$.toExchange',10000,'$.remaining',854000)`);
+    assert.equal(duplicateOuts(sample.store), 1);
+    if (prune) pruneHistory(sample.store, 200);
+    sample.label(wallet(0x5000));
+    for (const h of prune ? [201, 202] : [91, 92]) {
+      const store = sample.reopen();
+      sample.detect(store, h);
+      assert.equal(duplicateOuts(store), 0);
+      assertHistory(store);
+      assert.equal(rebuild(store), undefined);
+    }
+  });
+}
+
+const nextLeg = () => [atHour(8), 600, 0, SRC, wallet(0x7200), 50_000];
+
+function assertCaughtUp(b) {
+  const s = b.summary;
+  assert.deepEqual([s.recipients, s.legs, s.distributed, s.remaining], [21, 21, 190_000, 811_000]);
+}
+
+test("r6: an inbound label change is not a gap, new legs, unlabelling and settlement survive reopening", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.label(wallet(0x7100));
+  const store = sample.reopen();
+  const first = sample.detect(store, 7).summary;
+  assert.deepEqual([first.moreWithdrawn, first.otherIn, first.remaining], [4_000, 0, 861_000]);
+  assert.equal(rebuild(store), undefined);
+  seed(store, [nextLeg()]);
+  const b = sample.detect(store, 10);
+  assertCaughtUp(b);
+  assert.deepEqual(pushedAmounts(store, 10)[0].slice(1), [1_000_000, 21, 190_000, 4_000, 0, 3_000, 811_000]);
+  sample.clear();
+  const resumed = sample.reopen();
+  const restored = sample.detect(resumed, 11);
+  assertCaughtUp(restored);
+  assert.equal(restored.summary.otherIn, 4_000);
+  assert.equal(restored.summary.moreWithdrawn, 0);
+  assert.equal(sample.detect(resumed, 72).status, "active");
+  assert.equal(sample.detect(resumed, 73).status, "closed");
+  for (const h of [144, 145, 200]) {
+    assertCaughtUp(sample.detect(resumed, h));
+    assert.equal(pushedAmounts(resumed, h).length, h <= 144 ? 1 : 0);
+  }
+});
+
+test("r6: a V2 incomplete batch resumes even when the contract mark already passed the new transfer", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.store.setMeta("batchFlowV2", "1");
+  sample.store.db.exec("INSERT INTO batch_rebuild SELECT id,'incomplete' FROM batch");
+  seed(sample.store, [nextLeg()]);
+  advance(sample.store, atHour(10));
+  sample.store.setMeta("batchMark:bsc:" + LAB, String(sample.store.cursor("bsc").block));
+  sample.label(wallet(0x7100));
+  const store = sample.reopen();
+  assertCaughtUp(detectContract(store, { chain: "bsc", contract: LAB, lookup: sample.read, price: 0.1, nowMs: atHour(10) }).batches[0]);
+  assert.equal(rebuild(store), undefined);
+  sample.clear();
+  const b = sample.detect(sample.reopen(), 200);
+  assertCaughtUp(b);
+  assert.equal(b.status, "closed");
+});
+
+test("r6: a recipient return changing class is still the same evidence, including several kinds per wallet", (t) => {
+  const other = wallet(0x7300);
+  const sample = upgradeSample(t, 6, [...oldTransfers(), [atHour(5), 510, 0, wallet(0x5000), other, 200]]);
+  sample.label(other);
+  const store = sample.reopen();
+  const s = sample.detect(store, 7).summary;
+  assert.equal(rebuild(store), undefined);
+  assert.deepEqual(s.followUps.exchange_return, { amount: 700, transfers: 2, recipients: 1 });
+  assert.equal(s.followUps.secondary_transfer.amount, 0);
+});
+
+test("r6: a relabelled non-leg outflow and recipient return can change class", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.label(OKX, "dex");
+  const store = sample.reopen();
+  const s = sample.detect(store, 7).summary;
+  assert.equal(rebuild(store), undefined);
+  assert.deepEqual([s.toExchange, s.otherOut, s.remaining], [0, 3_000, 861_000]);
+  assert.equal(s.followUps.swap.amount, 500);
+});
+
+test("r6: the payload expires by chain time even if detection failed before closing a stale active row", (t) => {
+  const sample = upgradeSample(t, 6);
+  const store = sample.reopen();
+  advance(store, atHour(144));
+  assert.equal(pushedAmounts(store, 500).length, 1, "wall time does not expire a lagging chain");
+  advance(store, atHour(144) + 1);
+  assert.equal(pushedAmounts(store, 500).length, 0);
+});
+
+test("r6: a real pruned prefix protects totals, exits the payload and resumes from retained evidence", (t) => {
+  const sample = upgradeSample(t, 6);
+  seed(sample.store, [nextLeg()]);
+  pruneHistory(sample.store, 200);
+  assert.equal(sample.store.logCount("bsc"), 1);
+  for (const h of [200, 201, 500]) {
+    const store = sample.reopen();
+    const b = sample.detect(store, h);
+    assert.equal(rebuild(store), "incomplete");
+    assert.deepEqual(b.summary, sample.before.summary);
+    assert.deepEqual(pushedAmounts(store, h), []);
+    assert.equal(b.status, "closed");
+    pruneHistory(store, h);
+    assert.equal(store.logCount("bsc"), 1, "the unbooked transfer remains recoverable");
+  }
+  const store = sample.reopen();
+  seed(store, oldTransfers());
+  const recovered = sample.detect(store, 501);
+  assertCaughtUp(recovered);
+  assert.equal(recovered.status, "closed");
+  assert.equal(rebuild(store), undefined);
+  assert.deepEqual(pushedAmounts(store, 501), []);
+  pruneHistory(store, 502);
+  assert.equal(store.logCount("bsc"), 0);
+});
+
+test("r6: pruning keeps the unresolved batch and new recipient returns, not unrelated or out-of-window logs", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.store.db.exec("DELETE FROM transfer_log WHERE block=300");
+  const store = sample.reopen();
+  const gap = sample.detect(store, 7);
+  assert.equal(rebuild(store), "incomplete");
+  assert.deepEqual(gap.summary, sample.before.summary);
+  seed(store, [nextLeg(), [atHour(9), 601, 0, wallet(0x7200), OKX, 100],
+    [atHour(10), 602, 0, wallet(0x7900), wallet(0x7901), 200], [atHour(150), 610, 0, SRC, OKX, 1_500]]);
+  sample.detect(store, 500);
+  pruneHistory(store, 500);
+  assert.equal(store.logCount(), 25);
+  assert.deepEqual(store.logsBetween("bsc", LAB, 501, 610).map((l) => l.blockNumber), [600, 601]);
+  seed(store, [oldTransfers().find((row) => row[1] === 300)]);
+  const resumed = sample.reopen();
+  const b = sample.detect(resumed, 501);
+  assertCaughtUp(b);
+  assert.equal(b.summary.followUps.exchange_return.amount, 600);
+  assert.equal(rebuild(resumed), undefined);
+});
+
+test("r6: a newly labelled leg cannot cover a missing outflow in a pre-flow settlement", (t) => {
+  const sample = upgradeSample(t, 74);
+  sample.store.db.exec("DROP TABLE batch_flow; DELETE FROM transfer_log WHERE block=400; DELETE FROM meta WHERE k='batchFlowV1'");
+  sample.label(wallet(0x5000));
+  const store = sample.reopen();
+  assert.deepEqual(sample.detect(store, 91), sample.before);
+  assert.equal(rebuild(store), "incomplete");
+  assert.equal(duplicateOuts(store), 0);
+});
+
+test("r6: removing and restoring a label cannot charge a converted leg twice", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.label(OKX, "unknown");
+  const store = sample.reopen();
+  for (const h of [7, 10, 80]) {
+    if (h === 10) sample.clear();
+    const { summary: s } = sample.detect(store, h);
+    assert.deepEqual([s.distributed, s.toExchange, s.remaining], [143_000, 0, 861_000]);
+    assert.equal(rebuild(store), undefined);
+    assert.equal(duplicateOuts(store), 0);
+  }
+});
+
+test("r6: a failed V2 correction leaves both ledgers intact for the next attempt", (t) => {
+  const sample = upgradeSample(t, 74);
+  sample.store.setMeta("batchFlowV2", "1");
+  sample.store.db.exec(`INSERT INTO batch_flow SELECT 'bsc',tx,log_index,batch_id,'other_out',amount,at_ms FROM batch_leg WHERE block=200;
+    UPDATE batch SET summary=json_set(summary,'$.otherOut',7000,'$.remaining',854000)`);
+  const store = sample.reopen();
+  const old = batches(store, "bsc", LAB);
+  store.db.exec("CREATE TEMP TRIGGER stop AFTER UPDATE OF summary ON batch BEGIN SELECT RAISE(ABORT,'interrupted correction'); END");
+  assert.throws(() => sample.detect(store, 91), /interrupted correction/);
+  assert.deepEqual(batches(store, "bsc", LAB), old);
+  assert.equal(duplicateOuts(store), 1);
+  const resumed = sample.reopen();
+  sample.detect(resumed, 92);
+  assertHistory(resumed);
+  assert.equal(duplicateOuts(resumed), 0);
+});
+
+test("r6: a real gap closes on time and an interrupted retry does not consume its checkpoint", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.store.db.exec("DELETE FROM transfer_log WHERE block=300");
+  const store = sample.reopen();
+  seed(store, [nextLeg()]);
+  assert.equal(sample.detect(store, 72).status, "active");
+  assert.equal(sample.detect(store, 73).status, "closed");
+  assert.equal(pushedAmounts(store, 73).length, 1);
+  assert.deepEqual(sample.detect(store, 145).summary, sample.before.summary);
+  assert.deepEqual(pushedAmounts(store, 145), []);
+  seed(store, oldTransfers());
+  store.db.exec("CREATE TEMP TRIGGER stop AFTER INSERT ON batch_leg WHEN NEW.amount=50000 BEGIN SELECT RAISE(ABORT,'interrupted retry'); END");
+  assert.throws(() => sample.detect(store, 146), /interrupted retry/);
+  assert.equal(rebuild(store), "incomplete");
+  assert.deepEqual(batches(store, "bsc", LAB)[0].summary, sample.before.summary);
+  const resumed = sample.reopen();
+  assertCaughtUp(sample.detect(resumed, 147));
+  assert.equal(rebuild(resumed), undefined);
+  assert.deepEqual(pushedAmounts(resumed, 147), []);
+});
+
+test("r6: a pending evidence retry cannot re-register expired wallets for tracking", (t) => {
+  const sample = upgradeSample(t, 6);
+  sample.store.db.exec("DELETE FROM transfer_log WHERE block=300");
+  const store = sample.reopen();
+  const waiting = sample.detect(store, 7);
+  assert.equal(registerSubwallets(store, [waiting], store.chainNow("bsc")), 20);
+  const expired = sample.detect(store, 500);
+  pruneHistory(store, 500);
+  assert.equal(rebuild(store), "incomplete");
+  assert.equal(store.subwallets(expired.id).length, 0);
+  assert.equal(registerSubwallets(store, [expired], store.chainNow("bsc")), 0);
+  assert.equal(store.subwalletEvent(expired.id), null);
 });

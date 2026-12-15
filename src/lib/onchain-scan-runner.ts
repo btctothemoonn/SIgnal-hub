@@ -201,7 +201,8 @@ export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike
     const chainNow = store.chainNow(chain);
     for (const c of contractsOn(chain)) {
       for (const b of batches(store, chain, c.address)) {
-        const shown = b.status === "active" || (chainNow !== null && chainNow - (b.startMs + SCAN_RULES.batchLifeMs) <= SCAN_RULES.batchShowMs);
+        // The cursor may have advanced past a stalled detector. Even an old active row has a hard display deadline.
+        const shown = chainNow === null ? b.status === "active" : chainNow <= b.startMs + SCAN_RULES.batchLifeMs + SCAN_RULES.batchShowMs;
         if (shown) events.push(batchEvent(store, b, c.symbol, c.decimals));
       }
       for (const cl of contractClusters(store, chain, c.address, chainNow, nowMs)) events.push(clusterEvent(cl, c.symbol));

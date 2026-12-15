@@ -4,7 +4,7 @@
 // Coverage check: 1,000 addresses = 10 calls a round × 288 rounds = 2,880 calls ≤ maxBalanceCallsPerEvent (3,000).
 import type { ProbeChain } from "./altcoin-probe-types.ts";
 import { SCAN_RULES } from "./onchain-scan-config.ts";
-import { batchRecipients, followUpOpen, type BatchRow } from "./onchain-scan-detect.ts";
+import { batchRecipients, followUpCutoff, followUpOpen, type BatchRow } from "./onchain-scan-detect.ts";
 import { ScanBudgetError } from "./onchain-scan-meter.ts";
 import { batchBalances } from "./onchain-scan-multicall.ts";
 import type { RpcReader } from "./onchain-scan-rpc.ts";
@@ -16,7 +16,9 @@ import type { ScanStore } from "./onchain-scan-store.ts";
  */
 export function registerSubwallets(store: ScanStore, list: readonly BatchRow[], chainNowMs: number | null) {
   let added = 0;
-  const active = list.filter((b) => b.status === "active" || followUpOpen(b, chainNowMs)).sort((a, b) => b.startMs - a.startMs).slice(0, SCAN_RULES.maxTrackedEvents);
+  // Missing evidence can keep local reconciliation open long after all balance checks have expired.
+  const active = list.filter((b) => followUpOpen(b, chainNowMs) && (chainNowMs === null || chainNowMs <= followUpCutoff(b)))
+    .sort((a, b) => b.startMs - a.startMs).slice(0, SCAN_RULES.maxTrackedEvents);
   for (const b of active) {
     const recipients = batchRecipients(store, b.id).slice(0, SCAN_RULES.maxSubwalletsPerEvent).map((r) => ({ address: r.address, sinceMs: r.atMs }));
     added += store.trackSubwallets(b.id, b.chain, b.contract, recipients, SCAN_RULES.subwalletTrackMs);

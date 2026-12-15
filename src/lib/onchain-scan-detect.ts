@@ -485,6 +485,31 @@ function withFunds(summary: BatchSummary, originAmount: number | null, f: Return
     remaining: remaining === null ? null : Math.max(0, remaining), usedPriorHoldings: remaining !== null && remaining < -1e-9 };
 }
 
+// V2 could finish a refresh with a previously recorded distribution also charged as an outflow. Only the
+// intersection of the two durable ledgers is certain after cleanup. Leave unrelated settlements untouched.
+function reconcileLegs(store: ScanStore, chain: ProbeChain, contract: string, nowMs: number) {
+  const key = markKey("batchFlowV3", chain, contract);
+  if (store.meta(key)) return;
+  const duplicate = `f.kind IN ('to_exchange','other_out') AND EXISTS (
+    SELECT 1 FROM batch_leg l WHERE l.batch_id=f.batch_id AND l.tx=f.tx AND l.log_index=f.log_index)`;
+  const affected = store.db.prepare(`SELECT * FROM batch b WHERE b.chain=? AND b.contract=? AND EXISTS (
+    SELECT 1 FROM batch_flow f WHERE f.batch_id=b.id AND ${duplicate})`).all(chain, contract);
+  for (const row of affected) {
+    const b = toBatch(row), s = b.summary;
+    const before = batchFunds(store, b.id);
+    store.db.prepare(`DELETE FROM batch_flow AS f WHERE f.batch_id=? AND ${duplicate}`).run(b.id);
+    // An interrupted legacy rebuild can have a partial ledger. Only adjust a total proven to contain the debit.
+    if (!s || before.distributed !== s.distributed || before.toExchange !== s.toExchange || before.otherOut !== s.otherOut) continue;
+    const after = batchFunds(store, b.id);
+    const corrected = withFunds(s, b.originAmount, { ...after, moreWithdrawn: s.moreWithdrawn, otherIn: s.otherIn });
+    store.db.prepare("UPDATE batch SET summary=?, updated_ms=MAX(updated_ms,?) WHERE id=?").run(JSON.stringify(corrected), nowMs, b.id);
+  }
+  // V2 also parked complete, already closed batches if only the label of a transfer had changed.
+  store.db.prepare(`UPDATE batch_rebuild SET status='pending' WHERE status='incomplete' AND batch_id IN (
+    SELECT id FROM batch WHERE chain=? AND contract=?)`).run(chain, contract);
+  store.setMeta(key, "1");
+}
+
 /**
  * A batch takes `tx:log` as its origin: if an earlier batch of the source had already counted that withdrawal as an
  * inflow (it was settled before the later batch existed), the flow leaves it and its funds are summed again.
@@ -593,9 +618,14 @@ function updateBatchInTx(store: ScanStore, input: BatchRow, lookup: LabelLookup,
   // Even an explicit refresh cannot reconstruct settled follow-ups from logs that have since expired.
   if (!job && !followUpOpen(input, chainNowMs)) return input;
   if (job) {
-    if (job.status === "incomplete") return input;
-    if (!historyCovered(store, input, lookup)) {
-      store.db.prepare("UPDATE batch_rebuild SET status='incomplete' WHERE batch_id=?").run(input.id);
+    if (!historyCovered(store, input)) {
+      if (job.status !== "incomplete") store.db.prepare("UPDATE batch_rebuild SET status='incomplete' WHERE batch_id=?").run(input.id);
+      // Close the collection window on chain time, but never advance the evidence checkpoint. A later restoration
+      // can still replay throughMs..cutoff even if the contract's batchMark has moved past those transfers.
+      if (input.status === "active" && chainNowMs !== null && chainNowMs > input.startMs + SCAN_RULES.batchLifeMs) {
+        store.db.prepare("UPDATE batch SET status='closed' WHERE id=?").run(input.id);
+        return { ...input, status: "closed" };
+      }
       return input;
     }
     store.db.prepare("DELETE FROM batch_rebuild WHERE batch_id=?").run(input.id);
@@ -630,8 +660,10 @@ function updateBatchInTx(store: ScanStore, input: BatchRow, lookup: LabelLookup,
   store.db.prepare(`DELETE FROM batch_flow AS f WHERE batch_id=? AND EXISTS (
     SELECT 1 FROM transfer_log l WHERE l.chain=f.chain AND l.tx=f.tx AND l.log_index=f.log_index)`).run(batch.id);
   const insertFlow = store.db.prepare("INSERT OR IGNORE INTO batch_flow (chain, tx, log_index, batch_id, kind, amount, at_ms) VALUES (?,?,?,?,?,?,?)");
+  const hasLeg = store.db.prepare("SELECT 1 FROM batch_leg WHERE batch_id=? AND tx=? AND log_index=?");
   for (const l of sourceLogs) {
-    if (l.to === source) continue;
+    // Legs are append-only. A new counterparty label applies to other logs, never a second debit for this one.
+    if (l.to === source || hasLeg.get(batch.id, l.tx, l.logIndex)) continue;
     if (unlabelled(lookup, chain, l.to)) insertLeg.run(batch.id, l.tx, l.logIndex, l.blockNumber, l.atMs, l.atExact ? 1 : 0, l.to, l.amount, l.rawAmount);
     else insertFlow.run(chain, l.tx, l.logIndex, batch.id, exchangeOf(lookup, chain, l.to) ? "to_exchange" : "other_out", l.amount, l.atMs);
   }
@@ -701,7 +733,7 @@ function recipientActivity(store: ScanStore, batch: BatchRow, recipients: Return
  * then account for the historical totals BEFORE excluding overlaps. An earlier owner can legitimately lose money
  * during reconciliation, but only if the underlying transfer can actually be observed. Never infer coverage by age.
  */
-function historyCovered(store: ScanStore, b: BatchRow, lookup: LabelLookup) {
+function historyCovered(store: ScanStore, b: BatchRow) {
   const s = b.summary;
   if (!s) return true;
   const { db } = store;
@@ -716,31 +748,44 @@ function historyCovered(store: ScanStore, b: BatchRow, lookup: LabelLookup) {
 
   const until = s.throughMs ?? Infinity;
   const end = Math.min(b.startMs + SCAN_RULES.batchLifeMs, until);
-  const observed = { moreWithdrawn: 0, otherIn: 0, toExchange: 0, otherOut: 0 };
+  // Labels can change between snapshots. Compare raw directions excluding self-transfers and persisted legs,
+  // never today's exchange/ordinary split against yesterday's. A missing outflow cannot be covered by a leg.
+  let incoming = 0, outgoing = 0;
   for (const r of sourceInflows(store, b, end)) {
-    observed[exchangeOf(lookup, b.chain, String(r.from_addr), true) ? "moreWithdrawn" : "otherIn"] += Number(r.amount);
+    if (r.from_addr !== b.source) incoming += Number(r.amount);
   }
+  const hasLeg = db.prepare("SELECT 1 FROM batch_leg WHERE batch_id=? AND tx=? AND log_index=?");
   for (const l of store.logsFrom(b.chain, b.contract, [b.source], b.startBlock - 1)) {
-    if (!after(l, { blockNumber: b.startBlock, logIndex: b.startLog }) || l.atMs > end || l.to === b.source || unlabelled(lookup, b.chain, l.to)) continue;
-    observed[exchangeOf(lookup, b.chain, l.to) ? "toExchange" : "otherOut"] += l.amount;
+    if (!after(l, { blockNumber: b.startBlock, logIndex: b.startLog }) || l.atMs > end || l.to === b.source) continue;
+    if (!hasLeg.get(b.id, l.tx, l.logIndex)) outgoing += l.amount;
   }
   // SQLite SUM and JS addition can round in different orders.
   const covers = (actual: number, recorded: number) => actual >= recorded * (1 - 1e-12);
-  for (const key of Object.keys(observed) as (keyof typeof observed)[]) if (!covers(observed[key], s[key])) return false;
-  const activity = recipientActivity(store, b, batchRecipients(store, b.id), lookup, until);
-  return (Object.keys(activity) as FollowUpKind[]).every((kind) => {
-    const prev = s.followUps[kind], raw = activity[kind];
-    return raw.transfers >= prev.transfers && raw.recipients >= prev.recipients && covers(raw.amount, prev.amount);
-  });
+  if (!covers(incoming, s.moreWithdrawn + s.otherIn) || !covers(outgoing, s.toExchange + s.otherOut)) return false;
+  // Only returns to the source are label-independent. Collapse the other destinations for this check. One
+  // recipient can have transfers in multiple categories, so their unique counts cannot be added together.
+  const raw = recipientActivity(store, b, batchRecipients(store, b.id), () => null, until);
+  const { back_to_source, exchange_return, swap, secondary_transfer } = s.followUps;
+  const other = [exchange_return, swap, secondary_transfer];
+  return raw.back_to_source.transfers >= back_to_source.transfers && raw.back_to_source.recipients >= back_to_source.recipients
+    && covers(raw.back_to_source.amount, back_to_source.amount)
+    && raw.secondary_transfer.transfers >= other.reduce((sum, a) => sum + a.transfers, 0)
+    && raw.secondary_transfer.recipients >= Math.max(...other.map((a) => a.recipients))
+    && covers(raw.secondary_transfer.amount, other.reduce((sum, a) => sum + a.amount, 0));
 }
 
 /** Single-batch callers must not use a snapshot read before another transaction committed a claim. */
 export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLookup, chainNowMs: number | null, nowMs = chainNowMs ?? 0) {
   return store.tx(() => {
+    reconcileLegs(store, input.chain, input.contract, nowMs);
     const row = store.db.prepare("SELECT * FROM batch WHERE id=?").get(input.id);
     if (!row) throw new Error("Batch no longer exists");
     return updateBatchInTx(store, toBatch(row), lookup, chainNowMs, nowMs);
   });
+}
+
+export function followUpCutoff(b: BatchRow) {
+  return (b.summary?.lastLegMs ?? b.startMs + SCAN_RULES.batchLifeMs) + SCAN_RULES.subwalletTrackMs;
 }
 
 /**
@@ -751,8 +796,7 @@ export function updateBatch(store: ScanStore, input: BatchRow, lookup: LabelLook
 export function followUpOpen(b: BatchRow, chainNowMs: number | null) {
   if (b.status === "active") return true;
   if (chainNowMs === null) return false;
-  const cutoff = (b.summary?.lastLegMs ?? b.startMs + SCAN_RULES.batchLifeMs) + SCAN_RULES.subwalletTrackMs;
-  return (b.summary?.throughMs ?? -Infinity) < cutoff;
+  return (b.summary?.throughMs ?? -Infinity) < followUpCutoff(b);
 }
 
 export type ContractDetect = { withdrawals: number; opened: number; batches: BatchRow[]; clusters: ClusterView[]; waitingForPrice: boolean };
@@ -764,6 +808,7 @@ function refreshBatches(store: ScanStore, input: BatchInput) {
   const { chain, contract, lookup, nowMs } = input;
   return store.tx(() => {
     const chainNow = store.chainNow(chain);
+    reconcileLegs(store, chain, contract, nowMs);
     const opened = openBatchesInTx(store, input);
     const rows = store.db.prepare(`SELECT b.*, r.status AS rebuild FROM batch b LEFT JOIN batch_rebuild r ON r.batch_id=b.id
       WHERE b.chain=? AND b.contract=? ORDER BY b.start_ms`).all(chain, contract);
