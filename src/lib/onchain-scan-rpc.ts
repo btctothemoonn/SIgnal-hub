@@ -84,7 +84,7 @@ export class ScanRpc implements RpcReader {
   }
 
   private fail(method: string, kind: RpcErrorKind, category: string, code: number | null = null, detail = ""): RpcError {
-    this.meter.failure(this.chain, [method], category);
+    this.meter.failure(this.chain, [method], category, kind);
     return new RpcError(kind, `${this.chain} ${method} ${category}${detail ? `: ${detail}` : ""}`, code);
   }
 

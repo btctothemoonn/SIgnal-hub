@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { createLabelLookup, openProbeLabelDb } from "../src/lib/altcoin-probe-labels.ts";
-import { scanDataDir } from "../src/lib/onchain-scan-config.ts";
+import { SCAN_CHAINS, scanDataDir, scanRpc } from "../src/lib/onchain-scan-config.ts";
 import { runOnchainScanTick, safeMessage } from "../src/lib/onchain-scan-runner.ts";
 import { openScanStore } from "../src/lib/onchain-scan-store.ts";
 import { loadScanEnv } from "./onchain-scan-env.mjs";
@@ -36,7 +36,11 @@ if (!lock.ok) {
 // Labels: the curated exchange list ships with the code; an optional copy of the VPS label DB can sit next to the store.
 const labelDb = openProbeLabelDb(process.env.ONCHAIN_SCAN_LABEL_DB?.trim() || join(scanDataDir(process.env), "probe-labels.sqlite"));
 createLabelLookup(labelDb);
-logWorker("onchain.scan.start", { db: store.path, once, push });
+// Node mode per chain (public / alchemy / custom), re-read every tick: an Alchemy key file that appears later is used
+// from the next tick on, without a restart. A change is logged on its own line.
+const rpcModes = () => Object.fromEntries(SCAN_CHAINS.map((c) => [c, scanRpc(c, process.env).mode]));
+let modes = rpcModes();
+logWorker("onchain.scan.start", { db: store.path, once, push, rpc: modes });
 // The lease is renewed every minute, also during a long tick; if another process took the lock, stop at once.
 const lease = setInterval(() => {
   if (!store.refreshLock(owner, Date.now())) {
@@ -50,6 +54,8 @@ lease.unref();
 try {
   do {
     if (!store.refreshLock(owner, Date.now())) { logWorker("onchain.scan.lock_lost", {}); process.exitCode = 1; break; }
+    const now = rpcModes();
+    if (JSON.stringify(now) !== JSON.stringify(modes)) { logWorker("onchain.scan.rpc_mode", { from: modes, to: now }); modes = now; }
     try {
       const summary = await runOnchainScanTick({ env: process.env, fetchImpl: fetch, store, labelDb, push, force: once });
       const scanned = summary.chains.filter((c) => c.scanned || c.error);
@@ -57,7 +63,7 @@ try {
         logWorker("onchain.scan.tick", {
           chains: scanned.map((c) => ({ chain: c.chain, logs: c.result?.logs, added: c.result?.added, from: c.result?.fromBlock, to: c.result?.toBlock, behind: c.result?.behind,
             withdrawals: c.withdrawals, batches: c.batches, clusters: c.clusters, safes: c.safes, waitingForPrice: c.waitingForPrice, error: c.error })),
-          prices: summary.prices, subwallets: summary.subwallets, push: summary.push,
+          rpc: modes, prices: summary.prices, subwallets: summary.subwallets, push: summary.push,
           usage: { day: summary.usage.day, cu: summary.usage.cu, cap: summary.usage.capCu, month: summary.usage.monthCu, usd: Number(summary.usage.usd.toFixed(4)), headers: summary.usage.headerCalls, breaker: summary.usage.breaker },
         });
       }

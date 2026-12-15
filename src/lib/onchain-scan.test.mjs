@@ -274,6 +274,11 @@ test("tick: a 429 shows up in the pushed status, the breaker opens after repeate
   await runOnchainScanTick({ env, fetchImpl, store, labelDb, nowMs: now, force: true, push: false });
   assert.equal(n.state.calls.length, before, "an open breaker sends nothing");
   assert.ok(store.db.prepare("SELECT SUM(blocked) AS n FROM rpc_usage").get().n > 0);
+  // Each failure is kept with its kind, so the daily report can count 429s apart from other failures.
+  const failures = store.db.prepare("SELECT detail FROM usage_events WHERE kind='rpc_failure'").all().map((r) => r.detail);
+  assert.equal(failures.length, store.db.prepare("SELECT SUM(failures) AS n FROM rpc_usage").get().n);
+  assert.ok(failures.length >= 3 && failures.every((d) => /^rate_limit \S+ HTTP 429$/.test(d)), failures.join("|"));
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM usage_events WHERE kind='breaker_open'").get().n, 1);
   for (const chain of ["bsc", "ethereum", "base"]) assert.equal(store.cursor(chain), null);
   store.close();
 });

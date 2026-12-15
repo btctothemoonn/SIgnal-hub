@@ -132,10 +132,14 @@ export class RpcMeter {
     if (refusal) throw refusal;
   }
 
-  /** One failed request (`category` is a fixed description such as "HTTP 429" or "rpc 429"; never raw error text). */
-  failure(chain: ProbeChain, methods: readonly string[], category: string) {
-    this.parent?.failure(chain, methods, category);
+  /**
+   * One failed request (`category` is a fixed description such as "HTTP 429" or "rpc 429"; never raw error text). Each
+   * failure is also kept in usage_events (kind rpc_failure, detail "<kind> <method> <category>") so a day's 429s can be counted.
+   */
+  failure(chain: ProbeChain, methods: readonly string[], category: string, kind = "failure") {
+    this.parent?.failure(chain, methods, category, kind);
     this.tx(() => {
+      this.event(chain, "rpc_failure", `${kind} ${methods.join("+") || "?"} ${category}`);
       for (const m of methods.length ? methods : ["unknown"]) {
         this.store.db.prepare("UPDATE rpc_usage SET failures=failures+1 WHERE day=? AND chain=? AND method=?").run(utcDay(this.now()), chain, m);
       }

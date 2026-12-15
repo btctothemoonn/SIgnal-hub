@@ -63,7 +63,7 @@ Orca 本机（6 核 8G）                                               香港 V
 | `ONCHAIN_SCAN_ENV_FILE` | `~/.config/signal-hub/onchain-scan.env` | worker 和用量命令都读这个文件（已有的环境变量优先），保证打开同一个数据库 |
 | `ONCHAIN_SCAN_PUSH_URL` / `ONCHAIN_SCAN_PUSH_SECRET`（或 `_SECRET_FILE`，默认 `~/.config/signal-hub/onchain-push-secret`） | — | 推送目标和共享密钥（≥ 32 字符） |
 
-查看用量：`node --experimental-strip-types --experimental-transform-types scripts/onchain-scan-usage.mjs [YYYY-MM-DD] [--reset-breaker]`。先打印所用数据库路径，再按链、按方法列出当日调用数、CU、失败数、被拒数，以及本月累计和熔断状态。
+查看用量：`node --experimental-strip-types --experimental-transform-types scripts/onchain-scan-usage.mjs [YYYY-MM-DD] [--reset-breaker]`。先打印所用数据库路径，再按链、按方法列出当日调用数、CU、失败数、被拒数，以及本月累计和熔断状态。每次失败另记一条 `usage_events`（kind `rpc_failure`，内容为「错误类型 方法 类别」，如 `rate_limit eth_getLogs HTTP 429`，保留 30 天），可按天统计 429；熔断记为 `breaker_open`。worker 的启动行和每轮日志带 `rpc` 字段（每条链用的是 public / alchemy / custom），每轮重新判断，Alchemy key 文件出现后下一轮自动切换，并单独记一行 `onchain.scan.rpc_mode`。
 
 单实例：worker 启动时在数据库里取锁（同机按 PID 判断持有者是否存活，15 分钟未刷新视为失效），运行中每分钟续租一次，单轮再长也不会失效；万一发现锁已被别的进程拿走，立即退出。手动 `--once` 撞上正在运行的服务会直接退出，不会两个进程一起扫、一起花预算。
 
