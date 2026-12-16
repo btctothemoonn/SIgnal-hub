@@ -1,7 +1,8 @@
 // Pure frontend view model for the unified 山寨异动 (/alerts/probe) board.
 // Merges Phase-1 ProbeSnapshot (reactive altcoin probe) and Phase-2 OnchainSnapshot
 // (independent EVM dispersal/multisig scanner) into a single prioritized list,
-// extracts structured visual inputs (Sankey, exchange bars, clickable Safe/tx links),
+// enforces strict alignment between titles/metrics and on-chain source evidence,
+// extracts structured visual inputs (Sankey branches, exchange bars, clickable Safe/tx links),
 // and computes pure-snapshot overview tiles (with optional Step-2 market summary slot).
 
 import type { ProbeCase, ProbeChain, ProbeSnapshot, ProbeTag } from "./altcoin-probe-types.ts";
@@ -9,8 +10,23 @@ import type { OnchainEvent, OnchainProfile, OnchainSnapshot } from "./onchain-sc
 import { matchesSymbolQuery } from "./symbol-search.ts";
 
 export type ProbeItemTone = "sell" | "buy" | "blue" | "neutral";
-export type ProbeItemCategory = "dispersal" | "multisig" | "inflow" | "outflow" | "noise";
+export type ProbeItemCategory = "dispersal" | "multisig" | "inflow" | "outflow" | "other" | "noise";
 export type ProbeCategoryFilter = "all" | "dispersal" | "multisig" | "inflow" | "outflow";
+
+/**
+ * Source evidence grade:
+ * - confirmed_exchange: explicitly verified on-chain exchange hot wallet on this chain
+ * - cross_chain_inferred: exchange tag explicitly came from cross-chain/EOA inference
+ * - unverified_exchange: exchange name present without on-chain label verification grade
+ * - unknown: no exchange origin or unidentified recipient
+ */
+export type ProbeSourceConfidence =
+  | "confirmed_exchange"
+  | "cross_chain_inferred"
+  | "unverified_exchange"
+  | "unknown";
+
+export type SubwalletTrackState = "active" | "ended" | "unknown";
 
 export type ProbeStatusPill = {
   label: string;
@@ -22,6 +38,8 @@ export type ProbeExchangeSlice = {
   amountTokens: number;
   amountText: string;
   transfers: number | null;
+  verified?: boolean;
+  inferred?: boolean;
 };
 
 export type ProbeSafeEntry = {
@@ -31,8 +49,6 @@ export type ProbeSafeEntry = {
   balanceText: string | null;
   raw: string;
 };
-
-export type ProbeSourceConfidence = "confirmed_exchange" | "cross_chain_inferred" | "unknown";
 
 export type ProbeSankeyData = {
   chain: ProbeChain;
@@ -52,6 +68,24 @@ export type ProbeSankeyData = {
   otherOut: number;
   usedPriorHoldings: boolean;
   note: string;
+};
+
+export type ProbeSankeyBranch = {
+  kind: "distributed" | "toExchange" | "otherOut" | "remaining";
+  label: string;
+  sub: string;
+  amount: number;
+  pct: number;
+  tone: "blue" | "danger" | "warning" | "accent";
+};
+
+export type ProbeSankeyLayout = {
+  canRenderSankey: boolean;
+  branches: ProbeSankeyBranch[];
+  totalIn: number;
+  totalOut: number;
+  denom: number;
+  zeroRemaining: boolean;
 };
 
 export type ProbeStructuredFact = {
@@ -106,7 +140,7 @@ export type UnifiedProbeItem = {
   category: ProbeItemCategory;
   isNoise: boolean;
   noiseReason: string | null;
-  /** 1 = Phase-2 active, 2 = Phase-1 confirmed, 3 = Phase-2 closed (<72h), 4 = internal sweep / pending-only */
+  /** 1 = Phase-2 active (or sub-wallets still tracked), 2 = Phase-1 confirmed/active, 3 = Phase-2 tracking ended, 4 = internal sweep / pending-only */
   priorityTier: 1 | 2 | 3 | 4;
   symbol: string;
   chain: ProbeChain;
@@ -115,10 +149,13 @@ export type UnifiedProbeItem = {
   tone: ProbeItemTone;
   sourceConfidence: ProbeSourceConfidence;
   sourceEvidenceNote: string | null;
+  subwalletTrackState: SubwalletTrackState | null;
   change24hPct: number | null;
   priceUsd: number | null;
   amountTokens: number | null;
   amountUsd: number | null;
+  /** Verified on-chain USD amount eligible for confirmed-flow totals (strictly excludes unknown owners, internal sweeps, and cross-chain inferred hops). */
+  confirmedAmountUsd: number;
   amountDisplay: string;
   amountSubDisplay: string;
   title: string;
@@ -159,6 +196,11 @@ export const EXPLORER_BASES: Record<ProbeChain, string> = {
   bsc: "https://bscscan.com",
   base: "https://basescan.org",
 };
+
+const HOUR_MS = 3_600_000;
+const SUBWALLET_TRACK_MS = 72 * HOUR_MS;
+const CROSS_CHAIN_PATTERN = /跨链推断|cross[-_\s]?chain|inferred|:eoa\b/i;
+const VERIFIED_GRADE_PATTERN = /^(?:verified|confirmed|label_db|own_db|onchain_verified)$/i;
 
 const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -256,7 +298,10 @@ export function formatApproxUsdZh(value: number | null | undefined): string {
     return `≈ ${trimTrailingZero((value / 1e8).toFixed(2))} 亿美元`;
   }
   const wan = value / 10_000;
-  const formatted = wan >= 100 ? Math.round(wan).toLocaleString("en-US") : trimTrailingZero(wan.toFixed(wan >= 1 ? 1 : 2));
+  const formatted =
+    wan >= 100
+      ? Math.round(wan).toLocaleString("en-US")
+      : trimTrailingZero(wan.toFixed(wan >= 1 ? 1 : 2));
   return `≈ ${formatted} 万美元`;
 }
 
@@ -294,6 +339,98 @@ function parseChineseTokenQuantity(numText: string, unit: string | undefined): n
   return base;
 }
 
+function cleanExchangeName(raw: string): string {
+  return raw
+    .replace(/[（(][^）)]*跨链推断[^）)]*[）)]/g, "")
+    .replace(/\s*钱包\s*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hasExplicitOnchainVerification(facts: OnchainEvent["facts"]): boolean {
+  if (facts.exchangeVerified === true || facts.originVerified === true) return true;
+  for (const key of ["exchangeSource", "originSource", "sourceGrade", "exchangeGrade", "originGrade"] as const) {
+    const value = facts[key];
+    if (typeof value === "string" && VERIFIED_GRADE_PATTERN.test(value.trim())) return true;
+  }
+  return false;
+}
+
+/**
+ * Computes true outgoing branches for the dispersal Sankey diagram.
+ * Strictly allocates flow widths to actual positive destinations (`distributed`, `toExchange`,
+ * `otherOut`, `remaining > 0`), omits zero remaining streams, and falls back to structured cards
+ * when prior holdings or unknown origin prevent proportional flow representation.
+ */
+export function computeSankeyBranches(data: ProbeSankeyData): ProbeSankeyLayout {
+  const totalIn =
+    Math.max(0, data.originAmount ?? 0) +
+    Math.max(0, data.moreWithdrawn) +
+    Math.max(0, data.otherIn);
+
+  const rawBranches: Array<Omit<ProbeSankeyBranch, "pct">> = [];
+  if (data.distributed > 0) {
+    rawBranches.push({
+      kind: "distributed",
+      label: `分发 ${formatTokensZh(data.distributed)}`,
+      sub: `${data.recipients} 个地址`,
+      amount: data.distributed,
+      tone: "blue",
+    });
+  }
+  if (data.toExchange > 0) {
+    rawBranches.push({
+      kind: "toExchange",
+      label: `转出交易所 ${formatTokensZh(data.toExchange)}`,
+      sub: "源地址另转交易所",
+      amount: data.toExchange,
+      tone: "danger",
+    });
+  }
+  if (data.otherOut > 0) {
+    rawBranches.push({
+      kind: "otherOut",
+      label: `其他转出 ${formatTokensZh(data.otherOut)}`,
+      sub: "源地址其他流出",
+      amount: data.otherOut,
+      tone: "warning",
+    });
+  }
+  if (data.remaining !== null && data.remaining > 0) {
+    rawBranches.push({
+      kind: "remaining",
+      label: `约 ${formatTokensZh(data.remaining)}`,
+      sub: data.usedPriorHoldings ? "含原有持仓 · 推算剩余" : "推算剩余",
+      amount: data.remaining,
+      tone: "accent",
+    });
+  }
+
+  const totalOut = rawBranches.reduce((sum, b) => sum + b.amount, 0);
+  const denom = Math.max(1, totalIn > 0 ? Math.max(totalIn, totalOut) : totalOut);
+  const branches: ProbeSankeyBranch[] = rawBranches.map((b) => {
+    const pct = Math.min(100, Math.max(0, (b.amount / denom) * 100));
+    return {
+      ...b,
+      pct,
+      sub: `${b.sub} · ${pct.toFixed(1)}%`,
+    };
+  });
+
+  const zeroRemaining = data.remaining !== null && data.remaining <= 0;
+  const accountedExcess = data.usedPriorHoldings && totalIn > 0 && totalOut > totalIn * 1.05;
+  const canRenderSankey = Boolean(
+    data.sourceConfidence !== "unknown" &&
+      data.exchange &&
+      data.originAmount !== null &&
+      data.originAmount > 0 &&
+      branches.length > 0 &&
+      !accountedExcess,
+  );
+
+  return { canRenderSankey, branches, totalIn, totalOut, denom, zeroRemaining };
+}
+
 /**
  * Parses multisig per-exchange breakdown.
  * Prefers Step-2 structured `facts.byExchangeJson` when present, falling back to Step-1
@@ -313,11 +450,23 @@ export function parseByExchange(facts: OnchainEvent["facts"]): ProbeExchangeSlic
           const amountTokens = finiteNumber(rec.amount) ?? finiteNumber(rec.amountTokens);
           const transfers = finiteNumber(rec.transfers);
           if (!exchange || amountTokens === null || amountTokens <= 0) continue;
+          const inferred =
+            rec.inferred === true ||
+            CROSS_CHAIN_PATTERN.test(exchange) ||
+            (typeof rec.source === "string" && CROSS_CHAIN_PATTERN.test(rec.source)) ||
+            (typeof rec.grade === "string" && CROSS_CHAIN_PATTERN.test(rec.grade));
+          const verified =
+            !inferred &&
+            (rec.verified === true ||
+              (typeof rec.source === "string" && VERIFIED_GRADE_PATTERN.test(rec.source.trim())) ||
+              (typeof rec.grade === "string" && VERIFIED_GRADE_PATTERN.test(rec.grade.trim())));
           slices.push({
             exchange,
             amountTokens,
             amountText: formatTokensZh(amountTokens, false),
             transfers,
+            verified,
+            inferred,
           });
         }
         if (slices.length) {
@@ -343,11 +492,14 @@ export function parseByExchange(facts: OnchainEvent["facts"]): ProbeExchangeSlic
     const amountTokens = parseChineseTokenQuantity(match[2], match[3]);
     const transfers = match[4] ? Number(match[4]) : null;
     if (!exchange || amountTokens === null || amountTokens <= 0) continue;
+    const inferred = CROSS_CHAIN_PATTERN.test(exchange);
     slices.push({
       exchange,
       amountTokens,
       amountText: formatTokensZh(amountTokens, false),
       transfers: transfers !== null && Number.isFinite(transfers) ? transfers : null,
+      verified: false,
+      inferred,
     });
   }
   return slices.sort((a, b) => b.amountTokens - a.amountTokens);
@@ -440,15 +592,18 @@ export function isNoiseProbeCase(c: ProbeCase): { isNoise: boolean; reason: stri
 
 function classifyProbeCaseCategory(c: ProbeCase, isNoise: boolean): ProbeItemCategory {
   if (isNoise) return "noise";
-  const inflowTags: ReadonlySet<ProbeTag> = new Set(["项目方充值", "大户充值", "量化空军", "大额转入"]);
+  // Unknown-owner high-activity large receipt ("大额转入") is NOT exchange inflow selling pressure.
+  if (c.tag === "大额转入") return "other";
+  const inflowTags: ReadonlySet<ProbeTag> = new Set(["项目方充值", "大户充值", "量化空军"]);
   const outflowTags: ReadonlySet<ProbeTag> = new Set(["名人买入", "提币新地址", "囤币"]);
   if (inflowTags.has(c.tag) || c.amountTone === "sell") return "inflow";
   if (outflowTags.has(c.tag) || c.amountTone === "buy") return "outflow";
-  return "inflow";
+  return "other";
 }
 
 function mapProbeTone(c: ProbeCase, isNoise: boolean): ProbeItemTone {
   if (isNoise) return "neutral";
+  if (c.tag === "大额转入") return "neutral";
   if (c.tag === "提币新地址") return "blue";
   if (c.amountTone === "sell") return "sell";
   if (c.amountTone === "buy") return "buy";
@@ -482,19 +637,9 @@ function buildDerivativesSummary(d: ProbeCase["derivatives"]): string | null {
   return parts.length ? parts.join(" · ") : null;
 }
 
-const CROSS_CHAIN_PATTERN = /跨链推断|cross[-_\s]?chain|inferred|:eoa\b/i;
-
-function cleanExchangeName(raw: string): string {
-  return raw
-    .replace(/[（(][^）)]*跨链推断[^）)]*[）)]/g, "")
-    .replace(/\s*钱包\s*$/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
 /**
- * Classifies whether an on-chain dispersal event's exchange source is confirmed on-chain,
- * only cross-chain inferred, or unknown. Reads existing `facts` and optional `profiles`.
+ * Classifies whether an on-chain dispersal event's exchange source is explicitly verified on-chain,
+ * explicitly cross-chain inferred, unverified (exchange name only, no source grade in push), or unknown.
  */
 export function classifyDispersalSource(
   e: OnchainEvent,
@@ -524,6 +669,7 @@ export function classifyDispersalSource(
     typeof f.sourceLabel === "string" ? f.sourceLabel : "",
     typeof f.exchangeSource === "string" ? f.exchangeSource : "",
     typeof f.originSource === "string" ? f.originSource : "",
+    typeof f.sourceGrade === "string" ? f.sourceGrade : "",
     typeof f.labelSource === "string" ? f.labelSource : "",
     e.headline,
   ].filter(Boolean);
@@ -563,35 +709,49 @@ export function classifyDispersalSource(
     };
   }
 
+  if (hasExplicitOnchainVerification(f)) {
+    return {
+      confidence: "confirmed_exchange",
+      rawExchange,
+      cleanExchange: clean,
+      evidenceNote: null,
+    };
+  }
+
+  // Current v1 pushes carry only the bare exchange name without an on-chain label verification grade.
+  // Downgrade to pending verification rather than claiming a confirmed withdrawal.
   return {
-    confidence: "confirmed_exchange",
+    confidence: "unverified_exchange",
     rawExchange,
     cleanExchange: clean,
-    evidenceNote: null,
+    evidenceNote: `当前推送仅提供交易所名「${clean}」，未附带本链热钱包核验等级（可能包含跨链推断钱包），暂按来源待核实展示。`,
   };
 }
 
-function sanitizeMultisigHeadline(
+function classifyMultisigSource(
   e: OnchainEvent,
   exchangeBars: readonly ProbeExchangeSlice[],
 ): {
   heading: string;
   confidence: ProbeSourceConfidence;
   evidenceNote: string | null;
-  inferredExchanges: string[];
 } {
   const f = e.facts;
-  const inferredExchanges: string[] = [];
-  for (const slice of exchangeBars) {
-    if (CROSS_CHAIN_PATTERN.test(slice.exchange)) {
-      inferredExchanges.push(cleanExchangeName(slice.exchange) || slice.exchange);
-    }
-  }
+  const safes = finiteNumber(f.safes) ?? 0;
+  const owners = finiteNumber(f.owners) ?? 0;
+  const total = finiteNumber(f.total) ?? 0;
+  const inferredSigner = f.signerSource !== "event_block";
+
+  const inferredExchanges = exchangeBars
+    .filter((slice) => slice.inferred || CROSS_CHAIN_PATTERN.test(slice.exchange))
+    .map((slice) => cleanExchangeName(slice.exchange) || slice.exchange);
+
   const byExchangeRaw = typeof f.byExchange === "string" ? f.byExchange : "";
   const extraFields = [
     byExchangeRaw,
     typeof f.exchangeLabel === "string" ? f.exchangeLabel : "",
     typeof f.exchangeSource === "string" ? f.exchangeSource : "",
+    typeof f.sourceGrade === "string" ? f.sourceGrade : "",
     e.headline,
   ];
   const hasCrossChain =
@@ -600,59 +760,100 @@ function sanitizeMultisigHeadline(
     f.crossChainInferred === true ||
     extraFields.some((t) => CROSS_CHAIN_PATTERN.test(t));
 
-  if (!hasCrossChain) {
-    if (!exchangeBars.length && !byExchangeRaw.trim()) {
-      return {
-        heading: e.headline.replace(/从\s*提出/, "提币（来源待核实）"),
-        confidence: "unknown",
-        evidenceNote: "未列出具体交易所明细，来源待核实。",
-        inferredExchanges: [],
-      };
-    }
+  if (hasCrossChain) {
+    const normalizedNames = inferredExchanges.length
+      ? [...new Set(inferredExchanges)].map((name) => `疑似 ${name}（跨链推断）`)
+      : ["疑似交易所（跨链推断）"];
+    const signerSuffix = inferredSigner ? "（签名人仅按当前状态推断）" : "";
+    const heading = `${safes} 个同签名人多签（${owners} 名签名人）收到 ${normalizedNames.join("、")} 等来源转出共 ${formatTokensZh(total)}${signerSuffix}`;
+    return {
+      heading,
+      confidence: "cross_chain_inferred",
+      evidenceNote: `提币来源含跨链推断标签（${normalizedNames.join("、")}），非本链直接核验的热钱包标签。`,
+    };
+  }
+
+  if (!exchangeBars.length && !byExchangeRaw.trim()) {
+    return {
+      heading: `${safes} 个同签名人多签（${owners} 名签名人）收到 ${formatTokensZh(total)}，来源待核实`,
+      confidence: "unknown",
+      evidenceNote: "未列出具体交易所明细，资金来源待核实。",
+    };
+  }
+
+  const allSlicesVerified =
+    exchangeBars.length > 0 && exchangeBars.every((slice) => slice.verified === true);
+  if (hasExplicitOnchainVerification(f) || allSlicesVerified) {
     return {
       heading: e.headline,
       confidence: "confirmed_exchange",
       evidenceNote: null,
-      inferredExchanges: [],
     };
   }
 
-  const normalizedNames = inferredExchanges.length
-    ? inferredExchanges.map((name) => `疑似 ${name}（跨链推断）`)
-    : ["疑似交易所（跨链推断）"];
-  let heading = e.headline;
-  // Replace definitive "从 ... 提出" with hedged cross-chain wording.
-  heading = heading.replace(/从\s*[^提出]+?\s*提出/, `从 ${normalizedNames.join("、")} 转出`);
-  if (!heading.includes("跨链推断")) {
-    heading = `${heading}（来源含跨链推断）`;
-  }
+  const exchangeNames = exchangeBars.length
+    ? exchangeBars.map((s) => cleanExchangeName(s.exchange) || s.exchange).join("、")
+    : "标记交易所";
+  const signerSuffix = inferredSigner ? "；签名人仅按当前状态推断" : "";
   return {
-    heading,
-    confidence: "cross_chain_inferred",
-    evidenceNote: `部分提币来源标签为跨链推断（${normalizedNames.join("、")}），非本链直接核验的热钱包标签。`,
-    inferredExchanges,
+    heading: `${safes} 个同签名人多签（${owners} 名签名人）收到标记为 ${exchangeNames} 的 ${formatTokensZh(total)}（来源等级待核实${signerSuffix}）`,
+    confidence: "unverified_exchange",
+    evidenceNote: `当前推送仅提供交易所名（${exchangeNames}），未附带本链热钱包核验等级，暂按来源待核实展示。`,
   };
+}
+
+function resolveSubwalletTracking(
+  e: OnchainEvent,
+  snapshotRefMs: number,
+): { state: SubwalletTrackState; trackUntilMs: number | null } {
+  const f = e.facts;
+  const lastLegMs = finiteNumber(f.lastLegMs);
+  const trackUntilMs =
+    finiteNumber(f.trackUntilMs) ?? (lastLegMs !== null ? lastLegMs + SUBWALLET_TRACK_MS : null);
+
+  if (f.status !== "closed") {
+    return { state: "active", trackUntilMs };
+  }
+  if (trackUntilMs !== null && snapshotRefMs > 0) {
+    return {
+      state: snapshotRefMs < trackUntilMs ? "active" : "ended",
+      trackUntilMs,
+    };
+  }
+  return { state: "unknown", trackUntilMs };
 }
 
 function buildDispersalStatusPills(
   facts: OnchainEvent["facts"],
   sourceConfidence: ProbeSourceConfidence,
+  trackState: SubwalletTrackState,
+  trackUntilMs: number | null,
 ): ProbeStatusPill[] {
   const pills: ProbeStatusPill[] = [];
   const closed = facts.status === "closed";
   const growth = typeof facts.growth === "string" && facts.growth.includes("→") ? facts.growth : null;
+
   if (closed) {
-    pills.push({ label: "已结束 72h", tone: "muted" });
+    pills.push({ label: "分发窗口已结束", tone: "muted" });
+    if (trackState === "active" && trackUntilMs !== null) {
+      pills.push({ label: `子钱包追踪至 ${formatShanghaiDateTime(trackUntilMs)}`, tone: "blue" });
+    } else if (trackState === "ended") {
+      pills.push({ label: "子钱包追踪已截止", tone: "muted" });
+    } else if (trackUntilMs !== null) {
+      pills.push({ label: `追踪截止 ${formatShanghaiDateTime(trackUntilMs)}`, tone: "muted" });
+    }
   } else if (growth) {
     pills.push({ label: `追踪中 · ${growth} 地址`, tone: "blue" });
   } else {
     pills.push({ label: "72h 追踪中", tone: "blue" });
   }
-  if (sourceConfidence === "unknown") {
+
+  if (sourceConfidence === "unknown" || sourceConfidence === "unverified_exchange") {
     pills.push({ label: "来源待核实", tone: "warning" });
   } else if (sourceConfidence === "cross_chain_inferred") {
     pills.push({ label: "来源跨链推断", tone: "warning" });
   }
+
   const gasTopups = finiteNumber(facts.gasTopups);
   if (gasTopups && gasTopups > 0) {
     pills.push({ label: `追踪期补 Gas ${gasTopups}`, tone: "warning" });
@@ -672,7 +873,11 @@ function buildDispersalStatusPills(
   return pills;
 }
 
-function buildDispersalWatchPoint(facts: OnchainEvent["facts"]): string {
+function buildDispersalWatchPoint(
+  facts: OnchainEvent["facts"],
+  trackState: SubwalletTrackState,
+  trackUntilMs: number | null,
+): string {
   const exchangeRecipients = finiteNumber(facts.exchangeRecipients) ?? 0;
   const exchangeAmount = finiteNumber(facts.exchangeAmount) ?? 0;
   if (exchangeRecipients > 0) {
@@ -687,7 +892,16 @@ function buildDispersalWatchPoint(facts: OnchainEvent["facts"]): string {
     return `已有 ${secondaryRecipients} 个子钱包出现二次转出，继续跟踪资金是否汇总至交易所。`;
   }
   if (facts.status === "closed") {
-    return "72 小时追踪窗口已结束，仅保留复盘参考；如有新异动将开新批次。";
+    if (trackState === "active" && trackUntilMs !== null) {
+      return `分发窗口已结束，子钱包仍持续追踪至 ${formatShanghaiDateTime(trackUntilMs)} UTC+8，继续观察是否补 Gas、二次转出或回流交易所。`;
+    }
+    if (trackState === "ended" && trackUntilMs !== null) {
+      return `分发窗口与子钱包 72h 追踪均已截止（${formatShanghaiDateTime(trackUntilMs)} UTC+8），保留复盘参考。`;
+    }
+    if (trackUntilMs !== null) {
+      return `分发窗口已结束，子钱包追踪截止时间 ${formatShanghaiDateTime(trackUntilMs)} UTC+8，具体状态以最新扫描为准。`;
+    }
+    return "分发窗口已结束，子钱包追踪截止时间未知，以链上最新流转记录为准。";
   }
   return "追踪收款地址是否补充 Gas、二次分发或转回交易所。";
 }
@@ -704,7 +918,7 @@ function buildMultisigStatusPills(
   }
   if (sourceConfidence === "cross_chain_inferred") {
     pills.push({ label: "来源跨链推断", tone: "warning" });
-  } else if (sourceConfidence === "unknown") {
+  } else if (sourceConfidence === "unknown" || sourceConfidence === "unverified_exchange") {
     pills.push({ label: "来源待核实", tone: "warning" });
   }
   if (facts.signerSource && facts.signerSource !== "event_block") {
@@ -723,11 +937,20 @@ function buildMultisigWatchPoint(facts: OnchainEvent["facts"]): string {
   if (facts.signerSource && facts.signerSource !== "event_block") {
     return "等待节点补查提币当时区块签名人；同时跟进多签余额是否回流交易所。";
   }
-  return "核对各所提币明细，跟进同组多签后续是否继续提币或向交易所回转。";
+  return "核对各所入账明细，跟进同组多签后续是否继续收币或向交易所回转。";
 }
 
-function buildProbeCaseStatusPills(c: ProbeCase): ProbeStatusPill[] {
+function buildProbeCaseStatusPills(
+  c: ProbeCase,
+  sourceConfidence: ProbeSourceConfidence,
+): ProbeStatusPill[] {
   const pills: ProbeStatusPill[] = [];
+  if (c.tag === "大额转入" && sourceConfidence === "unknown") {
+    pills.push({ label: "归属待核实", tone: "warning" });
+  }
+  if (sourceConfidence === "cross_chain_inferred") {
+    pills.push({ label: "来源跨链推断", tone: "warning" });
+  }
   if (c.pending) {
     pills.push({ label: `含待核实 ${formatTokensZh(c.pending.amount, false)}`, tone: "warning" });
   }
@@ -737,7 +960,10 @@ function buildProbeCaseStatusPills(c: ProbeCase): ProbeStatusPill[] {
   if (c.internalSweeps?.length) {
     const inferredCount = c.internalSweeps.filter((s) => s.from.status === "跨链推断").length;
     pills.push({
-      label: inferredCount > 0 ? `内部归集 ${c.internalSweeps.length} 笔（含跨链推断）` : `内部归集 ${c.internalSweeps.length} 笔`,
+      label:
+        inferredCount > 0
+          ? `内部归集 ${c.internalSweeps.length} 笔（含跨链推断）`
+          : `内部归集 ${c.internalSweeps.length} 笔`,
       tone: "muted",
     });
   }
@@ -750,6 +976,7 @@ function buildProbeCaseStatusPills(c: ProbeCase): ProbeStatusPill[] {
 function normalizeOnchainEvent(
   e: OnchainEvent,
   profiles: readonly OnchainProfile[],
+  snapshotRefMs: number,
 ): UnifiedProbeItem {
   const f = e.facts;
   const priceUsd = finiteNumber(f.priceUsd);
@@ -758,6 +985,7 @@ function normalizeOnchainEvent(
 
   if (e.kind === "dispersal") {
     const isClosed = f.status === "closed";
+    const { state: trackState, trackUntilMs } = resolveSubwalletTracking(e, snapshotRefMs);
     const sourceCheck = classifyDispersalSource(e, profiles);
     const exchange = sourceCheck.cleanExchange;
     const sourceConfidence = sourceCheck.confidence;
@@ -780,12 +1008,19 @@ function normalizeOnchainEvent(
 
     const noteParts: string[] = [];
     if (sourceConfidence === "confirmed_exchange" && exchange && originAmount !== null) {
-      noteParts.push("剩余量按该批已知出入流水推算，无法确认地址归属或买卖意图。");
+      noteParts.push("各去向按该批已知出入流水计算，无法确认地址归属或买卖意图。");
     } else if (sourceConfidence === "cross_chain_inferred" && exchange) {
-      noteParts.push(`来源标签为疑似 ${exchange}（跨链推断，未经本链核验）；剩余量按已知流水推算，无法确认归属或买卖。`);
+      noteParts.push(
+        `来源标签为疑似 ${exchange}（跨链推断，未经本链核验）；各去向按已知流水计算，无法确认归属或买卖。`,
+      );
+    } else if (sourceConfidence === "unverified_exchange" && exchange) {
+      noteParts.push(
+        `标记来源「${exchange}」未附带本链核验等级，暂按来源待核实处理；各去向按已知流水计算。`,
+      );
     } else {
       noteParts.push("未见本链交易所提币来源，来源待核实；仅展示源地址向子钱包的分发结果。");
     }
+    if (remaining !== null && remaining <= 0) noteParts.push("源地址推算剩余 0 枚（图中不画剩余流）。");
     if (usedPriorHoldings) noteParts.push("本次分发另动用了源地址原有持仓。");
     if (toExchange > 0) noteParts.push(`源地址另向交易所转出 ${formatTokensZh(toExchange)}。`);
     if (otherOut > 0) noteParts.push(`另向其他地址转出 ${formatTokensZh(otherOut)}。`);
@@ -818,9 +1053,19 @@ function normalizeOnchainEvent(
     const gasTopups = finiteNumber(f.gasTopups);
     const holding = finiteNumber(f.holding);
     const heldTokens = finiteNumber(f.heldTokens);
-    const growthText = typeof f.growth === "string" && f.growth.trim() ? f.growth.trim() : `${recipients} 个地址`;
+    const growthText =
+      typeof f.growth === "string" && f.growth.trim() ? f.growth.trim() : `${recipients} 个地址`;
     const firstLeg = formatShanghaiDateTime(finiteNumber(f.firstLegMs));
     const lastLeg = formatShanghaiDateTime(finiteNumber(f.lastLegMs));
+    const trackingWindowText = isClosed
+      ? trackState === "active" && trackUntilMs !== null
+        ? `分发窗口已结束，子钱包继续追踪至 ${formatShanghaiDateTime(trackUntilMs)}。`
+        : trackState === "ended" && trackUntilMs !== null
+          ? `分发窗口与子钱包追踪均已截止（${formatShanghaiDateTime(trackUntilMs)}）。`
+          : trackUntilMs !== null
+            ? `分发窗口已结束（子钱包追踪截止 ${formatShanghaiDateTime(trackUntilMs)}）。`
+            : "分发窗口已结束。"
+      : "";
 
     const structuredFacts: ProbeStructuredFact[] = [
       ...(sourceCheck.evidenceNote
@@ -836,7 +1081,7 @@ function normalizeOnchainEvent(
       {
         icon: "time",
         label: "同批更新",
-        text: `地址数 ${growthText}，分发窗口 ${firstLeg} → ${lastLeg}，累计分发 ${formatTokensZh(distributed)}。`,
+        text: `地址数 ${growthText}，分发窗口 ${firstLeg} → ${lastLeg}，累计分发 ${formatTokensZh(distributed)}。${trackingWindowText}`,
       },
       {
         icon: "info",
@@ -858,7 +1103,7 @@ function normalizeOnchainEvent(
       {
         icon: "eye",
         label: "后续观察",
-        text: buildDispersalWatchPoint(f),
+        text: buildDispersalWatchPoint(f, trackState, trackUntilMs),
         emphasize: true,
       },
     ];
@@ -867,9 +1112,11 @@ function normalizeOnchainEvent(
     if (sourceCheck.evidenceNote) rigorNotes.push(sourceCheck.evidenceNote);
     rigorNotes.push("链上批量分发仅反映筹码拆分路径，无法确认归属或买卖方向。");
     if (usedPriorHoldings) rigorNotes.push("源地址在提币前已有持仓，本次分发另动用原有持仓。");
-    if (f.balanceStopped) rigorNotes.push("子钱包余额采样已达本批预算上限，但 Transfer 事件仍在持续跟踪。");
+    if (f.balanceStopped) {
+      rigorNotes.push("子钱包余额采样已达本批预算上限，但 Transfer 事件仍在持续跟踪。");
+    }
 
-    // Title & heading strictly aligned with source evidence (gap-doc-1216 §2.2).
+    // Title & heading strictly aligned with source evidence (review-63-r1 §1).
     const sourceShort = sourceAddress ? shortHex(sourceAddress) : "源地址";
     let tag: string;
     let title: string;
@@ -880,7 +1127,7 @@ function normalizeOnchainEvent(
     if (sourceConfidence === "confirmed_exchange" && exchange) {
       tag = "提币拆分";
       title = `${exchange} 提币后拆分`;
-      heading = e.headline;
+      heading = `${sourceShort} 从 ${exchange} 提出 ${formatTokensZh(originAmount)} 后，分发给 ${recipients} 个地址共 ${formatTokensZh(distributed)}`;
       pathSummary = `${exchange} → ${sourceShort} → ${recipients} 个地址`;
       originSubtitle = `${exchange} 提出 ${formatTokensZh(originAmount)}`;
     } else if (sourceConfidence === "cross_chain_inferred" && exchange) {
@@ -889,6 +1136,12 @@ function normalizeOnchainEvent(
       heading = `${sourceShort} 收到疑似 ${exchange}（跨链推断）转出 ${formatTokensZh(originAmount)} 后，分发给 ${recipients} 个地址共 ${formatTokensZh(distributed)}`;
       pathSummary = `疑似 ${exchange}（跨链推断） → ${sourceShort} → ${recipients} 个地址`;
       originSubtitle = `疑似 ${exchange}（跨链推断）转出 ${formatTokensZh(originAmount)}`;
+    } else if (sourceConfidence === "unverified_exchange" && exchange) {
+      tag = "批量分发";
+      title = `批量分发，来源待核实（关联 ${exchange}）`;
+      heading = `批量分发，来源待核实：${sourceShort} 收到标记为 ${exchange} 的 ${formatTokensZh(originAmount)} 后，分发给 ${recipients} 个地址共 ${formatTokensZh(distributed)}`;
+      pathSummary = `${exchange}（来源待核实） → ${sourceShort} → ${recipients} 个地址`;
+      originSubtitle = `标记来源 ${exchange}（待核实） ${formatTokensZh(originAmount)}`;
     } else {
       tag = "批量分发";
       title = "批量分发，来源待核实";
@@ -910,7 +1163,7 @@ function normalizeOnchainEvent(
       category: "dispersal",
       isNoise: false,
       noiseReason: null,
-      priorityTier: isClosed ? 3 : 1,
+      priorityTier: isClosed && trackState === "ended" ? 3 : 1,
       symbol: e.symbol,
       chain: e.chain,
       contract: e.contract,
@@ -918,18 +1171,20 @@ function normalizeOnchainEvent(
       tone: "blue",
       sourceConfidence,
       sourceEvidenceNote: sourceCheck.evidenceNote,
+      subwalletTrackState: trackState,
       change24hPct,
       priceUsd,
       amountTokens: totalTokens,
       amountUsd,
+      confirmedAmountUsd: 0,
       amountDisplay: formatTokensZh(totalTokens),
       amountSubDisplay: amountUsd !== null ? formatApproxUsdZh(amountUsd) : `${recipients} 个地址`,
       title,
       heading,
       subtitle: subtitleParts.join(" · "),
       pathSummary,
-      watchPoint: buildDispersalWatchPoint(f),
-      statusPills: buildDispersalStatusPills(f, sourceConfidence),
+      watchPoint: buildDispersalWatchPoint(f, trackState, trackUntilMs),
+      statusPills: buildDispersalStatusPills(f, sourceConfidence, trackState, trackUntilMs),
       structuredFacts,
       sankey,
       exchangeBars: [],
@@ -952,17 +1207,22 @@ function normalizeOnchainEvent(
   const balance = finiteNumber(f.balance);
   const inferredSigner = f.signerSource !== "event_block";
   const rawExchangeBars = parseByExchange(f);
-  const multisigSource = sanitizeMultisigHeadline(e, rawExchangeBars);
-  const exchangeBars: ProbeExchangeSlice[] = rawExchangeBars.map((slice) =>
-    CROSS_CHAIN_PATTERN.test(slice.exchange)
-      ? { ...slice, exchange: `疑似 ${cleanExchangeName(slice.exchange)}（跨链推断）` }
-      : slice,
-  );
+  const multisigSource = classifyMultisigSource(e, rawExchangeBars);
+  const exchangeBars: ProbeExchangeSlice[] = rawExchangeBars.map((slice) => {
+    const clean = cleanExchangeName(slice.exchange) || slice.exchange;
+    if (slice.inferred || CROSS_CHAIN_PATTERN.test(slice.exchange)) {
+      return { ...slice, exchange: `疑似 ${clean}（跨链推断）` };
+    }
+    if (multisigSource.confidence === "unverified_exchange" && !slice.verified) {
+      return { ...slice, exchange: `${clean}（待核）` };
+    }
+    return { ...slice, exchange: clean };
+  });
   const safeEntries = parseSafeList(f);
   const amountUsd = priceUsd !== null && total > 0 ? total * priceUsd : null;
 
   const exchangeListText = exchangeBars.length
-    ? `${exchangeBars.length} 家来源（${exchangeBars.map((s) => s.exchange).join(" / ")}）`
+    ? `${exchangeBars.length} 家${multisigSource.confidence === "confirmed_exchange" ? "交易所" : "标记来源"}（${exchangeBars.map((s) => s.exchange).join(" / ")}）`
     : "来源待核实";
 
   const structuredFacts: ProbeStructuredFact[] = [
@@ -978,7 +1238,7 @@ function normalizeOnchainEvent(
       : []),
     {
       icon: "time",
-      label: "提币路径",
+      label: "入账路径",
       text: `${safes} 个同组签名人 Safe（${owners} 名签名人）共完成 ${transfers} 笔入账，合计 ${formatTokensZh(total)}。`,
     },
     {
@@ -996,7 +1256,7 @@ function normalizeOnchainEvent(
         balance !== null
           ? `当前合计余额 ${formatTokensZh(balance)}（已查 ${String(f.balanceKnown ?? "—")} 个，${formatShanghaiDateTime(finiteNumber(f.balanceAtMs))}）。`
           : "当前多签余额尚未完成读取。"
-      }提币时点不能等同于实际买入成本。`,
+      }入账时点不能等同于实际买入成本。`,
     },
     {
       icon: "eye",
@@ -1007,7 +1267,7 @@ function normalizeOnchainEvent(
   ];
 
   const rigorNotes: string[] = [
-    "按相邻提币时间窗与签名人归组，不代表全部多签用于同一目的；提币时点价不等于买入成本。",
+    "按相邻提币时间窗与签名人归组，不代表全部多签用于同一目的；入账时点价不等于买入成本。",
   ];
   if (multisigSource.evidenceNote) rigorNotes.push(multisigSource.evidenceNote);
   if (inferredSigner) {
@@ -1021,12 +1281,13 @@ function normalizeOnchainEvent(
     priceUsd !== null ? `参考价 ${formatPriceUsd(priceUsd)}` : null,
   ].filter(Boolean);
 
+  const multisigTag = multisigSource.confidence === "confirmed_exchange" ? "多签提币" : "多签收币";
   const multisigTitle =
-    multisigSource.confidence === "cross_chain_inferred"
-      ? `${safes} 个多签收币（来源含跨链推断）`
-      : multisigSource.confidence === "unknown"
-        ? `${safes} 个多签收币，来源待核实`
-        : `${safes} 个多签连续提币`;
+    multisigSource.confidence === "confirmed_exchange"
+      ? `${safes} 个多签连续提币`
+      : multisigSource.confidence === "cross_chain_inferred"
+        ? `${safes} 个多签收币（疑似跨链推断来源）`
+        : `${safes} 个多签集中收币，来源待核实`;
 
   return {
     id: e.id,
@@ -1038,14 +1299,16 @@ function normalizeOnchainEvent(
     symbol: e.symbol,
     chain: e.chain,
     contract: e.contract,
-    tag: "多签提币",
+    tag: multisigTag,
     tone: "buy",
     sourceConfidence: multisigSource.confidence,
     sourceEvidenceNote: multisigSource.evidenceNote,
+    subwalletTrackState: null,
     change24hPct,
     priceUsd,
     amountTokens: total,
     amountUsd,
+    confirmedAmountUsd: 0,
     amountDisplay: formatTokensZh(total),
     amountSubDisplay: amountUsd !== null ? formatApproxUsdZh(amountUsd) : `${safes} 个 Safe`,
     title: multisigTitle,
@@ -1068,16 +1331,78 @@ function normalizeOnchainEvent(
   };
 }
 
+function sanitizeInferredProbeHeadline(headline: string): string {
+  // Rewrite definitive "从 OKX（跨链推断） 提出" -> "收到疑似 OKX（跨链推断）转出"
+  if (/从\s*[^提]*跨链推断[^提]*提出/.test(headline)) {
+    return headline.replace(/从\s*([^提]+?)\s*提出/, "收到疑似 $1 转出");
+  }
+  return headline;
+}
+
 function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
   const { isNoise, reason } = isNoiseProbeCase(c);
   const category = classifyProbeCaseCategory(c, isNoise);
   const tone = mapProbeTone(c, isNoise);
   const derivativesSummary = buildDerivativesSummary(c.derivatives);
+
+  const hasInferredPath = c.path.some(
+    (row) => CROSS_CHAIN_PATTERN.test(row.from) || CROSS_CHAIN_PATTERN.test(row.to),
+  );
+  const hasInferredText =
+    CROSS_CHAIN_PATTERN.test(c.headline) || c.why.some((line) => CROSS_CHAIN_PATTERN.test(line));
+  const hasCrossChainSweep = Boolean(c.internalSweeps?.some((s) => s.from.status === "跨链推断"));
+  const hasInferredFlow = hasInferredPath || hasInferredText;
+  const isUnknownRecipient = c.tag === "大额转入";
+
+  let sourceConfidence: ProbeSourceConfidence;
+  let sourceEvidenceNote: string | null = null;
+  let confirmedAmountUsd = 0;
+
+  if (isNoise) {
+    sourceConfidence = c.unverifiedSource
+      ? "unknown"
+      : hasInferredFlow || hasCrossChainSweep
+        ? "cross_chain_inferred"
+        : "confirmed_exchange";
+    confirmedAmountUsd = 0;
+  } else if (isUnknownRecipient) {
+    sourceConfidence = "unknown";
+    sourceEvidenceNote = "收款地址归属未知（仅因高活跃记录提示），不计入交易所抛压或已证实规模。";
+    confirmedAmountUsd = 0;
+  } else if (hasInferredFlow) {
+    sourceConfidence = "cross_chain_inferred";
+    if (c.tag === "提币新地址" && c.path.length > 0) {
+      const confirmedTokens = c.path
+        .filter((row) => !CROSS_CHAIN_PATTERN.test(row.from) && !CROSS_CHAIN_PATTERN.test(row.to))
+        .reduce((sum, row) => sum + (Number.isFinite(row.amount) ? row.amount : 0), 0);
+      if (confirmedTokens > 0 && c.price > 0 && Number.isFinite(c.price)) {
+        confirmedAmountUsd = Math.min(c.amountUsd, confirmedTokens * c.price);
+        sourceEvidenceNote = `混合证据：仅本链确认提币（${formatTokensZh(confirmedTokens)}）计入已证实规模，跨链推断部分已排除。`;
+      } else {
+        confirmedAmountUsd = 0;
+        sourceEvidenceNote = "转出钱包仅具跨链推断标签，交易所身份待核实；该笔不计入已证实规模。";
+      }
+    } else {
+      confirmedAmountUsd = 0;
+      sourceEvidenceNote = "路径含跨链推断标签，未核验前不计入已证实规模。";
+    }
+  } else {
+    sourceConfidence = "confirmed_exchange";
+    confirmedAmountUsd = Number.isFinite(c.amountUsd) && c.amountUsd > 0 ? c.amountUsd : 0;
+  }
+
+  const displayHeadline = hasInferredFlow ? sanitizeInferredProbeHeadline(c.headline) : c.headline;
+
   const watchPoint =
     c.next[0]?.replaceAll("**", "").trim() ||
-    (isNoise ? "当前仅见内部归集或待核实流向，暂不作为独立抛压信号。" : "持续跟踪源地址余量与交易所净流入变化。");
+    (isNoise
+      ? "当前仅见内部归集或待核实流向，暂不作为独立抛压信号。"
+      : isUnknownRecipient
+        ? "观察收款地址后续转出路径，归属待核实。"
+        : "持续跟踪源地址余量与交易所净流入变化。");
 
   const rigorNotes: string[] = [];
+  if (sourceEvidenceNote) rigorNotes.push(sourceEvidenceNote);
   if (c.pending) {
     rigorNotes.push(
       `待核实 ${c.pending.amount.toLocaleString("zh-CN", { maximumFractionDigits: 0 })} 枚（${c.pending.reasons.join("、")}），不计入外部流入。`,
@@ -1086,7 +1411,7 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
   if (c.unverifiedSource) {
     rigorNotes.push("已证实部分低于推送门槛：其余来自未标注地址或跨链推断交易所钱包，仅展示不推送。");
   }
-  if (c.internalSweeps?.some((s) => s.from.status === "跨链推断")) {
+  if (hasCrossChainSweep) {
     rigorNotes.push("部分归集地址标签来自跨链推断，需结合原始转账日志复核。");
   }
   if (c.coverage?.length) {
@@ -1094,6 +1419,9 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
   }
 
   const structuredFacts: ProbeStructuredFact[] = [
+    ...(sourceEvidenceNote
+      ? [{ icon: "shield" as const, label: "来源依据", text: sourceEvidenceNote, warn: true }]
+      : []),
     {
       icon: "time",
       label: "路径摘要",
@@ -1102,8 +1430,15 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
     ...(derivativesSummary
       ? [{ icon: "bars" as const, label: "合约参考", text: derivativesSummary }]
       : []),
-    ...(rigorNotes.length
-      ? [{ icon: "shield" as const, label: "口径与边界", text: rigorNotes[0], warn: Boolean(c.pending || c.unverifiedSource) }]
+    ...(rigorNotes.length && !sourceEvidenceNote
+      ? [
+          {
+            icon: "shield" as const,
+            label: "口径与边界",
+            text: rigorNotes[0],
+            warn: Boolean(c.pending || c.unverifiedSource),
+          },
+        ]
       : []),
     {
       icon: "eye",
@@ -1115,9 +1450,9 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
 
   const txHashes = [
     ...new Set(
-      c.path.flatMap((row) => (row.transfers ?? []).map((t) => t.tx)).concat(
-        (c.internalSweeps ?? []).map((s) => s.transfer.tx),
-      ),
+      c.path
+        .flatMap((row) => (row.transfers ?? []).map((t) => t.tx))
+        .concat((c.internalSweeps ?? []).map((s) => s.transfer.tx)),
     ),
   ];
 
@@ -1126,13 +1461,6 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
     formatApproxUsdZh(c.amountUsd),
     c.price > 0 ? `现价 ${formatPriceUsd(c.price)}（滚动 24h）` : null,
   ].filter(Boolean);
-
-  const hasCrossChainSweep = Boolean(c.internalSweeps?.some((s) => s.from.status === "跨链推断"));
-  const caseSourceConfidence: ProbeSourceConfidence = c.unverifiedSource
-    ? "unknown"
-    : hasCrossChainSweep
-      ? "cross_chain_inferred"
-      : "confirmed_exchange";
 
   return {
     id: c.id,
@@ -1146,20 +1474,22 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
     contract: c.contract,
     tag: c.tag,
     tone,
-    sourceConfidence: caseSourceConfidence,
-    sourceEvidenceNote: rigorNotes[0] ?? null,
+    sourceConfidence,
+    sourceEvidenceNote,
+    subwalletTrackState: null,
     change24hPct: Number.isFinite(c.change24hPct) ? c.change24hPct : null,
     priceUsd: c.price > 0 && Number.isFinite(c.price) ? c.price : null,
     amountTokens: c.amountTokens,
     amountUsd: c.amountUsd,
+    confirmedAmountUsd,
     amountDisplay: formatTokensZh(c.amountTokens),
     amountSubDisplay: formatApproxUsdZh(c.amountUsd),
-    title: c.headline,
-    heading: c.headline,
+    title: displayHeadline,
+    heading: displayHeadline,
     subtitle: subtitleParts.join(" · "),
     pathSummary: buildProbePathSummary(c),
     watchPoint,
-    statusPills: buildProbeCaseStatusPills(c),
+    statusPills: buildProbeCaseStatusPills(c, sourceConfidence),
     structuredFacts,
     sankey: null,
     exchangeBars: [],
@@ -1176,7 +1506,7 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
 
 /**
  * Merges Phase-1 ProbeSnapshot and Phase-2 OnchainSnapshot into one prioritized array.
- * Order: Phase-2 active -> Phase-1 confirmed -> Phase-2 closed (<72h) -> internal sweeps / pending-only.
+ * Order: Phase-2 active / still tracking sub-wallets -> Phase-1 active -> Phase-2 tracking ended -> internal sweeps / pending-only.
  */
 export function normalizeProbeItems(
   probe: ProbeSnapshot,
@@ -1184,8 +1514,20 @@ export function normalizeProbeItems(
 ): UnifiedProbeItem[] {
   const items: UnifiedProbeItem[] = [];
   const profiles = onchain?.profiles ?? [];
+  const chainRefMs = new Map<ProbeChain, number>();
+  for (const chainStatus of onchain?.status.chains ?? []) {
+    if (chainStatus.lastScanMs && Number.isFinite(chainStatus.lastScanMs)) {
+      chainRefMs.set(chainStatus.chain, chainStatus.lastScanMs);
+    }
+  }
+  const baseSnapshotRefMs = Math.max(
+    onchain?.status.generatedAtMs ?? 0,
+    onchain?.receivedAtMs ?? 0,
+  );
+
   for (const e of onchain?.events ?? []) {
-    items.push(normalizeOnchainEvent(e, profiles));
+    const refMs = Math.max(baseSnapshotRefMs, chainRefMs.get(e.chain) ?? 0, e.updatedMs);
+    items.push(normalizeOnchainEvent(e, profiles, refMs));
   }
   for (const c of probe.cases) {
     items.push(normalizeProbeCase(c));
@@ -1271,7 +1613,9 @@ export function getScanHealthSummary(
   if (onchain.stale) issues.push("独立扫描推送超 2h");
   if (onchain.status.usage.breaker) issues.push("RPC 熔断中");
   const chainErrors = onchain.status.chains.filter((c) => Boolean(c.lastError));
-  if (chainErrors.length) issues.push(`${chainErrors.map((c) => CHAIN_LABELS[c.chain]).join("/")} 扫描失败`);
+  if (chainErrors.length) {
+    issues.push(`${chainErrors.map((c) => CHAIN_LABELS[c.chain]).join("/")} 扫描失败`);
+  }
   if (issues.length > 0) {
     return {
       level: "warn",
@@ -1290,10 +1634,9 @@ export function getScanHealthSummary(
 
 /**
  * Builds the 4 top overview tiles.
- * - When Step-2 `marketSummary` is provided (HK local DB read), renders:
- *   1) BTC / USD  2) 山寨 7d 普涨度  3) BTC 市占率  4) 本期链上异动统计
- * - In Step-1 pure-snapshot mode (no `marketSummary`), renders 4 honest snapshot-derived tiles
- *   with zero external requests and zero placeholder dashes.
+ * - Step-2 `marketSummary` (HK local DB read): BTC/USD, 山寨 7d 普涨度, BTC 市占率, 本期链上异动.
+ * - Step-1 pure-snapshot mode: 4 snapshot-derived tiles; confirmed USD strictly excludes unknown-owner
+ *   receipts, internal sweeps, unverified sources, and cross-chain inferred hops.
  */
 export function buildOverviewMetrics(
   probe: ProbeSnapshot,
@@ -1304,7 +1647,12 @@ export function buildOverviewMetrics(
   const highSignal = items.filter((item) => !item.isNoise);
   const noiseCount = items.length - highSignal.length;
   const activeOnchain = items.filter((item) => item.sourceKind === "onchain" && item.priorityTier === 1);
-  const confirmedProbe = items.filter((item) => item.sourceKind === "probe" && !item.isNoise);
+  const confirmedProbe = items.filter(
+    (item) => item.sourceKind === "probe" && !item.isNoise && item.confirmedAmountUsd > 0,
+  );
+  const unconfirmedProbe = items.filter(
+    (item) => item.sourceKind === "probe" && !item.isNoise && item.confirmedAmountUsd <= 0,
+  );
 
   const anomalyTile: ProbeMetricTile = {
     id: "anomalies",
@@ -1312,8 +1660,10 @@ export function buildOverviewMetrics(
     value: `${highSignal.length} 条`,
     badge: noiseCount > 0 ? `+${noiseCount} 归集/待核` : undefined,
     badgeTone: "muted",
-    sub: `主动扫描 ${activeOnchain.length} · 尽调证实 ${confirmedProbe.length}`,
-    tone: highSignal.length > 0 ? "default" : "default",
+    sub: `主动扫描 ${activeOnchain.length} · 尽调证实 ${confirmedProbe.length}${
+      unconfirmedProbe.length > 0 ? ` · 待核/推断 ${unconfirmedProbe.length}` : ""
+    }`,
+    tone: "default",
   };
 
   if (marketSummary && (marketSummary.btc || marketSummary.breadth || marketSummary.dominance)) {
@@ -1326,7 +1676,8 @@ export function buildOverviewMetrics(
         label: "BTC / USD",
         value: btc ? formatPriceUsd(btc.price) : "—",
         badge: btc?.change24hPct != null ? formatPctSigned(btc.change24hPct) : undefined,
-        badgeTone: btc?.change24hPct != null ? (btc.change24hPct >= 0 ? "success" : "danger") : "muted",
+        badgeTone:
+          btc?.change24hPct != null ? (btc.change24hPct >= 0 ? "success" : "danger") : "muted",
         sub: btc?.sub ?? "香港本地行情 · 滚动 24h",
       },
       {
@@ -1334,27 +1685,36 @@ export function buildOverviewMetrics(
         label: "山寨 7d 普涨度",
         value: breadth ? `${breadth.pct7d.toFixed(0)}%` : "—",
         sub: breadth ? (breadth.sub ?? `${breadth.up7d} / ${breadth.coins} 永续高于 7 日前`) : "待本地市场温度更新",
-        tone: breadth ? (breadth.pct7d >= 55 ? "success" : breadth.pct7d <= 35 ? "danger" : "default") : "default",
+        tone: breadth
+          ? breadth.pct7d >= 55
+            ? "success"
+            : breadth.pct7d <= 35
+              ? "danger"
+              : "default"
+          : "default",
       },
       {
         id: "dominance",
         label: "BTC 市占率",
         value: dom ? `${dom.btcPct.toFixed(1)}%` : "—",
         badge: dom?.change24hPct != null ? formatPctSigned(dom.change24hPct, 2) : undefined,
-        badgeTone: dom?.change24hPct != null ? (dom.change24hPct >= 0 ? "warning" : "success") : "muted",
+        badgeTone:
+          dom?.change24hPct != null ? (dom.change24hPct >= 0 ? "warning" : "success") : "muted",
         sub: dom?.sub ?? (dom?.ethPct != null ? `ETH ${dom.ethPct.toFixed(1)}% · 本地缓存` : "香港本地缓存"),
       },
       anomalyTile,
     ];
   }
 
-  // Step-1 pure snapshot tiles (zero extra DB queries, zero external requests).
   const dispersalCount = items.filter((item) => item.category === "dispersal").length;
   const multisigCount = items.filter((item) => item.category === "multisig").length;
   const totalRecipients = items.reduce((sum, item) => sum + (item.sankey?.recipients ?? 0), 0);
-  const gasTopups = items.reduce((sum, item) => sum + (finiteNumber(item.onchainEvent?.facts.gasTopups) ?? 0), 0);
+  const gasTopups = items.reduce(
+    (sum, item) => sum + (finiteNumber(item.onchainEvent?.facts.gasTopups) ?? 0),
+    0,
+  );
 
-  const confirmedUsd = confirmedProbe.reduce((sum, item) => sum + (item.amountUsd ?? 0), 0);
+  const confirmedUsd = confirmedProbe.reduce((sum, item) => sum + item.confirmedAmountUsd, 0);
   const inflowCount = confirmedProbe.filter((item) => item.category === "inflow").length;
   const outflowCount = confirmedProbe.filter((item) => item.category === "outflow").length;
 
@@ -1362,13 +1722,25 @@ export function buildOverviewMetrics(
   const dormantWakes = profiles.filter((p) => p.dormantWake).length;
   const health = getScanHealthSummary(onchain, probe);
 
+  const flowSub =
+    confirmedProbe.length > 0
+      ? `进所抛压 ${inflowCount} · 买入/提币 ${outflowCount}${unconfirmedProbe.length > 0 ? ` · 另 ${unconfirmedProbe.length} 案待核/推断` : ""}`
+      : unconfirmedProbe.length > 0
+        ? `${unconfirmedProbe.length} 案归属待核或推断（不计入已证实）`
+        : "当前无已证实大额案例";
+
   return [
     anomalyTile,
     {
       id: "tracking",
       label: "主动扫描追踪",
       value: `${dispersalCount + multisigCount} 项`,
-      badge: gasTopups > 0 ? `补 Gas ${gasTopups}` : activeOnchain.length > 0 ? `${activeOnchain.length} 追踪中` : undefined,
+      badge:
+        gasTopups > 0
+          ? `补 Gas ${gasTopups}`
+          : activeOnchain.length > 0
+            ? `${activeOnchain.length} 追踪中`
+            : undefined,
       badgeTone: gasTopups > 0 ? "warning" : "muted",
       sub: `拆分 ${dispersalCount}（${totalRecipients} 地址）· 多签 ${multisigCount}`,
       tone: dispersalCount + multisigCount > 0 ? "blue" : "default",
@@ -1378,17 +1750,34 @@ export function buildOverviewMetrics(
       label: "尽调已证实规模",
       value: confirmedUsd > 0 ? formatApproxUsdZh(confirmedUsd).replace(/^≈\s*/, "") : "暂无",
       badge: confirmedProbe.length > 0 ? `${confirmedProbe.length} 案` : undefined,
-      badgeTone: inflowCount > outflowCount ? "danger" : outflowCount > inflowCount ? "success" : "muted",
-      sub: confirmedProbe.length > 0 ? `进所抛压 ${inflowCount} · 买入/提币 ${outflowCount}` : "当前无已证实大额案例",
-      tone: inflowCount > outflowCount ? "danger" : outflowCount > inflowCount ? "success" : "default",
+      badgeTone:
+        inflowCount > outflowCount ? "danger" : outflowCount > inflowCount ? "success" : "muted",
+      sub: flowSub,
+      tone:
+        confirmedProbe.length === 0
+          ? "default"
+          : inflowCount > outflowCount
+            ? "danger"
+            : outflowCount > inflowCount
+              ? "success"
+              : "default",
     },
     {
       id: "profiles",
       label: "90 天重点档案",
       value: `${profiles.length} 个`,
       badge: dormantWakes > 0 ? `苏醒 ${dormantWakes}` : health.label,
-      badgeTone: dormantWakes > 0 ? "warning" : health.level === "normal" ? "success" : health.level === "warn" ? "warning" : "muted",
-      sub: onchain ? `推送 ${formatShanghaiDateTime(onchain.receivedAtMs)} UTC+8` : `尽调更新 ${formatShanghaiDateTime(probe.generatedAtMs)} UTC+8`,
+      badgeTone:
+        dormantWakes > 0
+          ? "warning"
+          : health.level === "normal"
+            ? "success"
+            : health.level === "warn"
+              ? "warning"
+              : "muted",
+      sub: onchain
+        ? `推送 ${formatShanghaiDateTime(onchain.receivedAtMs)} UTC+8`
+        : `尽调更新 ${formatShanghaiDateTime(probe.generatedAtMs)} UTC+8`,
     },
   ];
 }

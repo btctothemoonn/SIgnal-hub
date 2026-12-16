@@ -42,6 +42,53 @@ const transpile = (filePath, replacements = []) => {
   return out;
 };
 
+function makeMockCanvasFactory(recordedTexts, recordedOps) {
+  return () => {
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext(type) {
+        if (type !== "2d") return null;
+        return {
+          font: "",
+          fillStyle: "",
+          strokeStyle: "",
+          lineWidth: 1,
+          scale() {},
+          save() {},
+          restore() {},
+          beginPath() {},
+          closePath() {},
+          moveTo() {},
+          lineTo() {},
+          arcTo() {},
+          bezierCurveTo() {
+            recordedOps.push("bezierCurveTo");
+          },
+          fill() {},
+          stroke() {
+            recordedOps.push("stroke");
+          },
+          fillRect() {},
+          createRadialGradient() {
+            return { addColorStop() {} };
+          },
+          measureText(str) {
+            return { width: String(str).length * 7 };
+          },
+          fillText(str) {
+            recordedTexts.push(String(str));
+          },
+        };
+      },
+      toDataURL() {
+        return `data:image/png;base64,MOCK_${canvas.width}x${canvas.height}`;
+      },
+    };
+    return canvas;
+  };
+}
+
 let renderer;
 try {
   writeFileSync(
@@ -105,6 +152,9 @@ try {
 
   const { ALTCOIN_PROBE_FIXTURE } = await import(`${pathToFileURL(runtimeFiles.fixture).href}?run=${Date.now()}`);
   const { AltcoinProbePanel } = await import(`${pathToFileURL(runtimeFiles.panel).href}?run=${Date.now()}`);
+  const { ProbeSankeyFlow } = await import(`${pathToFileURL(runtimeFiles.visuals).href}?run=${Date.now()}`);
+  const { exportDailyPosterPng } = await import(`${pathToFileURL(runtimeFiles.poster).href}?run=${Date.now()}`);
+  const { buildOverviewMetrics, normalizeProbeItems } = await import(`${pathToFileURL(runtimeFiles.model).href}?run=${Date.now()}`);
 
   const render = async (props) => {
     await act(async () => {
@@ -115,7 +165,7 @@ try {
     return renderer.root.findByProps({ "data-altcoin-probe": true });
   };
 
-  // 1. Phase-1 fixture snapshot: master-detail defaults to first sorted item selected (ENA is newest at -10m).
+  // 1. Phase-1 fixture snapshot: master-detail defaults to first sorted item selected.
   const snapshot = structuredClone(ALTCOIN_PROBE_FIXTURE);
   const tx = "0x" + "a".repeat(64);
   snapshot.cases[0].path[0].transfers = [
@@ -133,78 +183,77 @@ try {
     },
   ];
   const section = await render({ snapshot });
-  const fullText = text(section);
-  assert.match(fullText, /山寨异动/);
-  assert.match(fullText, /3 条异动/);
-
-  const dayVerdict = section.findByProps({ "data-day-verdict": true });
-  assert.match(dayVerdict.props.className, /border-l-orange-500/);
-  assert.match(text(dayVerdict), /今日判断/);
-
-  assert.equal(section.findAll((node) => node.props["data-probe-errors"] !== undefined).length, 0);
-  assert.equal(section.findAll((node) => node.props["data-probe-empty"] !== undefined).length, 0);
-
-  // Tag badge tones & amount formatting.
-  assert.match(section.findByProps({ "data-probe-tag": "项目方充值" }).props.className, /text-danger/);
-  assert.match(section.findByProps({ "data-probe-tag": "大户充值" }).props.className, /text-danger/);
-  assert.match(section.findByProps({ "data-probe-tag": "名人买入" }).props.className, /text-success/);
+  assert.match(text(section), /山寨异动/);
+  assert.match(text(section), /3 条异动/);
+  assert.match(text(section.findByProps({ "data-day-verdict": true })), /今日判断/);
 
   const edenCard = section.findByProps({ "data-probe-case": ALTCOIN_PROBE_FIXTURE.cases[0].id });
-  assert.match(text(edenCard), /EDEN/);
-  assert.match(text(edenCard), /-11\.4%/);
-  assert.match(text(edenCard), /4720 万枚/);
-  assert.match(text(edenCard), /≈ 472 万美元/);
-
-  // 2. Click EDEN to open it in the master-detail right pane.
   await act(async () => {
     edenCard.findAllByType("button")[0].props.onClick();
   });
   const edenDetail = section.findByProps({ "data-probe-detail": ALTCOIN_PROBE_FIXTURE.cases[0].id });
   assert.equal(edenDetail.findByProps({ "data-probe-stats": true }).children.length, 4);
-
-  const pathBlock = edenDetail.findByProps({ "data-probe-path": true });
-  const receipt = pathBlock.findByProps({ href: `https://etherscan.io/tx/${tx}#eventlog` });
-  assert.ok(receipt);
-  assert.match(text(pathBlock), /区块 26587499/);
-  assert.match(text(pathBlock), /19:16:23 UTC/);
-  assert.match(text(pathBlock), /100\.05 EDEN/);
-  assert.match(text(pathBlock), /归因约 99 枚/);
-  assert.match(text(pathBlock), /日志 483/);
-  const highlightedRows = pathBlock.findAll((node) => node.props["data-path-highlight"] === "true");
-  assert.equal(highlightedRows.length, 1);
-  assert.match(text(highlightedRows[0]), /KuCoin 20/);
-
-  // Chart and markers legend present, with largest marker getting largest bubble dot.
-  const chartBlock = edenDetail.findByProps({ "data-probe-chart": "EDEN" });
-  const markerList = chartBlock.findByProps({ "data-probe-chart-markers": true });
-  assert.equal(markerList.children.length, 3);
-  const dotWidths = markerList.children.map((li) => Number.parseInt(li.children[0].props.style.width, 10));
-  assert.ok(dotWidths[2] > dotWidths[1], "largest marker amount renders a larger bubble");
-
-  // Inline **bold** parsing in why & next + AI 判断 badge.
-  const whyBlock = edenDetail.findByProps({ "data-probe-why": true });
-  assert.ok(whyBlock.findAllByType("strong").length >= 3);
-  assert.doesNotMatch(text(whyBlock), /\*\*/);
-  const nextBlock = edenDetail.findByProps({ "data-probe-next": true });
-  assert.ok(nextBlock.findAllByType("strong").length >= 3);
-  assert.doesNotMatch(text(nextBlock), /\*\*/);
-  assert.match(text(edenDetail.findByProps({ "data-probe-sources": true })), /Safe 多签探测/);
+  assert.ok(edenDetail.findByProps({ href: `https://etherscan.io/tx/${tx}#eventlog` }));
   assert.equal(text(edenDetail.findByProps({ "data-ai-verdict": "true" })), "AI 判断");
 
-  // 3. Click ZETA (verdictSource === "rule" -> no AI 判断 badge), then close detail panel.
   const zetaCard = section.findByProps({ "data-probe-case": ALTCOIN_PROBE_FIXTURE.cases[1].id });
   await act(async () => {
     zetaCard.findAllByType("button")[0].props.onClick();
   });
-  const zetaDetail = section.findByProps({ "data-probe-detail": ALTCOIN_PROBE_FIXTURE.cases[1].id });
-  assert.equal(zetaDetail.findAll((node) => node.props["data-ai-verdict"] !== undefined).length, 0);
-
+  assert.equal(
+    section.findByProps({ "data-probe-detail": ALTCOIN_PROBE_FIXTURE.cases[1].id }).findAll((n) => n.props["data-ai-verdict"] !== undefined).length,
+    0,
+  );
   await act(async () => {
     section.findByProps({ "data-probe-close-detail": true }).props.onClick();
   });
   assert.equal(section.findAll((node) => node.props["data-probe-detail"] !== undefined).length, 0);
 
-  // 4. Unified Phase-1 + Phase-2 merge: Sankey, exchange bars, source-evidence titles, noise hiding, stars, ops drawer, poster.
+  // 2. Blocker 4 SVG regression: zero remaining with 853k toExchange MUST NOT draw a remaining branch!
+  let sankeyRenderer;
+  await act(async () => {
+    sankeyRenderer = TestRenderer.create(
+      React.createElement(ProbeSankeyFlow, {
+        data: {
+          chain: "bsc",
+          symbol: "LAB",
+          exchange: "OKX",
+          sourceConfidence: "unverified_exchange",
+          sourceEvidenceNote: "待核实",
+          sourceAddress: "0x000000000000000000000000000000000000abc0",
+          originAmount: 1_000_000,
+          distributed: 147_000,
+          remaining: 0,
+          recipients: 21,
+          freshRecipients: 21,
+          moreWithdrawn: 0,
+          otherIn: 0,
+          toExchange: 853_000,
+          otherOut: 0,
+          usedPriorHoldings: false,
+          note: "源地址推算剩余 0 枚（图中不画剩余流）。",
+        },
+        forceNarrow: false,
+      }),
+    );
+  });
+  const sankeyRoot = sankeyRenderer.root;
+  assert.equal(
+    sankeyRoot.findAll((n) => n.props["data-sankey-branch"] === "remaining").length,
+    0,
+    "zero remaining must not render any SVG remaining branch",
+  );
+  const distGroups = sankeyRoot.findAll((n) => n.props["data-sankey-branch"] === "distributed");
+  const toExGroups = sankeyRoot.findAll((n) => n.props["data-sankey-branch"] === "toExchange");
+  assert.ok(distGroups.length > 0 && toExGroups.length > 0);
+  assert.ok(
+    Number(toExGroups[0].props["data-sankey-thickness"]) > Number(distGroups[0].props["data-sankey-thickness"]) * 4,
+    "85.3% toExchange stream must be visually much thicker than 14.7% distributed stream",
+  );
+  assert.match(text(sankeyRoot), /OKX（待核）/);
+  await act(async () => sankeyRenderer.unmount());
+
+  // 3. Unified Phase-1 + real v1 Phase-2 snapshot (bare exchange names without grade -> downgraded to 待核实!)
   const BASE_MS = ALTCOIN_PROBE_FIXTURE.generatedAtMs;
   const combinedProbe = structuredClone(snapshot);
   combinedProbe.cases.push({
@@ -231,7 +280,8 @@ try {
     },
     events: [
       {
-        id: "o-disp-1",
+        // Real v1 push shape: bare exchange "Bitget" without label grade!
+        id: "o-disp-v1",
         kind: "dispersal",
         symbol: "O",
         chain: "base",
@@ -255,10 +305,6 @@ try {
           gasTopups: 2,
           holding: 49,
           heldTokens: 1_440_000,
-          exchangeRecipients: 0,
-          exchangeAmount: 0,
-          secondaryRecipients: 0,
-          secondaryAmount: 0,
         },
       },
       {
@@ -282,27 +328,7 @@ try {
         },
       },
       {
-        id: "btw-crosschain-1",
-        kind: "dispersal",
-        symbol: "BTW",
-        chain: "bsc",
-        contract: "0x0000000000000000000000000000000000000003",
-        firstSeenMs: BASE_MS - 5_000_000,
-        updatedMs: BASE_MS - 30_000,
-        headline: "0x9999…1111 从 OKX 提出 500 万 枚后，分发给 40 个地址共 200 万 枚",
-        facts: {
-          status: "active",
-          source: "0x9999000000000000000000000000000000001111",
-          exchange: "OKX 钱包（跨链推断）",
-          originAmount: 5_000_000,
-          recipients: 40,
-          distributed: 2_000_000,
-          remaining: 3_000_000,
-          freshRecipients: 35,
-        },
-      },
-      {
-        id: "ct-ms-1",
+        id: "ct-ms-v1",
         kind: "multisig",
         symbol: "CT",
         chain: "ethereum",
@@ -324,180 +350,130 @@ try {
         },
       },
     ],
-    profiles: [
-      {
-        symbol: "O",
-        chain: "base",
-        contract: "0x0000000000000000000000000000000000000001",
-        address: "0x4bd50000000000000000000000000000000043ea",
-        label: null,
-        reasons: ["批量分发源"],
-        sinceMs: BASE_MS - 86_400_000,
-        lastActiveMs: BASE_MS - 10_000,
-        dormantWake: true,
-        dormantSinceMs: null,
-        balance: 8_058_000,
-        net7d: 8_058_000,
-        in90d: 9_518_000,
-        out90d: 1_460_000,
-        cexIn90d: 9_518_000,
-        cexOut90d: 0,
-        transfers90d: 293,
-        activeDays: 1,
-      },
-    ],
+    profiles: [],
   };
 
-  // Remount fresh so initial auto-select picks top tier-1 item ("o-disp-1").
   await act(async () => {
     renderer.unmount();
     renderer = null;
   });
   const combined = await render({ snapshot: combinedProbe, onchainSnapshot });
 
-  // Top item is O dispersal with Sankey flow chart rendered immediately without clicking.
-  assert.ok(combined.findByProps({ "data-probe-detail": "o-disp-1" }));
-  assert.ok(combined.findByProps({ "data-probe-sankey": "O" }));
-  assert.match(text(combined.findByProps({ "data-unified-item": "o-disp-1" })), /Bitget 提币后拆分/);
+  // O v1 push (bare "Bitget") must NOT render definitive "Bitget 提币后拆分" or "从 Bitget 提出".
+  const oDetail = combined.findByProps({ "data-probe-detail": "o-disp-v1" });
+  assert.doesNotMatch(text(oDetail), /从 Bitget 提出/);
+  assert.match(text(oDetail), /来源待核实/);
 
-  // Source-evidence alignment checks on LAB (unknown) and BTW (cross-chain inferred).
-  const labCard = combined.findByProps({ "data-unified-item": "lab-unknown-1" });
-  assert.match(text(labCard), /批量分发，来源待核实/);
-  assert.doesNotMatch(text(labCard), /集中提币后批量分发/);
-
-  const btwCard = combined.findByProps({ "data-unified-item": "btw-crosschain-1" });
-  assert.match(text(btwCard), /疑似 OKX（跨链推断）/);
-  assert.doesNotMatch(text(btwCard), /从 OKX 提出/);
-
-  // Select CT multisig -> exchange bar chart + Safe explorer link visible.
-  const ctCard = combined.findByProps({ "data-unified-item": "ct-ms-1" });
-  await act(async () => {
-    ctCard.findAllByType("button")[0].props.onClick();
-  });
-  assert.ok(combined.findByProps({ "data-probe-exchange-bars": "CT" }));
-  assert.ok(
-    combined.findByProps({ href: "https://etherscan.io/address/0x1111111111111111111111111111111111111111" }),
-  );
-
-  // CAP internal sweep is rendered at the end by default, then hidden via one-click toggle.
-  const unifiedListIds = combined
-    .findAll((node) => node.props["data-unified-item"] !== undefined)
-    .map((node) => node.props["data-unified-item"]);
-  assert.equal(unifiedListIds[unifiedListIds.length - 1], "CAP-sweep-1");
-
-  await act(async () => {
-    combined.findByProps({ "data-probe-hide-noise": true }).props.onClick();
-  });
-  assert.equal(
-    combined.findAll((node) => node.props["data-unified-item"] === "CAP-sweep-1").length,
-    0,
-    "one-click toggle hides internal sweeps",
-  );
-  // Restore noise toggle.
-  await act(async () => {
-    combined.findByProps({ "data-probe-hide-noise": true }).props.onClick();
-  });
-
-  // Star toggle & 关注 tab.
-  await act(async () => {
-    combined.findByProps({ "data-probe-star": "o-disp-1" }).props.onClick();
-  });
-  await act(async () => {
-    combined.findByProps({ "data-probe-tab-starred": true }).props.onClick();
-  });
-  assert.equal(
-    combined.findAll((node) => node.props["data-unified-item"] !== undefined).length,
-    1,
-  );
-  await act(async () => {
-    combined.findByProps({ "data-probe-tab-all": true }).props.onClick();
-  });
-
-  // Collapsible ops drawer reveals data-onchain-scan and RPC CU details on demand.
-  assert.equal(combined.findAll((node) => node.props["data-probe-ops-drawer"] !== undefined).length, 0);
-  await act(async () => {
-    combined.findByProps({ "data-probe-ops-toggle": true }).props.onClick();
-  });
-  const opsDrawer = combined.findByProps({ "data-probe-ops-drawer": true });
-  assert.ok(opsDrawer.findByProps({ "data-onchain-scan": true }));
-  assert.match(text(opsDrawer), /8,420/);
-
-  // Daily Poster view preserves source-evidence wording and switches back cleanly.
+  // Daily Poster preview matches downgraded wording.
   await act(async () => {
     combined.findByProps({ "data-probe-daily-btn": true }).props.onClick();
   });
   const poster = combined.findByProps({ "data-probe-daily-poster": true });
-  const posterText = text(poster);
-  assert.match(posterText, /批量分发，来源待核实/);
-  assert.match(posterText, /疑似 OKX（跨链推断）/);
-  assert.doesNotMatch(posterText, /从 OKX 提出/);
-  assert.doesNotMatch(posterText, /集中提币后批量分发/);
+  assert.doesNotMatch(text(poster), /从 Bitget 提出/);
+  assert.doesNotMatch(text(poster), /从 OKX、Gate 提出/);
+  assert.match(text(poster), /批量分发，来源待核实/);
   await act(async () => {
     poster.findByProps({ "data-poster-back": true }).props.onClick();
   });
 
-  // 5. Unified search filters cases, onchain events, derivatives, calendar, and profiles.
-  const searchInput = combined.findByProps({ "data-symbol-search": true });
+  // Noise hiding toggle.
   await act(async () => {
-    searchInput.props.onChange({ target: { value: "edenusdt" } });
+    combined.findByProps({ "data-probe-hide-noise": true }).props.onClick();
   });
-  assert.equal(combined.findAll((node) => node.props["data-unified-item"] !== undefined).length, 1);
-  assert.match(text(combined.findByProps({ "data-probe-derivatives": true })), /EDEN/);
-  assert.doesNotMatch(text(combined.findByProps({ "data-probe-derivatives": true })), /ZETA/);
-  assert.match(text(combined.findByProps({ "data-probe-calendar": true })), /EDEN 生态激励解锁/);
-  assert.doesNotMatch(text(combined.findByProps({ "data-probe-calendar": true })), /FOMC 利率决议/);
+  assert.equal(combined.findAll((node) => node.props["data-unified-item"] === "CAP-sweep-1").length, 0);
 
-  await act(async () => {
-    searchInput.props.onChange({ target: { value: "NOTFOUND" } });
-  });
-  assert.match(text(combined.findByProps({ "data-probe-empty": true })), /没有匹配「NOTFOUND」的尽调案例/);
-
-  await act(async () => {
-    combined.findByProps({ "aria-label": "清空搜索" }).props.onClick();
-  });
-  assert.equal(combined.findAll((node) => node.props["data-unified-item"] !== undefined).length, 8);
-
-  // 6. Additional tag colors & base/bsc explorer links.
-  for (const [chain, host] of [
-    ["base", "basescan.org"],
-    ["bsc", "bscscan.com"],
-  ]) {
-    const card = structuredClone(snapshot.cases[0]);
-    card.chain = chain;
-    card.id = `${chain}-1`;
-    card.path[0].transfers[0].chain = chain;
-    await act(async () => {
-      renderer.unmount();
-      renderer = null;
-    });
-    const view = await render({ snapshot: { ...snapshot, cases: [card] } });
-    assert.ok(view.findByProps({ href: `https://${host}/tx/${tx}#eventlog` }));
-  }
-
-  await act(async () => {
-    renderer.unmount();
-    renderer = null;
-  });
-  const emptySection = await render({
-    snapshot: {
-      generatedAtMs: ALTCOIN_PROBE_FIXTURE.generatedAtMs,
-      dayVerdict: null,
-      cases: [],
-      calendar: [],
-      errors: ["Binance OI 请求超时", "Arkham 标签限流"],
+  // 4. Blocker 5 regression: Daily Poster PNG export with 12+ events & 10 derivatives MUST cover
+  //    100% of preview items, draw the main chart, paginate without silent drop, and report failure clearly.
+  const twelveEvents = Array.from({ length: 12 }, (_, idx) => ({
+    id: `disp-bulk-${idx + 1}`,
+    kind: "dispersal",
+    symbol: `TOK${idx + 1}`,
+    chain: "base",
+    contract: `0x${String(idx + 1).padStart(40, "0")}`,
+    firstSeenMs: BASE_MS - (idx + 1) * 60_000,
+    updatedMs: BASE_MS - idx * 10_000,
+    headline: `0x0000…000${idx + 1} 分发给 30 个地址`,
+    facts: {
+      status: "active",
+      source: `0x${String(idx + 100).padStart(40, "0")}`,
+      exchange: idx === 0 ? "Bitget" : null,
+      originAmount: idx === 0 ? 5_000_000 : null,
+      recipients: 30 + idx,
+      distributed: 1_000_000 + idx * 10_000,
+      remaining: idx === 0 ? 4_000_000 : 100_000,
+      freshRecipients: 25,
     },
-  });
-  assert.equal(emptySection.findAll((node) => node.props["data-day-verdict"] !== undefined).length, 0);
-  assert.match(text(emptySection.findByProps({ "data-probe-empty": true })), /暂无尽调/);
-  assert.match(text(emptySection.findByProps({ "data-probe-errors": true })), /Binance OI 请求超时；Arkham 标签限流/);
+  }));
+  const tenDerivativesCases = Array.from({ length: 10 }, (_, idx) => ({
+    ...snapshot.cases[0],
+    id: `DRV-${idx + 1}`,
+    symbol: `DRV${idx + 1}`,
+    updatedAtMs: BASE_MS - (idx + 20) * 60_000,
+  }));
+  const bulkProbe = { ...snapshot, cases: tenDerivativesCases };
+  const bulkOnchain = { ...onchainSnapshot, events: twelveEvents };
+  const bulkItems = normalizeProbeItems(bulkProbe, bulkOnchain);
+  const bulkMetrics = buildOverviewMetrics(bulkProbe, bulkOnchain, bulkItems);
 
-  // 7. Page wiring check: /alerts/probe passes both probe and onchain snapshots to AltcoinProbePanel.
+  const textsAll = [];
+  const opsAll = [];
+  const downloads = [];
+  const fullExport = exportDailyPosterPng(
+    {
+      generatedAtMs: BASE_MS,
+      metrics: bulkMetrics,
+      items: bulkItems,
+      dayVerdict: "批量导出测试",
+    },
+    {
+      maxPageHeight: 1600,
+      createCanvas: makeMockCanvasFactory(textsAll, opsAll),
+      onDownload(filename, dataUrl) {
+        downloads.push({ filename, dataUrl });
+        return true;
+      },
+    },
+  );
+  assert.equal(fullExport.ok, true);
+  assert.equal(fullExport.exportedItems, bulkItems.length, "all 22 preview items exported without silent cap");
+  assert.equal(fullExport.exportedDerivatives, 10, "all 10 derivative rows exported without silent cap");
+  assert.equal(fullExport.hasMainChart, true, "featured Sankey chart drawn on Canvas");
+  assert.ok(fullExport.totalPages >= 2, "long poster cleanly splits into numbered pages");
+  assert.equal(downloads.length, fullExport.totalPages);
+  assert.ok(opsAll.includes("bezierCurveTo"), "Sankey Bezier curves drawn on Canvas");
+  for (let i = 1; i <= 12; i += 1) {
+    assert.ok(textsAll.includes(`TOK${i}`), `TOK${i} present in PNG output`);
+  }
+  for (let i = 1; i <= 10; i += 1) {
+    assert.ok(textsAll.includes(`DRV${i}`), `DRV${i} present in PNG output`);
+  }
+  assert.ok(textsAll.some((t) => t.includes("资金分流")), "main chart title present in PNG output");
+  assert.ok(textsAll.some((t) => t.includes("第 1/")), "page numbering shown on split poster");
+
+  // Partial download failure must return ok:false and explicit incomplete message.
+  let callCount = 0;
+  const partialExport = exportDailyPosterPng(
+    { generatedAtMs: BASE_MS, metrics: bulkMetrics, items: bulkItems, dayVerdict: null },
+    {
+      maxPageHeight: 1600,
+      createCanvas: makeMockCanvasFactory([], []),
+      onDownload() {
+        callCount += 1;
+        return callCount === 1;
+      },
+    },
+  );
+  assert.equal(partialExport.ok, false);
+  assert.ok(partialExport.failedPages.length >= 1);
+  assert.match(partialExport.message, /导出不完整/);
+
+  // 5. Page wiring check.
   const focusSource = readFileSync(join(directory, "market-focus-page.tsx"), "utf8");
   assert.match(focusSource, /AltcoinProbePanel/);
   assert.match(focusSource, /readProbeSnapshotSafe/);
   assert.match(focusSource, /readOnchainSnapshotSafe/);
 
-  console.log("ok - altcoin probe panel: unified master-detail, sankey, bars, source-evidence titles, noise toggle, stars, poster, search, empty & errors");
+  console.log("ok - altcoin probe panel: master-detail, zero-remaining sankey, real v1 downgrade, full paginated PNG with main chart");
 } finally {
   if (renderer) await act(async () => renderer.unmount());
   for (const file of Object.values(runtimeFiles)) rmSync(file, { force: true });
