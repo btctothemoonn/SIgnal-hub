@@ -9,8 +9,8 @@
 - **X 信号流**：生产开启 `X_6551_WS_ENABLED=true`，6551 WSS（`signal-hub-x-pipeline`）为 X 实时主通道；985（`signal-hub-monitor985`）与 Linux VPS 自有读者（`signal-hub-x-owned-reader`）负责核对补漏。三路按推文 ID 合并，保留首采来源。`TWITTER_CONNECTOR_ENABLED` 和 `X_HYBRID_ENABLED` 关闭。作者覆盖以生产库和 `/api/x/coverage` 为准。
 - **自有读者间隔**：未设置 `X_OWNED_READER_INTERVAL_MS` 时默认 10 分钟，代码下限 5 分钟；生产环境设为 `960000`（16 分钟），并开启 `X_OWNED_READER_ACTIVITY_TIERS=true`。回复补采仅使用主帖之后的剩余请求预算。
 - **Telegram**：MTProto 用户会话加独立 worker（`signal-hub-telegram`）。
-- **AI 模型**：共享 AI（`AI_SUMMARY_*`：翻译、每日简报、新闻推送、财报、告警等）只用 MiniMax-M3；首页信号总结可经 `ALPHA_SUMMARY_*` 单独指定模型（生产试用 OpenAI），额度耗尽自动回退 MiniMax-M3。
-- **每日简报**：`/intel` 使用独立新闻源（`signal-hub-daily-brief`），不复制 Signal 信息流。
+- **AI 模型**：共享 AI（`AI_SUMMARY_*`：盘中巡检、新闻推送、财报、告警等）只用 MiniMax-M3；首页信号总结可经 `ALPHA_SUMMARY_*` 单独指定模型（生产试用 OpenAI），额度耗尽自动回退 MiniMax-M3。
+- **每日简报**：`/intel` 使用独立新闻源（`signal-hub-daily-brief`），不复制 Signal 信息流。手动和定时生成默认复用首页 `ALPHA_SUMMARY_*` 的 OpenAI 密钥和模型（`https://api.openai.com/v1`），配置不完整或额度耗尽时使用共享 AI。设置 `DAILY_BRIEF_PROVIDER=shared` 可单独切回，修改后重启 Web 和简报服务。
 - **美股看板**：STOCKS 投研页已于 2026-12-08 下线，美股看 `/alerts/equities`。网站的企业微信同步与抖音采集也已下线（独立 Mac 企微项目不受影响）。
 - **Web Push**：生产开启 `WEB_PUSH_ENABLED=true`（`signal-hub-web-push`），使用固定 VAPID。
 - **自动部署**：VPS 定时从 GitHub `main` 每 5 分钟检查并原子发布，详见 [AGENTS.md](./AGENTS.md)。

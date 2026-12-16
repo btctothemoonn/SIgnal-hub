@@ -548,9 +548,8 @@ export function getAlphaSummaryProviderCandidates(
   return providers;
 }
 
-// Optional dedicated provider for the homepage signal summary and the STOCKS
-// research summary only. Every other AI feature keeps the shared AI_SUMMARY_*
-// provider, which also stays behind it as the fallback.
+// The homepage and daily investment brief can prefer a dedicated provider.
+// Shared AI_SUMMARY_* providers remain available on quota exhaustion.
 export function getAlphaSummaryRequestProviders(
   env: EnvLike = process.env,
 ): AiProviderConfig[] {
@@ -574,6 +573,12 @@ export function getAlphaSummaryRequestProviders(
 function isOpenAiReasoningModel(provider: AiProviderConfig) {
   return new URL(provider.baseUrl).hostname === "api.openai.com" &&
     !/^gpt-(?:3|4)/i.test(provider.model);
+}
+
+export function getSummarySamplingOptions(provider: AiProviderConfig, env: EnvLike) {
+  if (!isOpenAiReasoningModel(provider)) return { temperature: 0.2 };
+  const effort = env.ALPHA_SUMMARY_REASONING_EFFORT?.trim();
+  return effort ? { reasoning_effort: effort } : {};
 }
 
 function getPreferredAlphaSummaryProvider(env: EnvLike = process.env) {
@@ -1018,8 +1023,7 @@ export async function requestAiSummary({
     request: async (provider) => {
       const useMiniMaxM3FastMode = provider.model === "MiniMax-M3" &&
         ["api.minimax.io", "api.minimaxi.com"].includes(new URL(provider.baseUrl).hostname);
-      const openAiReasoning = isOpenAiReasoningModel(provider);
-      const reasoningEffort = env.ALPHA_SUMMARY_REASONING_EFFORT?.trim();
+      const samplingOptions = getSummarySamplingOptions(provider, env);
       const messages = [
         { role: "system", content: "You produce concise Chinese market intelligence summaries from supplied messages only. Return valid JSON only." },
         { role: "user", content: prompt },
@@ -1041,8 +1045,7 @@ export async function requestAiSummary({
           body: JSON.stringify({
             model: provider.model,
             messages,
-            ...(openAiReasoning ? {} : { temperature: 0.2 }),
-            ...(openAiReasoning && reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+            ...samplingOptions,
             ...(isDeepSeekBaseUrl(provider.baseUrl)
               ? { thinking: { type: "disabled" }, max_tokens: 16_384 }
               : {}),

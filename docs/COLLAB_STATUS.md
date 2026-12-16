@@ -7,6 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
+| Codex 小三 | `codex/brief-openai` | `~/.codex/worktrees/brief-openai-dec16/signal-hub` | `/intel` 每日投资简报手动及定时生成优先复用首页 OpenAI | `daily-investment-brief.ts`、`alpha-summary.ts`、回归与配置说明 | 额度耗尽沿用共享回退，可设 `DAILY_BRIEF_PROVIDER=shared` 单独切回。独立新闻源、盘中巡检及其他页面配置不变。30 个相关测试文件、TypeScript 和变更文件 ESLint 通过，模型请求为离线模拟。未合并、未部署 | 2026-12-16 |
 | Codex 小三 | `codex/trade-amount-presets` → `main` | `~/.codex/worktrees/trade-presets-dec16/signal-hub` | 用户点名上线快选修复并调整单笔上限 | 快选回归、独立 trader 单笔名义价值配置 | 基线 `7666911`，已核对实际限制与服务。先发布 `37d6fee` 及 5000 档回归，再将交易服务单笔上限由 20 调整至 5000 USDT，其他风控保持原值。只读验收，不发单 | 2026-12-16 |
 | Codex 小三 | `codex/trade-amount-presets` | `~/.codex/worktrees/trade-presets-dec16/signal-hub` | 修复新闻交易面板在单笔限额较小时快选失效 | `news-trade-panel.tsx`、`news-terminal.module.css`、`news-terminal-client.ts` 和单测、`e2e/news-terminal.spec.ts` | 按单笔上限和可用保证金乘杠杆的较小值分档，显示金额并去重。超限保留输入并提示，禁止开仓。未改交易服务及限额。构建、类型、相关 ESLint 和 Chrome 新闻回归 14/14 通过。Windows 单测文件复跑后 330/336 通过，余 6 项在基线 `7666911` 同样失败（brief-cooldown、market-stream-share/timing、probe-web、onchain-scan、rpc-usage）。未合并或部署 | 2026-12-16 |
 | Codex 小三 | `codex/rpc-usage-panel` | `signal-hub-rpc` | #64 RPC 用量只读面板 | onchain-scan 计量、rpc-usage、system-health-panel、导出脚本 | 待小二审查，未合并、未部署。全量 336 文件、tsc、ESLint、webpack 构建通过。Chromium 49 通过、1 默认跳过、1 失败（market-runners.spec.ts 第 151 行，基线 b0c8fcc 同样失败）。接入步骤见 docs/rpc-usage.md | 2026-12-16 |

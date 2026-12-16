@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { once } from "node:events";
 import { getIntradayWindow } from "../src/lib/daily-brief-intraday.ts";
 import { getDailyBriefWorkerDelayMs } from "../src/lib/daily-investment-brief-prewarm.ts";
@@ -37,7 +37,7 @@ globalThis.fetch = async (input) => {
 };
 `);
 const worker = fileURLToPath(new URL("./daily-brief-worker.mjs", import.meta.url));
-const child = spawn(process.execPath, [...process.execArgv, "--import", mock, worker], {
+const child = spawn(process.execPath, [...process.execArgv, "--import", pathToFileURL(mock).href, worker], {
   cwd: dir,
   env: {
     HOME: dir, SIGNAL_HUB_RUNTIME_DIR: dir, DAILY_BRIEF_WORKER_INTERVAL_MS: "100",

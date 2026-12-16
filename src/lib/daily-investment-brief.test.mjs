@@ -611,4 +611,85 @@ const parsedWithTickers = parseDailyBriefContent(`{
 assert.deepEqual(parsedWithTickers.items[0].tickers, ["NVDA", "BTC"]);
 assert.equal(parsedWithTickers.items[0].impactDirection, "bullish");
 
+// Exercise the actual HTTP request and quota circuit with offline responses.
+const { resetAiProviderCircuitBreakers } = await import("./ai-provider-fallback.ts");
+const { prewarmDailyInvestmentBrief } = await import("./daily-investment-brief-prewarm.ts");
+const shared = {
+  DAILY_BRIEF_DB: join(dir, "provider.sqlite"),
+  MINIMAX_API_KEY: "minimax-test",
+  AI_SUMMARY_MODEL: "MiniMax-M3",
+  AI_SUMMARY_BASE_URL: "https://api.minimaxi.com/v1",
+};
+const openai = {
+  ALPHA_SUMMARY_API_KEY: "openai-test",
+  ALPHA_SUMMARY_BASE_URL: "https://api.openai.com/v1/",
+  ALPHA_SUMMARY_MODEL: "gpt-6.2-sol",
+  ALPHA_SUMMARY_REASONING_EFFORT: "low",
+};
+const briefEnv = { ...shared, ...openai };
+const generate = (env) => getOrCreateDailyInvestmentBrief({
+  now: afterEight, force: true, env, collectCandidates: async () => candidates,
+});
+const originalFetch = globalThis.fetch;
+const calls = [];
+let exhausted = "MiniMax-M3";
+globalThis.fetch = async (url, init) => {
+  const body = JSON.parse(init.body);
+  calls.push({ url, body, auth: init.headers.Authorization });
+  if (body.model === exhausted) {
+    return Response.json({ error: { code: "insufficient_quota" } }, { status: 429 });
+  }
+  return Response.json({ choices: [{ message: { content: JSON.stringify(parsed) } }] });
+};
+try {
+  resetAiProviderCircuitBreakers();
+  const initial = await getLatestDailyInvestmentBrief({
+    now: afterEight, env: { ...openai, DAILY_BRIEF_DB: shared.DAILY_BRIEF_DB },
+  });
+  assert.equal(initial.configured, true);
+  assert.equal(initial.model, openai.ALPHA_SUMMARY_MODEL);
+  assert.equal((await generate(shared)).status, "error");
+  assert.match((await generate(shared)).error, /temporarily blocked/);
+  const scheduled = await prewarmDailyInvestmentBrief({
+    now: afterEight, env: briefEnv,
+    generateBrief: (args) => getOrCreateDailyInvestmentBrief({ ...args, collectCandidates: async () => candidates }),
+  });
+  assert.equal(scheduled.status, "generated", scheduled.error);
+  assert.equal(calls.length, 2);
+  const request = calls[1];
+  assert.equal(request.url, "https://api.openai.com/v1/chat/completions");
+  assert.equal(request.auth, "Bearer openai-test");
+  assert.equal(request.body.model, openai.ALPHA_SUMMARY_MODEL);
+  assert.equal(request.body.reasoning_effort, "low");
+  assert.equal(request.body.response_format.type, "json_object");
+  assert.ok(!("temperature" in request.body));
+  assert.equal((await getLatestDailyInvestmentBrief({ env: briefEnv })).model, openai.ALPHA_SUMMARY_MODEL);
+
+  resetAiProviderCircuitBreakers();
+  calls.length = 0;
+  exhausted = openai.ALPHA_SUMMARY_MODEL;
+  const fallback = await generate(briefEnv);
+  assert.equal(fallback.status, "generated");
+  assert.equal(fallback.model, shared.AI_SUMMARY_MODEL);
+  assert.deepEqual(calls.map(c => c.auth), ["Bearer openai-test", "Bearer minimax-test"]);
+  assert.equal(calls[1].body.temperature, 0.2);
+  assert.ok(!("reasoning_effort" in calls[1].body));
+  assert.ok(!("response_format" in calls[1].body));
+
+  resetAiProviderCircuitBreakers();
+  exhausted = null;
+  for (const overrides of [
+    { ALPHA_SUMMARY_BASE_URL: "https://example.test/v1" },
+    { ALPHA_SUMMARY_MODEL: "" },
+    { DAILY_BRIEF_PROVIDER: "shared" },
+  ]) {
+    calls.length = 0;
+    assert.equal((await generate({ ...briefEnv, ...overrides })).model, shared.AI_SUMMARY_MODEL);
+    assert.deepEqual(calls.map(c => c.auth), ["Bearer minimax-test"]);
+  }
+} finally {
+  resetAiProviderCircuitBreakers();
+  globalThis.fetch = originalFetch;
+}
+
 console.log("ok - daily investment brief cache and generation");
