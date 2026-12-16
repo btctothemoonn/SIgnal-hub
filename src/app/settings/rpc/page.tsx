@@ -27,7 +27,7 @@ export default function RpcPage() {
                 RPC 额度与用量
               </h1>
               <p className="text-xs text-muted">
-                聚焦剩余额度与使用比例，统一只读展示全站 RPC 节点池套餐余量、自设预算与调用快照
+                聚焦剩余额度与使用比例，统一只读展示全站 RPC 节点池套餐余量、本地估算额度、自设预算与调用快照
               </p>
             </div>
           </div>

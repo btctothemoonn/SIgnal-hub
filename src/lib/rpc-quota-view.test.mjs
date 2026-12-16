@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildAnkrEstimateModel,
   buildQuotaCardModel,
   buildRowVisuals,
   buildSharedBudgetModel,
@@ -544,4 +545,115 @@ test("buildRowVisuals distinguishes missing periods (day/month rollover, legacy)
     assert.equal(zeroMonth?.primaryLabel, "本月 0 次");
     assert.equal(zeroMonth?.secondaryLabel, scopeText);
   }
+});
+
+test("buildAnkrEstimateModel and buildRowVisuals handle Ankr with 200M cap (estimated), without cap, depleted and missing period", () => {
+  const now = Date.parse("2026-12-16T08:00:00Z");
+  const planModel = buildQuotaCardModel({ remaining: null, total: null, expired: false });
+  const emptyBudget = buildSharedBudgetModel(null, "today");
+
+  const makeAnkrMock = (cap, overrides = {}) => ({
+    day: "2026-12-16",
+    month: "2026-12",
+    now,
+    sample: null,
+    plan: null,
+    grant: null,
+    scanBudget: null,
+    sampleExpired: false,
+    grantExpired: false,
+    ankrEstimate: {
+      at: now - 3 * 60_000,
+      since: "2026-12-01",
+      expired: false,
+      chains: ["BSC"],
+      cap,
+      today: { calls: 1_500, estUnits: 300_000, failures: 2, limited: 1 },
+      month: {
+        calls: 45_000,
+        estUnits: 9_000_000,
+        failures: 12,
+        limited: 3,
+        remaining: cap != null ? Math.max(0, cap - 9_000_000) : null,
+      },
+      ...overrides.ankrEstimate,
+    },
+    rows: [
+      {
+        id: "ankr",
+        name: "Ankr",
+        source: "BSC 归档节点 · 本地估算 (200 Credits/次)",
+        provider: "ankr",
+        chain: "bsc",
+        host: null,
+        unit: "次",
+        state: "已采集",
+        quotaKind: "ankr_estimate",
+        accountingNote: "Credits 按每次调用估算，非 Ankr 官方账单余额",
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 3 * 60_000,
+        lastSuccessMs: null,
+        today: {
+          calls: 1_500,
+          failures: 2,
+          limited: 1,
+          opens: null,
+          estUnits: 300_000,
+          estUnit: "Credits",
+        },
+        month: {
+          calls: 45_000,
+          failures: 12,
+          limited: 3,
+          opens: null,
+          estUnits: 9_000_000,
+          estUnit: "Credits",
+        },
+        ...overrides.row,
+      },
+    ],
+  });
+
+  // 1. With 200M cap: shows estimated remaining % and cap ratio
+  const withCap = makeAnkrMock(200_000_000);
+  const capModel = buildAnkrEstimateModel(withCap.ankrEstimate);
+  assert.equal(capModel.remainingPctText, "95.5%");
+  assert.equal(capModel.usedPctText, "4.5%");
+  assert.equal(capModel.statusLabel, "估算充足");
+  const capVisual = buildRowVisuals(withCap, "today", planModel, emptyBudget, capModel).get("ankr");
+  assert.equal(capVisual?.quotaCell.kind, "quota");
+  assert.equal(capVisual?.quotaCell.primaryLabel, "月余估算 95.5%");
+  assert.match(capVisual?.quotaCell.secondaryLabel ?? "", /非官方余额/);
+  assert.equal(capVisual?.todaySubLabel, "估算 300K Credits · 占上限 0.2%");
+  assert.equal(capVisual?.monthSubLabel, "估算 9M Credits · 占上限 4.5%");
+  assert.equal(capVisual?.errorRate?.label, "报错 0.1%");
+
+  // 2. Without cap (cap=null): NEVER invents a cap or remaining %
+  const noCap = makeAnkrMock(null);
+  const noCapModel = buildAnkrEstimateModel(noCap.ankrEstimate);
+  assert.equal(noCapModel.kind, "missing");
+  assert.equal(noCapModel.remainingPct, null);
+  const noCapVisual = buildRowVisuals(noCap, "today", planModel, emptyBudget, noCapModel).get("ankr");
+  assert.equal(noCapVisual?.quotaCell.kind, "unconfigured");
+  assert.equal(noCapVisual?.quotaCell.primaryLabel, "未配置月上限");
+  assert.equal(noCapVisual?.todaySubLabel, "估算 300K Credits");
+  assert.equal(noCapVisual?.monthSubLabel, "估算 9M Credits");
+
+  // 3. No cap + missing today (cross-day expired): shows 该周期未统计, never 今日 0 次
+  const noCapRolled = makeAnkrMock(null, {
+    ankrEstimate: { expired: true, today: null },
+    row: { state: "已过期", today: null },
+  });
+  const rolledVisual = buildRowVisuals(
+    noCapRolled,
+    "today",
+    planModel,
+    emptyBudget,
+    buildAnkrEstimateModel(noCapRolled.ankrEstimate),
+  ).get("ankr");
+  assert.equal(rolledVisual?.quotaCell.kind, "missing");
+  assert.equal(rolledVisual?.quotaCell.tone, "expired");
+  assert.equal(rolledVisual?.quotaCell.primaryLabel, "该周期未统计");
+  assert.match(rolledVisual?.quotaCell.secondaryLabel ?? "", /快照已过期/);
 });

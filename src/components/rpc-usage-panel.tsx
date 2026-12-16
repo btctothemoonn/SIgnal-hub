@@ -18,12 +18,14 @@ import {
 } from "lucide-react";
 import type { RpcUsage } from "@/lib/rpc-usage-reader";
 import {
+  buildAnkrEstimateModel,
   buildQuotaCardModel,
   buildRowVisuals,
   buildSharedBudgetModel,
   formatCompactNumber,
   formatCount,
   formatCountdown,
+  formatCredits,
   formatCu,
   formatRatioPercentage,
   formatRelativeAge,
@@ -121,11 +123,13 @@ function QuotaRingGauge({
   palette,
   label,
   compact = false,
+  remainingLabel = "剩余",
 }: {
   model: QuotaCardModel;
   palette: TonePalette;
   label: string;
   compact?: boolean;
+  remainingLabel?: string;
 }) {
   const radius = 44;
   const circumference = 2 * Math.PI * radius;
@@ -144,11 +148,11 @@ function QuotaRingGauge({
             ? "已耗尽"
             : model.expired
               ? "样本过期"
-              : "剩余";
+              : remainingLabel;
 
   const ariaLabel =
     model.remainingPct != null
-      ? `${label}剩余 ${model.remainingPctText}，已用 ${model.usedPctText}`
+      ? `${label}${remainingLabel} ${model.remainingPctText}，已用 ${model.usedPctText}`
       : `${label}${centerSubLabel}`;
 
   return (
@@ -192,7 +196,13 @@ function QuotaRingGauge({
       <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
         <span
           className={`font-extrabold leading-none tracking-tight tabular-nums ${
-            model.remainingPctText.length >= 6 ? "text-lg sm:text-xl" : "text-xl sm:text-2xl"
+            compact
+              ? model.remainingPctText.length >= 6
+                ? "text-base sm:text-lg"
+                : "text-lg sm:text-xl"
+              : model.remainingPctText.length >= 6
+                ? "text-lg sm:text-xl"
+                : "text-xl sm:text-2xl"
           } ${model.kind === "missing" || model.kind === "unbounded" ? "text-muted" : palette.text}`}
         >
           {model.remainingPctText}
@@ -209,6 +219,7 @@ function QuotaSpotlightCard({
   title,
   subtitle,
   heroCaption,
+  remainingLabel = "剩余",
   usedLabel,
   totalLabel,
   unit = "RU",
@@ -223,13 +234,14 @@ function QuotaSpotlightCard({
   title: string;
   subtitle: string;
   heroCaption: string;
+  remainingLabel?: string;
   usedLabel: string;
   totalLabel: string;
-  unit?: "RU" | "CU";
+  unit?: "RU" | "CU" | "Credits";
   compact?: boolean;
   model: QuotaCardModel;
   primaryAccent?: boolean;
-  icon: "package" | "grant" | "budget";
+  icon: "package" | "grant" | "budget" | "estimate";
   footerLines: Array<{
     key: string;
     icon: "clock" | "calendar" | "info";
@@ -276,6 +288,8 @@ function QuotaSpotlightCard({
                   <Sparkles size={14} />
                 ) : icon === "budget" ? (
                   <Gauge size={14} />
+                ) : icon === "estimate" ? (
+                  <Database size={14} />
                 ) : (
                   <ShieldCheck size={14} />
                 )}
@@ -341,7 +355,13 @@ function QuotaSpotlightCard({
             </p>
           </div>
 
-          <QuotaRingGauge model={model} palette={palette} label={title} compact={compact} />
+          <QuotaRingGauge
+            model={model}
+            palette={palette}
+            label={title}
+            compact={compact}
+            remainingLabel={remainingLabel}
+          />
         </div>
 
         {/* High-contrast horizontal progress bar with dual percentage readout */}
@@ -350,7 +370,7 @@ function QuotaSpotlightCard({
             <span className="inline-flex items-center gap-1.5 font-semibold">
               <span className={`h-2 w-2 rounded-full ${palette.dot}`} />
               <span className={model.kind === "missing" ? "text-muted" : palette.text}>
-                剩余 {model.remainingPctText}
+                {remainingLabel} {model.remainingPctText}
               </span>
             </span>
             <span className="font-medium text-muted">
@@ -401,7 +421,9 @@ function QuotaSpotlightCard({
         {/* 3-column Remaining / Used / Total comparison tray */}
         <dl className="mt-4 grid grid-cols-3 gap-2 rounded-xl border border-line/80 bg-workspace-surface-raised/70 p-3 text-xs tabular-nums">
           <div className="min-w-0">
-            <dt className="text-[11px] font-medium text-muted">剩余额度</dt>
+            <dt className="text-[11px] font-medium text-muted">
+              {remainingLabel === "剩余" ? "剩余额度" : "估算剩余"}
+            </dt>
             <dd
               className={`mt-0.5 truncate font-bold ${
                 model.kind === "missing" ? "text-muted" : palette.text
@@ -411,7 +433,7 @@ function QuotaSpotlightCard({
               {model.remaining == null ? "未统计" : formatCount(model.remaining)}
             </dd>
             <dd className="text-[10px] text-muted">
-              {model.remainingPct != null ? `${model.remainingPctText} 剩余` : unit}
+              {model.remainingPct != null ? `${model.remainingPctText} ${remainingLabel}` : unit}
             </dd>
           </div>
 
@@ -702,14 +724,19 @@ export function RpcUsagePanel() {
     [data, period],
   );
 
+  const ankrModel = useMemo(
+    () => buildAnkrEstimateModel(data?.ankrEstimate),
+    [data],
+  );
+
   const summary = useMemo(
     () => (data ? summarizeRpcNodes(data, period) : null),
     [data, period],
   );
 
   const rowVisuals = useMemo(
-    () => (data && planModel ? buildRowVisuals(data, period, planModel, rowBudget) : null),
-    [data, period, planModel, rowBudget],
+    () => (data && planModel ? buildRowVisuals(data, period, planModel, rowBudget, ankrModel) : null),
+    [data, period, planModel, rowBudget, ankrModel],
   );
 
   if (failed && !data) {
@@ -756,7 +783,25 @@ export function RpcUsagePanel() {
       ? `今日消耗 ${formatRu(summary.blockpiToday)}${summary.blockpiTodayPct ? ` (${summary.blockpiTodayPct.text})` : ""} · 本月累计 ${formatRu(summary.blockpiMonth)}${summary.blockpiMonthPct ? ` (${summary.blockpiMonthPct.text})` : ""}`
       : null;
 
+  const showAnkrCard = Boolean(data.ankrEstimate && data.ankrEstimate.cap != null);
   const showSharedBudgetCard = Boolean(data.scanBudget?.hasNonPublic && heroBudget);
+  const heroCardCount = 2 + (showAnkrCard ? 1 : 0) + (showSharedBudgetCard ? 1 : 0);
+  const compactHero = heroCardCount === 3;
+  const heroGridClass = heroCardCount === 3 ? "lg:grid-cols-3" : "lg:grid-cols-2";
+
+  const ankrAge = formatRelativeAge(data.ankrEstimate?.at, data.now);
+  const ankrBurnText = data.ankrEstimate
+    ? data.ankrEstimate.today
+      ? `今日估算 ${formatCredits(data.ankrEstimate.today.estUnits)} (${formatCount(data.ankrEstimate.today.calls)} 次)${
+          data.ankrEstimate.month
+            ? ` · 本月 ${formatCredits(data.ankrEstimate.month.estUnits)} (${formatCount(data.ankrEstimate.month.calls)} 次)`
+            : ""
+        }`
+      : data.ankrEstimate.month
+        ? `本月估算 ${formatCredits(data.ankrEstimate.month.estUnits)} (${formatCount(data.ankrEstimate.month.calls)} 次)`
+        : null
+    : null;
+
   const scanBudgetAge = formatRelativeAge(data.scanBudget?.at, data.now);
   const scanTodayPct = formatRatioPercentage(data.scanBudget?.today?.used, data.scanBudget?.today?.cap);
   const scanBudgetBurnText = data.scanBudget
@@ -799,10 +844,10 @@ export function RpcUsagePanel() {
         </button>
       </div>
 
-      {/* Hero Section: Glanceable Remaining Quota & Self-Budget Spotlight */}
+      {/* Hero Section: Glanceable Remaining Quota, Local Estimate & Self-Budget Spotlight */}
       <section
         aria-label="RPC 套餐额度与自设预算"
-        className={`grid gap-4 ${showSharedBudgetCard ? "lg:grid-cols-3" : "lg:grid-cols-2"}`}
+        className={`grid gap-4 ${heroGridClass}`}
       >
         <QuotaSpotlightCard
           testId="rpc-quota-card-blockpi"
@@ -812,7 +857,7 @@ export function RpcUsagePanel() {
           usedLabel="已用"
           totalLabel="套餐总额"
           unit="RU"
-          compact={showSharedBudgetCard}
+          compact={compactHero}
           model={planModel}
           primaryAccent
           icon="package"
@@ -846,7 +891,7 @@ export function RpcUsagePanel() {
           usedLabel="已扣减"
           totalLabel="授权上限"
           unit="RU"
-          compact={showSharedBudgetCard}
+          compact={compactHero}
           model={grantModel}
           icon="grant"
           footerLines={[
@@ -864,6 +909,41 @@ export function RpcUsagePanel() {
           ]}
         />
 
+        {showAnkrCard && data.ankrEstimate && (
+          <QuotaSpotlightCard
+            testId="rpc-quota-card-ankr"
+            title="Ankr · 月度估算剩余额度"
+            subtitle={`${data.ankrEstimate.chains.join(" / ")} 归档节点 · 本地按调用估算（非官方余额）`}
+            heroCaption="本月估算剩余额度"
+            remainingLabel="估算剩余"
+            usedLabel="本月估算已用"
+            totalLabel="月度估算上限"
+            unit="Credits"
+            compact={compactHero}
+            model={ankrModel}
+            icon="estimate"
+            burnMeta={ankrBurnText}
+            footerLines={[
+              {
+                key: "ankr-at",
+                icon: "clock",
+                text: `本地落盘 ${formatUtcStamp(data.ankrEstimate.at)} UTC · 满 15 分钟过期`,
+                pill: ankrAge
+                  ? {
+                      label: ankrAge,
+                      tone: data.ankrEstimate.expired ? "warning" : "neutral",
+                    }
+                  : null,
+              },
+              {
+                key: "ankr-note",
+                icon: "info",
+                text: "按 200 Credits/次估算，仅供预算参考，不代表 Ankr 官方账户余额。",
+              },
+            ]}
+          />
+        )}
+
         {showSharedBudgetCard && heroBudget && data.scanBudget && (
           <QuotaSpotlightCard
             testId="rpc-quota-card-budget"
@@ -873,7 +953,7 @@ export function RpcUsagePanel() {
             usedLabel={heroBudget.slicePeriod === "today" ? "今日已用" : "本月已用"}
             totalLabel={heroBudget.slicePeriod === "today" ? "三链日上限" : "三链月上限"}
             unit="CU"
-            compact={showSharedBudgetCard}
+            compact={compactHero}
             model={heroBudget.model}
             icon="budget"
             burnMeta={scanBudgetBurnText}
@@ -1058,8 +1138,8 @@ export function RpcUsagePanel() {
           <table className="block w-full text-sm lg:table">
             <thead className="hidden border-b border-line bg-workspace-surface-raised/50 text-right text-xs font-semibold text-muted lg:table-header-group">
               <tr>
-                <th className="px-4 py-3.5 text-left">节点 / 提供商</th>
-                <th className="w-[172px] px-3 py-3.5 text-left">额度 / 占比</th>
+                <th className="px-4 py-3.5 text-left lg:min-w-[210px]">节点 / 提供商</th>
+                <th className="w-[168px] px-3 py-3.5 text-left">额度 / 占比</th>
                 {TABLE_FIELDS.map((field) => (
                   <th key={field} className="whitespace-nowrap px-2.5 py-3.5">
                     {field}
@@ -1207,7 +1287,7 @@ export function RpcUsagePanel() {
                           <span className="whitespace-nowrap">{isInactive ? "—" : cell.text}</span>
                           {!isInactive && cell.sub && (
                             <span
-                              className={`block whitespace-nowrap text-[10.5px] font-medium ${cell.subClass}`}
+                              className={`block text-[10.5px] font-medium leading-tight ${cell.subClass}`}
                             >
                               {cell.sub}
                             </span>
@@ -1254,16 +1334,16 @@ export function RpcUsagePanel() {
         </div>
         <ul className="list-disc space-y-1 pl-4 marker:text-muted/60">
           <li>
-            BlockPI 按独立采集器保守记账（RU），含 WS 通知与套餐检查，暂不含站点自身回退调用；套餐余量样本与本地授权账本各自独立。
+            BlockPI 按独立采集器保守记账（RU），含 WS 通知与套餐检查；站点侧回退调用（次）仅作副标提示，不与官方 RU 混加。套餐余量样本与本地授权账本各自独立。
           </li>
           <li>
-            多链扫描（BSC / ETH / Base）按链统计调用（含重试，排除本地拒绝）；当某链切换至 Alchemy 或自定义节点时，当月累计调用按链汇总，可能包含切换前公共节点的历史调用。
+            Ankr 由站点本地计量按每次调用 200 Credits 估算，不代表官方账户精确余额，也不与 BlockPI RU 或多链 CU 相加；仅在配置 ANKR_MONTHLY_CAP 后展示月度估算剩余百分比。
           </li>
           <li>
-            「三链自设预算」展示 BSC / ETH / Base 三链共用的自设 CU 上限剩余比例，不代表第三方账号套餐总额，也不拆分为单链独立配额；公共节点无配额上限，百分比表示同周期调用占比与报错率。
+            公共节点（PublicNode）按同链合并多链扫描与站点本地调用（单位均为次，无配额上限，百分比表示同周期调用占比与报错率）；若某链切至 Alchemy 或自定义节点，当月累计按链汇总，可能含切换前公共节点调用。
           </li>
           <li>
-            只累计有记录的时段。BlockPI 导出快照满 15 分钟、多链扫描快照超过 2 小时标记过期，跨 UTC 日或跨月缺少新快照时显示未统计。
+            「三链自设预算」展示 BSC / ETH / Base 三链共用的自设 CU 上限剩余比例，非第三方账号套餐总额。BlockPI 导出与站点本地落盘满 15 分钟、多链扫描快照满 2 小时标过期，跨 UTC 日或跨月缺新快照时显示未统计。
           </li>
         </ul>
       </footer>

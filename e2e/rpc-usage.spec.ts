@@ -10,6 +10,7 @@ function buildMockUsage(overrides: Record<string, unknown> = {}) {
     sample: { checked: BASE_NOW - 12 * 60_000, remaining: 36_420_000 },
     plan: { total: 50_000_000, expires: BASE_NOW + 30 * 86_400_000 },
     grant: { ceiling: 10_000_000, until: BASE_NOW + 4 * 86_400_000, left: 2_200_000 },
+    ankrEstimate: null,
     scanBudget: {
       at: BASE_NOW - 10 * 60_000,
       expired: false,
@@ -512,6 +513,117 @@ test("RPC quota panel gracefully handles depleted (0%), missing-period fallback 
   const baseRow = page.getByTestId("rpc-row-chain:base");
   await expect(baseRow).toContainText("该周期未统计");
   await expect(baseRow).not.toContainText("本月 0 次");
+
+  expect(errors).toEqual([]);
+});
+
+test("RPC panel displays Ankr 200M estimated cap, hides remaining % when cap is null, and shows merged PublicNode + BlockPI fallback note", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  let ankrCap: number | null = 200_000_000;
+  await page.route("**/api/rpc-usage", async (route) => {
+    const base = buildMockUsage();
+    await route.fulfill({
+      json: {
+        ...base,
+        ankrEstimate: {
+          at: BASE_NOW - 3 * 60_000,
+          since: "2026-12-01",
+          expired: false,
+          chains: ["BSC"],
+          cap: ankrCap,
+          today: { calls: 1_500, estUnits: 300_000, failures: 2, limited: 1 },
+          month: {
+            calls: 45_000,
+            estUnits: 9_000_000,
+            failures: 12,
+            limited: 3,
+            remaining: ankrCap != null ? Math.max(0, ankrCap - 9_000_000) : null,
+          },
+        },
+        rows: [
+          {
+            ...base.rows[0],
+            accountingNote: "另含站点回退调用：今日 18 次 / 本月 142 次（未计入上方 RU）",
+          },
+          {
+            id: "ankr",
+            name: "Ankr",
+            source: "BSC 归档节点 · 本地估算 (200 Credits/次)",
+            provider: "ankr",
+            chain: "bsc",
+            host: null,
+            unit: "次",
+            state: "已采集",
+            quotaKind: "ankr_estimate",
+            accountingNote:
+              ankrCap != null
+                ? "Credits 按每次调用估算，非 Ankr 官方账单余额"
+                : "Credits 按每次调用估算；未配置 ANKR_MONTHLY_CAP，不展示上限百分比",
+            since: "2026-12-01",
+            detailSince: null,
+            at: BASE_NOW - 3 * 60_000,
+            lastSuccessMs: null,
+            today: { calls: 1_500, failures: 2, limited: 1, opens: null, estUnits: 300_000, estUnit: "Credits" },
+            month: { calls: 45_000, failures: 12, limited: 3, opens: null, estUnits: 9_000_000, estUnit: "Credits" },
+          },
+          {
+            ...base.rows[2],
+            source: "PublicNode · 公共节点（全站合并）",
+          },
+          ...base.rows.slice(3),
+        ],
+      },
+    });
+  });
+
+  await loginToRpc(page);
+
+  const mainText = await page.locator("main").innerText();
+  expect(mainText).not.toMatch(/香港|Orca/i);
+
+  // 1. With 200M cap: Ankr Spotlight card is shown with explicit "估算" labels
+  const ankrCard = page.getByTestId("rpc-quota-card-ankr");
+  await expect(ankrCard).toBeVisible();
+  await expect(ankrCard).toContainText("Ankr · 月度估算剩余额度");
+  await expect(ankrCard).toContainText("估算剩余");
+  await expect(ankrCard).toContainText("95.5%");
+  await expect(ankrCard).toContainText("非官方余额");
+  await expect(ankrCard).toContainText("估算充足");
+
+  const ankrRow = page.getByTestId("rpc-row-ankr");
+  await expect(ankrRow).toContainText("月余估算 95.5%");
+  await expect(ankrRow).toContainText("估算 300K Credits · 占上限 0.2%");
+  await expect(ankrRow).toContainText("估算 9M Credits · 占上限 4.5%");
+
+  // BlockPI shows site fallback caveat without mixing into RU
+  const blockpiRow = page.getByTestId("rpc-row-blockpi");
+  await expect(blockpiRow).toContainText("125,000 RU");
+  await expect(blockpiRow).toContainText("另含站点回退调用");
+
+  // Merged PublicNode source visible
+  await expect(page.getByTestId("rpc-row-chain:bsc")).toContainText("全站合并");
+
+  for (const width of [1440, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 960 });
+    const noOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    );
+    expect(noOverflow, `ankr 200M cap no overflow at ${width}px`).toBe(true);
+  }
+
+  // 2. Without cap (ANKR_MONTHLY_CAP unset): Ankr Hero card disappears, row never shows remaining %
+  await page.setViewportSize({ width: 1440, height: 960 });
+  ankrCap = null;
+  await page.getByRole("button", { name: "刷新快照" }).click();
+  await expect(ankrCard).toHaveCount(0);
+  await expect(ankrRow).toContainText("未配置月上限");
+  await expect(ankrRow).toContainText("估算 9M Credits");
+  await expect(ankrRow).not.toContainText("月余估算");
+  await expect(ankrRow).not.toContainText("占上限");
 
   expect(errors).toEqual([]);
 });

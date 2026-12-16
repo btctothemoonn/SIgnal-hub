@@ -14,6 +14,7 @@ import { RpcMeter } from "./onchain-scan-meter.ts";
 import { ScanRpc } from "./onchain-scan-rpc.ts";
 import { buildPushPayload, payloadDigest } from "./onchain-scan-runner.ts";
 import { openScanStore } from "./onchain-scan-store.ts";
+import { RpcLocalMeter } from "./rpc-local-meter.ts";
 import { readRpcUsage } from "./rpc-usage-reader.ts";
 
 const env = { HOME: "/nonexistent", ONCHAIN_SCAN_ALCHEMY_KEY_FILE: "/nonexistent" };
@@ -263,4 +264,226 @@ test("the one-time migration only backfills covered events and does not double-c
     assert.deepEqual(totals.month, { calls: 3, failures: 3, limited: 1, opens: 1 });
   }
   store.db.close();
+});
+
+async function writeLocalBuckets(root, entries, flushedAtMs) {
+  let clock = flushedAtMs;
+  const meter = new RpcLocalMeter({ now: () => clock, log: () => {} });
+  meter.path = join(root, "market-alerts", "rpc-local-usage.sqlite");
+  meter.enabled = true;
+  for (const e of entries) {
+    clock = e.atMs;
+    const attempt = meter.begin(e.url, e.body ?? '{"jsonrpc":"2.0","id":1,"method":"eth_call"}', {
+      consumer: e.consumer ?? "watch-coin",
+      chain: e.chain,
+    });
+    if (e.failed) meter.fail(attempt, Boolean(e.limited));
+  }
+  clock = flushedAtMs;
+  assert.equal(await meter.flush(), true);
+  await meter.drain(2000);
+}
+
+test("Step 1A+1B: Ankr estimated cap/no-cap, PublicNode dual-source merge, BlockPI fallback note and other local providers", async (t) => {
+  const root = temp(t);
+  mkdirSync(join(root, "market-alerts"));
+  const now = Date.parse("2026-12-16T08:00:00Z");
+  const yesterday = now - day;
+
+  // 1. Official BlockPI RU snapshot (1000 RU today, 5000 RU month)
+  writeFileSync(
+    join(root, "rpc-blockpi.json"),
+    JSON.stringify({
+      at: now - 5 * 60_000,
+      since: Date.parse("2026-12-01T00:00:00Z"),
+      today: 1000,
+      month: 5000,
+      spent: 10_000,
+      checked: now - 10 * 60_000,
+      remaining: 45_000_000,
+      total: 50_000_000,
+      expires: now + 30 * day,
+    }),
+  );
+
+  // 2. Multi-chain scan status (all public; BSC has 10 calls today, 100 month; Base has 2 calls today)
+  const probeDb = new DatabaseSync(join(root, "market-alerts", "altcoin-probe.sqlite"));
+  const scanStore = openScanStore(":memory:");
+  let scanClock = yesterday;
+  const scanMeter = new RpcMeter(scanStore, scanBudget(env), () => scanClock);
+  for (let i = 0; i < 90; i++) scanMeter.reserve("bsc", ["eth_call"]);
+  scanClock = now - 6 * 60_000;
+  for (let i = 0; i < 10; i++) scanMeter.reserve("bsc", ["eth_call"]);
+  scanMeter.failure("bsc", ["eth_call"], "HTTP 429", "rate_limit");
+  scanMeter.reserve("base", ["eth_call"]);
+  scanMeter.reserve("base", ["eth_call"]);
+  const scanPayload = buildPushPayload(scanStore, scanMeter, env, scanClock);
+  assert.equal(applyOnchainIngest(probeDb, JSON.stringify(scanPayload), scanClock).status, 200);
+
+  // 3. Site-side local meter: Ankr (BSC), PublicNode (BSC + ETH), BlockPI fallback (BSC), dRPC, Alchemy, custom
+  const flushedAt = now - 4 * 60_000;
+  await writeLocalBuckets(
+    root,
+    [
+      // Yesterday Ankr x 2 (400 Credits)
+      { atMs: yesterday, url: "https://rpc.ankr.com/bsc/secret", chain: "bsc" },
+      { atMs: yesterday, url: "https://rpc.ankr.com/bsc/secret", chain: "bsc" },
+      // Today Ankr x 3 (600 Credits; 1 limited failure)
+      { atMs: flushedAt, url: "https://rpc.ankr.com/bsc/secret", chain: "bsc" },
+      { atMs: flushedAt, url: "https://rpc.ankr.com/bsc/secret", chain: "bsc" },
+      { atMs: flushedAt, url: "https://rpc.ankr.com/bsc/secret", chain: "bsc", failed: true, limited: true },
+      // PublicNode BSC (1 yesterday + 4 today; 1 failure) + ETH (2 today, scan has no ETH data)
+      { atMs: yesterday, url: "https://bsc-rpc.publicnode.com", chain: "bsc" },
+      { atMs: flushedAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc" },
+      { atMs: flushedAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc" },
+      { atMs: flushedAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc" },
+      { atMs: flushedAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc", failed: true, limited: false },
+      { atMs: flushedAt, url: "https://ethereum-rpc.publicnode.com", chain: "ethereum" },
+      { atMs: flushedAt, url: "https://ethereum-rpc.publicnode.com", chain: "ethereum" },
+      // BlockPI site fallback (3 calls today -> must NOT be added to RU!)
+      { atMs: flushedAt, url: "https://bsc.blockpi.network/v1/rpc/secret", chain: "bsc" },
+      { atMs: flushedAt, url: "https://bsc.blockpi.network/v1/rpc/secret", chain: "bsc" },
+      { atMs: flushedAt, url: "https://bsc.blockpi.network/v1/rpc/secret", chain: "bsc", failed: true, limited: true },
+      // Other local providers: dRPC, site Alchemy, site custom
+      { atMs: flushedAt, url: "https://lb.drpc.org/ogrpc?network=bsc", chain: "bsc" },
+      {
+        atMs: flushedAt,
+        url: "https://bnb-mainnet.g.alchemy.com/v2/secret",
+        chain: "bsc",
+        body: '{"jsonrpc":"2.0","id":1,"method":"eth_getLogs"}',
+      },
+      { atMs: flushedAt, url: "https://my-node.example.org/rpc", chain: "bsc" },
+    ],
+    flushedAt,
+  );
+
+  // With ANKR_MONTHLY_CAP = 200,000,000 Credits
+  const withCap = readRpcUsage(now, root, { ANKR_MONTHLY_CAP: "200000000" });
+  for (const row of withCap.rows) {
+    assert.equal(/香港|Orca/i.test(`${row.name} ${row.source} ${row.accountingNote ?? ""}`), false);
+  }
+
+  assert.equal(withCap.ankrEstimate?.cap, 200_000_000);
+  assert.equal(withCap.ankrEstimate?.expired, false);
+  assert.equal(withCap.ankrEstimate?.today?.calls, 3);
+  assert.equal(withCap.ankrEstimate?.today?.estUnits, 600);
+  assert.equal(withCap.ankrEstimate?.month?.calls, 5);
+  assert.equal(withCap.ankrEstimate?.month?.estUnits, 1000);
+  assert.equal(withCap.ankrEstimate?.month?.remaining, 199_999_000);
+
+  const ankrRow = withCap.rows.find((r) => r.id === "ankr");
+  assert.equal(ankrRow?.state, "已采集");
+  assert.equal(ankrRow?.quotaKind, "ankr_estimate");
+  assert.equal(ankrRow?.today?.calls, 3);
+  assert.equal(ankrRow?.today?.estUnits, 600);
+  assert.equal(ankrRow?.today?.failures, 1);
+  assert.equal(ankrRow?.today?.limited, 1);
+  assert.equal(ankrRow?.month?.calls, 5);
+  assert.equal(ankrRow?.month?.estUnits, 1000);
+  assert.match(ankrRow?.accountingNote ?? "", /估算/);
+
+  // BlockPI official RU stays untouched (1000 / 5000), fallback calls appear in accountingNote only
+  const blockpiRow = withCap.rows.find((r) => r.id === "blockpi");
+  assert.equal(blockpiRow?.today?.calls, 1000);
+  assert.equal(blockpiRow?.month?.calls, 5000);
+  assert.match(blockpiRow?.accountingNote ?? "", /站点回退调用/);
+  assert.match(blockpiRow?.accountingNote ?? "", /今日 3 次/);
+  assert.match(blockpiRow?.accountingNote ?? "", /未计入上方 RU/);
+
+  // PublicNode BSC merged (scan 10 + local 4 = 14 today; scan 100 + local 5 = 105 month; failures 1 + 1 = 2)
+  const bscRow = withCap.rows.find((r) => r.id === "chain:bsc");
+  assert.equal(bscRow?.state, "已采集");
+  assert.equal(bscRow?.today?.calls, 14);
+  assert.equal(bscRow?.month?.calls, 105);
+  assert.equal(bscRow?.today?.failures, 2);
+  assert.equal(bscRow?.today?.limited, 1);
+  assert.equal(bscRow?.today?.opens, 0);
+  assert.match(bscRow?.source ?? "", /全站合并/);
+
+  // PublicNode ETH: scan has no ETH reading, local has 2 -> must NOT be zeroed out
+  const ethRow = withCap.rows.find((r) => r.id === "chain:ethereum");
+  assert.equal(ethRow?.state, "已采集");
+  assert.equal(ethRow?.today?.calls, 2);
+  assert.equal(ethRow?.month?.calls, 2);
+
+  // Other local providers surfaced cleanly
+  const drpcRow = withCap.rows.find((r) => r.id === "drpc");
+  assert.equal(drpcRow?.state, "已采集");
+  assert.equal(drpcRow?.today?.calls, 1);
+  const localAlchemy = withCap.rows.find((r) => r.id === "local:alchemy");
+  assert.equal(localAlchemy?.today?.calls, 1);
+  assert.equal(localAlchemy?.today?.estUnits, 60);
+  assert.equal(localAlchemy?.today?.estUnit, "CU");
+  const localCustom = withCap.rows.find((r) => r.id === "local:custom");
+  assert.equal(localCustom?.today?.calls, 1);
+
+  // Without ANKR_MONTHLY_CAP (even within 60s cache window): cap MUST be null, never leaked
+  const withoutCap = readRpcUsage(now + 1000, root, { ANKR_MONTHLY_CAP: "" });
+  assert.equal(withoutCap.ankrEstimate?.cap, null);
+  assert.equal(withoutCap.ankrEstimate?.month?.remaining, null);
+
+  // Stale & cross-UTC-day (same month): local expired (>15m) & rolled over -> today=null, month preserved
+  const nextDay = Date.parse("2026-12-17T01:00:00Z");
+  const rolled = readRpcUsage(nextDay, root, { ANKR_MONTHLY_CAP: "200000000" });
+  assert.equal(rolled.ankrEstimate?.expired, true);
+  assert.equal(rolled.ankrEstimate?.today, null);
+  assert.equal(rolled.ankrEstimate?.month?.calls, 5);
+  assert.equal(rolled.rows.find((r) => r.id === "ankr")?.state, "已过期");
+  assert.equal(rolled.rows.find((r) => r.id === "ankr")?.today, null);
+  assert.equal(rolled.rows.find((r) => r.id === "chain:bsc")?.state, "已过期");
+  assert.equal(rolled.rows.find((r) => r.id === "chain:bsc")?.today, null);
+  assert.equal(rolled.rows.find((r) => r.id === "chain:bsc")?.month?.calls, 105);
+
+  probeDb.close();
+  scanStore.db.close();
+});
+
+test("Step 1A+1B: PublicNode partial-stale merge keeps fresh side alive and isolates site PublicNode when scan is Alchemy", async (t) => {
+  const root = temp(t);
+  mkdirSync(join(root, "market-alerts"));
+  const now = Date.parse("2026-12-16T08:00:00Z");
+  const yesterday = now - day;
+
+  // Scan expired yesterday (same month) with 50 BSC calls
+  const probeDb = new DatabaseSync(join(root, "market-alerts", "altcoin-probe.sqlite"));
+  const scanStore = openScanStore(":memory:");
+  let scanClock = yesterday;
+  const scanMeter = new RpcMeter(scanStore, scanBudget(env), () => scanClock);
+  for (let i = 0; i < 50; i++) scanMeter.reserve("bsc", ["eth_call"]);
+  const stalePayload = buildPushPayload(scanStore, scanMeter, env, scanClock);
+  assert.equal(applyOnchainIngest(probeDb, JSON.stringify(stalePayload), scanClock).status, 200);
+
+  // Local meter fresh today with 7 BSC PublicNode calls
+  const flushedAt = now - 2 * 60_000;
+  await writeLocalBuckets(
+    root,
+    Array.from({ length: 7 }, () => ({ atMs: flushedAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc" })),
+    flushedAt,
+  );
+
+  const partial = readRpcUsage(now, root, {});
+  const bsc = partial.rows.find((r) => r.id === "chain:bsc");
+  assert.equal(bsc?.state, "已采集");
+  assert.equal(bsc?.today?.calls, 7);
+  assert.equal(bsc?.month?.calls, 57);
+  assert.match(bsc?.accountingNote ?? "", /多链扫描快照已过期/);
+
+  // Now switch scan to Alchemy on BSC -> site PublicNode BSC must appear as separate row, never merged into Alchemy!
+  scanClock = now - 60_000;
+  scanMeter.reserve("bsc", ["eth_call"]);
+  const alchemyEnv = { ...env, ALCHEMY_API_KEY: "alchemy_demo_key_12345678" };
+  const alchemyPayload = buildPushPayload(scanStore, scanMeter, alchemyEnv, scanClock);
+  assert.equal(applyOnchainIngest(probeDb, JSON.stringify(alchemyPayload), scanClock).status, 200);
+
+  const separated = readRpcUsage(now + 61_000, root, {});
+  const bscAlchemy = separated.rows.find((r) => r.id === "chain:bsc");
+  const bscLocalPub = separated.rows.find((r) => r.id === "local:publicnode:bsc");
+  assert.equal(bscAlchemy?.provider, "alchemy");
+  assert.equal(bscAlchemy?.quotaKind, "shared_chain");
+  assert.ok(bscLocalPub);
+  assert.equal(bscLocalPub.provider, "public");
+  assert.equal(bscLocalPub.today?.calls, 7);
+
+  probeDb.close();
+  scanStore.db.close();
 });

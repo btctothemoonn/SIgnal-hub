@@ -1,4 +1,9 @@
-import type { RpcUsage, RpcUsageRow, ScanSharedBudget } from "./rpc-usage-reader.ts";
+import type {
+  AnkrEstimateQuota,
+  RpcUsage,
+  RpcUsageRow,
+  ScanSharedBudget,
+} from "./rpc-usage-reader.ts";
 
 export type QuotaTone = "healthy" | "warning" | "critical" | "expired" | "neutral";
 export type QuotaKind = "metered" | "depleted" | "unbounded" | "zero-cap" | "missing";
@@ -67,6 +72,10 @@ export function formatRu(value?: number | null): string {
 
 export function formatCu(value?: number | null): string {
   return formatUnitCount(value, "CU");
+}
+
+export function formatCredits(value?: number | null): string {
+  return formatUnitCount(value, "Credits");
 }
 
 /** Compact shorthand (e.g. 36.42M / 850K) for large numbers so big balances scan immediately. */
@@ -194,6 +203,9 @@ export function buildQuotaCardModel(input: {
   total: number | null | undefined;
   expired: boolean;
   healthyLabel?: string;
+  warningLabel?: string;
+  criticalLabel?: string;
+  depletedLabel?: string;
   expiredLabel?: string;
   unboundedLabel?: string;
 }): QuotaCardModel {
@@ -202,6 +214,9 @@ export function buildQuotaCardModel(input: {
     total,
     expired,
     healthyLabel = "余量充足",
+    warningLabel = "余量偏低",
+    criticalLabel = "余量告急",
+    depletedLabel = "已耗尽",
     expiredLabel = "已过期",
     unboundedLabel = "未配置总额",
   } = input;
@@ -271,13 +286,13 @@ export function buildQuotaCardModel(input: {
 
   if (safeRemaining === 0) {
     capacityTone = "critical";
-    capacityLabel = "已耗尽";
+    capacityLabel = depletedLabel;
   } else if (pct.remainingPct <= QUOTA_CRITICAL_PCT) {
     capacityTone = "critical";
-    capacityLabel = "余量告急";
+    capacityLabel = criticalLabel;
   } else if (pct.remainingPct <= QUOTA_WARNING_PCT) {
     capacityTone = "warning";
-    capacityLabel = "余量偏低";
+    capacityLabel = warningLabel;
   }
 
   const tone: QuotaTone = expired ? "expired" : capacityTone;
@@ -298,6 +313,23 @@ export function buildQuotaCardModel(input: {
     fillPct: Math.max(0, Math.min(100, (safeRemaining / total) * 100)),
     expired,
   };
+}
+
+export function buildAnkrEstimateModel(ankr: AnkrEstimateQuota | null | undefined): QuotaCardModel {
+  if (!ankr || ankr.cap == null) {
+    return buildQuotaCardModel({ remaining: null, total: null, expired: Boolean(ankr?.expired) });
+  }
+  return buildQuotaCardModel({
+    remaining: ankr.month?.remaining,
+    total: ankr.cap,
+    expired: ankr.expired,
+    healthyLabel: "估算充足",
+    warningLabel: "估算偏低",
+    criticalLabel: "估算告急",
+    depletedLabel: "估算已耗尽",
+    expiredLabel: "估算快照过期",
+    unboundedLabel: "未配置上限",
+  });
 }
 
 export function buildSharedBudgetModel(
@@ -443,6 +475,7 @@ export function buildRowVisuals(
   period: "today" | "month",
   planModel: QuotaCardModel,
   budgetResult: { model: QuotaCardModel; slicePeriod: "today" | "month" | null },
+  ankrModel: QuotaCardModel = buildAnkrEstimateModel(data.ankrEstimate),
 ): Map<string, RowVisualModel> {
   const periodLabel = period === "today" ? "今日" : "本月";
 
@@ -471,6 +504,7 @@ export function buildRowVisuals(
       periodLabel,
       planModel,
       budgetResult,
+      ankrModel,
       publicTodayTotal,
       publicMonthTotal,
       scanTodayTotal,
@@ -515,6 +549,20 @@ function buildEmptyChainQuotaVisual(input: {
   };
 }
 
+function formatEstimatedUnitsSubLabel(
+  estUnits: number | null | undefined,
+  estUnit: string | null | undefined,
+  capRatio?: RatioPercentage | null,
+): string | null {
+  if (estUnits == null || !Number.isFinite(estUnits) || !estUnit) return null;
+  const compact = formatCompactNumber(estUnits);
+  const amount = compact ? `${compact} ${estUnit}` : `${formatCount(estUnits)} ${estUnit}`;
+  if (capRatio) {
+    return `估算 ${amount} · 占上限 ${capRatio.text}`;
+  }
+  return `估算 ${amount}`;
+}
+
 function buildSingleRowVisual(
   row: RpcUsageRow,
   ctx: {
@@ -523,18 +571,20 @@ function buildSingleRowVisual(
     periodLabel: string;
     planModel: QuotaCardModel;
     budgetResult: { model: QuotaCardModel; slicePeriod: "today" | "month" | null };
+    ankrModel: QuotaCardModel;
     publicTodayTotal: number;
     publicMonthTotal: number;
     scanTodayTotal: number;
     scanMonthTotal: number;
   },
 ): RowVisualModel {
-  const { data, period, periodLabel, planModel, budgetResult } = ctx;
+  const { data, period, periodLabel, planModel, budgetResult, ankrModel } = ctx;
   const stats = row[period];
   const errorRate = stats ? formatErrorRate(stats.failures, stats.calls) : null;
 
   if (row.quotaKind === "inactive") {
-    const reason = row.state === "未接入" ? "未接入统计" : "暂未启用";
+    const reason =
+      row.state === "未接入" ? "未接入统计" : row.state === "未统计" ? "暂无调用记录" : "暂未启用";
     return {
       quotaCell: {
         kind: "inactive",
@@ -588,6 +638,65 @@ function buildSingleRowVisual(
       quotaCell,
       todaySubLabel: todayPct ? `占套餐 ${todayPct.text}` : null,
       monthSubLabel: monthPct ? `占套餐 ${monthPct.text}` : null,
+      errorRate,
+    };
+  }
+
+  if (row.quotaKind === "ankr_estimate") {
+    const ankrCap = data.ankrEstimate?.cap ?? null;
+    const todayCapRatio =
+      ankrCap != null ? formatRatioPercentage(row.today?.estUnits, ankrCap) : null;
+    const monthCapRatio =
+      ankrCap != null ? formatRatioPercentage(row.month?.estUnits, ankrCap) : null;
+    const expired = row.state === "已过期";
+
+    let quotaCell: RowQuotaVisual;
+    if (ankrCap != null) {
+      if (ankrModel.remainingPct != null) {
+        quotaCell = {
+          kind: "quota",
+          tone: ankrModel.tone,
+          fillPct: ankrModel.fillPct,
+          primaryLabel: `月余估算 ${ankrModel.remainingPctText}`,
+          secondaryLabel: ankrModel.expired
+            ? "估算快照已过期 · 非官方余额"
+            : `月用估算 ${ankrModel.usedPctText} · 非官方余额`,
+          ariaLabel: `Ankr 月度估算剩余 ${ankrModel.remainingPctText}，估算已用 ${ankrModel.usedPctText}，非官方余额`,
+        };
+      } else {
+        quotaCell = {
+          kind: "missing",
+          tone: expired ? "expired" : "neutral",
+          fillPct: 0,
+          primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+          secondaryLabel: expired ? "估算月上限 · 快照已过期" : "估算月上限 · 非官方余额",
+          ariaLabel: `Ankr 月度估算${expired ? "该周期未统计，快照已过期" : "未统计"}`,
+        };
+      }
+    } else if (stats == null) {
+      quotaCell = {
+        kind: "missing",
+        tone: expired ? "expired" : "neutral",
+        fillPct: 0,
+        primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+        secondaryLabel: expired ? "未配置月上限 · 快照已过期" : "未配置月上限 · 本地估算",
+        ariaLabel: `Ankr ${expired ? "该周期未统计，快照已过期" : "未配置月上限"}`,
+      };
+    } else {
+      quotaCell = {
+        kind: "unconfigured",
+        tone: expired ? "expired" : "neutral",
+        fillPct: 0,
+        primaryLabel: stats.calls === 0 ? `${periodLabel} 0 次` : "未配置月上限",
+        secondaryLabel: expired ? "本地估算用量 · 快照已过期" : "仅展示本地估算用量",
+        ariaLabel: `Ankr 未配置月上限，仅展示本地估算用量`,
+      };
+    }
+
+    return {
+      quotaCell,
+      todaySubLabel: formatEstimatedUnitsSubLabel(row.today?.estUnits, row.today?.estUnit, todayCapRatio),
+      monthSubLabel: formatEstimatedUnitsSubLabel(row.month?.estUnits, row.month?.estUnit, monthCapRatio),
       errorRate,
     };
   }
@@ -653,6 +762,37 @@ function buildSingleRowVisual(
       quotaCell,
       todaySubLabel: todayShare ? `占公共 ${todayShare.text}` : null,
       monthSubLabel: monthShare ? `占公共 ${monthShare.text}` : null,
+      errorRate,
+    };
+  }
+
+  if (row.quotaKind === "local_other") {
+    const expired = row.state === "已过期";
+    const scopeLabel = row.today?.estUnit ? "未配置上限 · 本地估算" : "无配额上限";
+    const scopeWithFreshness = expired ? `${scopeLabel} · 快照已过期` : scopeLabel;
+    const quotaCell: RowQuotaVisual =
+      stats == null
+        ? {
+            kind: "missing",
+            tone: expired ? "expired" : "neutral",
+            fillPct: 0,
+            primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+            secondaryLabel: scopeWithFreshness,
+            ariaLabel: `${row.name}${row.state === "未统计" ? "未统计" : "该周期未统计"}`,
+          }
+        : {
+            kind: "unbounded_empty",
+            tone: expired ? "expired" : "neutral",
+            fillPct: 0,
+            primaryLabel: stats.calls === 0 ? `${periodLabel} 0 次` : "无配额上限",
+            secondaryLabel: expired ? "站点本地计量 · 快照已过期" : "站点本地计量",
+            ariaLabel: `${row.name}站点本地计量，无配额上限`,
+          };
+
+    return {
+      quotaCell,
+      todaySubLabel: formatEstimatedUnitsSubLabel(row.today?.estUnits, row.today?.estUnit),
+      monthSubLabel: formatEstimatedUnitsSubLabel(row.month?.estUnits, row.month?.estUnit),
       errorRate,
     };
   }
