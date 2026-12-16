@@ -19,9 +19,17 @@ function decoded(value: string) {
   return available(() => decodeURIComponent(value)) ?? value;
 }
 
+// Exact diagnostic names only. Never exempt a path segment from credential discovery.
+const DIAGNOSTIC_ERROR_NAMES = new Set([
+  "TransactionNotFoundError", "TimeoutError", "AbortError", "TypeError", "RangeError", "SyntaxError", "FetchError", "RpcError",
+  "AiProvidersBlockedError", "BinanceConfigError", "BinanceNetworkError", "BinanceUpstreamError", "EqnUpstreamError",
+  "MarketAlertDeliveryError", "NewAccountRateLimit", "PushEnrollmentError", "QuotaExceededError", "ScanBudgetError",
+  "TigerConfigError", "TigerSdkError", "TigerUpstreamError", "TrackedHoldingUpstreamError", "TradeHttpError",
+  "ExchangeFailure", "ReaderStop", "TradeError",
+]);
+
 function isDiagnostic(value: string) {
-  return /^0x[0-9a-f]+$/i.test(value) || /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value)
-    || /^[A-Za-z][A-Za-z0-9]*(?:Error|Exception)$/.test(value);
+  return /^0x[0-9a-f]+$/i.test(value) || /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value);
 }
 
 // Apply heuristics only to unknown strings. Exact configured credentials take priority.
@@ -142,7 +150,8 @@ function maskText(text: string, known: string[], previous?: ReturnType<typeof di
     if (hidden > 0) text = gap + "***" + rest.slice(hidden);
     else if (previous.possibleWrap) {
       const token = /^([\w+-]+=*)(?=$|[\s,;)'"\]}])/.exec(rest)?.[0];
-      if (token && token.length >= MIN_SECRET && /[a-z][A-Z]/.test(token) && /\d/.test(token) && !isDiagnostic(token)) {
+      if (token && token.length >= MIN_SECRET && /[a-z][A-Z]/.test(token) && /\d/.test(token)
+          && !isDiagnostic(token) && !DIAGNOSTIC_ERROR_NAMES.has(token)) {
         text = gap + "***" + rest.slice(token.length);
       }
     }
@@ -151,7 +160,8 @@ function maskText(text: string, known: string[], previous?: ReturnType<typeof di
   return text
     .replace(/((?:key|token|auth|secret)(?:=|%(?:25)?3d|\\u003d))[^&\s"']+/gi, "$1***")
     .replace(/(\/(?:v[23]|v1\/rpc)\/)[A-Za-z0-9_-]+/gi, "$1***")
-    .replace(/([A-Za-z0-9_+-]{24,})={0,2}/g, (match, token) => looksLikeKey(token) ? "***" : match);
+    .replace(/([A-Za-z0-9_+-]{24,})={0,2}/g, (match, token) =>
+      !DIAGNOSTIC_ERROR_NAMES.has(match) && looksLikeKey(token) ? "***" : match);
 }
 
 /** Sanitize before truncating. Keep diagnostic hosts out of the token matcher. */

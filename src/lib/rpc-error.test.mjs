@@ -20,7 +20,12 @@ import { runWatchCoinCycle } from "./watch-coin-worker.ts";
 const ankr = "https://rpc.ankr.com/bsc/AnkrKey_Z-91";
 const blockpi = "https://bsc.blockpi.network/v1/rpc/BlockPi-Key_29";
 const drpc = "https://lb.drpc.org/ogrpc?network=bsc&dkey=dRpc_7#secret";
-const env = { HOME: "/nonexistent", WATCH_COIN_BSC_RPC: ankr + "," + blockpi, PROBE_ETH_RPC: drpc, ONCHAIN_SCAN_BASE_RPC: "short_9" };
+const errorKey = "q7Tn5vLp92Xa4Hs8Qb6Cz3WrError";
+const exceptionToken = "Z9hD7mLf06Rk3Dy5Jc4Bu1QsException";
+const env = {
+  HOME: "/nonexistent", WATCH_COIN_BSC_RPC: ankr + "," + blockpi, PROBE_ETH_RPC: drpc, ONCHAIN_SCAN_BASE_RPC: "short_9",
+  PROBE_BSC_RPC: "https://rpc.example.com/v1/" + errorKey + "/ws",
+};
 
 test("a known wrapped key is masked before punctuation or a trailing QuickNode slash", () => {
   const dotted = "https://rpc.ankr.com/bsc/MySecret.\nPartTwo123: HTTP 429";
@@ -51,8 +56,24 @@ test("only the hex digits of single and double percent escapes are case insensit
   assert.equal(redactRpcError(other, secrets), other);
 });
 
-test("custom camel-case error and exception names survive unless configured as credentials", () => {
-  for (const name of ["TransactionNotFoundError", "RpcTransportDisconnectedException", "Http2ConnectionAbortedError"]) {
+test("path credentials ending in Error are extracted even when the name is trusted in diagnostics", () => {
+  for (const key of [errorKey, "TransactionNotFoundError"]) {
+    const secrets = rpcSecrets({ ...env, PROBE_BSC_RPC: "https://rpc.example.com/v1/" + key + "/ws" });
+    assert.ok(secrets.includes(key));
+    assert.equal(redactRpcError("invalid " + key, secrets), "invalid ***");
+  }
+});
+
+test("unknown long tokens get no exemption for an Error or Exception suffix", () => {
+  for (const token of [errorKey, exceptionToken, "RpcTransportDisconnectedException", "Http2ConnectionAbortedError",
+    "TransactionNotFoundErrorExtra", "transactionNotFoundError"]) {
+    assert.equal(redactRpcError("invalid " + token, []), "invalid ***");
+  }
+});
+
+test("exact diagnostic names survive unless configured as credentials", () => {
+  for (const name of ["TransactionNotFoundError", "TimeoutError", "AbortError", "TypeError", "RangeError", "SyntaxError",
+    "FetchError", "RpcError", "TrackedHoldingUpstreamError", "MarketAlertDeliveryError"]) {
     const original = Object.assign(new Error("bad " + ankr), { name });
     const clean = redactedRpcException(original, env, [ankr]);
     assert.equal(clean.name, name);
@@ -253,7 +274,8 @@ test("market opportunity worker redacts thrown errors and completed-cycle arrays
     "market-alert-brief-worker.ts": "export const runMarketBriefCheck = () => ({ error: process.env.PROBE_ETH_RPC });",
     "market-alert-brief-types.ts": "export const MARKET_BRIEF_INTERVAL_MS = 1;",
     "market-signals-worker.ts": `export const runMarketSignalsCycle = () => ({ errors: ['short_9', ...${JSON.stringify(standalone)}.map(t => '.'.repeat(495) + t)] });`,
-    "watch-coin-worker.ts": "export const runWatchCoinCycles = () => [{ errors: [process.env.WATCH_COIN_BSC_RPC] }];",
+    "watch-coin-worker.ts": `export const runWatchCoinCycles = () => [{ errors: [process.env.WATCH_COIN_BSC_RPC,
+      "invalid ${errorKey}", "invalid ${exceptionToken}", "TransactionNotFoundError"] }];`,
     "altcoin-probe-worker.ts": "export function runAltcoinProbeCycle() { throw new Error('failed ' + process.env.PROBE_ETH_RPC); }",
     "rpc-local-meter.ts": "export function startRpcLocalMeter() {} export function stopRpcLocalMeter() {}",
   };
@@ -274,7 +296,9 @@ test("market opportunity worker redacts thrown errors and completed-cycle arrays
     const row = JSON.parse(line);
     return [row.event, row];
   }));
-  assert.deepEqual(logs["watch.coin.done"].errors, ["https://rpc.ankr.com,https://bsc.blockpi.network"]);
+  assert.deepEqual(logs["watch.coin.done"].errors, [
+    "https://rpc.ankr.com,https://bsc.blockpi.network", "invalid ***", "invalid ***", "TransactionNotFoundError",
+  ]);
   assert.deepEqual(logs["market.signals.done"].errors, ["***", ...standalone.map(() => ".".repeat(495) + "***")]);
   assert.equal(logs["market.brief.done"].error, "https://lb.drpc.org");
   assert.equal(logs["altcoin.probe.error"].error, "failed https://lb.drpc.org");
@@ -344,10 +368,10 @@ test("watch cycle and SQLite contain only sanitized error details, including leg
   const store = openWatchCoinStore(config.WATCH_COIN_DB);
   t.after(() => store.close());
   const fetchImpl = async (_url, init) => init?.body
-    ? Response.json({ error: { message: "invalid access to " + blockpi + " short_9" } })
+    ? Response.json({ error: { message: `invalid ${errorKey} ${exceptionToken} at ${blockpi} short_9` } })
     : new Response(null, { status: 503 });
   const result = await runWatchCoinCycle({ env: config, store, fetchImpl, pushSink() {} });
-  const message = "eth_blockNumber: invalid access to https://bsc.blockpi.network ***";
+  const message = "eth_blockNumber: invalid *** *** at https://bsc.blockpi.network ***";
   assert.ok(result.errors.includes("chain: " + message), JSON.stringify(result.errors));
   assert.equal(store.readSnapshot("BTW", "chain").error, message);
   assert.doesNotMatch(JSON.stringify(result.errors), /BlockPi-Key|short_9/);
