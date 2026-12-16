@@ -3,7 +3,6 @@ import { AltcoinProbePanel } from "@/components/altcoin-probe-panel";
 import { AppShell } from "@/components/app-shell";
 import { MarketEquityBoard } from "@/components/market-equity-board";
 import { MarketRunnerBoard } from "@/components/market-runner-board";
-import { OnchainScanPanel } from "@/components/onchain-scan-panel";
 import { readProbeSnapshot } from "@/lib/altcoin-probe-worker";
 import { openOnchainDb, readOnchainSnapshot } from "@/lib/onchain-scan-ingest";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
@@ -24,8 +23,7 @@ export function MarketFocusPage({ market }: { market: FocusTab }) {
     return (
       <AppShell activeNav="alerts" subtitle="异动 · 山寨尽调" mainClassName="mx-auto min-h-0 w-full max-w-[2400px] px-3 py-3 sm:px-5 lg:py-4">
         <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2"><MarketTabs market={market} /></div>
-        <AltcoinProbePanel snapshot={readProbeSnapshotSafe()} />
-        <OnchainScanPanel snapshot={readOnchainSnapshotSafe()} />
+        <AltcoinProbePanel snapshot={readProbeSnapshotSafe()} onchainSnapshot={readOnchainSnapshotSafe()} />
       </AppShell>
     );
   }
