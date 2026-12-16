@@ -1,5 +1,6 @@
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { join } from "node:path";
+import { normalizeEqnNews } from "../src/lib/eqn-news-core";
 import { openMarketAlertsStore } from "../src/lib/market-alerts-store";
 import { usMarketState } from "../src/lib/us-market-calendar";
 import { marketSignalsDbPath, openMarketSignalsStore } from "../src/lib/market-signals";
@@ -33,7 +34,9 @@ async function setup(page: Page, options: {
   statsGate?: Promise<void>;
   onSocket?: (socket: WebSocketRoute) => void;
   tradeStatus?: TradeStatus;
+  equityStory?: NewsFeed["items"][number];
 } = {}) {
+  const items = options.equityStory ? [options.equityStory] : feed.items;
   let unlocked = false;
   const orders: Record<string, unknown>[] = [];
   let blocked: string[] = [];
@@ -60,15 +63,15 @@ async function setup(page: Page, options: {
         return { time: Math.floor(now / 300_000) * 300 - (99 - index) * 300, open, high: open + 1.5, low: open - 1.4, close: open + Math.sin(index) * .7, volume: 100 + index };
       });
       const view = url.searchParams.get("view");
-      const market: NewsMarket = { symbol, pair: venue === "binance" ? `${symbol}USDT` : symbol, venue: venue as "binance" | "hyperliquid", tradable: true, price: 150, change24h: view === "chart" ? null : 4.2, changeDayStartMs: view === "chart" ? null : Math.floor((Date.now() + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000, marketCap: view === "chart" ? null : 70e9, fdv: view === "chart" ? null : 80e9, volume24h: view === "chart" ? null : 4e9, fundingRate: view === "chart" ? null : .0001, openInterest: view === "chart" ? null : 5e8, candles: view === "stats" ? [] : candles, fetchedAt: Date.now(), error: null };
+      const market: NewsMarket = { symbol, pair: venue === "binance" ? `${symbol}USDT` : symbol, venue: venue as "binance" | "hyperliquid", tradable: !options.equityStory, price: 150, change24h: view === "chart" ? null : 4.2, changeDayStartMs: view === "chart" ? null : Math.floor((Date.now() + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000, marketCap: view === "chart" ? null : 70e9, fdv: view === "chart" ? null : 80e9, volume24h: view === "chart" ? null : 4e9, fundingRate: view === "chart" ? null : .0001, openInterest: view === "chart" ? null : 5e8, candles: view === "stats" ? [] : candles, fetchedAt: Date.now(), error: null };
       await route.fulfill({ json: market });
       return;
     }
-    if (url.pathname.endsWith("fixture-news-1")) {
-      await route.fulfill({ json: { item: feed.items[0], relatedNews: feed.items, reactions: [{ minutes: 1, change: 1.5 }, { minutes: 5, change: null }], signals: [{ title: "SOL 暴涨预警", occurredAt: new Date(now).toISOString(), url: "/alerts" }] } });
+    if (url.pathname.endsWith(items[0].id)) {
+      await route.fulfill({ json: { item: items[0], relatedNews: items, reactions: [{ minutes: 1, change: 1.5 }, { minutes: 5, change: null }], signals: [{ title: "SOL 暴涨预警", occurredAt: new Date(now).toISOString(), url: "/alerts" }] } });
       return;
     }
-    await route.fulfill({ json: { ...feed, items: feed.items.filter(item => !blocked.includes(item.source.toLowerCase())) } });
+    await route.fulfill({ json: { ...feed, items: items.filter(item => !blocked.includes(item.source.toLowerCase())) } });
   });
   await page.route("**/api/trade/**", async route => {
     const request = route.request();
@@ -85,6 +88,21 @@ async function setup(page: Page, options: {
   await expect(page).toHaveURL(/\/news$/);
   return orders;
 }
+
+test("Tradfin hashtags open the ARM and ANT charts from the same news card", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const equityStory = normalizeEqnNews({
+    no: 1002, time: now, source: "Tradfin", channels: ["tradfi"], coins: [],
+    zh: "*Arm与Anthropic达成合作，共同推进物理AI的模型硬件标准 #ARM • #ANT",
+  }, "mcp")!;
+  const orders = await setup(page, { equityStory });
+  for (const symbol of ["ARM", "ANT"]) {
+    await page.getByTitle(`查看 ${symbol} 行情`, { exact: true }).click();
+    await expect(page.getByText(`Price · ${symbol}USDT`)).toBeVisible();
+    await expect(page.locator("[data-news-chart] canvas").first()).toBeVisible();
+  }
+  expect(orders).toEqual([]);
+});
 
 test("a locked position opens its chart on desktop and mobile without trading", async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
