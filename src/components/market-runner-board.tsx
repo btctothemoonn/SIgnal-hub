@@ -332,7 +332,12 @@ function Column({ label, dot, count, badge, rule, note, empty, more, children }:
       {children.length ? <ul className="grid min-w-0 gap-3">{children}</ul>
         : <p className="rounded-xl border border-dashed border-line px-3 py-10 text-center text-sm text-muted">{empty}</p>}
       {more}
-      <p className="mt-3 rounded-lg bg-workspace-surface px-3 py-2 text-xs text-muted">{note}</p>
+      <details className="mt-3 rounded-lg bg-workspace-surface px-3 py-2 text-xs text-muted">
+        <summary className="cursor-pointer select-none font-medium text-muted hover:text-foreground">
+          查看策略口径与回测说明
+        </summary>
+        <p className="mt-1.5 leading-relaxed">{note}</p>
+      </details>
     </section>
   );
 }

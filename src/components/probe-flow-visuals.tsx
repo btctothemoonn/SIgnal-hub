@@ -349,16 +349,24 @@ export function ProbeSankeyFlow({
       ) : (
         <div className="my-2.5 grid grid-cols-2 gap-2.5" data-sankey-breakdown>
           <div
-            className={`rounded-lg border-t-2 p-2.5 ${
+            className={`rounded-lg border p-2.5 ${
               posterMode
-                ? "border-t-[#66baff] bg-[#101c18]"
-                : "border-t-blue-500 bg-workspace-surface"
+                ? "border-[#26332d] bg-[#101c18]"
+                : "border-line bg-workspace-surface"
             }`}
           >
-            <div className={`text-[11px] ${mutedText}`}>已向子钱包分发</div>
+            <div className={`flex items-center gap-1.5 text-[11px] ${mutedText}`}>
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  posterMode ? "bg-[#66baff]" : "bg-info"
+                }`}
+              />
+              <span>已向子钱包分发</span>
+            </div>
             <div
               className={`mt-0.5 font-mono text-lg font-extrabold ${
-                posterMode ? "text-[#66baff]" : "text-blue-600 dark:text-blue-400"
+                posterMode ? "text-[#66baff]" : "text-info"
               }`}
             >
               {formatTokensZh(data.distributed)}
@@ -370,13 +378,21 @@ export function ProbeSankeyFlow({
 
           {data.toExchange > 0 ? (
             <div
-              className={`rounded-lg border-t-2 p-2.5 ${
+              className={`rounded-lg border p-2.5 ${
                 posterMode
-                  ? "border-t-[#ff7376] bg-[#101c18]"
-                  : "border-t-danger bg-workspace-surface"
+                  ? "border-[#26332d] bg-[#101c18]"
+                  : "border-line bg-workspace-surface"
               }`}
             >
-              <div className={`text-[11px] ${mutedText}`}>源地址另转交易所</div>
+              <div className={`flex items-center gap-1.5 text-[11px] ${mutedText}`}>
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    posterMode ? "bg-[#ff7376]" : "bg-danger"
+                  }`}
+                />
+                <span>源地址另转交易所</span>
+              </div>
               <div
                 className={`mt-0.5 font-mono text-lg font-extrabold ${
                   posterMode ? "text-[#ff7376]" : "text-danger"
@@ -390,13 +406,21 @@ export function ProbeSankeyFlow({
 
           {data.otherOut > 0 ? (
             <div
-              className={`rounded-lg border-t-2 p-2.5 ${
+              className={`rounded-lg border p-2.5 ${
                 posterMode
-                  ? "border-t-[#facc15] bg-[#101c18]"
-                  : "border-t-warning bg-workspace-surface"
+                  ? "border-[#26332d] bg-[#101c18]"
+                  : "border-line bg-workspace-surface"
               }`}
             >
-              <div className={`text-[11px] ${mutedText}`}>源地址其他转出</div>
+              <div className={`flex items-center gap-1.5 text-[11px] ${mutedText}`}>
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    posterMode ? "bg-[#facc15]" : "bg-warning"
+                  }`}
+                />
+                <span>源地址其他转出</span>
+              </div>
               <div
                 className={`mt-0.5 font-mono text-lg font-extrabold ${
                   posterMode ? "text-[#facc15]" : "text-warning"
@@ -409,14 +433,22 @@ export function ProbeSankeyFlow({
           ) : null}
 
           <div
-            className={`rounded-lg border-t-2 p-2.5 ${
+            className={`rounded-lg border p-2.5 ${
               posterMode
-                ? "border-t-[#c1fa53] bg-[#101c18]"
-                : "border-t-accent bg-workspace-surface"
+                ? "border-[#26332d] bg-[#101c18]"
+                : "border-line bg-workspace-surface"
             }`}
           >
-            <div className={`text-[11px] ${mutedText}`}>
-              源地址 {data.sourceAddress ? shortHex(data.sourceAddress) : ""} 剩余
+            <div className={`flex items-center gap-1.5 text-[11px] ${mutedText}`}>
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  posterMode ? "bg-[#c1fa53]" : "bg-accent"
+                }`}
+              />
+              <span>
+                源地址 {data.sourceAddress ? shortHex(data.sourceAddress) : ""} 剩余
+              </span>
             </div>
             <div
               className={`mt-0.5 font-mono text-lg font-extrabold ${
@@ -581,17 +613,21 @@ export function ProbeCaseFlowSummary({ item }: { item: ProbeCase }) {
         </span>
       </div>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        <div className={`rounded-lg border border-line border-t-2 ${borderAccent} bg-workspace-surface px-3 py-2.5`}>
-          <div className="text-[11px] font-medium text-muted">
-            {amountLabel}
+        <div className="rounded-lg border border-line bg-workspace-surface px-3 py-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted">
+            <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${borderAccent.replace("border-t-", "bg-")}`} />
+            <span>{amountLabel}</span>
           </div>
           <div className={`mt-0.5 font-mono text-lg font-extrabold tabular-nums ${amountColor}`}>
             {item.dispersals?.length ? formatLedgerTokens(item.amountTokens) : formatTokensZh(item.amountTokens)}
           </div>
           <div className="mt-0.5 text-[11.5px] text-muted">{formatApproxUsdZh(item.amountUsd)}</div>
         </div>
-        <div className="rounded-lg border border-line border-t-2 border-t-accent bg-workspace-surface px-3 py-2.5">
-          <div className="text-[11px] font-medium text-muted">关键流向路径</div>
+        <div className="rounded-lg border border-line bg-workspace-surface px-3 py-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted">
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-accent" />
+            <span>关键流向路径</span>
+          </div>
           <div className="mt-0.5 break-words text-sm font-bold text-foreground">
             {firstHop && keyHop
               ? firstHop === keyHop

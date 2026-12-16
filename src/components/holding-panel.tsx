@@ -1437,15 +1437,21 @@ export function HoldingPanel() {
   const refreshTracked = useHoldingRefresh(activeHoldingView === "tracked-accounts", loadTracked);
 
   const isBusy = state === "loading" || state === "refreshing";
+  const isUnconfigured =
+    state === "error" &&
+    !snapshot &&
+    Boolean(error && /请先配置.*API Key|未配置.*API/i.test(error));
   const hasWarnings = Boolean(snapshot?.warnings.length);
-  const statusTone =
-    state === "error"
+  const statusTone = isUnconfigured
+    ? "border-line/70 bg-workspace-surface-raised text-muted"
+    : state === "error"
       ? "border-danger/30 bg-danger-soft text-danger"
       : hasWarnings
         ? "border-warning/30 bg-warning-soft text-warning"
         : "border-success/30 bg-success-soft text-success";
-  const statusLabel =
-    state === "error"
+  const statusLabel = isUnconfigured
+    ? "待配置"
+    : state === "error"
       ? "异常"
       : isBusy
         ? "同步中"
@@ -1586,8 +1592,27 @@ export function HoldingPanel() {
 
       <div className="space-y-3 p-3 sm:space-y-4 sm:p-4">
 
-      {error ? (
-        <div className="rounded-md border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger">
+      {isUnconfigured ? (
+        <div className="rounded-lg border border-line/70 bg-workspace-surface px-4 py-5">
+          <p className="text-sm font-semibold text-foreground">
+            尚未配置 Binance 只读 API Key
+          </p>
+          <p className="mt-1 text-xs leading-5 text-muted">
+            绑定只读密钥后可自动同步现货与 U 本位合约仓位、成本线和风控预警（仅需读取权限，无需交易或提现权限）。
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setSaveError(null);
+              setApiDialogOpen(true);
+            }}
+            className="mt-3 inline-flex h-9 items-center justify-center rounded-md bg-brand px-3.5 text-xs font-semibold text-brand-contrast transition-opacity hover:opacity-90"
+          >
+            立即配置只读 API
+          </button>
+        </div>
+      ) : error ? (
+        <div role="alert" className="rounded-md border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger">
           {error}
         </div>
       ) : null}
@@ -1638,17 +1663,28 @@ export function HoldingPanel() {
       ) : null}
 
       {apiDialogOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/72 px-3 backdrop-blur-sm">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="holding-api-dialog-title"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setApiDialogOpen(false);
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setApiDialogOpen(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-background/72 px-3 backdrop-blur-sm"
+        >
           <form
             onSubmit={saveApiCredentials}
             className="w-full max-w-lg rounded-md border border-line/80 bg-panel-strong shadow-2xl"
           >
             <div className="flex items-center justify-between gap-3 border-b border-line/70 px-4 py-3">
               <div>
-                <div className="text-xs font-semibold uppercase tracking-normal text-info">
+                <div className="text-xs font-semibold uppercase tracking-normal text-accent">
                   Binance
                 </div>
-                <h3 className="text-base font-semibold text-foreground">
+                <h3 id="holding-api-dialog-title" className="text-base font-semibold text-foreground">
                   添加 API
                 </h3>
               </div>
@@ -1710,7 +1746,7 @@ export function HoldingPanel() {
               <button
                 type="submit"
                 disabled={saveState === "saving"}
-                className="inline-flex h-9 items-center justify-center rounded-md border border-info/30 bg-info px-3 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-info/90 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex h-9 items-center justify-center rounded-md bg-brand px-3.5 text-xs font-semibold text-brand-contrast shadow-sm transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {saveState === "saving" ? "保存中..." : "保存并刷新"}
               </button>

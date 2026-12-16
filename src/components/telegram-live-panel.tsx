@@ -352,7 +352,7 @@ export function TelegramLivePanel({ initialSnapshot }: Props) {
   const tone = streamTone[streamStatus.state];
 
   return (
-    <section className="rounded-[32px] border border-line/70 bg-panel p-5 backdrop-blur-xl sm:p-6">
+    <section className="rounded-[32px] border border-line/70 bg-panel p-5 sm:p-6">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-xs font-medium uppercase tracking-[0.28em] text-muted">

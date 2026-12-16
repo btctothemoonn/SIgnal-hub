@@ -977,13 +977,15 @@
   border-radius: 12px;
   font-weight: 600;
   background: var(--success);
-  color: #051b13;
+  color: var(--success-contrast, #051b13);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
   transition: filter 0.15s, transform 0.1s;
 }
-.longButton:hover:not(:disabled),
-.shortButton:hover:not(:disabled) {
-  filter: brightness(1.06);
+@media (hover: hover) {
+  .longButton:hover:not(:disabled),
+  .shortButton:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
 }
 .longButton:active:not(:disabled),
 .shortButton:active:not(:disabled) {
@@ -991,7 +993,7 @@
 }
 .shortButton {
   background: var(--danger);
-  color: #24070c;
+  color: var(--danger-contrast, #24070c);
 }
 .tradeGate {
   border-top: 1px solid var(--news-border);
@@ -1618,6 +1620,20 @@
     position: sticky;
     top: 56px;
     z-index: 48;
+  }
+  .search input,
+  .preferences select,
+  .tradeForm input,
+  .newsTerminal select {
+    font-size: 16px;
+    min-height: 36px;
+  }
+  .search kbd {
+    display: none;
+  }
+  .iconButton {
+    width: 38px;
+    height: 38px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

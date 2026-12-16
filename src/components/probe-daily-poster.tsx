@@ -1054,8 +1054,11 @@ export function ProbeDailyPoster({
 
           {/* Optional day verdict */}
           {dayVerdict ? (
-            <div className="mt-4 rounded-xl border border-[#26332d] border-l-4 border-l-orange-400 bg-[#101815] px-3.5 py-2.5">
-              <div className="text-[11px] font-bold text-orange-400">今日判断</div>
+            <div className="mt-4 rounded-xl border border-warning/35 bg-[#101815] px-3.5 py-2.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-warning">
+                <span aria-hidden="true" className="h-2 w-2 rounded-full bg-warning" />
+                <span>今日判断</span>
+              </div>
               <p className="mt-1 text-xs leading-relaxed text-[#dae3de]">{dayVerdict}</p>
             </div>
           ) : null}

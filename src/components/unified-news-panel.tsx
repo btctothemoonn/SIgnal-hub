@@ -735,6 +735,7 @@ export function UnifiedNewsPanel({
     [storedAuthorFavorites],
   );
   const [authorMenuOpen, setAuthorMenuOpen] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [authorSearch, setAuthorSearch] = useState("");
   const [readItems, setReadItems] = useState<Set<string>>(new Set());
   // Read marks survive a reload: loaded once after mount, saved whenever they change.
@@ -1879,7 +1880,7 @@ export function UnifiedNewsPanel({
       className={[
         "relative min-w-0 overflow-hidden rounded-lg border border-workspace-line-strong bg-workspace-surface shadow-[0_16px_40px_-32px_rgba(15,23,42,0.28)]",
         rail
-          ? "lg:sticky lg:top-[5.25rem] lg:flex lg:h-[calc(100vh-6rem)] lg:min-h-0 lg:flex-col"
+          ? "lg:sticky lg:top-[5.25rem] lg:flex lg:h-[calc(100dvh-6rem)] lg:min-h-0 lg:flex-col"
           : "",
         className,
       ]
@@ -1946,7 +1947,7 @@ export function UnifiedNewsPanel({
                     <span className="inline-flex min-w-0 max-w-full items-center justify-center overflow-hidden">
                       <span className="truncate sm:hidden">{tab.shortLabel}</span>
                       <span className="hidden truncate sm:inline">{tab.label}</span>
-                      <span className="ml-1 shrink-0 opacity-50">
+                      <span className="ml-1 shrink-0 text-muted">
                         {formatMetric(tab.count)}
                       </span>
                     </span>
@@ -1966,7 +1967,11 @@ export function UnifiedNewsPanel({
             </div>
           </div>
 
-          <div className="mt-2 grid grid-cols-5 gap-1 rounded-lg border border-workspace-line-strong bg-workspace-canvas p-1">
+          <div
+            className={`${
+              mobileFiltersOpen ? "grid" : "hidden sm:grid"
+            } mt-2 grid-cols-5 gap-1 rounded-lg border border-workspace-line-strong bg-workspace-canvas p-1`}
+          >
             {SIGNAL_FEED_RANGE_OPTIONS.map((option) => {
               const selected = option.id === feedRange;
               return (
@@ -1988,13 +1993,28 @@ export function UnifiedNewsPanel({
           </div>
 
           <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(13rem,18rem)]">
-            <input
-              type="text"
-              placeholder="搜索关键词..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="h-9 w-full rounded-md border border-workspace-line-strong bg-workspace-surface px-3 text-xs text-foreground placeholder:text-muted/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent-soft"
-            />
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                aria-label="搜索关键词"
+                placeholder="搜索关键词..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="h-9 min-w-0 flex-1 rounded-md border border-workspace-line-strong bg-workspace-surface px-3 text-base text-foreground placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent-soft sm:text-xs"
+              />
+              <button
+                type="button"
+                aria-expanded={mobileFiltersOpen}
+                onClick={() => setMobileFiltersOpen((open) => !open)}
+                className={`inline-flex h-9 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors sm:hidden ${
+                  mobileFiltersOpen
+                    ? "border-accent/40 bg-accent-soft text-foreground"
+                    : "border-workspace-line-strong bg-workspace-surface text-muted hover:text-foreground"
+                }`}
+              >
+                筛选{mobileFiltersOpen ? " ▴" : " ▾"}
+              </button>
+            </div>
             <div ref={authorMenuRef} className="relative">
               <button
                 type="button"
@@ -2039,7 +2059,7 @@ export function UnifiedNewsPanel({
                       placeholder="搜索博主或频道"
                       value={authorSearch}
                       onChange={(event) => setAuthorSearch(event.target.value)}
-                      className="h-8 w-full rounded-md border border-workspace-line-strong bg-workspace-surface px-2 text-xs text-foreground focus:border-accent focus:outline-none"
+                      className="h-9 w-full rounded-md border border-workspace-line-strong bg-workspace-surface px-2 text-base text-foreground focus:border-accent focus:outline-none sm:h-8 sm:text-xs"
                     />
                   </div>
                   <button
@@ -2135,7 +2155,11 @@ export function UnifiedNewsPanel({
           </div>
         </div>
 
-        <div className="border-t border-workspace-line-strong/70 px-2.5 py-1.5 text-[11px] text-muted">
+        <div
+          className={`${
+            mobileFiltersOpen ? "block" : "hidden sm:block"
+          } border-t border-workspace-line-strong/70 px-2.5 py-1.5 text-[11px] text-muted`}
+        >
           <div
             data-signal-utility-strip
             className="flex flex-wrap items-center gap-2 whitespace-nowrap"
@@ -2187,7 +2211,14 @@ export function UnifiedNewsPanel({
               }`}
             >
               <span className="h-1.5 w-1.5 rounded-full bg-current" />
-              TG {telegramSnapshot.status}
+              TG{" "}
+              {telegramSnapshot.status === "live"
+                ? "实时"
+                : telegramSnapshot.status === "error"
+                  ? "异常"
+                  : telegramSnapshot.status === "limited"
+                    ? "限流中"
+                    : telegramSnapshot.status}
             </span>
             <button
               type="button"
@@ -2317,7 +2348,7 @@ export function UnifiedNewsPanel({
                     });
                   }
                 }}
-                className={`group relative grid scroll-mt-24 cursor-pointer grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-md border border-workspace-line-strong border-l-2 border-l-accent/50 bg-workspace-surface-raised px-2.5 py-2.5 transition-all duration-75 active:scale-[0.995] hover:border-accent/45 hover:bg-workspace-surface focus:outline-none focus:ring-2 focus:ring-accent ${
+                className={`group relative grid scroll-mt-24 cursor-pointer grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-md border border-workspace-line-strong border-l-2 border-l-accent/50 bg-workspace-surface-raised px-2.5 py-2.5 transition-colors duration-75 active:scale-[0.995] hover:border-accent/45 hover:bg-workspace-surface focus:outline-none focus:ring-2 focus:ring-accent ${
                   locatedRowIds.has(item.id)
                     ? "border-accent/70 bg-accent-soft ring-2 ring-accent/70 duration-300"
                     : ""
@@ -2630,8 +2661,14 @@ export function UnifiedNewsPanel({
           </>
         ) : (
           <div className="px-4 py-12 text-center">
-            <p className="text-sm font-medium text-foreground">没有匹配的消息</p>
-            <p className="mt-1 text-xs text-muted">尝试调整筛选条件或关键词搜索。</p>
+            <p className="text-sm font-medium text-foreground">
+              {unifiedFeed.length === 0 ? "暂无已采集信号" : "没有匹配的消息"}
+            </p>
+            <p className="mt-1 text-xs text-muted">
+              {unifiedFeed.length === 0
+                ? "可前往「设置」检查 Telegram 频道或 X 博主采集状态。"
+                : "尝试放宽时间范围、清除关键词或切换博主筛选。"}
+            </p>
           </div>
         )}
       </div>

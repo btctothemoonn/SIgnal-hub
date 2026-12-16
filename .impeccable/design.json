@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-16T17:38:00Z",
+  "title": "Design System: SignalHub",
+  "extensions": {
+    "colorMeta": {
+      "canvas-dark": {
+        "role": "neutral",
+        "displayName": "Graphite Canvas",
+        "canonical": "#14161a",
+        "tonalRamp": ["#0b0c0e", "#14161a", "#1d2026", "#252931", "#3a404c", "#646a73", "#b8bec8", "#eef0f3"]
+      },
+      "brand-lime": {
+        "role": "primary",
+        "displayName": "Signal Lime",
+        "canonical": "#c6f432",
+        "tonalRamp": ["#202c05", "#3f660c", "#5d9112", "#84cc16", "#a8e624", "#c6f432", "#dcf97a", "#f2fdd0"]
+      },
+      "danger-light": {
+        "role": "semantic",
+        "displayName": "Bearish Crimson",
+        "canonical": "#b91c1c",
+        "tonalRamp": ["#450a0a", "#7f1d1d", "#991b1b", "#b91c1c", "#dc2626", "#ef4444", "#f87171", "#fee2e2"]
+      },
+      "success-dark": {
+        "role": "semantic",
+        "displayName": "Bullish Emerald",
+        "canonical": "#4ade80",
+        "tonalRamp": ["#052e16", "#14532d", "#15803d", "#16a34a", "#22c55e", "#4ade80", "#86efac", "#dcfce7"]
+      }
+    },
+    "typographyMeta": {
+      "title": { "displayName": "Title", "purpose": "Route headings and primary card headers." },
+      "body": { "displayName": "Body", "purpose": "Signal feed copy, summaries, and readable prose." },
+      "label": { "displayName": "Label", "purpose": "Tabs, buttons, KPI labels, and filter controls." },
+      "mono-data": { "displayName": "Mono Data", "purpose": "Prices, spreads, percentages, and timestamps with tabular-nums." }
+    },
+    "shadows": [
+      { "name": "overlay-sheet", "value": "0 12px 32px rgba(0, 0, 0, 0.36)", "purpose": "Modals, mobile More sheet, and floating popovers only." }
+    ],
+    "motion": [
+      { "name": "ease-fast", "value": "150ms cubic-bezier(0.2, 0, 0, 1)", "purpose": "Color, border, and state transitions on controls." },
+      { "name": "ease-sheet", "value": "200ms cubic-bezier(0.2, 0, 0, 1)", "purpose": "Disclosure panels and mobile More drawer." }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" },
+      { "name": "xl", "value": "1280px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "High-contrast Signal Lime primary CTA used consistently in dark and light themes.",
+      "html": "<button class=\"ds-btn-primary\">保存并刷新</button>",
+      "css": ".ds-btn-primary { background: var(--brand, #c6f432); color: var(--brand-contrast, #111317); border: 0; border-radius: 12px; padding: 8px 14px; font-size: 13px; font-weight: 700; cursor: pointer; transition: filter 0.15s; } .ds-btn-primary:hover { filter: brightness(0.95); } .ds-btn-primary:focus-visible { outline: 2px solid var(--accent, #c6f432); outline-offset: 2px; }"
+    },
+    {
+      "name": "Module Card",
+      "kind": "card",
+      "refersTo": "card-module",
+      "description": "Lifted hairline-bordered module surface with leading semantic dot instead of one-sided accent borders.",
+      "html": "<div class=\"ds-card\"><div class=\"ds-card-head\"><span class=\"ds-dot\"></span><span>进所抛压</span></div><div class=\"ds-card-val\">$1.9M</div></div>",
+      "css": ".ds-card { background: var(--workspace-surface, #1d2026); color: var(--foreground, #eef0f3); border: 1px solid var(--workspace-line-strong, rgba(255,255,255,0.08)); border-radius: 16px; padding: 14px 16px; font-variant-numeric: tabular-nums; } .ds-card-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted, #8b929e); } .ds-dot { width: 7px; height: 7px; border-radius: 9999px; background: var(--danger, #f87171); } .ds-card-val { margin-top: 4px; font-size: 18px; font-weight: 700; font-family: ui-monospace, monospace; }"
+    },
+    {
+      "name": "Active Filter Pill",
+      "kind": "chip",
+      "refersTo": "chip-active",
+      "description": "Selected source or time-range pill.",
+      "html": "<button class=\"ds-chip-active\">全部</button>",
+      "css": ".ds-chip-active { background: var(--brand, #c6f432); color: var(--brand-contrast, #111317); border: 0; border-radius: 9999px; padding: 4px 12px; font-size: 12px; font-weight: 700; cursor: pointer; } .ds-chip-active:focus-visible { outline: 2px solid var(--accent, #c6f432); outline-offset: 2px; }"
+    },
+    {
+      "name": "Mobile Safe Search Input",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "16px mobile input preventing iOS Safari auto-zoom with >=4.5:1 placeholder contrast.",
+      "html": "<input class=\"ds-input\" type=\"search\" placeholder=\"搜索关键词或币种\" aria-label=\"搜索关键词或币种\" />",
+      "css": ".ds-input { width: 100%; background: var(--workspace-surface-raised, #252931); color: var(--foreground, #eef0f3); border: 1px solid var(--workspace-line-strong, rgba(255,255,255,0.08)); border-radius: 12px; padding: 8px 12px; font-size: 16px; } .ds-input::placeholder { color: var(--muted, #8b929e); } .ds-input:focus-visible { outline: 2px solid var(--accent, #c6f432); outline-offset: 2px; }"
+    },
+    {
+      "name": "Collapsed Monitor Strip",
+      "kind": "custom",
+      "refersTo": "card-module",
+      "description": "Single-line collapsible monitor strip keeping Home Signal Flow above the fold.",
+      "html": "<button class=\"ds-strip\"><span class=\"ds-strip-left\"><strong>海力士溢价</strong><span class=\"ds-badge\">+1.42%</span></span><span class=\"ds-strip-right\">展开曲线</span></button>",
+      "css": ".ds-strip { width: 100%; display: flex; align-items: center; justify-content: space-between; background: var(--workspace-surface, #1d2026); color: var(--foreground, #eef0f3); border: 1px solid var(--workspace-line-strong, rgba(255,255,255,0.08)); border-radius: 12px; padding: 8px 12px; font-size: 12px; cursor: pointer; } .ds-strip-left { display: inline-flex; align-items: center; gap: 8px; } .ds-badge { background: var(--success-soft, rgba(74,222,128,0.12)); color: var(--success, #4ade80); padding: 2px 8px; border-radius: 9999px; font-family: ui-monospace, monospace; font-weight: 700; } .ds-strip-right { color: var(--muted, #8b929e); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Graphite Trading Cockpit",
+    "overview": "SignalHub is a calm, high-density Operate-mode workstation built for rapid intraday triage across desktop and mobile. A deep graphite canvas (#14161a in dark mode, warm stone #f2f3ef in light mode) holds lifted, softly rounded modular panels separated by 1px hairline borders rather than heavy drop shadows. One electric signal-lime accent (#c6f432) carries active state and primary actions so incoming market signals and directional PnL colors never fight decorative chrome.",
+    "keyCharacteristics": [
+      "Modular graphite-and-lime surface hierarchy with zero decorative gradients or glass noise.",
+      "Global tabular-nums alignment for prices, percentages, spreads, and timestamps.",
+      "Semantic status discipline: green/red reserved for market direction and health/risk states; never overloaded for decorative tags.",
+      "Progressive disclosure for backtest notes, single-asset monitors, and operator diagnostics so live feeds stay above the fold."
+    ],
+    "rules": [
+      {
+        "name": "The One Brand Fill Rule",
+        "body": "Filled primary buttons and active pills use bg-brand text-brand-contrast in both themes; text-accent is strictly for text, icons, and hairline borders so light mode never splits between neon lime and dark olive buttons.",
+        "section": "colors"
+      },
+      {
+        "name": "The Semantic Token Rule",
+        "body": "Never hardcode raw Tailwind palette hues (blue-500, orange-400, emerald-500) or arbitrary hex colors in live UI components; map every state to --accent, --success, --warning, --danger, or --info.",
+        "section": "colors"
+      },
+      {
+        "name": "The Clean Corner Rule",
+        "body": "Never draw a thick one-sided accent border (border-t-2, border-l-4) onto a rounded card; convey category color with a leading semantic dot, badge, or full-perimeter tinted border.",
+        "section": "shapes"
+      }
+    ],
+    "dos": [
+      "Do keep body text selectable so traders can copy tickers, contract addresses, and numbers (apply select-none only to buttons and nav chrome).",
+      "Do enforce >=16px font size on mobile text inputs and >=44px height on primary touch targets.",
+      "Do guard hover-only styles with @media (hover: hover) and respect prefers-reduced-motion: reduce.",
+      "Do map backend/network failures to concise, actionable Chinese status messages and separate unconfigured setup states (待配置) from faults (异常)."
+    ],
+    "donts": [
+      "Don't put border-t-2 or border-l-4 accent strips on rounded cards.",
+      "Don't use transition-all, animate width/height, or apply backdrop-blur to opaque bg-panel surfaces.",
+      "Don't trigger navigation active state (onActivate) inside onFocus—keep keyboard focus distinct from aria-current=\"page\".",
+      "Don't ship raw English backend strings (fetch failed, Venue metadata unavailable) or server file paths to trader-facing UI."
+    ]
+  }
+}

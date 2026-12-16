@@ -59,7 +59,9 @@ export function SignalFeedFloatingNavigation({
     <nav
       data-signal-feed-floating-navigation
       aria-label="消息阅读导航"
-      className="fixed bottom-[calc(env(safe-area-inset-bottom)+5rem)] right-2 z-40 flex flex-col gap-1 lg:absolute lg:bottom-auto lg:right-1 lg:top-1/2 lg:-translate-y-1/2"
+      className={`${
+        showLatest ? "flex" : "hidden lg:flex"
+      } fixed bottom-[calc(env(safe-area-inset-bottom)+5rem)] right-2 z-40 flex-col gap-1 lg:absolute lg:bottom-auto lg:right-1 lg:top-1/2 lg:-translate-y-1/2`}
     >
       <ReadingNavigationButton
         label="回到最新消息"

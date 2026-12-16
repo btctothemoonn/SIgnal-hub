@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { primaryMobileNavItems } from "./app-shell-navigation.ts";
+import {
+  primaryMobileNavItems,
+  secondaryMobileNavItems,
+} from "./app-shell-navigation.ts";
 
 const items = [
   { key: "signals", label: "信号" },
@@ -14,10 +17,14 @@ const items = [
 
 assert.deepEqual(
   primaryMobileNavItems(items).map((item) => item.key),
-  ["signals", "alerts", "news", "intel", "holding", "watch", "review", "settings"],
+  ["signals", "alerts", "news", "holding"],
+);
+assert.deepEqual(
+  secondaryMobileNavItems(items).map((item) => item.key),
+  ["intel", "watch", "review", "settings"],
 );
 assert.deepEqual(items.map((item) => item.key), [
   "signals", "alerts", "news", "intel", "holding", "watch", "review", "settings",
 ]);
 
-console.log("ok - app shell mobile navigation shows all destinations directly in bottom bar");
+console.log("ok - app shell mobile navigation splits 8 destinations into 4 primary + 4 more");

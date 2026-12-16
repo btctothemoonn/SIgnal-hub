@@ -476,12 +476,12 @@ export function AlphaSummaryCard({
             {scopeTabs}
           </div>
 
-          <div className={compact ? "grid" : ""}>
+          <div className="flex shrink-0 items-center">
             <button
               type="button"
               disabled={busyScope === scope}
               onClick={() => void loadSummary(true, scope)}
-              className="inline-flex h-8 shrink-0 items-center justify-center rounded-lg border border-accent/45 bg-accent px-3 text-xs font-semibold text-accent-contrast shadow-sm transition-colors hover:bg-accent/90 disabled:opacity-60"
+              className="inline-flex h-8 shrink-0 items-center justify-center rounded-lg border border-accent/40 bg-accent-soft px-3 text-xs font-semibold text-accent transition-colors hover:border-accent/60 hover:bg-accent/20 disabled:opacity-60"
             >
               {busyScope === scope ? "生成中..." : "重新生成"}
             </button>

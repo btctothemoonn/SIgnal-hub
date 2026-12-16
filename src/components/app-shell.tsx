@@ -8,16 +8,21 @@ import {
   ClipboardCheck,
   Crosshair,
   LogOut,
+  MoreHorizontal,
   Newspaper,
   Radar,
   Settings,
   Sparkles,
   WalletCards,
+  X,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { DeploymentUpdateNotice } from "@/components/deployment-update-notice";
 import { SignalLogo, SignalWordmark } from "@/components/signal-logo";
-import { primaryMobileNavItems } from "@/lib/app-shell-navigation";
+import {
+  primaryMobileNavItems,
+  secondaryMobileNavItems,
+} from "@/lib/app-shell-navigation";
 import { getPushLogoutFields } from "@/lib/web-push-client";
 
 export type AppShellNavKey =
@@ -69,6 +74,8 @@ const settingsShellNavItem = shellNavItems.find(
   (item) => item.key === "settings",
 );
 const mobileShellNavItems = primaryMobileNavItems(shellNavItems);
+const mobileMoreNavItems = secondaryMobileNavItems(shellNavItems);
+const mobileMoreKeySet = new Set(mobileMoreNavItems.map((item) => item.key));
 const NAV_PENDING_TIMEOUT_MS = 1_500;
 
 const shellIconButtonClassName =
@@ -97,7 +104,6 @@ function ShellNavItem({
       aria-current={active ? "page" : undefined}
       onClick={() => onActivate(item.key)}
       onFocus={() => {
-        onActivate(item.key);
         onWarm?.(item);
       }}
       onPointerDown={() => {
@@ -106,7 +112,7 @@ function ShellNavItem({
       }}
       onPointerEnter={() => onWarm?.(item)}
       className={[
-        "group inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-full text-[13.5px] font-semibold transition-all duration-75 active:scale-[0.98]",
+        "group inline-flex h-9 shrink-0 select-none items-center justify-center gap-2 rounded-full text-[13.5px] font-semibold transition-colors duration-75 active:scale-[0.98]",
         iconOnly ? "w-9" : "px-3.5",
         active
           ? "bg-brand text-brand-contrast shadow-[0_6px_18px_-10px_var(--brand)]"
@@ -158,6 +164,7 @@ export function AppShell({
   mainClassName?: string;
 }) {
   const router = useRouter();
+  const [moreOpen, setMoreOpen] = useState(false);
   const [pendingNav, setPendingNav] = useState<{
     origin: AppShellNavKey;
     target: AppShellNavKey;
@@ -165,6 +172,16 @@ export function AppShell({
   const pendingNavTimerRef = useRef<number | null>(null);
   const displayedActiveNav =
     pendingNav?.origin === activeNav ? pendingNav.target : activeNav;
+  const isMoreActive = mobileMoreKeySet.has(displayedActiveNav);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [moreOpen]);
 
   const setPendingNavigation = (target: AppShellNavKey) => {
     if (pendingNavTimerRef.current !== null) {
@@ -210,6 +227,7 @@ export function AppShell({
         aria-label={item.label}
         aria-current={active ? "page" : undefined}
         onClick={(event) => {
+          setMoreOpen(false);
           setPendingNavigation(item.key);
           if (item.key === "intel") {
             event.preventDefault();
@@ -226,19 +244,19 @@ export function AppShell({
           if (item.key !== "intel") warmRoute(item);
         }}
         className={[
-          "group flex h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-semibold leading-tight transition-all duration-75 active:scale-[0.98]",
+          "group flex h-11 min-w-0 select-none flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-semibold leading-tight transition-colors duration-75 active:scale-[0.98]",
           active ? "text-foreground" : "text-muted hover:text-foreground",
         ].join(" ")}
       >
         <span
           className={[
-            "flex h-6 w-8 items-center justify-center rounded-full transition-colors",
+            "flex h-6 w-9 items-center justify-center rounded-full transition-colors",
             active ? "bg-brand text-brand-contrast" : "group-hover:bg-workspace-surface-raised",
           ].join(" ")}
         >
           <item.icon aria-hidden className="h-[18px] w-[18px]" />
         </span>
-        <span className="max-w-full truncate whitespace-nowrap px-[1px] leading-[15px]">{mobileLabel}</span>
+        <span className="max-w-full truncate whitespace-nowrap px-0.5 leading-[15px]">{mobileLabel}</span>
       </Link>
     );
   };
@@ -247,7 +265,7 @@ export function AppShell({
     <div
       data-mobile-command-shell
       data-workspace-shell
-      className="min-h-screen bg-workspace-canvas pb-[calc(4.25rem+env(safe-area-inset-bottom))] text-foreground lg:pb-0"
+      className="min-h-dvh bg-workspace-canvas pb-[calc(4.25rem+env(safe-area-inset-bottom))] text-foreground lg:pb-0"
     >
       <header
         data-workspace-topbar
@@ -304,17 +322,6 @@ export function AppShell({
               <StatusPill key={pill.label} {...pill} />
             ))}
             <ThemeToggle />
-            <Link
-              href="/settings"
-              title="设置"
-              aria-label="设置"
-              onFocus={warmSettingsRoute}
-              onPointerDown={warmSettingsRoute}
-              onPointerEnter={warmSettingsRoute}
-              className={`${shellIconButtonClassName} hover:border-accent/40 hover:bg-accent-soft hover:text-accent lg:hidden`}
-            >
-              <Settings aria-hidden className="h-4 w-4" />
-            </Link>
             <form action="/api/logout" method="post" className="contents" onSubmit={(event) => {
               const fields = getPushLogoutFields();
               for (const [name, value] of Object.entries(fields)) {
@@ -340,14 +347,110 @@ export function AppShell({
 
       <main className={`relative z-10 ${mainClassName}`}>{children}</main>
 
+      {moreOpen ? (
+        <div
+          className="fixed inset-0 z-40 bg-black/45 lg:hidden"
+          onClick={() => setMoreOpen(false)}
+          aria-hidden="true"
+        />
+      ) : null}
+
+      {moreOpen ? (
+        <div
+          data-testid="mobile-more-sheet"
+          role="dialog"
+          aria-label="更多页面"
+          className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-3 right-3 z-50 mx-auto max-w-md rounded-xl border border-workspace-line-strong bg-workspace-surface p-3 shadow-2xl lg:hidden"
+        >
+          <div className="mb-2 flex items-center justify-between px-1">
+            <span className="text-xs font-semibold text-muted">更多模块</span>
+            <button
+              type="button"
+              onClick={() => setMoreOpen(false)}
+              aria-label="关闭更多菜单"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-workspace-line-strong bg-workspace-surface-raised text-muted hover:border-accent/40 hover:bg-accent-soft hover:text-accent"
+            >
+              <X aria-hidden className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {mobileMoreNavItems.map((item) => {
+              const active = item.key === displayedActiveNav;
+              const mobileLabel = item.mobileLabel ?? item.label;
+              return (
+                <Link
+                  key={item.key}
+                  href={item.href}
+                  prefetch={item.key === "intel" ? false : undefined}
+                  aria-current={active ? "page" : undefined}
+                  onClick={(event) => {
+                    setMoreOpen(false);
+                    setPendingNavigation(item.key);
+                    if (item.key === "intel") {
+                      event.preventDefault();
+                      window.location.assign(item.href);
+                    }
+                  }}
+                  onFocus={() => {
+                    if (item.key !== "intel") warmRoute(item);
+                  }}
+                  onPointerDown={() => {
+                    if (item.key !== "intel") warmRoute(item);
+                  }}
+                  className={[
+                    "flex min-h-11 items-center gap-2.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors",
+                    active
+                      ? "border-transparent bg-brand text-brand-contrast"
+                      : "border-workspace-line-strong bg-workspace-surface-raised text-foreground hover:border-accent/40 hover:bg-accent-soft hover:text-accent",
+                  ].join(" ")}
+                >
+                  <item.icon aria-hidden className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{mobileLabel}</span>
+                </Link>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       <nav
         aria-label="Mobile primary navigation"
-        className="fixed bottom-0 left-0 right-0 z-50 border-t border-workspace-line-strong bg-workspace-surface/95 px-1 pb-[calc(env(safe-area-inset-bottom)+0.25rem)] pt-1 backdrop-blur-xl lg:hidden"
+        className="fixed bottom-0 left-0 right-0 z-50 border-t border-workspace-line-strong bg-workspace-surface/95 px-2 pb-[calc(env(safe-area-inset-bottom)+0.35rem)] pt-1.5 backdrop-blur-xl lg:hidden"
       >
-        <div className="mx-auto grid max-w-xl grid-cols-8 gap-0.5">
+        <div className="mx-auto grid max-w-xl grid-cols-5 gap-1">
           {mobileShellNavItems.map((item) => (
             <Fragment key={item.key}>{renderMobileLink(item)}</Fragment>
           ))}
+          <button
+            type="button"
+            aria-label="更多"
+            aria-expanded={moreOpen}
+            aria-controls="mobile-more-sheet"
+            onClick={() => {
+              warmSettingsRoute();
+              setMoreOpen((prev) => !prev);
+            }}
+            className={[
+              "group flex h-11 min-w-0 select-none flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-semibold leading-tight transition-colors duration-75 active:scale-[0.98]",
+              isMoreActive || moreOpen
+                ? "text-foreground"
+                : "text-muted hover:text-foreground",
+            ].join(" ")}
+          >
+            <span
+              className={[
+                "flex h-6 w-9 items-center justify-center rounded-full transition-colors",
+                isMoreActive || moreOpen
+                  ? "bg-brand text-brand-contrast"
+                  : "group-hover:bg-workspace-surface-raised",
+              ].join(" ")}
+            >
+              <MoreHorizontal aria-hidden className="h-[18px] w-[18px]" />
+            </span>
+            <span className="max-w-full truncate whitespace-nowrap px-0.5 leading-[15px]">
+              更多
+            </span>
+          </button>
         </div>
       </nav>
     </div>

@@ -20,7 +20,7 @@ export function SymbolSearchInput({
   const hasQuery = value.trim().length > 0;
   return (
     <div className={`flex flex-wrap items-center gap-2 ${className}`}>
-      <div className="relative w-44 sm:w-56">
+      <div className="relative min-w-0 flex-1 sm:w-56 sm:flex-none">
         <Search
           aria-hidden
           className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted"
@@ -38,7 +38,7 @@ export function SymbolSearchInput({
           placeholder={placeholder}
           aria-label={ariaLabel}
           data-symbol-search
-          className="h-8 w-full rounded-full border border-line bg-workspace-surface pl-8 pr-7 text-xs text-foreground placeholder:text-muted focus:border-accent focus:outline-none"
+          className="h-9 w-full rounded-full border border-line bg-workspace-surface pl-8 pr-7 text-base text-foreground placeholder:text-muted focus:border-accent focus:outline-none sm:h-8 sm:text-xs"
         />
         {value ? (
           <button

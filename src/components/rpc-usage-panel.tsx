@@ -401,8 +401,8 @@ function QuotaSpotlightCard({
               />
             ) : (
               <div
-                className={`h-full rounded-full transition-[width] duration-700 ease-out ${palette.bar}`}
-                style={{ width: `${model.fillPct}%` }}
+                className={`h-full w-full origin-left rounded-full transition-transform duration-500 ease-out ${palette.bar}`}
+                style={{ transform: `scaleX(${Math.max(0, Math.min(100, model.fillPct)) / 100})` }}
               />
             )}
             {/* Quarter tick markers for instant visual estimation */}
@@ -552,8 +552,8 @@ function RowQuotaBar({ visual }: { visual: RowQuotaVisual }) {
       >
         {isBarActive ? (
           <div
-            className={`h-full rounded-full transition-[width] duration-500 ease-out ${palette.bar}`}
-            style={{ width: `${Math.max(0, Math.min(100, visual.fillPct))}%` }}
+            className={`h-full w-full origin-left rounded-full transition-transform duration-300 ease-out ${palette.bar}`}
+            style={{ transform: `scaleX(${Math.max(0, Math.min(100, visual.fillPct)) / 100})` }}
           />
         ) : visual.kind === "unconfigured" || visual.kind === "unbounded_empty" ? (
           <div

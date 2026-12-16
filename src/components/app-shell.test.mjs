@@ -38,10 +38,11 @@ assert.match(
   source,
   /item\.key === "intel"[\s\S]*event\.preventDefault\(\)[\s\S]*window\.location\.assign\(item\.href\)/,
 );
-assert.match(source, /grid-cols-8/);
-// All destinations are rendered directly in the compact mobile bottom bar without a 更多 sheet.
-assert.doesNotMatch(source, /mobile-more-sheet/);
-assert.doesNotMatch(source, /aria-label="更多"/);
+assert.match(source, /grid-cols-5/);
+// Mobile bottom bar uses 4 primary destinations + a "更多" sheet holding the remaining 4 destinations.
+assert.match(source, /mobile-more-sheet/);
+assert.match(source, /aria-label="更多"/);
+assert.match(source, /mobileMoreNavItems\.map/);
 assert.match(source, /href: "\/news"/);
 assert.match(source, /label: "新闻交易"/);
 assert.match(source, /mobileShellNavItems\.map/);
