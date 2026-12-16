@@ -22,6 +22,73 @@ const blockpi = "https://bsc.blockpi.network/v1/rpc/BlockPi-Key_29";
 const drpc = "https://lb.drpc.org/ogrpc?network=bsc&dkey=dRpc_7#secret";
 const env = { HOME: "/nonexistent", WATCH_COIN_BSC_RPC: ankr + "," + blockpi, PROBE_ETH_RPC: drpc, ONCHAIN_SCAN_BASE_RPC: "short_9" };
 
+test("newlines start independent RPC URLs and diagnostics, including the probe rate limit marker", () => {
+  const first = "https://rpc.ankr.com/bsc/K";
+  const origin = "https://rpc.ankr.com";
+  assert.equal(redactRpcError(first + "nown\nsuffix", ["Knownsuffix"]), origin + "\n***");
+  for (const newline of ["\n", "\r\n  "]) {
+    for (const diagnostic of ["ERR_HTTP2_SESSION_CLOSED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "0x742d35Cc6634C0532925a3b844Bc454e4438f44e", "0x" + "aB91".repeat(16),
+      "21653487", "Request failed", "HTTP 429", "block 21653487 not found"]) {
+      assert.equal(redactRpcError(first + newline + diagnostic, []), origin + newline + diagnostic);
+    }
+    for (const second of ["rpc.ankr.com/bsc/KeyTwo", "https://rpc.ankr.com/bsc/KeyTwo", "wss://lb.drpc.org/?dkey=KeyTwo"]) {
+      assert.equal(redactRpcError(first + newline + second, []), origin + newline + second.split(/\/(?:bsc|\?)/)[0]);
+    }
+    assert.match(describeScanError("CT", first + newline + "HTTP 429", env), /节点限流[\s\S]*HTTP 429/);
+    assert.doesNotMatch(redactRpcError(first + "MySecret" + newline + "PartTwo123 failed", []), /MySecret|PartTwo123/);
+  }
+});
+
+test("encoded shells and assignments are recognized up to two layers without decoding URL userinfo", () => {
+  const key = "KeyWith123+Secret";
+  const twice = value => encodeURIComponent(encodeURIComponent(value));
+  const secrets = rpcSecrets({ HOME: env.HOME, DRPC_KEY: key });
+  for (const value of [key, encodeURIComponent(key), twice(key)]) {
+    assert.ok(secrets.includes(value));
+    assert.equal(redactRpcError("error " + value, secrets), "error ***");
+  }
+  assert.equal(redactRpcError("dkey%253DKeyWith123%252BSecret", secrets), "dkey%253D***");
+  assert.equal(redactRpcError("dkey%253dUnconfigured", []), "dkey%253d***");
+  assert.equal(redactRpcError("https%253A%252F%252Frpc.ankr.com%252Fbsc%252FSecretSeg123", []), "https://rpc.ankr.com");
+  for (const url of ["https://a%2Fb:p%3F%40ss@rpc.ankr.com/bsc/SecretSeg123", "wss://a%23b:p%2Fss@lb.drpc.org/?dkey=SecretSeg123"]) {
+    for (const value of [url, encodeURIComponent(url), twice(url)]) {
+      assert.equal(redactRpcError(value, []), new URL(url).origin);
+    }
+  }
+});
+
+const standalone = ["deadbeef".repeat(4), "12345678".repeat(3), "aBcDeFgH".repeat(4)];
+test("standalone long hex, decimal and mixed-case tokens are masked before truncation", () => {
+  for (const token of [...standalone, "12345678".repeat(4), "A".repeat(12) + "b".repeat(12)]) {
+    assert.equal(redactRpcError(token, []), "***");
+    assert.equal(redactRpcError(".".repeat(495) + token, []).slice(0, 500), ".".repeat(495) + "***");
+  }
+  const diagnostic = "Request failed at block 21934567 ERR_HTTP2_SESSION_CLOSED 0x" + "deadbeef".repeat(8);
+  assert.equal(redactRpcError(diagnostic, []), diagnostic);
+});
+
+test("QuickNode bare hosts and the first non-public path segment are protected", () => {
+  const host = "steady-node.ethereum.quiknode.pro";
+  const path = "/mainnet/public/plaincredential/ws";
+  const keys = rpcSecrets({ HOME: env.HOME, PROBE_ETH_RPC: "https://" + host + path });
+  assert.equal(redactRpcError(host + path, []), host);
+  assert.ok(rpcSecrets({ HOME: env.HOME }, [host + path]).includes("plaincredential"));
+  assert.equal(redactRpcError("mainnet public plaincredential ws", keys), "mainnet public *** ws");
+});
+
+test("independent secret sources survive broken environment getters and enumeration", () => {
+  const broken = { HOME: env.HOME, DRPC_KEY: "OtherSecret", PROBE_ETH_RPC: "https://node.test/v2/AnotherSecret" };
+  const fail = () => { throw new Error("unavailable"); };
+  Object.defineProperty(broken, "ALCHEMY_API_KEY", { get: fail });
+  Object.defineProperty(broken, "WATCH_COIN_BASE_RPC", { get: fail, enumerable: true });
+  const explicit = ["https://rpc.ankr.com/eth/ExplicitSecret"];
+  const secrets = rpcSecrets(broken, explicit);
+  assert.equal(redactRpcError("ExplicitSecret OtherSecret AnotherSecret", secrets), "*** *** ***");
+  assert.ok(rpcSecrets(broken, new Proxy([], { get: fail })).includes("OtherSecret"));
+  assert.equal(redactRpcError("ExplicitSecret OtherSecret", rpcSecrets(new Proxy(broken, { ownKeys: fail }), explicit)), "*** ***");
+});
+
 test("unknown token fallback preserves chain identifiers, system codes and ordinary words", () => {
   const diagnostics = [
     "tx 0x" + "abcdef01".repeat(8) + " reverted",
@@ -145,7 +212,7 @@ test("market opportunity worker redacts thrown errors and completed-cycle arrays
     "market-opportunity-worker.ts": "export function runMarketOpportunityScan() {}",
     "market-alert-brief-worker.ts": "export const runMarketBriefCheck = () => ({ error: process.env.PROBE_ETH_RPC });",
     "market-alert-brief-types.ts": "export const MARKET_BRIEF_INTERVAL_MS = 1;",
-    "market-signals-worker.ts": "export const runMarketSignalsCycle = () => ({ errors: ['short_9'] });",
+    "market-signals-worker.ts": `export const runMarketSignalsCycle = () => ({ errors: ['short_9', ...${JSON.stringify(standalone)}.map(t => '.'.repeat(495) + t)] });`,
     "watch-coin-worker.ts": "export const runWatchCoinCycles = () => [{ errors: [process.env.WATCH_COIN_BSC_RPC] }];",
     "altcoin-probe-worker.ts": "export function runAltcoinProbeCycle() { throw new Error('failed ' + process.env.PROBE_ETH_RPC); }",
     "rpc-local-meter.ts": "export function startRpcLocalMeter() {} export function stopRpcLocalMeter() {}",
@@ -168,7 +235,7 @@ test("market opportunity worker redacts thrown errors and completed-cycle arrays
     return [row.event, row];
   }));
   assert.deepEqual(logs["watch.coin.done"].errors, ["https://rpc.ankr.com,https://bsc.blockpi.network"]);
-  assert.deepEqual(logs["market.signals.done"].errors, ["***"]);
+  assert.deepEqual(logs["market.signals.done"].errors, ["***", ...standalone.map(() => ".".repeat(495) + "***")]);
   assert.equal(logs["market.brief.done"].error, "https://lb.drpc.org");
   assert.equal(logs["altcoin.probe.error"].error, "failed https://lb.drpc.org");
   assert.doesNotMatch(child.stdout + child.stderr, /short_9|dRpc_7|AnkrKey|BlockPi-Key/);

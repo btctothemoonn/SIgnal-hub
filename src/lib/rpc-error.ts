@@ -6,17 +6,28 @@ import type { EnvLike } from "./important-push-types.ts";
 const MIN_SECRET = 6;
 const PUBLIC_SEGMENT = /^(?:eth|ethereum|bsc|bnb|base|mainnet|testnet|api|rpc|jsonrpc|ogrpc|public|ws|wss|v\d+)$/i;
 
+// A broken env getter, unreadable file or missing home must not disable independent sources.
+function available<T>(read: () => T) {
+  try { return read(); } catch { return undefined; }
+}
+
 function firstLine(path?: string) {
-  try { return path && readFileSync(path, "utf8").split(/\r?\n/, 1)[0].trim(); } catch { return ""; }
+  return path && available(() => readFileSync(path, "utf8").split(/\r?\n/, 1)[0].trim());
 }
 
 function decoded(value: string) {
-  try { return decodeURIComponent(value); } catch { return value; }
+  return available(() => decodeURIComponent(value)) ?? value;
+}
+
+function isDiagnostic(value: string) {
+  return /^0x[0-9a-f]+$/i.test(value) || /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value);
 }
 
 // Apply heuristics only to unknown strings. Exact configured credentials take priority.
 function looksLikeKey(value: string) {
-  if (/^0x[0-9a-f]+$/i.test(value) || /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value)) return false;
+  if (isDiagnostic(value)) return false;
+  if (/^[a-f0-9]{32,}$/i.test(value) || /^\d{24,}$/.test(value)) return true;
+  if (value.length >= 24 && /[a-z]/.test(value) && /[A-Z]/.test(value.slice(1))) return true;
   return (/[A-Za-z]/.test(value) && /\d/.test(value)) || new Set(value).size >= 16;
 }
 
@@ -26,76 +37,91 @@ export function rpcSecrets(env: EnvLike = process.env, endpoints: readonly strin
   function add(secret?: string) {
     if (!secret || secret.length < MIN_SECRET) return;
     values.add(secret);
-    try { values.add(encodeURIComponent(secret)); } catch { /* malformed Unicode: keep the original */ }
+    const encoded = available(() => encodeURIComponent(secret));
+    if (encoded && encoded !== secret) {
+      values.add(encoded);
+      values.add(encodeURIComponent(encoded));
+    }
   }
-  try {
-    add(env.ALCHEMY_API_KEY?.trim());
-    add(env.DRPC_API_KEY?.trim());
-    add(env.DRPC_KEY?.trim());
-    let dir: string | undefined;
-    try { dir = join(env.HOME?.trim() || homedir(), ".config", "signal-hub"); } catch { /* no home directory */ }
-    add(firstLine(env.ONCHAIN_SCAN_ALCHEMY_KEY_FILE?.trim() || env.ALCHEMY_KEY_FILE?.trim() || (dir && join(dir, "alchemy-key"))));
-    add(firstLine(env.ONCHAIN_SCAN_DRPC_KEY_FILE?.trim() || env.DRPC_KEY_FILE?.trim() || (dir && join(dir, "drpc-key"))));
+  function addEndpoint(endpoint: string) {
+    add(endpoint);
+    const url = URL.parse(endpoint.search(PROVIDER) === 0 ? "https://" + endpoint : endpoint);
+    if (!url) return;
+    add(decoded(url.username));
+    add(decoded(url.password));
+    const path = url.pathname.split("/").filter(Boolean).map(decoded);
+    if (/(?:^|\.)quiknode\.pro$/i.test(url.hostname)) {
+      add(path.find(segment => !PUBLIC_SEGMENT.test(segment)));
+    }
+    path.forEach((segment, i) => {
+      if (PUBLIC_SEGMENT.test(segment)) return;
+      const keyPosition = /^v[23]$/i.test(path[i - 1])
+        || (path[i - 2] === "v1" && path[i - 1] === "rpc")
+        || (i === 1 && /(?:^|\.)ankr\.com$/i.test(url.hostname));
+      if (keyPosition || looksLikeKey(segment)) add(segment);
+    });
+    for (const [key, token] of url.searchParams) {
+      if (/key|token|auth|secret/i.test(key)) add(token);
+    }
+  }
 
-    const urls = new Set(endpoints);
-    for (const name of Object.keys(env)) {
-      if (!/^(WATCH_COIN|PROBE|ONCHAIN_SCAN)_.+_RPC$/.test(name)) continue;
-      const value = env[name];
-      if (!value) continue;
-      for (const endpoint of value.trim().split(/[\s,]+/)) urls.add(endpoint);
-    }
-    for (const endpoint of urls) {
-      add(endpoint);
-      const url = URL.parse(endpoint);
-      if (!url) continue;
-      add(decoded(url.username));
-      add(decoded(url.password));
-      const path = url.pathname.split("/").filter(Boolean).map(decoded);
-      path.forEach((segment, i) => {
-        if (PUBLIC_SEGMENT.test(segment)) return;
-        const keyPosition = /^v[23]$/i.test(path[i - 1])
-          || (path[i - 2] === "v1" && path[i - 1] === "rpc")
-          || (i === 1 && /(?:^|\.)ankr\.com$/i.test(url.hostname));
-        if (keyPosition || looksLikeKey(segment)) add(segment);
-      });
-      for (const [key, token] of url.searchParams) {
-        if (/key|token|auth|secret/i.test(key)) add(token);
-      }
-    }
-  } catch { /* Retain what was available. Logging must not interrupt a worker or RPC retry. */ }
+  available(() => {
+    for (const endpoint of endpoints) available(() => addEndpoint(endpoint));
+  });
+  const setting = (name: string) => available(() => env[name]?.trim());
+  for (const name of ["ALCHEMY_API_KEY", "DRPC_API_KEY", "DRPC_KEY"]) add(setting(name));
+  const dir = available(() => join(setting("HOME") || homedir(), ".config", "signal-hub"));
+  add(firstLine(setting("ONCHAIN_SCAN_ALCHEMY_KEY_FILE") || setting("ALCHEMY_KEY_FILE") || (dir && join(dir, "alchemy-key"))));
+  add(firstLine(setting("ONCHAIN_SCAN_DRPC_KEY_FILE") || setting("DRPC_KEY_FILE") || (dir && join(dir, "drpc-key"))));
+  for (const name of available(() => Object.keys(env)) ?? []) {
+    if (!/^(WATCH_COIN|PROBE|ONCHAIN_SCAN)_.+_RPC$/.test(name)) continue;
+    for (const endpoint of setting(name)?.split(/[\s,]+/) ?? []) available(() => addEndpoint(endpoint));
+  }
   return [...values];
 }
 
-// Match an entire URL before decoding: encoded separators in userinfo are not authority boundaries.
-// A wrapped path can continue with a token on the next line. Comma-separated endpoint lists keep both hosts.
-const SCHEME = /(?:https?|wss?)(?::\/\/|%3a%2f%2f)/i;
-const PROVIDER = /(?<![\w.-])(?:[\w-]+\.)*(?:ankr\.com|blockpi\.network|alchemy\.com|drpc\.org|publicnode\.com)(?::\d+)?(?=[/?#]|%2f|%3f)/i;
+// Match each URL on its own line. Decode only its outer wrapping, never delimiters inside raw userinfo.
+const SCHEME = /(?:https?|wss?)(?::\/\/|%3a%2f%2f|%253a%252f%252f)/i;
+const PROVIDER = /(?<![\w.-])(?:[\w-]+\.)*(?:ankr\.com|blockpi\.network|alchemy\.com|drpc\.org|publicnode\.com|quiknode\.pro)(?::\d+)?(?=[/?#]|%(?:25)?(?:2f|3f))/i;
 const URL_IN_TEXT = new RegExp(
   "(?:" + SCHEME.source + "|" + PROVIDER.source + ")" +
-  "(?:(?!," + SCHEME.source + ")[^\\s\"<>\\x60，。；）】])+" +
-  "(?:\\r?\\n[ \\t]*(?!https?:|wss?:)[\\w+=-]+)*", "gi",
+  "(?:(?!," + SCHEME.source + ")[^\\s\"<>\\x60，。；）】])+", "gi",
 );
 
 function diagnosticUrl(match: string) {
   // An apostrophe may be inside the password. Only strip punctuation at the very end.
   let end = match.length;
   while (end && /['),.;:\]}]/.test(match[end - 1])) end--;
-  const raw = match.slice(0, end).split(/\r?\n/, 1)[0];
+  let raw = match.slice(0, end);
   const bare = raw.search(SCHEME) !== 0;
+  const encodedShell = bare ? /^[\w.:-]+%(?:25)?(?:2f|3f)/i : /^(?:https?|wss?)%(?:25)?3a/i;
+  for (let depth = 0; depth < 2 && encodedShell.test(raw); depth++) raw = decoded(raw);
   const source = bare ? "https://" + raw : raw;
-  let url = URL.parse(/^(?:https?|wss?)%3a/i.test(raw) ? decoded(raw) : source);
+  let url = URL.parse(source);
   // A portless IPv6 literal ends in its own closing bracket.
   if (!url && match[end] === "]") {
     url = URL.parse(source + "]");
     if (url) end++;
   }
-  return (url ? (bare ? url.host : url.origin) : "***") + match.slice(end);
+  const label = (url ? (bare ? url.host : url.origin) : "***") + match.slice(end);
+  const possibleWrap = url && end === match.length && (url.pathname !== "/" || url.search !== "");
+  return { label, previousUrl: possibleWrap ? raw : "" };
 }
 
-function maskText(text: string, known: string[]) {
+function maskText(text: string, known: string[], previousUrl: string) {
+  // Independent URLs have already been separated. Keep line breaks and the first word of
+  // diagnostics such as HTTP 429. Only mask a known split or a mixed token.
+  if (previousUrl) {
+    text = text.replace(/^(\r?\n[ \t]*)([\w+-]+=*)(?=$|[\s,;)'"\]}])/, (match, gap, token: string) => {
+      const splitKey = known.some(key => key.length > token.length && key.endsWith(token)
+        && previousUrl.endsWith(key.slice(0, -token.length)));
+      const mixed = token.length >= MIN_SECRET && /[a-z][A-Z]/.test(token) && /\d/.test(token) && !isDiagnostic(token);
+      return splitKey || mixed ? gap + "***" : match;
+    });
+  }
   for (const secret of known) text = text.replaceAll(secret, "***");
   return text
-    .replace(/((?:key|token|auth|secret)(?:=|%3d|\\u003d))[^&\s"']+/gi, "$1***")
+    .replace(/((?:key|token|auth|secret)(?:=|%(?:25)?3d|\\u003d))[^&\s"']+/gi, "$1***")
     .replace(/(\/(?:v[23]|v1\/rpc)\/)[A-Za-z0-9_-]+/gi, "$1***")
     .replace(/([A-Za-z0-9_+-]{24,})={0,2}/g, (match, token) => looksLikeKey(token) ? "***" : match);
 }
@@ -107,12 +133,14 @@ export function redactRpcError(error: unknown, secrets?: readonly (string | null
     const text = message.replace(/\\(?:\/|u002f)/gi, "/");
     const known = (secrets ?? rpcSecrets()).filter((s): s is string => !!s && s.length >= MIN_SECRET)
       .sort((a, b) => b.length - a.length);
-    let result = "", start = 0;
+    let result = "", start = 0, previousUrl = "";
     for (const match of text.matchAll(URL_IN_TEXT)) {
-      result += maskText(text.slice(start, match.index), known) + diagnosticUrl(match[0]);
+      const url = diagnosticUrl(match[0]);
+      result += maskText(text.slice(start, match.index), known, previousUrl) + url.label;
+      previousUrl = url.previousUrl;
       start = match.index + match[0].length;
     }
-    return result + maskText(text.slice(start), known);
+    return result + maskText(text.slice(start), known, previousUrl);
   } catch { return "[redaction failed]"; }
 }
 
