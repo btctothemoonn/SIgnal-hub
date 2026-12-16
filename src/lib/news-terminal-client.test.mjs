@@ -14,7 +14,28 @@ import {
   newsPriceMinMove,
   newsExecutionSymbol,
   normalizeNewsOrder,
+  tradeAmountPresets,
 } from "./news-terminal-client.ts";
+
+const small = tradeAmountPresets(20, 4303.81, 5);
+assert.equal(small.capped, true);
+assert.deepEqual(small.fixed, []);
+assert.deepEqual(small.percentages, [
+  { percent: 25, amount: 5 },
+  { percent: 50, amount: 10 },
+  { percent: 75, amount: 15 },
+  { percent: 100, amount: 20 },
+]);
+const standard = tradeAmountPresets(500, 500, 3);
+assert.deepEqual(standard.fixed, [50, 100, 200]);
+assert.deepEqual(standard.percentages.map(p => p.amount), [125, 250, 375, 500]);
+const limitedByBalance = tradeAmountPresets(500, 4.9, 2);
+assert.equal(limitedByBalance.capped, false);
+assert.deepEqual(limitedByBalance.percentages.map(p => p.amount), [2, 4, 7, 9]);
+assert.deepEqual(tradeAmountPresets(20, 0.6, 2).percentages, [{ percent: 100, amount: 1 }]);
+for (const balance of [0, -1, NaN, 0.1]) {
+  assert.deepEqual(tradeAmountPresets(20, balance, 5).percentages, []);
+}
 
 const item = (id, ts) => ({ id, publishedAt: ts });
 assert.deepEqual(

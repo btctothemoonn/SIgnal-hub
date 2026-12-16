@@ -95,6 +95,24 @@ export function newsExecutionSymbol(pair: string, venue: TradeVenue): string {
   return venue === "binance" ? pair.replace(/USDT$/, "") : pair;
 }
 
+export function tradeAmountPresets(
+  orderLimit: number,
+  balance: number | null | undefined,
+  leverage: number,
+) {
+  // Apply the cap before splitting so each shortcut selects a distinct amount.
+  const base = Math.min(orderLimit, (balance ?? 0) * leverage);
+  const percentages = [25, 50, 75, 100]
+    .map(percent => ({ percent, amount: Math.floor(base * (percent / 100)) }))
+    .filter(({ amount }, index, all) =>
+      amount > 0 && amount !== all[index + 1]?.amount
+    );
+  const fixed = [50, 100, 200, 500].filter(amount =>
+    amount <= base && !percentages.some(preset => preset.amount === amount)
+  );
+  return { fixed, percentages, capped: base === orderLimit };
+}
+
 export function normalizeNewsOrder<T extends Partial<TradeRequest>>(order: T): T {
   const normalized = { ...order };
   if (normalized.type === "market") delete normalized.limitPrice;

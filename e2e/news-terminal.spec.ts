@@ -29,7 +29,11 @@ const status: TradeStatus = {
   logs: [], error: null,
 };
 
-async function setup(page: Page, options: { statsGate?: Promise<void>; onSocket?: (socket: WebSocketRoute) => void } = {}) {
+async function setup(page: Page, options: {
+  statsGate?: Promise<void>;
+  onSocket?: (socket: WebSocketRoute) => void;
+  tradeStatus?: TradeStatus;
+} = {}) {
   let unlocked = false;
   const orders: Record<string, unknown>[] = [];
   let blocked: string[] = [];
@@ -69,7 +73,7 @@ async function setup(page: Page, options: { statsGate?: Promise<void>; onSocket?
   await page.route("**/api/trade/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
-    if (path.endsWith("status")) { await route.fulfill({ json: { ...status, unlocked } }); return; }
+    if (path.endsWith("status")) { await route.fulfill({ json: { ...(options.tradeStatus ?? status), unlocked } }); return; }
     expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
     if (path.endsWith("unlock")) { unlocked = true; await route.fulfill({ json: { success: true } }); return; }
     if (path.endsWith("order")) orders.push(request.postDataJSON());
@@ -81,6 +85,46 @@ async function setup(page: Page, options: { statsGate?: Promise<void>; onSocket?
   await expect(page).toHaveURL(/\/news$/);
   return orders;
 }
+
+test("news amount shortcuts split the order cap and clear pending confirmation", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const orders = await setup(page, { tradeStatus: {
+    ...status,
+    accounts: status.accounts.map(account => ({ ...account, availableBalance: 4303.81 })),
+    limits: { ...status.limits, maxOrderNotional: 20 },
+  } });
+  const form = page.locator("[data-news-trade-form]");
+  await form.getByLabel("杠杆").selectOption("5");
+  await form.getByLabel("交易 PIN", { exact: true }).fill("123456");
+  await form.getByRole("button", { name: "解锁", exact: true }).click();
+  await expect(form.getByText("已解锁")).toBeVisible();
+  const amount = form.getByLabel("下单名义价值");
+  const buy = form.getByRole("button", { name: "开多", exact: true });
+  await expect(form.getByText("已超出单笔上限 20 USDT")).toBeVisible();
+  await expect(buy).toBeDisabled();
+  const shortcuts = form.getByRole("group", { name: "按单笔可用额度快选" });
+  await expect(shortcuts.getByRole("button")).toHaveCount(4);
+  for (const value of [5, 10, 15, 20]) {
+    const button = shortcuts.getByRole("button").filter({ hasText: `${value * 5}%` });
+    await button.click();
+    await expect(amount).toHaveValue(String(value));
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await expect(shortcuts.locator('[aria-pressed="true"]')).toHaveCount(1);
+  }
+  await expect(form.getByText("单笔上限 20 USDT", { exact: true })).toBeVisible();
+  await form.screenshot({ path: testInfo.outputPath("order-cap.png") });
+  await buy.click();
+  await expect(form.getByText("确认开多")).toBeVisible();
+  await shortcuts.getByText("50%").click();
+  await expect(buy).toBeEnabled();
+  await amount.fill("0");
+  await expect(form.getByText("请输入大于 0 的金额")).toBeVisible();
+  await expect(buy).toBeDisabled();
+  await amount.fill("21");
+  await expect(buy).toBeDisabled();
+  await expect(form.getByRole("button", { name: "开空", exact: true })).toBeDisabled();
+  expect(orders).toHaveLength(0);
+});
 
 test("news desktop links story to chart, verifies nonblank canvas, and submits one confirmed order", async ({ page }, testInfo) => {
   const errors: string[] = [];
@@ -144,6 +188,11 @@ test("news mobile fits viewport and opens and closes the trading detail sheet", 
   await page.getByRole("button", { name: feed.items[0].title, exact: true }).click();
   await expect(page.getByRole("button", { name: "返回新闻列表" })).toBeVisible();
   await expect(page.locator("[data-news-chart] canvas").first()).toBeVisible();
+  const form = page.locator("[data-news-trade-form]");
+  await form.getByRole("button", { name: "50", exact: true }).click();
+  await expect(form.getByLabel("下单名义价值")).toHaveValue("50");
+  await form.getByText("100%", { exact: true }).click();
+  await expect(form.getByLabel("下单名义价值")).toHaveValue("500");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("news-mobile-trade.png"), fullPage: true });
   const mobileNav = page.getByRole("navigation", { name: "Mobile primary navigation" });

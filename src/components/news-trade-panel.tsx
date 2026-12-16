@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { LockKeyhole, LockKeyholeOpen, ShieldCheck, X } from "lucide-react";
-import { formatNewsPrice, formatNewsMoney } from "@/lib/news-terminal-client";
+import { formatNewsPrice, formatNewsMoney, tradeAmountPresets } from "@/lib/news-terminal-client";
 import type {
   NewsMarket,
   TradeRequest,
@@ -54,6 +54,12 @@ export function NewsTradePanel({
 }) {
   const [pin, setPin] = useState("");
   const account = status?.accounts.find((account) => account.venue === venue);
+  const currency = venue === "binance" ? "USDT" : "USDC";
+  const orderLimit = status?.limits.maxOrderNotional;
+  const overLimit = orderLimit != null && draft.notional > orderLimit;
+  const { fixed, percentages, capped } = tradeAmountPresets(
+    orderLimit ?? 0, account?.availableBalance, draft.leverage,
+  );
   const estimatedMargin = draft.leverage > 0 ? draft.notional / draft.leverage : draft.notional;
   const marginInsufficient =
     account?.availableBalance != null &&
@@ -61,6 +67,8 @@ export function NewsTradePanel({
     estimatedMargin > account.availableBalance;
   const canSubmit =
     !busy &&
+    draft.notional > 0 &&
+    !overLimit &&
     !marginInsufficient &&
     status?.enabled &&
     status.mode === "live" &&
@@ -77,7 +85,7 @@ export function NewsTradePanel({
         <span>可用保证金</span>
         <strong>
           {formatNewsPrice(account?.availableBalance)}{" "}
-          <small>{venue === "binance" ? "USDT" : "USDC"}</small>
+          <small>{currency}</small>
         </strong>
       </div>
       <div className={styles.orderMode} role="group" aria-label="订单类型">
@@ -91,53 +99,59 @@ export function NewsTradePanel({
           </button>
         ))}
       </div>
-      <label className={styles.field}>
-        名义价值 <span>{venue === "binance" ? "USDT" : "USDC"}</span>
+      <label className={`${styles.field} ${styles.notionalField}`}>
+        名义价值
+        <span className={overLimit || draft.notional <= 0 ? styles.negative : undefined}>
+          {draft.notional <= 0
+            ? "请输入大于 0 的金额"
+            : orderLimit != null
+              ? `${overLimit ? "已超出" : ""}单笔上限 ${orderLimit} ${currency}`
+              : currency}
+        </span>
         <input
           aria-label="下单名义价值"
+          aria-invalid={overLimit || draft.notional <= 0}
           type="number"
           min="1"
-          max={status?.limits.maxOrderNotional || 500}
+          max={orderLimit}
           value={draft.notional}
           onChange={(event) =>
             setDraft({ ...draft, notional: Number(event.target.value) })
           }
         />
       </label>
-      <div className={styles.amountPresets}>
-        {[50, 100, 200, 500].map((amount) => (
-          <button
-            key={amount}
-            disabled={amount > (status?.limits.maxOrderNotional || 500)}
-            aria-pressed={draft.notional === amount}
-            onClick={() => setDraft({ ...draft, notional: amount })}
-          >
-            {amount}
-          </button>
-        ))}
-      </div>
-      {account?.availableBalance != null && account.availableBalance > 0 ? (
-        <div className={styles.amountPresets} aria-label="按可用保证金比例快选">
-          {[0.25, 0.5, 0.75, 1].map((ratio) => {
-            const maxNotional = status?.limits.maxOrderNotional || 500;
-            const computed = Math.min(
-              maxNotional,
-              Math.max(1, Math.floor(account.availableBalance! * ratio * Math.max(1, draft.leverage))),
-            );
-            return (
+      {percentages.length > 0 && (
+        <div className={styles.tradePresets}>
+          {fixed.length > 0 && (
+            <div className={styles.amountPresets}>
+              {fixed.map(amount => (
+                <button
+                  key={amount}
+                  type="button"
+                  aria-pressed={draft.notional === amount}
+                  onClick={() => setDraft({ ...draft, notional: amount })}
+                >
+                  {amount}
+                </button>
+              ))}
+            </div>
+          )}
+          <p>{capped ? "按单笔上限" : "按可用保证金 × 杠杆"}计算，金额向下取整</p>
+          <div className={styles.amountPresets} role="group" aria-label="按单笔可用额度快选">
+            {percentages.map(({ percent, amount }) => (
               <button
-                key={ratio}
+                key={percent}
                 type="button"
-                title={`按可用保证金的 ${Math.round(ratio * 100)}%（约 ${computed} ${venue === "binance" ? "USDT" : "USDC"}）`}
-                aria-pressed={draft.notional === computed}
-                onClick={() => setDraft({ ...draft, notional: computed })}
+                aria-pressed={draft.notional === amount}
+                onClick={() => setDraft({ ...draft, notional: amount })}
               >
-                {Math.round(ratio * 100)}%
+                {amount}
+                <small>{percent}%</small>
               </button>
-            );
-          })}
+            ))}
+          </div>
         </div>
-      ) : null}
+      )}
       {draft.type === "limit" ? (
         <>
           <label className={styles.field}>
@@ -261,7 +275,7 @@ export function NewsTradePanel({
         <span>预计保证金</span>
         <span className={marginInsufficient ? styles.negative : undefined}>
           {formatNewsPrice(estimatedMargin)}{" "}
-          {venue === "binance" ? "USDT" : "USDC"}
+          {currency}
           {marginInsufficient ? "（余额不足）" : ""}
         </span>
       </div>
