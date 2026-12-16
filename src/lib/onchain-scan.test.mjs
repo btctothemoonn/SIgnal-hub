@@ -22,7 +22,7 @@ import { MULTICALL3, decodeAggregate3, decodeAggregate3Request, encodeAggregate3
 import { updateProfiles } from "./onchain-scan-profile.ts";
 import { scanChain, TRANSFER_TOPIC, SPAN_RECOVERY_RUNS } from "./onchain-scan-reader.ts";
 import { replayRange } from "./onchain-scan-replay.ts";
-import { buildPushPayload, runOnchainScanTick, safeMessage, sendPush } from "./onchain-scan-runner.ts";
+import { buildPushPayload, runOnchainScanTick, safeMessage, scanAndDetect, sendPush } from "./onchain-scan-runner.ts";
 import { ScanRpc } from "./onchain-scan-rpc.ts";
 import { openScanStore } from "./onchain-scan-store.ts";
 import { pollSubwallets, registerSubwallets } from "./onchain-scan-subwallets.ts";
@@ -1902,7 +1902,7 @@ test("accuracy: phase one immediately picks up 292 splits by exact origin and di
   assert.doesNotMatch(card.verdict, /囤币/);
 });
 
-test("accuracy: AI cache follows evidence on the same event id, with no withdrawal notification", async () => {
+async function modelRounds() {
   const { cycles, real, u, token, tr } = await import("./altcoin-probe-test-fixtures.mjs");
   const origin = tr(real, u, 1, 9_518_000);
   const prepare = recipients => (db, nowMs) => {
@@ -1916,6 +1916,11 @@ test("accuracy: AI cache follows evidence on the same event id, with no withdraw
   };
   const round = (verdict, n) => ({ txs: [origin], prepare: n ? prepare(n) : undefined,
     model: { verdict, why: ["依据一", "依据二"], next: ["去向", "余额"] } });
+  return { cycles, round };
+}
+
+test("accuracy: AI cache follows evidence on the same event id, with no withdrawal notification", async () => {
+  const { cycles, round } = await modelRounds();
   const [a, b, c, d] = await cycles([round("已观察到提币"), round("已分发146万，余805.8万", 292),
     round("不应调用"), round("偏囤币信号", 500)]);
   assert.equal(a.card.verdictSource, "minimax");
@@ -1969,4 +1974,88 @@ test("accuracy: an out-of-order HK receipt never rolls back the snapshot or lose
   assert.deepEqual(readOnchainSnapshot(db, atHour(9)).events, []);
   applyOnchainIngest(db, JSON.stringify(labPayload(store, 10)), atHour(11));
   assert.equal(readOnchainSnapshot(db, atHour(11)).events[0].firstReceivedMs, atHour(9));
+});
+
+for (const late of [false, true]) {
+  test("review55 B1: prior funds survive pruning and restart " + (late ? "before" : "after") + " the first debit", (t) => {
+    const disk = diskScan(t);
+    const recipient = wallet(0x5000);
+    const debit = [atHour(late ? 21 : 3), 500, 0, recipient, OKX, 100];
+    seed(disk.store, [[atHour(-150), 90, 0, wallet(0x7000), recipient, 200_000],
+      ...dispersal(atHour(1)), ...(late ? [] : [debit])]);
+    for (const h of [4, 20]) {
+      runLab(disk.store, h);
+      const f = labPayload(disk.store, h).events[0].facts;
+      assert.equal(f.attributionUncertain, !late);
+      assert.equal(f.freshRecipients, 19);
+    }
+    pruneHistory(disk.store, 20);
+    assert.equal(disk.store.logsBetween("bsc", LAB, -1, 90).length, 0);
+    for (const h of [21, 74, 75]) {
+      const store = disk.reopen();
+      if (h === 21 && late) seed(store, [debit]);
+      runLab(store, h);
+      const f = labPayload(store, h).events[0].facts;
+      assert.deepEqual([f.attributionUncertain, f.walletTotalOut, f.attributableTotalUpper, f.freshRecipients],
+        [true, 100, 100, 19]);
+    }
+  });
+}
+
+test("review55 B2: waiting for price preserves the live span between two backfills", async (t) => {
+  const disk = diskScan(t);
+  const labelDb = new DatabaseSync(":memory:");
+  t.after(() => labelDb.close());
+  const historical = wallet(0xb111), catchup = wallet(0xb222);
+  const n = node({ head: 330, t0: T0, logs: [
+    ...dispersal(T0, historical, 0x6000, 100), ...dispersal(T0, SRC, 0x7000, 282),
+    ...dispersal(T0, catchup, 0x8000, 303),
+  ].map(([, ...r]) => transfer(...r)) });
+  for (const [hour, head, from, to] of [[1, 330, 0, 300], [2, 332, 301, 302], [3, 5332, 303, 5302]]) {
+    n.state.head = head;
+    const store = disk.reopen();
+    const tick = await scanAndDetect({ chain: "bsc", store, labelDb, env: quietEnv, fetchImpl: n.fetchImpl,
+      meter: meterFor(store), nowMs: atHour(hour), prices: hour === 3 ? { LAB: 1 } : {} });
+    assert.deepEqual([tick.result.fromBlock, tick.result.toBlock], [from, to]);
+  }
+  const events = labPayload(disk.reopen(), 4).events;
+  assert.deepEqual(events.map(e => [e.facts.source, e.firstDetectedMs, e.historicalBackfill]).sort(),
+    [[historical, atHour(3), true], [SRC, atHour(3), false], [catchup, atHour(3), true]].sort());
+});
+
+test("review55 B3: reject double-counted withdrawal in model text without caching it", async () => {
+  const { cycles, round } = await modelRounds();
+  const badWhy = round("观察去向");
+  badWhy.model.why[0] = "共提币10,978,000枚";
+  const badNext = round("观察去向");
+  badNext.model.next[1] = "继续关注提币１４６万枚";
+  const [a, b, c, d, e, f] = await cycles([
+    round("提币"), round("合计提币1097.8万枚", 292), badWhy, badNext,
+    round("已观察到拆分"), round("不应调用"),
+  ]);
+  assert.equal(a.card.amountTokens, 9518000);
+  for (const item of [b, c, d]) {
+    assert.equal(item.prompts.length, 1);
+    assert.equal(item.card.verdictSource, "rule");
+    assert.match(item.card.verdict, /146 万.*805\.8 万/);
+    assert.doesNotMatch(JSON.stringify(item.card), /1097\.8|10,978,000|１４６/);
+  }
+  assert.equal(e.prompts.length, 1);
+  assert.equal(e.card.verdictSource, "minimax");
+  assert.deepEqual(f.prompts, []);
+  assert.equal(f.events.length, 0);
+});
+
+test("review55 B3: discard a conflicting saved model result before the next worker run", async (t) => {
+  const { cycles, round } = await modelRounds();
+  const [result] = await cycles([round("已观察到拆分", 292)]);
+  const store = openProbeStore(":memory:");
+  t.after(() => store.close());
+  const card = result.card;
+  store.open({ ...card, perp: "DEMOUSDT" });
+  store.saveCard(card.id, { ...card, verdict: "合计提币1097.8万枚", verdictEvidence: "legacy" }, []);
+  const [read] = readProbeSnapshot(card.updatedAtMs, store).cases;
+  assert.equal(read.verdictSource, "rule");
+  assert.match(read.verdict, /146 万.*805\.8 万/);
+  assert.equal(store.openCases(card.updatedAtMs)[0].verdictEvidence, undefined);
 });

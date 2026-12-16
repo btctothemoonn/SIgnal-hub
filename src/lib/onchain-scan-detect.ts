@@ -447,7 +447,7 @@ export type BatchSummary = {
   /** Wallet-wide observations, including unrelated holdings. Used to verify legacy evidence. */
   followUps: Record<FollowUpKind, { recipients: number; amount: number; transfers: number }>;
   /** Chronological allocation of batch credits only. Absent from older settlements. */
-  attribution?: { limits: Record<FollowUpKind, number>; uncertain: boolean };
+  attribution?: { limits: Record<FollowUpKind, number>; uncertain: boolean; priorFunding?: string[] };
   /** Recipient count per run while it changed (same event id across snapshots: e.g. 230 → 292 → 500). */
   growth: { atMs: number; recipients: number }[];
   timesInterpolated: number;
@@ -693,11 +693,18 @@ function updateBatchInTx(store: ScanStore, input: BatchRow, lookup: LabelLookup,
   }
   const funds = batchFunds(store, batch.id);
   const distributed = funds.distributed;
-  // Fresh recipients: no inbound of this token before their first leg in the stored logs.
-  const priorIn = store.db.prepare("SELECT 1 FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND (block<? OR (block=? AND log_index<?)) LIMIT 1");
-  const freshRecipients = recipients.filter((r) => !priorIn.get(chain, contract, r.address, r.blockNumber, r.blockNumber, r.logIndex)).length;
-  const { followUps, attribution } = recipientActivity(store, batch, recipients, lookup);
+  // Remember prior funding even before the first spend. Its raw log may age out
+  // while the recipient is still within the follow-up window.
   const prev = batch.summary;
+  const priorFunding = new Set(prev?.attribution?.priorFunding);
+  const priorIn = store.db.prepare("SELECT 1 FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND from_addr<>to_addr AND (block<? OR (block=? AND log_index<?)) LIMIT 1");
+  for (const r of recipients) {
+    if (!priorFunding.has(r.address) && priorIn.get(chain, contract, r.address, r.blockNumber, r.blockNumber, r.logIndex)) {
+      priorFunding.add(r.address);
+    }
+  }
+  const freshRecipients = recipients.length - priorFunding.size;
+  const { followUps, attribution } = recipientActivity(store, batch, recipients, lookup, priorFunding);
   const growth = [...(prev?.growth ?? [])];
   if (!growth.length || growth.at(-1)!.recipients !== recipients.length) growth.push({ atMs: chainNowMs ?? nowMs, recipients: recipients.length });
   const summary = withFunds({
@@ -719,7 +726,7 @@ function sourceInflows(store: ScanStore, b: BatchRow, endMs: number) {
     .all(b.chain, b.contract, b.source, b.startBlock, b.startBlock, b.startLog, endMs);
 }
 
-function recipientActivity(store: ScanStore, batch: BatchRow, recipients: ReturnType<typeof batchRecipients>, lookup: LabelLookup, until = Infinity) {
+function recipientActivity(store: ScanStore, batch: BatchRow, recipients: ReturnType<typeof batchRecipients>, lookup: LabelLookup, priorFunding: ReadonlySet<string>, until = Infinity) {
   const { chain, contract, source } = batch;
   const followUps: BatchSummary["followUps"] = {
     exchange_return: { recipients: 0, amount: 0, transfers: 0 }, swap: { recipients: 0, amount: 0, transfers: 0 },
@@ -732,7 +739,7 @@ function recipientActivity(store: ScanStore, batch: BatchRow, recipients: Return
   let index = 0;
   const balances = new Map<string, number>();
   const limits = { exchange_return: 0, swap: 0, secondary_transfer: 0, back_to_source: 0 };
-  let uncertain = false;
+  let uncertain = batch.summary?.attribution?.uncertain ?? false;
   const outsideCredit = store.db.prepare(`SELECT 1 FROM transfer_log t INDEXED BY transfer_log_to
     WHERE chain=? AND contract=? AND to_addr=? AND from_addr<>to_addr
       AND (block<? OR (block=? AND log_index<?))
@@ -756,7 +763,8 @@ function recipientActivity(store: ScanStore, batch: BatchRow, recipients: Return
     const allocated = Math.min(available, l.amount);
     balances.set(l.from, available - allocated);
     limits[kind] += allocated;
-    if (!uncertain && (allocated < l.amount || outsideCredit.get(chain, contract, l.from, l.blockNumber, l.blockNumber, l.logIndex, batch.id))) uncertain = true;
+    if (!uncertain && (allocated < l.amount || priorFunding.has(l.from)
+      || outsideCredit.get(chain, contract, l.from, l.blockNumber, l.blockNumber, l.logIndex, batch.id))) uncertain = true;
     followUps[kind].amount += l.amount;
     followUps[kind].transfers++;
     const set = who.get(kind) ?? new Set<string>();
@@ -764,7 +772,7 @@ function recipientActivity(store: ScanStore, batch: BatchRow, recipients: Return
     who.set(kind, set);
   }
   for (const [kind, set] of who) followUps[kind].recipients = set.size;
-  return { followUps, attribution: { limits, uncertain } };
+  return { followUps, attribution: { limits, uncertain, priorFunding: [...priorFunding] } };
 }
 
 /**
@@ -803,7 +811,7 @@ function historyCovered(store: ScanStore, b: BatchRow) {
   if (!covers(incoming, s.moreWithdrawn + s.otherIn) || !covers(outgoing, s.toExchange + s.otherOut)) return false;
   // Only returns to the source are label-independent. Collapse the other destinations for this check. One
   // recipient can have transfers in multiple categories, so their unique counts cannot be added together.
-  const raw = recipientActivity(store, b, batchRecipients(store, b.id), () => null, until).followUps;
+  const raw = recipientActivity(store, b, batchRecipients(store, b.id), () => null, new Set(), until).followUps;
   const { back_to_source, exchange_return, swap, secondary_transfer } = s.followUps;
   const other = [exchange_return, swap, secondary_transfer];
   return raw.back_to_source.transfers >= back_to_source.transfers && raw.back_to_source.recipients >= back_to_source.recipients

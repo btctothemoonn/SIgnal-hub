@@ -7,7 +7,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { runWithAiProviderFallback } from "./ai-provider-fallback.ts";
 import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
-import { linkDispersals } from "./altcoin-probe-dispersal.ts";
+import { dispersalRule, linkDispersals, validDispersalText } from "./altcoin-probe-dispersal.ts";
 import { buildProbeCase, CASE_RULES, shouldPush } from "./altcoin-probe-case.ts";
 import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike } from "./altcoin-probe-chain.ts";
 import { createLabelLookup, openProbeLabelDb } from "./altcoin-probe-labels.ts";
@@ -56,6 +56,11 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     const saved = json ? JSON.parse(String(json)) as StoredCard : null;
     if (saved?.attributionVersion !== PROBE_ATTRIBUTION_VERSION) return { card: null };
     const { verdictEvidence, ...card } = saved;
+    // A pre-upgrade cached explanation can be read before either worker runs.
+    // Drop its digest too, so the next cycle retries with clean structured evidence.
+    if (card.dispersals && card.verdictSource === "minimax" && !validDispersalText(card.dispersals, card)) {
+      return { card: dispersalRule(card, card.dispersals) };
+    }
     return { card, verdictEvidence };
   };
   const toRow = (r: Record<string, unknown>): CaseRow => ({
@@ -295,7 +300,7 @@ export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchL
     dispersals: card.dispersals, path: card.path.map(p => `${p.from} → ${p.to} ${p.amountText}`), derivatives: card.derivatives, ruleWhy: card.why, ruleNext: card.next };
   const prompt = [
     "你是链上异动分析员。只根据下面 JSON 里的事实写，不得编造任何数字、地址、人名或事件；不给买卖建议。",
-    ...(card.dispersals ? ["分发是提币后的子流水，严禁与提币金额相加。说明已分发和源地址余额，不能推断囤币或新地址。"]
+    ...(card.dispersals ? ["分发是提币后的子流水。金额、余额和地址数由系统展示。判断、依据和后续观察只写定性解读，不写数字、数量或金额，不推断囤币或新地址。"]
       : card.tag === "提币新地址" ? ["只描述提币，不推断新地址或囤币动机。"] : []),
     "返回 JSON：{\"verdict\":\"一句话判断（≤40字）\",\"why\":[\"3条依据，每条≤30字，可用**加粗**\"],\"next\":[\"3条接下来看，每条≤30字\"]}",
     JSON.stringify(facts),
@@ -314,7 +319,8 @@ export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchL
         return parseAi(payload.choices?.[0]?.message?.content ?? "");
       },
     });
-    if ((card.dispersals || card.tag === "提币新地址") && /囤币|新地址/.test(JSON.stringify(value))) return card;
+    if (card.dispersals && !validDispersalText(card.dispersals, value)) return card;
+    if (card.tag === "提币新地址" && /囤币|新地址/.test(JSON.stringify(value))) return card;
     return { ...card, verdict: value.verdict, why: value.why, next: value.next, verdictSource: "minimax" };
   } catch { return card; }
 }

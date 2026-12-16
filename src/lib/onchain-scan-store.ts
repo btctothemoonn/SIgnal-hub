@@ -137,6 +137,8 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     CREATE TABLE IF NOT EXISTS safe_episode_entry (chain TEXT NOT NULL, tx TEXT NOT NULL, log_index INTEGER NOT NULL, episode_id TEXT NOT NULL,
       basis TEXT NOT NULL, owner_key TEXT NOT NULL, PRIMARY KEY (chain, tx, log_index)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS safe_episode_entry_episode ON safe_episode_entry(episode_id);
+    CREATE TABLE IF NOT EXISTS scan_backfill (chain TEXT NOT NULL, first_block INTEGER NOT NULL, last_block INTEGER NOT NULL,
+      PRIMARY KEY (chain, first_block)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS scan_discovery (event_id TEXT PRIMARY KEY, detected_ms INTEGER, backfill INTEGER);
     CREATE TABLE IF NOT EXISTS batch (id TEXT PRIMARY KEY, chain TEXT NOT NULL, contract TEXT NOT NULL, source TEXT NOT NULL,
       origin_tx TEXT, origin_log INTEGER, origin_block INTEGER, origin_exchange TEXT, origin_amount REAL,
@@ -222,8 +224,22 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     db,
     path: file,
     meta,
+    // The cursor advances monotonically. Extend only adjacent/overlapping windows,
+    // leaving any live blocks in between outside the historical ranges.
+    markBackfill(chain: ProbeChain, first: number, last: number) {
+      if (last < first) return;
+      tx(() => {
+        const previous = db.prepare("SELECT first_block, last_block FROM scan_backfill WHERE chain=? ORDER BY first_block DESC LIMIT 1").get(chain);
+        const start = previous && first <= Number(previous.last_block) + 1 ? Number(previous.first_block) : first;
+        db.prepare(`INSERT INTO scan_backfill VALUES (?,?,?) ON CONFLICT(chain, first_block)
+          DO UPDATE SET last_block=MAX(last_block,excluded.last_block)`).run(chain, start, last);
+      });
+    },
     recognize(id: string, chain: ProbeChain, qualifyingBlock: number, nowMs: number) {
-      const backfill = qualifyingBlock <= Number(meta(`backfillThrough:${chain}`) ?? -1);
+      // Never advance the legacy high-water mark. It can only describe pre-upgrade history.
+      const range = db.prepare("SELECT last_block FROM scan_backfill WHERE chain=? AND first_block<=? ORDER BY first_block DESC LIMIT 1")
+        .get(chain, qualifyingBlock);
+      const backfill = qualifyingBlock <= Number(range?.last_block ?? meta(`backfillThrough:${chain}`) ?? -1);
       db.prepare("INSERT OR IGNORE INTO scan_discovery VALUES (?,?,?)").run(id, nowMs, Number(backfill));
     },
     discovery(id: string) {
