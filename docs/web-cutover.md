@@ -99,6 +99,7 @@ u=/etc/systemd/system/signal-hub-web
 test ! -e .signal-hub/web-transition
 for f in /etc/caddy/{Caddyfile.before-hub,hub-live,hub-host,hub-3000,hub-3001,hub.caddy} \
   "$u-green.service" "$u-green.service.d" "$u.service.d/zzzzz-slot.conf" \
+  "$u.service.d/zzzzzzz-exit-143.conf" \
   /var/lib/signal-hub-static ../signal-hub-web-{3000,3001}; do
   [[ ! -e "$f" && ! -L "$f" ]] || { echo "Unexpected existing path $f" >&2; exit 1; }
 done
@@ -120,7 +121,10 @@ sudo -n cp -a "$u.service.d" "$u-green.service.d"
 sudo -n install -m644 "$R/deploy/systemd/web-3000.conf" "$u.service.d/zzzzz-slot.conf"
 sudo -n install -m644 "$R/deploy/systemd/web-3001.conf" "$u-green.service.d/zzzzz-slot.conf"
 sudo -n systemctl daemon-reload
-systemctl show signal-hub-web signal-hub-web-green -p WorkingDirectory -p DropInPaths
+systemctl show signal-hub-web signal-hub-web-green -p WorkingDirectory -p DropInPaths -p SuccessExitStatus
+for unit in signal-hub-web signal-hub-web-green; do
+  test "$(systemctl show "$unit" -p SuccessExitStatus --value)" = 143
+done
 sudo -n install -m644 "$R"/deploy/caddy/hub* /etc/caddy/
 sudo -n ln -s hub-3000 /etc/caddy/hub-live
 sudo -n awk 'NR==1 && $1~/^[A-Za-z0-9.-]+$/ {print $1}' /etc/caddy/Caddyfile | sudo -n tee /etc/caddy/hub-host >/dev/null
@@ -138,7 +142,7 @@ edge_probe 3000
 exec 9>&-
 ```
 
-保留原 EnvironmentFile（含独立新闻和交易配置）、安全设置与超时，两个 unit 最后一个 drop-in 只改工作目录、端口及指标标记。今后基础 unit 或 drop-in 有变化要同步两边。首次接入不重启 Web，旧进程仍在原 release，重启会从固定链接启动。接入失败且尚未切走 3000 时，用下文撤销步骤。
+保留原 EnvironmentFile（含独立新闻和交易配置）、安全设置与超时。两个槽位模板设置工作目录、端口、指标标记和成功退出码 143。今后基础 unit 或 drop-in 有变化要同步两边。首次接入不重启 Web，旧进程仍在原 release，重启会从固定链接启动。接入失败且尚未切走 3000 时，用下文撤销步骤。
 
 经批准合并 main 后，在确认目标提交与检查通过的版本一致、无其他发布后，才可恢复原 timer（Persistent 可能立即检查）。不手工触发新任务。已有更新脚本会快进后重新执行部署，安装、全测、lint、build 在候选目录进行。已有失败标记会拦住同版本重试，需另行授权手动执行原部署入口。不要清理运行目录或放松 owned-reader 判定。
 
@@ -147,6 +151,36 @@ sudo -n systemctl start signal-hub-auto-update.timer
 systemctl list-timers --all signal-hub-auto-update.timer
 journalctl -u signal-hub-auto-update -n 60 --no-pager
 ```
+
+## 已接入的网页槽补充退出码 143（事项 66 P0）
+
+Next.js 收到 SIGTERM 并完成清理后可能主动退出，返回数值 143。两槽的 `SuccessExitStatus=143` 将这种退出记为成功。它也会接受非计划的 143，仍需监控异常重启。其他错误码、超时和 SIGKILL 保留原判定。不得自动清除失败状态。
+
+常规发布不会重装网页槽模板。首次接入使用上面的新版模板即可。香港原有两个 `zzzzz-slot.conf` 与 `2ee7ea3` 的模板一致，另有定制配置，保留原文件。此次在两个网页槽的 `.service.d/` 目录各加一份独立的 `zzzzzzz-exit-143.conf`。
+
+仅在获批窗口操作。先核对两槽的 `DropInPaths`、`SuccessExitStatus`、主进程及模板差异。确认无在途切换后执行一次，不重启在服进程。
+
+```bash
+set -euo pipefail
+units=(signal-hub-web.service signal-hub-web-green.service)
+for unit in "${units[@]}"; do
+  dest="/etc/systemd/system/$unit.d/zzzzzzz-exit-143.conf"
+  test -d "${dest%/*}"
+  test ! -e "$dest"
+  test ! -L "$dest"
+  codes=$(systemctl show "$unit" -p SuccessExitStatus --value)
+  test -z "$codes"
+done
+for unit in "${units[@]}"; do
+  dest="/etc/systemd/system/$unit.d/zzzzzzz-exit-143.conf"
+  printf '[Service]\nSuccessExitStatus=143\n' | sudo -n install -o root -g root -m 0644 /dev/stdin "$dest"
+  printf '[Service]\nSuccessExitStatus=143\n' | cmp - "$dest"
+done
+sudo -n systemctl daemon-reload
+systemctl show "${units[@]}" -p Id -p DropInPaths -p SuccessExitStatus -p NeedDaemonReload -p MainPID
+```
+
+确认两槽均为 `SuccessExitStatus=143`、`NeedDaemonReload=no`，在服 PID 不变。下一次自然切换后，按下节核对新旧槽。失败时保留现场报告。单独回退本项时，经批准核对文件内容后仅撤去两份独立配置，再重载并核对原值。日后改用新版模板时一并撤去独立配置。
 
 ## 切换顺序和验证
 
@@ -167,6 +201,10 @@ active=$(readlink -f ../signal-hub-current)
 cat "$active/.release-commit"
 systemctl is-enabled "$unit"
 web_probe "$port" "$active" && edge_probe "$port"
+# 发布完成后，旧槽应为 inactive、Result=success、MainPID=0，旧端口无监听
+case "$port" in 3000) old_port=3001 ;; 3001) old_port=3000 ;; *) exit 1 ;; esac
+systemctl show "$(slot_unit "$old_port")" -p ActiveState -p Result -p MainPID -p ExecMainCode -p ExecMainStatus
+ss -Hltn "sport = :$old_port"
 systemctl list-units --type=service --state=running 'signal-hub-*'
 journalctl -u "$unit" -u caddy --since '10 minutes ago' --no-pager
 test ! -e .signal-hub/web-transition
@@ -303,7 +341,7 @@ test "$(curl -q -fsS --noproxy '*' --max-time 6 --resolve "$host:443:127.0.0.1" 
 if [[ -f "$u-green.service" ]]; then sudo -n systemctl disable --now signal-hub-web-green; fi
 backup=$(sudo -n mktemp -d /var/backups/hub-retired.XXXXXXXX)
 echo "$backup"
-for f in "$u.service.d/zzzzz-slot.conf" "$u-green.service" "$u-green.service.d" \
+for f in "$u.service.d/zzzzz-slot.conf" "$u.service.d/zzzzzzz-exit-143.conf" "$u-green.service" "$u-green.service.d" \
   /etc/caddy/{hub-live,hub-host,hub-3000,hub-3001,hub.caddy} \
   ../signal-hub-web-{3000,3001} /var/lib/signal-hub-static /etc/caddy/Caddyfile.before-hub; do
   if [[ -e "$f" || -L "$f" ]]; then sudo -n mv -T "$f" "$backup/${f##*/}"; fi
