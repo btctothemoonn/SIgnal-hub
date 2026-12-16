@@ -28,7 +28,7 @@ const tr = (from, to, i, amount) => ({
 });
 export { addr, baseMs, binance, chain, dep, hot, iby, infer, real, real2, token, tr, u, v, ws };
 
-async function runRound(dir, nowMs, { txs, safes = [], ownersUnavailable = false, price = 1, model }) {
+async function runRound(dir, nowMs, { txs, safes = [], ownersUnavailable = false, price = 1, model, prepare }) {
   const env = { MARKET_SIGNALS_DB: join(dir, "signals.sqlite"), ALTCOIN_PROBE_PUSH: "1" };
   if (model) Object.assign(env, { AI_SUMMARY_BASE_URL: "https://example.invalid", AI_SUMMARY_API_KEY: "fixture" });
   const safeCalls = [], prompts = [];
@@ -71,6 +71,7 @@ async function runRound(dir, nowMs, { txs, safes = [], ownersUnavailable = false
   };
   const store = openProbeStore(join(dir, "probe.sqlite"));
   try {
+    prepare?.(store.db, nowMs);
     store.open({ id: "DEMO-" + baseMs, symbol: "DEMO", perp: "DEMOUSDT", trigger: "exit", openedAtMs: baseMs });
     store.saveContracts("DEMO", [{ chain, address: token }], baseMs);
     const run = await runAltcoinProbeCycle({ env, fetchImpl, nowMs, store });

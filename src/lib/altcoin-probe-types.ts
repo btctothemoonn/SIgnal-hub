@@ -109,6 +109,10 @@ export type ProbeCase = {
   sources: string[];
   /** Exchange-internal sweeps seen in this scan; never counted as external inflow. */
   internalSweeps?: ProbeInternalSweep[];
+  withdrawal?: boolean;
+  /** Later movements of the same receipts. Never added to amountTokens or amountUsd. */
+  dispersals?: { eventId: string; originTx: string; originLog: number; source: string;
+    recipients: number; distributed: number; remaining: number | null }[];
   /** Coins that reached an exchange without a traced upstream or a confirmed internal sweep (待核实); never pushed. */
   pending?: { amount: number; transfers: number; reasons: string[] };
   /**

@@ -131,10 +131,31 @@ export function applyOnchainIngest(db: DatabaseSync, body: string, nowMs: number
       const stale = !!last && payload.generatedAtMs <= Number(last.updated_ms);
       db.prepare("INSERT INTO onchain_scan_batches (batch_id, generated_ms, received_ms, bytes, applied) VALUES (?,?,?,?,?)")
         .run(payload.batchId, payload.generatedAtMs, nowMs, Buffer.byteLength(body), stale ? 0 : 1);
-      if (!stale) {
+      // An out-of-order batch can be the first receipt of a particular event. Remember
+      // only its receipt time until an applicable snapshot arrives, never its stale facts.
+      db.prepare("DELETE FROM onchain_scan_status WHERE k GLOB 'receipt:*' AND updated_ms<?").run(nowMs - EVENT_RETENTION_MS);
+      if (stale) {
+        const remember = db.prepare(`INSERT OR IGNORE INTO onchain_scan_status (k,json,updated_ms)
+          SELECT 'receipt:' || ?, 'null', ? WHERE NOT EXISTS (SELECT 1 FROM onchain_scan_events WHERE event_id=?)`);
+        for (const e of events) remember.run(e.id, nowMs, e.id);
+      } else {
         const event = db.prepare(`INSERT INTO onchain_scan_events (event_id, kind, symbol, chain, first_seen_ms, updated_ms, json) VALUES (?,?,?,?,?,?,?)
           ON CONFLICT (event_id) DO UPDATE SET updated_ms=excluded.updated_ms, json=excluded.json WHERE onchain_scan_events.json <> excluded.json`);
-        for (const e of events) event.run(e.id, e.kind, e.symbol, e.chain, e.firstSeenMs, e.updatedMs, JSON.stringify(e));
+        const prior = db.prepare("SELECT json FROM onchain_scan_events WHERE event_id=?");
+        const pendingReceipt = db.prepare("DELETE FROM onchain_scan_status WHERE k=? RETURNING updated_ms");
+        for (const e of events) {
+          const row = prior.get(e.id);
+          const old = row ? JSON.parse(String(row.json)) as OnchainEvent : null;
+          // Only HK assigns receipt time. Missing history in a pre-upgrade row stays unknown.
+          const firstReceivedMs = old ? old.firstReceivedMs ?? null
+            : Number(pendingReceipt.get(`receipt:${e.id}`)?.updated_ms ?? nowMs);
+          const stored: OnchainEvent = {
+            ...e, firstReceivedMs,
+            firstDetectedMs: old?.firstDetectedMs ?? e.firstDetectedMs ?? null,
+            historicalBackfill: old?.historicalBackfill ?? e.historicalBackfill ?? null,
+          };
+          event.run(e.id, e.kind, e.symbol, e.chain, e.firstSeenMs, e.updatedMs, JSON.stringify(stored));
+        }
         const keys = profiles.map((p) => `${p.chain}:${p.contract}:${p.address}`);
         db.prepare("DELETE FROM onchain_scan_profiles WHERE (chain || ':' || contract || ':' || address) NOT IN (SELECT value FROM json_each(?))").run(JSON.stringify(keys));
         const profile = db.prepare(`INSERT INTO onchain_scan_profiles (chain, contract, address, symbol, json, generated_ms) VALUES (?,?,?,?,?,?)

@@ -10,6 +10,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
+import { buildProbeCase, shouldPush } from "./altcoin-probe-case.ts";
+import { traceTransfers } from "./altcoin-probe-trace.ts";
+import { openProbeStore, readProbeSnapshot } from "./altcoin-probe-worker.ts";
 import { createLabelLookup, importProbeLabels } from "./altcoin-probe-labels.ts";
 import { readAlchemyKey, scanBudget, scanRpc, chainIntervalMs, contractsOn, SCAN_RULES } from "./onchain-scan-config.ts";
 import { batches, checkSafes, contractClusters, detectContract, recordWithdrawals, refreshSafeBalances, updateBatch } from "./onchain-scan-detect.ts";
@@ -1358,15 +1361,23 @@ test("r5: legacy migration rebuilds still-retained logs older than a week, even 
   pruneHistory(store, 200);
   assert.equal(store.logCount("bsc"), 24, "cleanup cannot run ahead of pending migration");
   const prepare = store.db.prepare.bind(store.db);
-  const plans = [];
+  const plans = [], creditPlans = [];
   store.db.prepare = (sql) => {
     if (sql.includes("batch_leg") && sql.includes("transfer_log")) {
-      plans.push(prepare("EXPLAIN QUERY PLAN " + sql).all().map((r) => r.detail).join(" | "));
+      // Legacy coverage looks up each leg by tx/log. The separate mixed-funds check
+      // starts with a recipient and probes the leg PK for each incoming log.
+      const target = sql.includes("INDEXED BY transfer_log_to") ? creditPlans : plans;
+      target.push(prepare("EXPLAIN QUERY PLAN " + sql).all().map((r) => r.detail).join(" | "));
     }
     return prepare(sql);
   };
   runLab(store, 200);
   assertHistory(store);
+  assert.ok(creditPlans.length);
+  for (const plan of creditPlans) {
+    assert.match(plan, /SEARCH t USING INDEX transfer_log_to .*chain=\? AND contract=\? AND to_addr=\?/);
+    assert.match(plan, /SEARCH l USING PRIMARY KEY .*batch_id=\? AND tx=\? AND log_index=\?/);
+  }
   assert.ok(plans.length);
   for (const plan of plans) {
     assert.doesNotMatch(plan, /transfer_log_time|SCAN (transfer_log|t)\b/);
@@ -1762,4 +1773,200 @@ test("r6: a pending evidence retry cannot re-register expired wallets for tracki
   assert.equal(store.subwallets(expired.id).length, 0);
   assert.equal(registerSubwallets(store, [expired], store.chainNow("bsc")), 0);
   assert.equal(store.subwalletEvent(expired.id), null);
+});
+
+const labPayload = (store, h) => buildPushPayload(store, meterFor(store, quietEnv, () => atHour(h)), quietEnv, atHour(h));
+
+test("accuracy: interrupted V1 ledger has a different 7000 debit than the committed summary", (t) => {
+  const rows = oldTransfers().filter(r => r[1] !== 300);
+  rows.find(r => r[1] === 400)[5] = 7000;
+  const sample = upgradeSample(t, 6, rows);
+  sample.label(wallet(0x5000));
+  sample.store.db.exec(`DELETE FROM batch_flow;
+    INSERT INTO batch_flow SELECT 'bsc',tx,log_index,batch_id,'to_exchange',amount,at_ms FROM batch_leg WHERE block=200`);
+  pruneHistory(sample.store, 168.5);
+  for (const h of [169, 200]) {
+    const store = sample.reopen();
+    const b = sample.detect(store, h);
+    assert.equal(rebuild(store), "incomplete");
+    assert.deepEqual([b.summary.toExchange, b.summary.remaining], [7000, 853000]);
+  }
+  const store = sample.reopen();
+  seed(store, [rows[0]]);
+  assert.equal(sample.detect(store, 201).summary.remaining, 853000);
+  assert.equal(rebuild(store), undefined);
+  assert.equal(duplicateOuts(store), 0);
+});
+
+test("accuracy: another batch's other_in cannot unpin a pending recipient's return", (t) => {
+  const b = wallet(0x7200);
+  const sample = upgradeSample(t, 6, [...oldTransfers(), [atHour(5), 510, 0, OKX, b, 1_000_000],
+    ...dispersal(atHour(5.1), b, 0x8000, 520)]);
+  seed(sample.store, [nextLeg(), [atHour(9), 601, 0, b, OKX, 100]]);
+  pruneHistory(sample.store, 168.5);
+  const store = sample.reopen();
+  sample.detect(store, 200);
+  assert.equal(store.db.prepare("SELECT kind FROM batch_flow WHERE amount=50000").get().kind, "other_in");
+  pruneHistory(store, 200);
+  seed(store, [oldTransfers()[0]]);
+  const a = sample.detect(store, 201);
+  assertCaughtUp(a);
+  assert.equal(a.summary.followUps.exchange_return.amount, 600);
+  assert.equal(rebuild(store), undefined);
+  assert.equal(sample.detect(sample.reopen(), 202).summary.followUps.exchange_return.amount, 600);
+});
+
+test("accuracy: 207000 wallet outflow is bounded by one 7000 share", (t) => {
+  const { store } = diskScan(t);
+  const a = wallet(0x5000);
+  seed(store, [...dispersal(atHour(1)), [atHour(2), 301, 0, wallet(77), a, 200000],
+    [atHour(3), 302, 0, a, wallet(78), 207000]]);
+  runLab(store, 4);
+  const { facts: f } = labPayload(store, 4).events[0];
+  assert.deepEqual([f.distributed, f.walletTotalOut, f.walletSecondaryAmount, f.secondaryAmount, f.attributionUncertain],
+    [140000, 207000, 207000, 7000, true]);
+});
+
+test("accuracy: all four destinations share a chronological balance and future legs do not fund past debits", (t) => {
+  const a = wallet(0x5000), dex = wallet(0x8888);
+  const sample = upgradeSample(t, 1.5, dispersal(atHour(1)));
+  sample.label(dex, "dex");
+  seed(sample.store, [[atHour(2), 300, 0, a, OKX, 2000], [atHour(2), 300, 1, a, dex, 3000],
+    [atHour(2), 300, 2, a, wallet(78), 5000], [atHour(2), 300, 3, a, SRC, 4000],
+    [atHour(3), 310, 0, SRC, a, 900], [atHour(3), 310, 1, a, SRC, 900]]);
+  sample.detect(sample.store, 4);
+  const f = labPayload(sample.store, 4).events[0].facts;
+  assert.deepEqual([f.exchangeAmount, f.swapAmount, f.secondaryAmount, f.backToSource, f.walletTotalOut],
+    [2000, 3000, 2000, 900, 14900]);
+});
+
+test("accuracy: first qualifying scan, chain time and HK receipt survive refresh and replay", (t) => {
+  const disk = diskScan(t);
+  seed(disk.store, oldTransfers());
+  disk.store.setMeta("backfillThrough:bsc", "500");
+  runLab(disk.store, 6);
+  const first = labPayload(disk.store, 7);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyOnchainIngest(db, JSON.stringify(first), atHour(8));
+  const store = disk.reopen();
+  runLab(store, 9);
+  const second = labPayload(store, 10);
+  second.events[0].firstReceivedMs = 1;
+  applyOnchainIngest(db, JSON.stringify(second), atHour(11));
+  applyOnchainIngest(db, JSON.stringify(first), atHour(12));
+  const [e] = readOnchainSnapshot(db, atHour(12)).events;
+  assert.deepEqual([e.firstSeenMs, e.firstDetectedMs, e.firstReceivedMs, e.historicalBackfill], [T0, atHour(6), atHour(8), true]);
+});
+
+test("accuracy: a Safe episode qualifies only once a second Safe is recognized", (t) => {
+  const disk = diskScan(t);
+  const owners = [wallet(0xa1), wallet(0xb2)];
+  safeWithdrawal(disk.store, { at: T0, block: 100, to: wallet(100), owners });
+  advance(disk.store, atHour(1));
+  assert.equal(labPayload(disk.store, 1).events.length, 0);
+  safeWithdrawal(disk.store, { at: atHour(2), block: 200, to: wallet(101), owners });
+  advance(disk.store, atHour(2));
+  const [c] = contractClusters(disk.store, "bsc", LAB, atHour(2), atHour(3));
+  const [e] = labPayload(disk.reopen(), 4).events;
+  assert.deepEqual([e.id, e.firstSeenMs, e.firstDetectedMs, e.historicalBackfill], [c.id, T0, atHour(3), false]);
+});
+
+test("accuracy: phase one immediately picks up 292 splits by exact origin and discards cached AI", (t) => {
+  const { store } = diskScan(t);
+  const probe = openProbeStore(":memory:");
+  t.after(() => probe.close());
+  seed(store, [[T0, 100, 0, OKX, SRC, 9_518_000],
+    ...Array.from({ length: 292 }, (_, i) => [atHour(1), 200 + i, 1, SRC, wallet(0x5000 + i), 5000])]);
+  runLab(store, 2);
+  const trace = traceTransfers("bsc", store.logs("bsc", LAB, T0), lookup());
+  const card = buildProbeCase({ symbol: "LAB", chain: "bsc", contract: LAB, trigger: "running", nowMs: atHour(2),
+    openedAtMs: T0, price: 1, change24hPct: 0, totalSupply: null, closes: [[T0, 1]], trace, hlPosition: null,
+    positioning: { oiChange24hPct: null, retailLongShort: null, retailLongShortBefore: null, topLongShort: null } });
+  probe.open({ ...card, perp: "LABUSDT" });
+  probe.saveCard(card.id, { ...card, verdict: "偏囤币信号", verdictSource: "minimax" }, []);
+  const read = () => readProbeSnapshot(atHour(5), probe).cases[0];
+  const p = labPayload(store, 3), [event] = p.events;
+  const wrong = [{ chain: "base" }, { contract: BTW }, { facts: { ...event.facts, originLog: 1 } },
+    { facts: { ...event.facts, originTx: "other" } }];
+  applyOnchainIngest(probe.db, JSON.stringify({ ...p, events: wrong.map((w, i) => ({ ...event, ...w, id: "decoy-" + i })) }), atHour(3));
+  assert.equal(read().dispersals, undefined);
+  applyOnchainIngest(probe.db, JSON.stringify(labPayload(store, 4)), atHour(4));
+  const updated = read();
+  assert.equal(updated.id, card.id);
+  assert.doesNotMatch(JSON.stringify(updated), /提币新地址|囤币/);
+  assert.match(updated.verdict, /146 万.*805\.8 万/);
+  assert.deepEqual([updated.amountTokens, updated.amountUsd, shouldPush(updated)], [9518000, 9518000, false]);
+  const [d] = updated.dispersals;
+  assert.deepEqual([d.eventId, d.distributed, d.remaining, d.recipients], [event.id, 1460000, 8058000, 292]);
+  assert.doesNotMatch(card.verdict, /囤币/);
+});
+
+test("accuracy: AI cache follows evidence on the same event id, with no withdrawal notification", async () => {
+  const { cycles, real, u, token, tr } = await import("./altcoin-probe-test-fixtures.mjs");
+  const origin = tr(real, u, 1, 9_518_000);
+  const prepare = recipients => (db, nowMs) => {
+    const distributed = recipients * 5000;
+    const event = { id: "stable-leg-id", kind: "dispersal", chain: origin.chain, contract: token, symbol: "DEMO",
+      firstSeenMs: origin.atMs, updatedMs: nowMs, headline: "批量分发",
+      facts: { originTx: origin.tx, originLog: origin.logIndex, source: u, distributed, recipients, remaining: origin.amount - distributed } };
+    const p = { v: 1, batchId: "demo-" + nowMs, generatedAtMs: nowMs, events: [event], profiles: [],
+      status: { chains: [], usage: {}, coverage: [] } };
+    assert.equal(applyOnchainIngest(db, JSON.stringify(p), nowMs).status, 200);
+  };
+  const round = (verdict, n) => ({ txs: [origin], prepare: n ? prepare(n) : undefined,
+    model: { verdict, why: ["依据一", "依据二"], next: ["去向", "余额"] } });
+  const [a, b, c, d] = await cycles([round("已观察到提币"), round("已分发146万，余805.8万", 292),
+    round("不应调用"), round("偏囤币信号", 500)]);
+  assert.equal(a.card.verdictSource, "minimax");
+  assert.match(b.prompts[0], /"distributed":1460000/);
+  assert.match(b.prompts[0], /"remaining":8058000/);
+  assert.equal(b.card.verdict, c.card.verdict);
+  assert.deepEqual(c.prompts, []);
+  assert.equal(d.card.verdictSource, "rule");
+  assert.match(d.card.verdict, /250 万.*701\.8 万/);
+  assert.equal(d.card.dispersals[0].eventId, b.card.dispersals[0].eventId);
+  assert.equal(d.events.length, 0);
+});
+
+test("accuracy: the qualifying leg distinguishes the startup backfill from the next live span", async (t) => {
+  const { store } = diskScan(t);
+  const b = wallet(0x8199);
+  const n = node({ head: 330, t0: T0, logs: [
+    ...dispersal(T0).map(([, ...r]) => transfer(...r)),
+    ...dispersal(T0, b, 0x9000, 282).map(([, ...r]) => transfer(...r)),
+  ] });
+  await scanOnce(store, n, quietEnv, { nowMs: atHour(1) });
+  const detect = h => detectContract(store, { chain: "bsc", contract: LAB, lookup: lookup(), price: 1, nowMs: atHour(h) });
+  detect(1);
+  n.state.head = 332;
+  await scanOnce(store, n, quietEnv, { nowMs: atHour(2) });
+  detect(2);
+  const events = labPayload(store, 3).events;
+  assert.deepEqual(events.map(e => [e.facts.source, e.historicalBackfill, e.firstDetectedMs]).sort(),
+    [[SRC, true, atHour(1)], [b, false, atHour(2)]].sort());
+});
+
+test("accuracy: mixed receipts remain uncertain even when a small debit fits the batch", (t) => {
+  const { store } = diskScan(t);
+  const r = wallet(0x5000);
+  seed(store, [...dispersal(atHour(1)), [atHour(2), 300, 0, wallet(0xacdc), r, 200000],
+    [atHour(3), 301, 0, r, OKX, 100]]);
+  runLab(store, 4);
+  const { facts: f } = labPayload(store, 4).events[0];
+  assert.deepEqual([f.walletTotalOut, f.attributableTotalUpper, f.exchangeAmount, f.attributionUncertain], [100, 100, 100, true]);
+});
+
+test("accuracy: an out-of-order HK receipt never rolls back the snapshot or loses the receipt time", (t) => {
+  const { store } = diskScan(t);
+  seed(store, oldTransfers());
+  runLab(store, 6);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  applyOnchainIngest(db, JSON.stringify({ ...labPayload(store, 8), events: [] }), atHour(8));
+  const late = applyOnchainIngest(db, JSON.stringify(labPayload(store, 7)), atHour(9));
+  assert.equal(late.body.stale, true);
+  assert.deepEqual(readOnchainSnapshot(db, atHour(9)).events, []);
+  applyOnchainIngest(db, JSON.stringify(labPayload(store, 10)), atHour(11));
+  assert.equal(readOnchainSnapshot(db, atHour(11)).events[0].firstReceivedMs, atHour(9));
 });

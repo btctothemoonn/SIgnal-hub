@@ -77,12 +77,13 @@ function pruneLogs(db: DatabaseSync, chain: ProbeChain, before: number, through:
       SELECT g.contract, t.to_addr, t.block, t.at_ms + $track
         FROM gaps g CROSS JOIN transfer_log t INDEXED BY transfer_log_from WHERE t.chain=$chain AND t.contract=g.contract
           AND t.from_addr=g.source AND t.block>=g.start_block AND t.at_ms<=g.end_ms
-          AND NOT EXISTS (SELECT 1 FROM batch_flow f WHERE f.chain=t.chain AND f.tx=t.tx AND f.log_index=t.log_index)
+          AND NOT EXISTS (SELECT 1 FROM batch_flow f WHERE f.chain=t.chain AND f.tx=t.tx AND f.log_index=t.log_index
+            AND f.batch_id=g.id AND f.kind IN ('to_exchange','other_out'))
     )
     ${remove}
     AND NOT EXISTS (SELECT 1 FROM gaps g WHERE g.contract=transfer_log.contract AND transfer_log.block>=g.start_block
       AND transfer_log.at_ms<=g.end_ms AND g.source IN (transfer_log.from_addr, transfer_log.to_addr))
-    AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.contract=transfer_log.contract AND r.addr=transfer_log.from_addr
+    AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.contract=transfer_log.contract AND r.addr IN (transfer_log.from_addr,transfer_log.to_addr)
       AND transfer_log.block>=r.block AND transfer_log.at_ms<=r.end_ms)`)
     .run({ ...bounds, $life: SCAN_RULES.batchLifeMs, $track: SCAN_RULES.subwalletTrackMs });
 }
@@ -136,6 +137,7 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     CREATE TABLE IF NOT EXISTS safe_episode_entry (chain TEXT NOT NULL, tx TEXT NOT NULL, log_index INTEGER NOT NULL, episode_id TEXT NOT NULL,
       basis TEXT NOT NULL, owner_key TEXT NOT NULL, PRIMARY KEY (chain, tx, log_index)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS safe_episode_entry_episode ON safe_episode_entry(episode_id);
+    CREATE TABLE IF NOT EXISTS scan_discovery (event_id TEXT PRIMARY KEY, detected_ms INTEGER, backfill INTEGER);
     CREATE TABLE IF NOT EXISTS batch (id TEXT PRIMARY KEY, chain TEXT NOT NULL, contract TEXT NOT NULL, source TEXT NOT NULL,
       origin_tx TEXT, origin_log INTEGER, origin_block INTEGER, origin_exchange TEXT, origin_amount REAL,
       start_block INTEGER NOT NULL, start_log INTEGER NOT NULL, start_ms INTEGER NOT NULL, opened_ms INTEGER NOT NULL,
@@ -202,6 +204,15 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     setMeta("batchFlowV1", "1");
     setMeta("batchFlowV2", "1");
   });
+  // Legacy episodes can have existed with a single Safe before qualifying. Never invent
+  // their recognition time from created_ms. Batch opened_ms already meant recognition.
+  if (!meta("discoveryV1")) tx(() => {
+    db.exec(`INSERT OR IGNORE INTO scan_discovery SELECT id, opened_ms, NULL FROM batch;
+      INSERT OR IGNORE INTO scan_discovery SELECT e.episode_id, NULL, NULL FROM safe_episode_entry e
+      JOIN withdrawal w ON w.chain=e.chain AND w.tx=e.tx AND w.log_index=e.log_index
+      GROUP BY e.episode_id HAVING COUNT(DISTINCT w.to_addr) >= ${SCAN_RULES.minSafes}`);
+    setMeta("discoveryV1", "1");
+  });
   const cursorOf = (chain: ProbeChain): Cursor | null => {
     const r = db.prepare("SELECT * FROM scan_cursor WHERE chain=?").get(chain) as Record<string, unknown> | undefined;
     return r ? { block: Number(r.block), hash: (r.hash as string | null) ?? null, atMs: r.at_ms === null ? null : Number(r.at_ms), atExact: Number(r.at_exact) === 1, updatedMs: Number(r.updated_ms) } : null;
@@ -211,6 +222,17 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     db,
     path: file,
     meta,
+    recognize(id: string, chain: ProbeChain, qualifyingBlock: number, nowMs: number) {
+      const backfill = qualifyingBlock <= Number(meta(`backfillThrough:${chain}`) ?? -1);
+      db.prepare("INSERT OR IGNORE INTO scan_discovery VALUES (?,?,?)").run(id, nowMs, Number(backfill));
+    },
+    discovery(id: string) {
+      const row = db.prepare("SELECT detected_ms, backfill FROM scan_discovery WHERE event_id=?").get(id);
+      return {
+        firstDetectedMs: row?.detected_ms == null ? null : Number(row.detected_ms),
+        historicalBackfill: row?.backfill == null ? null : Boolean(row.backfill),
+      };
+    },
     setMeta,
     tx,
     cursor: cursorOf,
@@ -407,6 +429,8 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
           db.prepare(`DELETE FROM ${table} WHERE batch_id IN (SELECT id FROM batch WHERE start_ms < ?)`).run(keep);
         }
         db.prepare("DELETE FROM batch WHERE start_ms < ?").run(keep);
+        db.exec(`DELETE FROM scan_discovery WHERE event_id NOT IN (SELECT id FROM batch)
+          AND event_id NOT IN (SELECT id FROM safe_episode)`);
       });
       db.prepare("DELETE FROM safe_queue WHERE updated_ms < ? AND status IN ('done','not_safe')").run(keep);
       // A re-check (e.g. the daily one for a node without history) ends once every withdrawal it was queued for is gone.

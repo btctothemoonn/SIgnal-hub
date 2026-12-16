@@ -369,11 +369,12 @@ export function contractClusters(store: ScanStore, chain: ProbeChain, contract: 
     .map((b) => [String(b.address), { amount: Number(b.amount), atMs: Number(b.at_ms) }]));
   const out: ClusterView[] = [];
   for (const ep of episodes) {
-    const entries = store.db.prepare(`SELECT w.tx, w.log_index, w.at_ms, w.to_addr, w.exchange, w.amount, s.threshold, s.owners FROM safe_episode_entry e
+    const entries = store.db.prepare(`SELECT w.tx, w.log_index, w.block, w.at_ms, w.to_addr, w.exchange, w.amount, s.threshold, s.owners FROM safe_episode_entry e
       JOIN withdrawal w ON w.chain=e.chain AND w.tx=e.tx AND w.log_index=e.log_index
       JOIN safe_signers s ON s.chain=w.chain AND s.address=w.to_addr AND s.block=w.block
       WHERE e.episode_id=? ORDER BY w.at_ms, w.block, w.log_index`).all(String(ep.id)) as Record<string, unknown>[];
     const safes = new Map<string, ClusterView["safes"][number]>();
+    let qualifyingBlock = 0;
     const exchanges = new Map<string, { exchange: string; amount: number; transfers: number }>();
     for (const e of entries) {
       const address = String(e.to_addr);
@@ -381,11 +382,13 @@ export function contractClusters(store: ScanStore, chain: ProbeChain, contract: 
       const s = safes.get(address) ?? { address, threshold: Number(e.threshold), withdrawn: 0, balance: b?.amount ?? null, balanceAtMs: b?.atMs ?? null };
       s.withdrawn += Number(e.amount);
       safes.set(address, s);
+      if (!qualifyingBlock && safes.size === SCAN_RULES.minSafes) qualifyingBlock = Number(e.block);
       const x = exchanges.get(String(e.exchange)) ?? { exchange: String(e.exchange), amount: 0, transfers: 0 };
       x.amount += Number(e.amount); x.transfers++;
       exchanges.set(x.exchange, x);
     }
     if (safes.size < SCAN_RULES.minSafes) continue;
+    store.recognize(String(ep.id), chain, qualifyingBlock, nowMs);
     const basis = ep.basis === "current" ? "current" : "event";
     out.push({
       id: String(ep.id), chain, contract, ownerKey: String(ep.owner_key), owners: String(ep.owner_key).split(","), basis,
@@ -441,7 +444,10 @@ export type BatchSummary = {
   remaining: number | null;
   /** Outflows exceeded what was observed coming in: the source also spent earlier holdings. */
   usedPriorHoldings: boolean;
+  /** Wallet-wide observations, including unrelated holdings. Used to verify legacy evidence. */
   followUps: Record<FollowUpKind, { recipients: number; amount: number; transfers: number }>;
+  /** Chronological allocation of batch credits only. Absent from older settlements. */
+  attribution?: { limits: Record<FollowUpKind, number>; uncertain: boolean };
   /** Recipient count per run while it changed (same event id across snapshots: e.g. 230 → 292 → 500). */
   growth: { atMs: number; recipients: number }[];
   timesInterpolated: number;
@@ -492,7 +498,11 @@ function reconcileLegs(store: ScanStore, chain: ProbeChain, contract: string, no
   if (store.meta(key)) return;
   const duplicate = `f.kind IN ('to_exchange','other_out') AND EXISTS (
     SELECT 1 FROM batch_leg l WHERE l.batch_id=f.batch_id AND l.tx=f.tx AND l.log_index=f.log_index)`;
-  const affected = store.db.prepare(`SELECT * FROM batch b WHERE b.chain=? AND b.contract=? AND EXISTS (
+  // Only completed V2 transactions own a coherent ledger. Legacy jobs can contain a partial
+  // rewrite with an equal but different debit. Leave both ledgers intact until historyCovered.
+  const affected = store.db.prepare(`SELECT * FROM batch b WHERE b.chain=? AND b.contract=?
+    AND NOT EXISTS (SELECT 1 FROM batch_rebuild r WHERE r.batch_id=b.id)
+    AND EXISTS (
     SELECT 1 FROM batch_flow f WHERE f.batch_id=b.id AND ${duplicate})`).all(chain, contract);
   for (const row of affected) {
     const b = toBatch(row), s = b.summary;
@@ -569,9 +579,13 @@ function openBatchesInTx(store: ScanStore, input: BatchInput) {
       const outs = legs.filter((l) => l.atMs > notBefore);
       // Earliest leg whose next 6h of chain time reach the recipient threshold (two pointers, distinct-recipient counts).
       let start: StoredLog | null = null;
+      let qualifyingBlock = 0;
       const counts = new Map<string, number>();
       for (let i = 0, j = 0; i < outs.length; i++) {
-        for (; j < outs.length && outs[j].atMs - outs[i].atMs <= window; j++) counts.set(outs[j].to, (counts.get(outs[j].to) ?? 0) + 1);
+        for (; j < outs.length && outs[j].atMs - outs[i].atMs <= window; j++) {
+          counts.set(outs[j].to, (counts.get(outs[j].to) ?? 0) + 1);
+          if (counts.size >= SCAN_RULES.minRecipients) { qualifyingBlock = outs[j].blockNumber; break; }
+        }
         if (counts.size >= SCAN_RULES.minRecipients) { start = outs[i]; break; }
         const left = (counts.get(outs[i].to) ?? 1) - 1;
         if (left) counts.set(outs[i].to, left); else counts.delete(outs[i].to);
@@ -590,6 +604,7 @@ function openBatchesInTx(store: ScanStore, input: BatchInput) {
         origin ? Number(origin.block) : start.blockNumber, origin ? Number(origin.log_index) : start.logIndex - 1,
         origin ? Number(origin.at_ms) : start.atMs, nowMs, nowMs);
       if (!Number(r.changes)) break;
+      store.recognize(id, chain, qualifyingBlock, nowMs);
       if (origin) claimOrigin(store, chain, String(origin.tx), Number(origin.log_index), id, nowMs);
       opened++;
     }
@@ -681,7 +696,7 @@ function updateBatchInTx(store: ScanStore, input: BatchRow, lookup: LabelLookup,
   // Fresh recipients: no inbound of this token before their first leg in the stored logs.
   const priorIn = store.db.prepare("SELECT 1 FROM transfer_log WHERE chain=? AND contract=? AND to_addr=? AND (block<? OR (block=? AND log_index<?)) LIMIT 1");
   const freshRecipients = recipients.filter((r) => !priorIn.get(chain, contract, r.address, r.blockNumber, r.blockNumber, r.logIndex)).length;
-  const followUps = recipientActivity(store, batch, recipients, lookup);
+  const { followUps, attribution } = recipientActivity(store, batch, recipients, lookup);
   const prev = batch.summary;
   const growth = [...(prev?.growth ?? [])];
   if (!growth.length || growth.at(-1)!.recipients !== recipients.length) growth.push({ atMs: chainNowMs ?? nowMs, recipients: recipients.length });
@@ -689,7 +704,7 @@ function updateBatchInTx(store: ScanStore, input: BatchRow, lookup: LabelLookup,
     recipients: recipients.length, legs: legs.length, distributed,
     firstLegMs: legs.length ? Number(legs[0].at_ms) : null, lastLegMs: legs.length ? Number(legs.at(-1)!.at_ms) : null,
     freshRecipients, moreWithdrawn: 0, otherIn: 0, toExchange: 0, otherOut: 0, remaining: null, usedPriorHoldings: false,
-    followUps, growth: growth.slice(-24), timesInterpolated: legs.filter((l) => Number(l.at_exact) !== 1).length,
+    followUps, attribution, growth: growth.slice(-24), timesInterpolated: legs.filter((l) => Number(l.at_exact) !== 1).length,
     throughMs: chainNowMs,
   }, batch.originAmount, funds);
   const status = chainNowMs !== null && chainNowMs > endMs ? "closed" : "active";
@@ -710,6 +725,18 @@ function recipientActivity(store: ScanStore, batch: BatchRow, recipients: Return
     exchange_return: { recipients: 0, amount: 0, transfers: 0 }, swap: { recipients: 0, amount: 0, transfers: 0 },
     secondary_transfer: { recipients: 0, amount: 0, transfers: 0 }, back_to_source: { recipients: 0, amount: 0, transfers: 0 },
   };
+  // Consume only legs already mined at each debit. Incoming transfers from other wallets
+  // (including siblings) never replenish this budget. A later leg can fund only later debits.
+  const credits = store.db.prepare("SELECT to_addr, amount, block, log_index FROM batch_leg WHERE batch_id=? ORDER BY block, log_index")
+    .all(batch.id) as { to_addr: string; amount: number; block: number; log_index: number }[];
+  let index = 0;
+  const balances = new Map<string, number>();
+  const limits = { exchange_return: 0, swap: 0, secondary_transfer: 0, back_to_source: 0 };
+  let uncertain = false;
+  const outsideCredit = store.db.prepare(`SELECT 1 FROM transfer_log t INDEXED BY transfer_log_to
+    WHERE chain=? AND contract=? AND to_addr=? AND from_addr<>to_addr
+      AND (block<? OR (block=? AND log_index<?))
+      AND NOT EXISTS (SELECT 1 FROM batch_leg l WHERE l.batch_id=? AND l.tx=t.tx AND l.log_index=t.log_index) LIMIT 1`);
   const firstLeg = new Map(recipients.map((r) => [r.address, r]));
   const who = new Map<FollowUpKind, Set<string>>();
   const minBlock = recipients.reduce((m, r) => Math.min(m, r.blockNumber), Number.MAX_SAFE_INTEGER);
@@ -717,7 +744,19 @@ function recipientActivity(store: ScanStore, batch: BatchRow, recipients: Return
     // Each recipient is followed for 72h from its own first leg (also after the batch stops taking new legs).
     const own = firstLeg.get(l.from)!;
     if (!after(l, own) || l.atMs > until || l.atMs > own.atMs + SCAN_RULES.subwalletTrackMs) continue;
+    if (l.from === l.to) continue;
+    while (index < credits.length) {
+      const c = credits[index];
+      if (!after(l, { blockNumber: c.block, logIndex: c.log_index })) break;
+      balances.set(c.to_addr, (balances.get(c.to_addr) ?? 0) + c.amount);
+      index++;
+    }
     const kind = classify(lookup, chain, source, l.to);
+    const available = balances.get(l.from) ?? 0;
+    const allocated = Math.min(available, l.amount);
+    balances.set(l.from, available - allocated);
+    limits[kind] += allocated;
+    if (!uncertain && (allocated < l.amount || outsideCredit.get(chain, contract, l.from, l.blockNumber, l.blockNumber, l.logIndex, batch.id))) uncertain = true;
     followUps[kind].amount += l.amount;
     followUps[kind].transfers++;
     const set = who.get(kind) ?? new Set<string>();
@@ -725,7 +764,7 @@ function recipientActivity(store: ScanStore, batch: BatchRow, recipients: Return
     who.set(kind, set);
   }
   for (const [kind, set] of who) followUps[kind].recipients = set.size;
-  return followUps;
+  return { followUps, attribution: { limits, uncertain } };
 }
 
 /**
@@ -764,7 +803,7 @@ function historyCovered(store: ScanStore, b: BatchRow) {
   if (!covers(incoming, s.moreWithdrawn + s.otherIn) || !covers(outgoing, s.toExchange + s.otherOut)) return false;
   // Only returns to the source are label-independent. Collapse the other destinations for this check. One
   // recipient can have transfers in multiple categories, so their unique counts cannot be added together.
-  const raw = recipientActivity(store, b, batchRecipients(store, b.id), () => null, until);
+  const raw = recipientActivity(store, b, batchRecipients(store, b.id), () => null, until).followUps;
   const { back_to_source, exchange_return, swap, secondary_transfer } = s.followUps;
   const other = [exchange_return, swap, secondary_transfer];
   return raw.back_to_source.transfers >= back_to_source.transfers && raw.back_to_source.recipients >= back_to_source.recipients
