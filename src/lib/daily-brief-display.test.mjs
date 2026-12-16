@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-const { getDailyBriefGroup, groupDailyBriefItems } = await import(
+const { getDailyBriefGroup, groupDailyBriefItems, splitMarketPulse } = await import(
   "./daily-brief-display.ts"
 );
 
@@ -24,3 +24,15 @@ assert.deepEqual(grouped.crypto.map((entry) => entry.rank), [1]);
 assert.deepEqual(grouped.markets.map((entry) => entry.rank), [3]);
 
 console.log("ok - daily brief display groups AI, crypto, and markets");
+
+assert.deepEqual(splitMarketPulse("  \n "), []);
+assert.deepEqual(splitMarketPulse("仅一条总览"), ["仅一条总览"]);
+assert.deepEqual(
+  splitMarketPulse("芯片订单增加；美股走强。 油价上涨近 3%，比特币跌破 4.3 万美元。\n本轮无重磅事件。"),
+  ["芯片订单增加；美股走强。", "油价上涨近 3%，比特币跌破 4.3 万美元。", "本轮无重磅事件。"],
+);
+assert.deepEqual(splitMarketPulse("回应称“尚未确定。”还有变数？！\r\n等待确认"), [
+  "回应称“尚未确定。”", "还有变数？！", "等待确认",
+]);
+
+console.log("ok - market pulse keeps punctuation and prices intact");

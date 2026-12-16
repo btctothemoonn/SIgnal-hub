@@ -21,6 +21,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   groupDailyBriefItems,
   getDailyBriefGroup,
+  splitMarketPulse,
   type DailyBriefGroupId,
 } from "@/lib/daily-brief-display";
 import type {
@@ -310,6 +311,7 @@ export function DailyBriefPanel({
   const [searchQuery, setSearchQuery] = useState("");
   const [pending, setPending] = useState(false);
   const [uiError, setUiError] = useState<string | null>(null);
+  const pulseLines = splitMarketPulse(snapshot.brief?.marketPulse ?? "");
   const groupedItems = useMemo(
     () => groupDailyBriefItems(snapshot.brief?.items ?? []),
     [snapshot.brief?.items],
@@ -529,21 +531,33 @@ export function DailyBriefPanel({
             data-mobile-market-context
             className="overflow-hidden rounded-xl bg-workspace-surface"
           >
-            <div className="grid min-w-0 lg:grid-cols-[minmax(0,1fr)_20rem]">
+            <div className={snapshot.brief.priorityLine ? "grid min-w-0 lg:grid-cols-[minmax(0,1fr)_20rem]" : ""}>
               <div className="min-w-0 p-3 sm:p-4">
-                <div className="mb-1.5 text-[11px] font-semibold text-muted">
-                  MARKET PULSE
-                </div>
-                <p
-                  className={[
-                    "text-sm leading-relaxed text-foreground sm:text-[15px]",
-                    marketContextExpanded
-                      ? ""
-                      : "line-clamp-3 lg:line-clamp-none",
-                  ].join(" ")}
-                >
-                  {snapshot.brief.marketPulse}
-                </p>
+                <h3 className="mb-2 flex items-center gap-2 text-sm font-bold text-foreground">
+                  <Activity aria-hidden className="size-4 text-accent" />
+                  市场速览
+                  <span className="text-[10px] font-semibold tracking-widest text-muted">MARKET PULSE</span>
+                </h3>
+                <ol className="flex flex-col gap-2">
+                  {pulseLines.map((line, index) => (
+                    <li
+                      key={index}
+                      className={[
+                        "gap-3 border-t border-line pt-2 text-sm leading-6 first:border-0 first:pt-0 sm:text-[15px] sm:leading-7",
+                        marketContextExpanded || index === 0 ? "flex" : "hidden lg:flex",
+                      ].join(" ")}
+                    >
+                      {pulseLines.length > 1 && (
+                        <span aria-hidden className="shrink-0 font-mono text-xs leading-[inherit] font-semibold text-accent">
+                          {String(index + 1).padStart(2, "0")}
+                        </span>
+                      )}
+                      <p className={marketContextExpanded ? "wrap-anywhere" : "wrap-anywhere line-clamp-3 lg:line-clamp-none"}>
+                        {line}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
               </div>
               {snapshot.brief.priorityLine ? (
                 <div

@@ -101,6 +101,7 @@
 
 | Agent | 分支 | 改动摘要 | 验证状态 | 是否已合并 `main` & 部署 VPS |
 | --- | --- | --- | --- | --- |
+| Codex | `codex/market-pulse-layout` | 2026-12-17，`/intel` 市场速览按句编号，手机预览首条并可展开全文。涉及 `daily-brief-panel.tsx`、`daily-brief-display.ts` 和对应分句测试，仅改展示。 | 9 个简报测试文件、ESLint、Next 生产构建和类型检查通过，Chrome 本地样例验证 320 至 1520px 六种宽度及深浅主题。 | 否，仅功能分支 |
 | Antigravity | `agy/ui-redesign-linear` → `main` (`d62c8aa`) | 全站 UI 重新设计（方案 2 · Linear Minimal + Bento 独立浮起卡片 + 顶部深邃靛紫炫光 + 全宽磨砂玻璃 KPI 卡条）：深炭黑微紫+极净冷白双主题、极细滚动条、极简侧边栏与磨砂顶栏、新闻交易 Bento 卡片工作台与 K 线薄荷绿/玫瑰红配色、异动/AI 情报圈圆角微光卡片、STOCKS 曲线同步配色 | 已验收历史发布；视觉方案已被之后的 UI 改版替代（Codex 12-04）。VPS 全量 318 个测试文件通过、ESLint 0 错误、TypeScript 检查与生产构建通过 | 是，已合入 `main` 并部署 VPS（`.release-commit` 为 `d62c8aa`） |
 | Codex | `codex/isolate-binance-trade-account` (`1acc5eb`) | 移除交易状态对 Holding 账户的回退；未连接不显示余额和持仓。项目配置和历史备份未核实到小号凭据 | 已验收功能分支（重跑 1acc5eb 隔离路由测试通过；c0e2a26 未包含该提交，线上仍有 Holding 回退）（Codex 12-04）。318 个测试文件、类型检查、生产构建、新闻页浏览器测试通过；未触发真实订单 | 否，仅推 feature 分支；线上独立 trader 未运行 |
 | Codex | `codex/quiet-macro-news-push` → `main` (`48af4b8`) | 默认暂停独立简报新闻的通知并拦截队列；保留方程式新闻推送及全量简报 | 已验收现行分流规则（重要新闻与推送回归，历史拦截记录见原行）（Codex 12-04）。318 个 VPS 测试文件及生产构建通过；12 条历史通知通过拦截验证，线上活动版本的方程式推送测试通过 | 已合入并部署；2026-11-30 19:52 实际运行 `48af4b8`，相关服务正常 |
