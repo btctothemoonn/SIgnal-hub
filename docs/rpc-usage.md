@@ -27,10 +27,15 @@ python3 /path/to/export-rpc-usage.py "$SIGNAL_HUB_RUNTIME_DIR"
 
 - 钩子包在两处客户端所用的 fetch 外面：`watch-coin-worker.ts` 的 BSC（实时与归档）和 ETH 客户端，以及 `altcoin-probe-chain.ts` 的 `ChainReader`，包括 Safe 探测。节点选择、回退顺序、预算和重试都不变。响应对象原样返回，只观察调用方本来就会做的 `json()`，不会重复解析响应体。worker 启动时调用 `startRpcLocalMeter()` 才开始计量。未启动时钩子直接透传，测试和其他进程不会写库。
 - 提供商只按请求 host 归类：`ankr`、`blockpi`、`alchemy`、`publicnode`、`drpc`，其余归 `custom`。库里只有这个分类、链名和计数，不存 URL、path、query 或 key，日志里也没有。
-- `calls` 按每次 HTTP 尝试计，回退到下一节点算新的一次。`failures` 也按尝试计，包括连接失败、超时、非 2xx、响应体无法解析、JSON-RPC 带 error 或缺 result，批量请求中任一项出错算一次。`limited` 只算 HTTP 429、JSON-RPC `code=429`，以及错误文本明确写 rate limit 或 too many requests 的情况。区间超限这类错误只记为失败，不算限流。成功和失败分别按发出日和响应日记，跨午夜时可能分到相邻两天。
+- `calls` 按每次 HTTP 尝试计，回退到下一节点算新的一次。`failures` 也按尝试计，每次尝试最多记一次，判定规则与调用方自己的解析一致，也就是凡是会让客户端换下一个节点的尝试都算失败：连接失败、超时、非 2xx、响应体无法解析都算。另外按请求形状区分：
+  - 单条请求：`ChainReader` 遇到带 error、缺 `result` 或不是对象（比如收到数组）的响应算失败；watch-coin 客户端只在带 error 或响应为 null 时算失败。
+  - 批量请求（JSON 数组，只有 `ChainReader` 读区块头时用）：响应不是数组才算失败，个别项出错交给后续的单条补查。
+- `limited` 只算三种情况：HTTP 429、JSON-RPC `code=429`，以及错误文本按整词出现 rate limit 或 too many requests。合约回滚（`code=3` 或含 execution reverted）即使原因里写了 rate limit 也只记失败。区间超限（如 separate limit for log ranges）也只记失败，不算限流。
+- 成功和失败分别按发出日和响应日记，跨午夜时可能分到相邻两天。
 - `est_units` 是估算，不是账单。Ankr 按官方 EVM 统一价每次调用 200 credits 计，批量请求按项数计。Alchemy 按方法 CU 计，表与二期扫描器相同。BlockPI、PublicNode、dRPC 和 custom 按 JSON-RPC 调用数计，BlockPI 的真实 RU 仍以采集器账本为准。失败的尝试也计入。
-- 计数先在内存累计，每 60 秒在一个短事务里写一次，进程正常退出时再写一次。写库锁等待最多 50 毫秒，写库失败、锁超时或磁盘问题时，计数留在内存里等下次再写，最多保留 2000 个分组，超出时丢弃最旧的。日志最多每 10 分钟一行 `rpc.local_meter.write_failed`，只带错误码。计量不会抛进 RPC 调用，不改调用结果，不增加重试，不改退出码。定时器不会阻止进程退出。被 SIGKILL 时最多丢失约 1 分钟计数。
+- 计数先在内存累计，每 60 秒交给一个专用的 worker 线程，由它在一个短事务里写库。SQLite 的锁等待（最多 1 秒）和磁盘停顿都发生在这个线程里，worker 主线程的事件循环不受影响：另一个连接持锁时，测试实测 5 毫秒定时器最多晚约 3 毫秒。同一时间最多只有一次写库在进行。写库失败、锁超时或磁盘问题时，计数退回内存等下一分钟再写，最多保留 2000 个分组，超出时丢弃最旧的。日志最多每 10 分钟一行 `rpc.local_meter.write_failed`，只带错误码。
+- 进程退出：worker 的循环正常结束（包括收到 SIGTERM）后，会调用 `stopRpcLocalMeter()` 把剩余计数写掉，最多等 2 秒，超时就丢弃并结束写库线程。`process.exit` 和 SIGKILL 都不做任何写库，最多丢失约 1 分钟计数。写库线程空闲时不会阻止进程退出，只有写库进行中会让进程多停留片刻（最多约 1 秒）。计量不会抛进 RPC 调用，不改调用结果，不增加重试，不改退出码。
 - 每天首次写库时删除 400 天以前的行，与 `rpc_usage` 保留期一致。`day` 是主键首列，删除只扫过期部分。
 - 读取函数是 `readLocalRpcUsage(root, now, env?)`。它只读打开库，锁等待 100 毫秒，按提供商和链汇总今日和本月（UTC）的全部消费方，同时返回最后写库时间和最早记录日。缺库、锁住或内容无效时返回 null。额度只读环境变量 `ANKR_MONTHLY_CAP`（正整数，单位 credits），默认不设，此时 `caps.ankrMonthly` 为 null，页面不应显示任何上限数字。
 
-回退：撤掉 `scripts/market-opportunity-worker.mjs` 里的 `startRpcLocalMeter()` 调用，或在 worker 环境中设 `RPC_LOCAL_METER=off` 后重启，计量即停止，钩子变为透传。如需彻底移除，撤掉两处 `meterRpcFetch` 包装即可。库文件可以留着或直接删除，其他功能都不读它。
+回退：撤掉 `scripts/market-opportunity-worker.mjs` 里的 `startRpcLocalMeter()` 和 `stopRpcLocalMeter()` 调用，或在 worker 环境中设 `RPC_LOCAL_METER=off` 后重启，计量即停止，钩子变为透传。如需彻底移除，撤掉两处 `meterRpcFetch` 包装即可。库文件可以留着或直接删除，其他功能都不读它。

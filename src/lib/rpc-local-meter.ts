@@ -1,7 +1,8 @@
 // Local usage meter for the site-side RPC readers (重点币 watch-coin, 山寨尽调 altcoin-probe) that run in the Hong Kong
-// market-opportunity worker. Counts are kept in memory and written to rpc-local-usage.sqlite in one small transaction
-// about once a minute and once on exit. Metering is best effort: it never throws into an RPC call, never awaits, and a
-// failed write only drops a line in the log. Nothing here stores or logs a URL, a path, a query string or a key: a
+// market-opportunity worker. Counts are kept in memory and handed about once a minute to a worker thread that writes
+// rpc-local-usage.sqlite in one small transaction, so no SQLite call (lock wait or disk stall) runs on the worker's
+// event loop. A normal stop drains what is left within a time limit; process.exit drops it. Metering is best effort:
+// it never throws into an RPC call, never awaits anything on the call path, and a failed write only logs one line. Nothing here stores or logs a URL, a path, a query string or a key: a
 // request is reduced to a provider bucket from its host, the chain and the JSON-RPC method names.
 //
 // est_units are ESTIMATES in each provider's own unit, not billing data:
@@ -9,9 +10,10 @@
 // - alchemy: compute units per method (same table as the phase-2 scanner).
 // - blockpi, publicnode, drpc, custom: one unit per JSON-RPC call.
 // Attempts that fail are still counted, since the provider may still bill them.
-import { existsSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 
 type EnvLike = Record<string, string | undefined>;
@@ -36,8 +38,10 @@ const ALCHEMY_DEFAULT_CU = 26;
 
 export const RPC_LOCAL_RULES = {
   flushIntervalMs: 60_000,
-  /** The writer runs on the worker's event loop: wait for a lock at most this long, then retry next minute. */
-  writeBusyMs: 50,
+  /** Lock wait inside the writer thread (off the event loop); after it the counts wait for the next minute. */
+  writeBusyMs: 1_000,
+  /** Graceful stop: time allowed for the last write before the rest is dropped. */
+  drainTimeoutMs: 2_000,
   readBusyMs: 100,
   /** Same window as rpc_usage in docs/rpc-usage.md. */
   retentionDays: 400,
@@ -85,28 +89,48 @@ export function estimateRpcUnits(provider: RpcLocalProvider, methods: readonly s
   return items;
 }
 
-const RATE_LIMIT_TEXT = /rate[\s_-]?limit|too many requests/i;
 type RpcError = { code?: unknown; message?: unknown } | null | undefined;
-const rateLimited = (error: RpcError) => !!error && (error.code === 429 || (typeof error.message === "string" && RATE_LIMIT_TEXT.test(error.message)));
-/** Outcome of a parsed JSON-RPC body: a batch fails if any item carries an error or lacks a result. */
-export function rpcBodyOutcome(value: unknown): "ok" | "failure" | "limited" {
-  const items = Array.isArray(value) ? value : [value];
-  if (!items.length) return "failure";
-  let failed = false;
-  for (const item of items) {
-    if (!item || typeof item !== "object") { failed = true; continue; }
-    const error = (item as { error?: RpcError }).error;
-    if (rateLimited(error)) return "limited";
-    if (error || !("result" in item)) failed = true;
-  }
-  return failed ? "failure" : "ok";
+/** A contract revert (EIP-1474 code 3) is the contract's own answer, whatever its reason string says. */
+const REVERT_TEXT = /\b(execution )?revert(ed)?\b/i;
+/** Whole words only: "separate limit" or "limit for log ranges" is a range cap, not a rate limit. */
+const RATE_LIMIT_TEXT = /\b(rate[\s_-]?limit(ed|s)?|too many requests)\b/i;
+export function isRateLimitError(error: RpcError): boolean {
+  if (!error || typeof error !== "object") return false;
+  if (error.code === 429) return true;
+  const message = typeof error.message === "string" ? error.message : "";
+  if (error.code === 3 || REVERT_TEXT.test(message)) return false;
+  return RATE_LIMIT_TEXT.test(message);
 }
+
+/** How the calling client reads a body; the meter fails an attempt exactly when that client does. */
+export type RpcRequestShape = { batch: boolean; requireResult: boolean };
+/**
+ * watch-coin's rpcClient fails a single answer only on a truthy `error` (or a null body); ChainReader.rpc also needs a
+ * `result` key on an object. ChainReader's batch call fails unless the answer is an array (items are checked later, by
+ * single calls). Moving on to the next node happens on exactly these failures.
+ */
+const REQUIRES_RESULT: Record<RpcLocalConsumer, boolean> = { "watch-coin": false, "altcoin-probe": true };
+
+export function rpcBodyOutcome(value: unknown, shape: RpcRequestShape): "ok" | "failure" | "limited" {
+  const error = value && typeof value === "object" && !Array.isArray(value) ? (value as { error?: RpcError }).error : undefined;
+  if (shape.batch) {
+    if (Array.isArray(value)) return "ok";
+    return isRateLimitError(error) ? "limited" : "failure";
+  }
+  if (value === null || value === undefined) return "failure";
+  if (error) return isRateLimitError(error) ? "limited" : "failure";
+  if (!shape.requireResult) return "ok";
+  return typeof value === "object" && !Array.isArray(value) && "result" in value ? "ok" : "failure";
+}
+
+/** A JSON-RPC batch is a top-level array. */
+export const isBatchBody = (body: unknown) => typeof body === "string" && body.trimStart().startsWith("[");
 
 export const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 type Counts = { calls: number; estUnits: number; failures: number; limited: number };
-type Bucket = Counts & { day: string; provider: RpcLocalProvider; chain: string; consumer: string };
-type Attempt = { provider: RpcLocalProvider; chain: string; consumer: string };
+export type RpcLocalBucket = Counts & { day: string; provider: RpcLocalProvider; chain: string; consumer: string };
+type Attempt = { provider: RpcLocalProvider; chain: string; consumer: string; shape: RpcRequestShape; settled: boolean };
 
 export function rpcLocalUsageDbPath(env: EnvLike = process.env) {
   return getRuntimeDataPath(env, "market-alerts", "rpc-local-usage.sqlite");
@@ -119,34 +143,138 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS rpc_local_usage (
     PRIMARY KEY (day, provider, chain, consumer)) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS rpc_local_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`;
 
+export type RpcLocalWriteResult = { ok: boolean; reason?: string };
+/** Where pending counts go. The default runs SQLite on its own thread so the worker's event loop never waits. */
+export type RpcLocalWriter = {
+  write(buckets: RpcLocalBucket[], nowMs: number): Promise<RpcLocalWriteResult>;
+  close(): Promise<void>;
+};
+
+// Plain CommonJS for an eval'd worker thread: no TypeScript, no bundler, no import from this module.
+const WRITER_SOURCE = `
+const { parentPort, workerData } = require("node:worker_threads");
+const { mkdirSync } = require("node:fs");
+const { dirname } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+const { path, busyMs, retentionDays, schema } = workerData;
+const utcDay = ms => new Date(ms).toISOString().slice(0, 10);
+let prunedDay = "";
+parentPort.on("message", ({ id, buckets, now }) => {
+  let db = null;
+  let reply;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    db = new DatabaseSync(path);
+    db.exec("PRAGMA busy_timeout=" + busyMs);
+    db.exec("PRAGMA journal_mode=WAL");
+    db.exec(schema);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const upsert = db.prepare("INSERT INTO rpc_local_usage (day, provider, chain, consumer, calls, est_units, failures, limited) "
+        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (day, provider, chain, consumer) DO UPDATE SET "
+        + "calls = calls + excluded.calls, est_units = est_units + excluded.est_units, "
+        + "failures = failures + excluded.failures, limited = limited + excluded.limited");
+      for (const b of buckets) upsert.run(b.day, b.provider, b.chain, b.consumer, b.calls, b.estUnits, b.failures, b.limited);
+      const today = utcDay(now);
+      // Leading primary-key column: a range delete that touches only expired days, once a day.
+      if (prunedDay !== today) db.prepare("DELETE FROM rpc_local_usage WHERE day < ?").run(utcDay(now - retentionDays * 86400000));
+      db.prepare("INSERT INTO rpc_local_meta (k, v) VALUES ('flushed_ms', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").run(String(now));
+      db.exec("COMMIT");
+      prunedDay = today;
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw error;
+    }
+    reply = { id, ok: true };
+  } catch (error) {
+    const code = error && typeof error.code === "string" ? error.code : error && error.name ? String(error.name) : "error";
+    reply = { id, ok: false, reason: code };
+  }
+  // Close (and checkpoint) before answering, so a reader right after the answer finds the database free.
+  try { if (db) db.close(); } catch {}
+  parentPort.postMessage(reply);
+});`;
+
+/** SQLite writes on a worker thread: never blocks the caller's loop, and only an in-flight write keeps the process up. */
+export class ThreadWriter implements RpcLocalWriter {
+  private path: string;
+  private worker: Worker | null = null;
+  private seq = 0;
+  private waiting = new Map<number, (result: RpcLocalWriteResult) => void>();
+  constructor(path: string) { this.path = path; }
+
+  private settleAll(reason: string) {
+    const waiting = [...this.waiting.values()];
+    this.waiting.clear();
+    for (const resolve of waiting) resolve({ ok: false, reason });
+  }
+
+  private spawn() {
+    const worker = new Worker(WRITER_SOURCE, {
+      eval: true,
+      workerData: { path: this.path, busyMs: RPC_LOCAL_RULES.writeBusyMs, retentionDays: RPC_LOCAL_RULES.retentionDays, schema: SCHEMA },
+      resourceLimits: { maxOldGenerationSizeMb: 32 },
+    });
+    worker.unref();
+    worker.on("message", (m: { id: number } & RpcLocalWriteResult) => {
+      const resolve = this.waiting.get(m.id);
+      this.waiting.delete(m.id);
+      resolve?.({ ok: m.ok, reason: m.reason });
+      if (!this.waiting.size) worker.unref();
+    });
+    worker.on("error", () => { if (this.worker === worker) this.worker = null; this.settleAll("writer_error"); });
+    worker.on("exit", () => { if (this.worker === worker) this.worker = null; this.settleAll("writer_exit"); });
+    return worker;
+  }
+
+  async write(buckets: RpcLocalBucket[], nowMs: number): Promise<RpcLocalWriteResult> {
+    try {
+      this.worker ??= this.spawn();
+      const id = ++this.seq;
+      const done = new Promise<RpcLocalWriteResult>(resolve => this.waiting.set(id, resolve));
+      // Held only while a write is in flight (at most the 1 s lock wait plus the write); idle, it never delays exit.
+      this.worker.ref();
+      this.worker.postMessage({ id, buckets, now: nowMs });
+      return await done;
+    } catch {
+      return { ok: false, reason: "writer_unavailable" };
+    }
+  }
+
+  async close() {
+    const worker = this.worker;
+    this.worker = null;
+    this.settleAll("writer_closed");
+    if (worker) await worker.terminate().catch(() => undefined);
+  }
+}
+
 export type RpcLocalMeterOptions = {
-  path?: string;
   now?: () => number;
   log?: (line: string) => void;
-  /** Test seam: open the database (defaults to node:sqlite at `path`). */
-  open?: (path: string) => DatabaseSync;
+  /** Defaults to a ThreadWriter on the path given to start(). */
+  writer?: RpcLocalWriter;
 };
+
 
 export class RpcLocalMeter {
   enabled = false;
-  path: string;
+  path = "";
   private now: () => number;
   private log: (line: string) => void;
-  private open: (path: string) => DatabaseSync;
-  private pending = new Map<string, Bucket>();
-  private prunedDay = "";
+  private writer: RpcLocalWriter | null;
+  private pending = new Map<string, RpcLocalBucket>();
+  private inflight: Promise<boolean> | null = null;
   private loggedAt = -Infinity;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private onExit: (() => void) | null = null;
-  /** Diagnostics for tests and the exit path. */
+  /** Diagnostics for tests. */
   writes = 0;
   failedWrites = 0;
 
   constructor(options: RpcLocalMeterOptions = {}) {
-    this.path = options.path ?? "";
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (line => console.error(line));
-    this.open = options.open ?? (path => new DatabaseSync(path));
+    this.writer = options.writer ?? null;
   }
 
   private bucket(day: string, a: Attempt) {
@@ -164,7 +292,8 @@ export class RpcLocalMeter {
     if (!this.enabled) return null;
     try {
       const provider = classifyRpcProvider(input);
-      const attempt = { provider, chain: tag.chain, consumer: tag.consumer };
+      const shape = { batch: isBatchBody(body), requireResult: REQUIRES_RESULT[tag.consumer] ?? true };
+      const attempt = { provider, chain: tag.chain, consumer: tag.consumer, shape, settled: false };
       const bucket = this.bucket(utcDay(this.now()), attempt);
       bucket.calls += 1;
       bucket.estUnits += estimateRpcUnits(provider, rpcMethods(body));
@@ -172,9 +301,10 @@ export class RpcLocalMeter {
     } catch { return null; }
   }
 
-  /** A failed attempt, counted on the day its answer arrived. */
+  /** A failed attempt, counted once, on the day its answer arrived. */
   fail(attempt: Attempt | null, limited = false) {
-    if (!attempt || !this.enabled) return;
+    if (!attempt || attempt.settled || !this.enabled) return;
+    attempt.settled = true;
     try {
       const bucket = this.bucket(utcDay(this.now()), attempt);
       bucket.failures += 1;
@@ -182,7 +312,7 @@ export class RpcLocalMeter {
     } catch { /* metering never fails a call */ }
   }
 
-  pendingBuckets(): Bucket[] { return [...this.pending.values()].map(b => ({ ...b })); }
+  pendingBuckets(): RpcLocalBucket[] { return [...this.pending.values()].map(b => ({ ...b })); }
 
   private warn(reason: string) {
     const at = this.now();
@@ -191,51 +321,34 @@ export class RpcLocalMeter {
     try { this.log(JSON.stringify({ event: "rpc.local_meter.write_failed", reason })); } catch { /* ignore */ }
   }
 
-  /** Write the pending counts in one transaction. Synchronous and short; failures keep the counts for next time. */
-  flush(): boolean {
-    if (!this.pending.size || !this.path) return true;
+  /**
+   * Hand the pending counts to the writer. Returns at once; the promise settles when the write does. One write at a
+   * time: while one is in flight, new counts wait for the next tick. A failed write puts its counts back.
+   */
+  flush(): Promise<boolean> {
+    if (this.inflight) return this.inflight;
+    if (!this.pending.size) return Promise.resolve(true);
+    if (!this.writer) {
+      if (!this.path) return Promise.resolve(false);
+      this.writer = new ThreadWriter(this.path);
+    }
     const batch = this.pending;
     this.pending = new Map();
-    let db: DatabaseSync | null = null;
-    try {
-      if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
-      db = this.open(this.path);
-      db.exec(`PRAGMA busy_timeout=${RPC_LOCAL_RULES.writeBusyMs}`);
-      db.exec("PRAGMA journal_mode=WAL");
-      db.exec(SCHEMA);
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const upsert = db.prepare(`INSERT INTO rpc_local_usage (day, provider, chain, consumer, calls, est_units, failures, limited)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (day, provider, chain, consumer) DO UPDATE SET
-          calls = calls + excluded.calls, est_units = est_units + excluded.est_units,
-          failures = failures + excluded.failures, limited = limited + excluded.limited`);
-        for (const b of batch.values()) upsert.run(b.day, b.provider, b.chain, b.consumer, b.calls, b.estUnits, b.failures, b.limited);
-        const now = this.now(), today = utcDay(now);
-        if (this.prunedDay !== today) {
-          // Leading primary-key column: a range delete that touches only expired days.
-          db.prepare("DELETE FROM rpc_local_usage WHERE day < ?").run(utcDay(now - RPC_LOCAL_RULES.retentionDays * 86_400_000));
-        }
-        db.prepare("INSERT INTO rpc_local_meta (k, v) VALUES ('flushed_ms', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").run(String(now));
-        db.exec("COMMIT");
-        this.prunedDay = today;
-      } catch (error) {
-        try { db.exec("ROLLBACK"); } catch { /* not in a transaction */ }
-        throw error;
-      }
-      this.writes += 1;
-      return true;
-    } catch (error) {
+    const writer = this.writer;
+    const done = (async () => {
+      let result: RpcLocalWriteResult;
+      try { result = await writer.write([...batch.values()], this.now()); } catch { result = { ok: false, reason: "writer_error" }; }
+      if (result.ok) { this.writes += 1; return true; }
       this.failedWrites += 1;
       this.restore(batch);
-      const code = (error as { code?: unknown })?.code;
-      this.warn(typeof code === "string" ? code : error instanceof Error ? error.name : "error");
+      this.warn(result.reason ?? "error");
       return false;
-    } finally {
-      try { db?.close(); } catch { /* ignore */ }
-    }
+    })();
+    this.inflight = done.finally(() => { this.inflight = null; });
+    return this.inflight;
   }
 
-  private restore(batch: Map<string, Bucket>) {
+  private restore(batch: Map<string, RpcLocalBucket>) {
     for (const [key, b] of batch) {
       const current = this.pending.get(key);
       if (current) {
@@ -249,27 +362,39 @@ export class RpcLocalMeter {
     }
   }
 
-  /** Turn recording on with a timer that never keeps the process alive, plus one last write on exit. */
+  /** Turn recording on with a timer that never keeps the process alive. No exit hook: process.exit drops the rest. */
   start(path: string, intervalMs: number = RPC_LOCAL_RULES.flushIntervalMs) {
+    if (path !== this.path && this.writer instanceof ThreadWriter) { void this.writer.close(); this.writer = null; }
     this.path = path;
     this.enabled = true;
     if (!this.timer) {
-      this.timer = setInterval(() => { this.flush(); }, intervalMs);
+      this.timer = setInterval(() => { void this.flush(); }, intervalMs);
       this.timer.unref?.();
-    }
-    if (!this.onExit) {
-      this.onExit = () => { try { this.flush(); } catch { /* exit must not change */ } };
-      process.once("exit", this.onExit);
     }
   }
 
-  stop() {
+  /**
+   * Graceful shutdown: stop counting, write what is left within `timeoutMs`, then stop the writer thread. Whatever is
+   * not written by then is dropped. Resolves true only if everything was written.
+   */
+  async drain(timeoutMs: number = RPC_LOCAL_RULES.drainTimeoutMs): Promise<boolean> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    if (this.onExit) process.removeListener("exit", this.onExit);
-    this.onExit = null;
-    this.flush();
     this.enabled = false;
+    const work = (async () => {
+      if (this.inflight) await this.inflight;
+      return this.flush();
+    })();
+    // A referenced timer: it keeps the process up for the last write (the writer thread itself is unref'd) and caps it.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); });
+    let ok = false;
+    try { ok = await Promise.race([work, limit]); } catch { ok = false; } finally { clearTimeout(timer); }
+    this.pending.clear();
+    const writer = this.writer;
+    this.writer = null;
+    try { await writer?.close(); } catch { /* ignore */ }
+    return ok;
   }
 }
 
@@ -285,9 +410,14 @@ export function startRpcLocalMeter(env: EnvLike = process.env) {
   } catch { return false; }
 }
 
+/** Called by the worker after its loops end (normal stop or SIGTERM). Bounded; never throws. */
+export async function stopRpcLocalMeter(timeoutMs: number = RPC_LOCAL_RULES.drainTimeoutMs) {
+  try { return await rpcLocalMeter.drain(timeoutMs); } catch { return false; }
+}
+
 /**
  * Wrap the fetch an RPC client uses. Each call is one attempt: counted before it is sent; a thrown fetch, a non-2xx
- * status or an error in the JSON-RPC body counts as a failure, HTTP 429 or an explicit rate-limit error as limited.
+ * status or a body the calling client rejects counts as one failure, HTTP 429 or an explicit rate-limit error as limited.
  * The response is returned unchanged (same object); its json() is observed, not re-read, so no body is parsed twice.
  */
 export function meterRpcFetch<F extends AnyFetch>(fetchImpl: F, tag: RpcLocalTag, meter: RpcLocalMeter = rpcLocalMeter): F {
@@ -318,8 +448,9 @@ function observe(response: Response, attempt: Attempt | null, meter: RpcLocalMet
       json.call(response).then(
         (value: unknown) => {
           try {
-            const outcome = rpcBodyOutcome(value);
+            const outcome = rpcBodyOutcome(value, attempt.shape);
             if (outcome !== "ok") meter.fail(attempt, outcome === "limited");
+            attempt.settled = true; // one outcome per attempt, however often the body is read
           } catch { /* ignore */ }
           return value;
         },
