@@ -37,8 +37,28 @@ export function linkDispersals(db: DatabaseSync, card: ProbeCase): ProbeCase {
   // Keep an AI explanation only while it describes exactly this version of the evidence.
   dispersals.sort((a, b) => a.eventId.localeCompare(b.eventId));
   if (!dispersals.length || JSON.stringify(card.dispersals) === JSON.stringify(dispersals)) return card;
+  return dispersalRule(card, dispersals);
+}
+
+type Dispersals = NonNullable<ProbeCase["dispersals"]>;
+
+// Numeric claims are generated from the ledger. Accept a model repeating the exact
+// short summary, but never admit a number merely because it appears somewhere in the facts.
+function shortSummary(d: Dispersals[number]) {
+  return `已分发 ${tokens(d.distributed)} 枚，${d.remaining === null ? "余额待核实" : `余 ${tokens(d.remaining)} 枚`}`;
+}
+
+export function validDispersalText(dispersals: Dispersals, text: Pick<ProbeCase, "verdict" | "why" | "next">) {
+  const qualitative = (s: string) => !/[\p{N}零〇十百千万亿兆拾佰仟萬億壹贰叁肆伍陆柒捌玖枚]|[一二三四五六七八九两]+(?:点|个|币|元|成|倍|笔)|囤币|新地址/u.test(s.normalize("NFKC"));
+  if (![...text.why, ...text.next].every(qualitative)) return false;
+  if (qualitative(text.verdict)) return true;
+  const compact = (s: string) => s.normalize("NFKC").replace(/[\s枚]/g, "");
+  return dispersals.length === 1 && compact(text.verdict) === compact(shortSummary(dispersals[0]));
+}
+
+export function dispersalRule(card: ProbeCase, dispersals: Dispersals): ProbeCase {
   const amount = dispersals.reduce((sum, d) => sum + d.distributed, 0);
-  const lines = dispersals.map(d => `${short(d.source)} 向 ${d.recipients} 个地址已分发 ${tokens(d.distributed)} 枚，源地址${d.remaining === null ? "余额待核实" : `余 ${tokens(d.remaining)} 枚`}`);
+  const lines = dispersals.map(d => `${short(d.source)} 向 ${d.recipients} 个地址${shortSummary(d)}`);
   const originLabels = [...new Set(card.path.map(p => p.from))].join("/");
   const withdrawal = card.withdrawal ?? card.tag === "提币新地址";
   const history = withdrawal ? `从 ${originLabels} 提出` : "收到";

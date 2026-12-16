@@ -84,15 +84,15 @@ export async function scanChain(input: {
   /** Estimated time of a block from the head (used only when no exact anchor is known). */
   const estimate = (block: number) => input.nowMs - (head - block) * spec.typicalBlockMs;
   let cursor = store.cursor(chain);
+  const first = cursor ? cursor.block + 1 : Math.max(0, target - input.backfillBlocks);
   // Persist the initial historical range before the first RPC span. Replays supply stopAt
   // on every step. A resumed scanner more than two polling intervals behind is catching up.
   if (!cursor || input.stopAt !== undefined || (input.catchupBlocks && target - cursor.block > input.catchupBlocks)) {
-    const key = `backfillThrough:${chain}`;
-    store.setMeta(key, String(Math.max(target, Number(store.meta(key) ?? -1))));
+    store.markBackfill(chain, first, target);
   }
   if (!cursor) {
     // Persist the start first: whatever fails next, the following run continues from exactly here.
-    const start = Math.max(0, target - input.backfillBlocks) - 1;
+    const start = first - 1;
     store.commitSpan(chain, [], { block: start, hash: null, atMs: estimate(start), atExact: false }, input.nowMs);
     if (start >= 0 && input.headersLeft() > 0) {
       try {
