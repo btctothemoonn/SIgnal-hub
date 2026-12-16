@@ -5,16 +5,28 @@ import type { ReactNode } from "react";
 import type { ProbeCase } from "@/lib/altcoin-probe-types";
 import {
   CHAIN_LABELS,
+  computeSankeyBranches,
   formatApproxUsdZh,
   formatTokensZh,
   shortHex,
   type ProbeExchangeSlice,
+  type ProbeSankeyBranch,
   type ProbeSankeyData,
+  type ProbeSankeyLayout,
+  type ProbeSourceConfidence,
 } from "@/lib/probe-board-model";
 
-function clampVisualRatio(raw: number): number {
-  if (!Number.isFinite(raw)) return 0.5;
-  return Math.min(0.84, Math.max(0.16, raw));
+function branchStrokeColor(tone: ProbeSankeyBranch["tone"], posterMode: boolean): string {
+  switch (tone) {
+    case "blue":
+      return posterMode ? "#66baff" : "var(--probe-sankey-dist, #3b82f6)";
+    case "danger":
+      return posterMode ? "#ff7376" : "var(--danger, #dc2626)";
+    case "warning":
+      return posterMode ? "#facc15" : "var(--warning, #d97706)";
+    case "accent":
+      return posterMode ? "#c1fa53" : "var(--accent, #446d0d)";
+  }
 }
 
 function buildCurveBundle(
@@ -69,125 +81,140 @@ function buildCurveBundle(
   return nodes;
 }
 
+/**
+ * Computes proportional branch ribbon thicknesses that sum to `trunk`,
+ * with strictly zero ribbons for zero-value destinations (never inflating 0 to a thick flow).
+ */
+export function computeBranchThicknesses(
+  branches: readonly ProbeSankeyBranch[],
+  trunk: number,
+): number[] {
+  const total = branches.reduce((sum, b) => sum + b.amount, 0);
+  if (total <= 0 || branches.length === 0) return [];
+  const raw = branches.map((b) => Math.max(2.5, (b.amount / total) * trunk));
+  const rawSum = raw.reduce((sum, v) => sum + v, 0);
+  return raw.map((v) => Number(((v / rawSum) * trunk).toFixed(2)));
+}
+
+function targetYPositions(count: number, narrow: boolean): { height: number; ys: number[]; yCenter: number } {
+  if (narrow) {
+    if (count <= 1) return { height: 184, ys: [92], yCenter: 92 };
+    if (count === 2) return { height: 212, ys: [66, 134], yCenter: 102 };
+    if (count === 3) return { height: 256, ys: [52, 128, 202], yCenter: 128 };
+    return { height: 298, ys: [46, 114, 182, 248], yCenter: 148 };
+  }
+  if (count <= 1) return { height: 176, ys: [90], yCenter: 90 };
+  if (count === 2) return { height: 204, ys: [48, 150], yCenter: 104 };
+  if (count === 3) return { height: 238, ys: [40, 118, 196], yCenter: 118 };
+  return { height: 280, ys: [36, 104, 172, 240], yCenter: 138 };
+}
+
 function SankeySvg({
   data,
+  layout,
   narrow,
   posterMode,
 }: {
   data: ProbeSankeyData;
+  layout: ProbeSankeyLayout;
   narrow: boolean;
   posterMode: boolean;
 }) {
-  const totalIn =
-    (data.originAmount ?? 0) + Math.max(0, data.moreWithdrawn) + Math.max(0, data.otherIn);
-  const denom = Math.max(
-    1,
-    totalIn > 0 ? totalIn : data.distributed + Math.max(0, data.remaining ?? 0),
-  );
-  const distPctRaw = Math.min(100, Math.max(0, (data.distributed / denom) * 100));
-  const remAmount = data.remaining !== null && data.remaining >= 0 ? data.remaining : null;
-  const remPctRaw = remAmount !== null ? Math.min(100, Math.max(0, (remAmount / denom) * 100)) : null;
-
-  const distRatio = remAmount !== null ? clampVisualRatio(distPctRaw / 100) : 1;
-  const remRatio = remAmount !== null ? 1 - distRatio : 0;
-
-  const w = narrow ? 284 : 620;
-  const h = narrow ? 210 : 200;
-  const xStart = narrow ? 8 : 16;
-  const xMid = narrow ? 118 : 224;
-  const xEnd = narrow ? 274 : 444;
-  const yCenter = narrow ? 102 : 106;
-  const yTop = narrow ? 64 : 42;
-  const yBottom = narrow ? 128 : 148;
+  const { branches } = layout;
+  const w = narrow ? 288 : 620;
+  const { height: h, ys, yCenter } = targetYPositions(branches.length, narrow);
+  const xStart = narrow ? 6 : 16;
+  const xMid = narrow ? 132 : 220;
+  const xEnd = narrow ? 278 : 436;
   const trunk = narrow ? 42 : 60;
 
-  const distThick = Math.max(6, trunk * distRatio);
-  const remThick = remAmount !== null ? Math.max(6, trunk * remRatio) : 0;
-  const yMidDist = yCenter - trunk / 2 + distThick / 2;
-  const yMidRem = yCenter + trunk / 2 - remThick / 2;
-
+  const thicknesses = computeBranchThicknesses(branches, trunk);
   const trunkColor = posterMode ? "#80e4c0" : "var(--probe-sankey-trunk, #14b8a6)";
   const midBarColor = posterMode ? "#defef1" : "var(--foreground)";
-  const distColor = posterMode ? "#66baff" : "var(--probe-sankey-dist, #3b82f6)";
-  const remColor = posterMode ? "#c1fa53" : "var(--accent)";
   const textPrimary = posterMode ? "#f3f7f3" : "var(--foreground)";
   const textMuted = posterMode ? "#b2c0b9" : "var(--muted)";
 
   const sourceShort = data.sourceAddress ? shortHex(data.sourceAddress) : "源地址";
   const leftTitle =
-    data.sourceConfidence === "cross_chain_inferred" && data.exchange
-      ? `疑似 ${data.exchange}`
-      : data.exchange ?? sourceShort;
+    data.sourceConfidence === "confirmed_exchange" && data.exchange
+      ? data.exchange
+      : data.sourceConfidence === "cross_chain_inferred" && data.exchange
+        ? `疑似 ${data.exchange}`
+        : data.exchange
+          ? `${data.exchange}（待核）`
+          : sourceShort;
+  const leftSubSuffix =
+    narrow
+      ? ""
+      : data.sourceConfidence === "cross_chain_inferred"
+        ? " · 跨链推断"
+        : data.sourceConfidence === "unverified_exchange"
+          ? " · 待核实"
+          : "";
   const leftSub =
     data.originAmount !== null
-      ? `${formatTokensZh(data.originAmount)}${data.sourceConfidence === "cross_chain_inferred" ? " · 跨链推断" : ""}`
+      ? `${formatTokensZh(data.originAmount)}${leftSubSuffix}`
       : formatTokensZh(data.distributed);
-  const midSub = data.sourceConfidence === "cross_chain_inferred" ? "收币分发源" : "提币源地址";
-  const distLabel = `分发 ${formatTokensZh(data.distributed)}`;
-  const distSub = `${data.recipients} 个地址 · ${distPctRaw.toFixed(1)}%`;
-  const remLabel = remAmount !== null ? `约 ${formatTokensZh(remAmount)}` : "剩余未知";
-  const remSub =
-    remPctRaw !== null
-      ? `${data.usedPriorHoldings ? "含原有持仓 · " : ""}推算剩余 · ${remPctRaw.toFixed(1)}%`
-      : "未读到源地址余量";
+  const midSub =
+    data.sourceConfidence === "confirmed_exchange" ? "提币源地址" : "分发源地址";
+
+  const branchLayouts = branches.map((branch, idx) => {
+    const thick = thicknesses[idx];
+    const priorOffset = thicknesses.slice(0, idx).reduce((sum, v) => sum + v, 0);
+    const yMid = yCenter - trunk / 2 + priorOffset + thick / 2;
+    return {
+      branch,
+      thick,
+      yMid,
+      yTarget: ys[idx] ?? yCenter,
+      color: branchStrokeColor(branch.tone, posterMode),
+    };
+  });
+
+  const ariaSummary = `${leftTitle} ${leftSub} 流向 ${sourceShort}；去向：${branches
+    .map((b) => `${b.label}（${b.sub}）`)
+    .join("，")}`;
 
   return (
     <svg
       viewBox={`0 0 ${w} ${h}`}
       role="img"
-      aria-label={`${leftTitle} ${leftSub} 流向 ${sourceShort}，向 ${data.recipients} 个地址分发 ${formatTokensZh(data.distributed)}，${remLabel}`}
+      aria-label={ariaSummary}
       className="mx-auto my-1.5 block w-full max-w-[760px]"
     >
-      {/* Stage 1: Exchange -> Source */}
+      {/* Stage 1: Origin -> Source */}
       {buildCurveBundle("s1", xStart, yCenter, xMid, yCenter, trunk, trunkColor, narrow ? 11 : 15)}
 
-      {/* Stage 2a: Source -> Distributed */}
-      {buildCurveBundle(
-        "s2a",
-        xMid,
-        yMidDist,
-        xEnd,
-        remAmount !== null ? yTop : yCenter,
-        distThick,
-        distColor,
-        Math.max(4, Math.round(distRatio * 14)),
-      )}
-
-      {/* Stage 2b: Source -> Remaining */}
-      {remAmount !== null
-        ? buildCurveBundle(
-            "s2b",
+      {/* Stage 2: True positive outgoing branches only (zero-value destinations omitted) */}
+      {branchLayouts.map(({ branch, thick, yMid, yTarget, color }) => (
+        <g key={branch.kind} data-sankey-branch={branch.kind} data-sankey-thickness={thick}>
+          {buildCurveBundle(
+            `s2-${branch.kind}`,
             xMid,
-            yMidRem,
+            yMid,
             xEnd,
-            yBottom,
-            remThick,
-            remColor,
-            Math.max(4, Math.round(remRatio * 14)),
-          )
-        : null}
+            yTarget,
+            thick,
+            color,
+            Math.max(2, Math.round((thick / trunk) * 14)),
+          )}
+          <path
+            d={`M${xEnd} ${(yTarget - thick / 2 - 4).toFixed(1)}v${(thick + 8).toFixed(1)}`}
+            stroke={color}
+            strokeWidth={5}
+          />
+        </g>
+      ))}
 
-      {/* Vertical node bars */}
+      {/* Left & Mid node vertical bars */}
       <path d={`M${xStart} ${yCenter - trunk / 2 - 4}v${trunk + 8}`} stroke={trunkColor} strokeWidth={5} />
       <path d={`M${xMid} ${yCenter - trunk / 2 - 4}v${trunk + 8}`} stroke={midBarColor} strokeWidth={5} />
-      <path
-        d={`M${xEnd} ${(remAmount !== null ? yTop : yCenter) - distThick / 2 - 4}v${distThick + 8}`}
-        stroke={distColor}
-        strokeWidth={5}
-      />
-      {remAmount !== null ? (
-        <path
-          d={`M${xEnd} ${yBottom - remThick / 2 - 4}v${remThick + 8}`}
-          stroke={remColor}
-          strokeWidth={5}
-        />
-      ) : null}
 
       {/* Left node labels */}
       <text
         x={xStart - 2}
         y={yCenter - trunk / 2 - 14}
-        fontSize={narrow ? 13 : 17}
+        fontSize={narrow ? 11 : 16}
         fontWeight="700"
         fill={textPrimary}
       >
@@ -196,7 +223,7 @@ function SankeySvg({
       <text
         x={xStart - 2}
         y={yCenter + trunk / 2 + 21}
-        fontSize={narrow ? 11.5 : 15}
+        fontSize={narrow ? 10.5 : 14}
         fontWeight="700"
         fill={textPrimary}
       >
@@ -207,7 +234,7 @@ function SankeySvg({
       <text
         x={xMid}
         y={yCenter - trunk / 2 - 14}
-        fontSize={narrow ? 12 : 16}
+        fontSize={narrow ? 10.5 : 15.5}
         fontWeight="700"
         textAnchor="middle"
         fill={textPrimary}
@@ -217,7 +244,7 @@ function SankeySvg({
       <text
         x={xMid}
         y={yCenter + trunk / 2 + 21}
-        fontSize={narrow ? 10.5 : 13}
+        fontSize={narrow ? 9.5 : 12.5}
         fontWeight="500"
         textAnchor="middle"
         fill={textMuted}
@@ -225,53 +252,48 @@ function SankeySvg({
         {midSub}
       </text>
 
-      {/* Right labels */}
-      {narrow ? (
-        <>
-          <text x={xEnd + 2} y={20} fontSize={13} fontWeight="700" textAnchor="end" fill={distColor}>
-            {distLabel}
-          </text>
-          <text x={xEnd + 2} y={39} fontSize={11} fontWeight="500" textAnchor="end" fill={textMuted}>
-            {distSub}
-          </text>
-          {remAmount !== null ? (
-            <>
-              <text x={xEnd + 2} y={176} fontSize={13} fontWeight="700" textAnchor="end" fill={remColor}>
-                {remLabel}
+      {/* Right branch labels */}
+      {branchLayouts.map(({ branch, thick, yTarget, color }, idx) => {
+        if (narrow) {
+          const placeAbove = idx === 0 && branches.length >= 2;
+          const placeBelow = idx === branches.length - 1 && branches.length >= 2;
+          const labelY = placeAbove
+            ? Math.max(18, yTarget - thick / 2 - 22)
+            : placeBelow
+              ? Math.min(h - 24, yTarget + thick / 2 + 22)
+              : yTarget - 3;
+          const subY = labelY + 16;
+          return (
+            <g key={`label-${branch.kind}`}>
+              <text x={xEnd + 2} y={labelY} fontSize={12.5} fontWeight="700" textAnchor="end" fill={color}>
+                {branch.label}
               </text>
-              <text x={xEnd + 2} y={196} fontSize={10.5} fontWeight="500" textAnchor="end" fill={textMuted}>
-                {remSub}
+              <text x={xEnd + 2} y={subY} fontSize={10.5} fontWeight="500" textAnchor="end" fill={textMuted}>
+                {branch.sub}
               </text>
-            </>
-          ) : null}
-        </>
-      ) : (
-        <>
-          <text x={xEnd + 16} y={yTop - 3} fontSize={17} fontWeight="700" fill={distColor}>
-            {distLabel}
-          </text>
-          <text x={xEnd + 16} y={yTop + 19} fontSize={13} fontWeight="500" fill={textMuted}>
-            {distSub}
-          </text>
-          {remAmount !== null ? (
-            <>
-              <text x={xEnd + 16} y={yBottom - 4} fontSize={18} fontWeight="700" fill={remColor}>
-                {remLabel}
-              </text>
-              <text x={xEnd + 16} y={yBottom + 18} fontSize={13} fontWeight="500" fill={textMuted}>
-                {remSub}
-              </text>
-            </>
-          ) : null}
-        </>
-      )}
+            </g>
+          );
+        }
+        return (
+          <g key={`label-${branch.kind}`}>
+            <text x={xEnd + 16} y={yTarget - 3} fontSize={16} fontWeight="700" fill={color}>
+              {branch.label}
+            </text>
+            <text x={xEnd + 16} y={yTarget + 17} fontSize={12.5} fontWeight="500" fill={textMuted}>
+              {branch.sub}
+            </text>
+          </g>
+        );
+      })}
     </svg>
   );
 }
 
 /**
  * Pure React + SVG Sankey flow chart for Phase-2 dispersal events.
- * Gracefully degrades to a 2-stage proportional summary bar when no exchange origin was seen.
+ * Allocates stream width strictly by real outgoing amounts (`distributed`, `toExchange`,
+ * `otherOut`, `remaining > 0`), omits zero remaining streams, and falls back to structured
+ * amount breakdown cards when origin is unknown or prior holdings exceed inflow.
  */
 export function ProbeSankeyFlow({
   data,
@@ -282,12 +304,7 @@ export function ProbeSankeyFlow({
   posterMode?: boolean;
   forceNarrow?: boolean;
 }) {
-  const hasOrigin = Boolean(
-    data.sourceConfidence !== "unknown" &&
-      data.exchange &&
-      data.originAmount !== null &&
-      data.originAmount > 0,
-  );
+  const layout = computeSankeyBranches(data);
   const containerClass = posterMode
     ? "rounded-xl border border-[#23362c] bg-[#0a120f] p-3.5 text-[#f3f7f3]"
     : "rounded-xl border border-line bg-workspace-surface-raised/60 p-3.5 text-foreground dark:bg-[#0d1512]/90";
@@ -315,51 +332,104 @@ export function ProbeSankeyFlow({
         </span>
       </div>
 
-      {hasOrigin ? (
+      {layout.canRenderSankey ? (
         forceNarrow ? (
-          <SankeySvg data={data} narrow posterMode={posterMode} />
+          <SankeySvg data={data} layout={layout} narrow posterMode={posterMode} />
         ) : (
           <>
             <div className="hidden sm:block">
-              <SankeySvg data={data} narrow={false} posterMode={posterMode} />
+              <SankeySvg data={data} layout={layout} narrow={false} posterMode={posterMode} />
             </div>
             <div className="block sm:hidden">
-              <SankeySvg data={data} narrow posterMode={posterMode} />
+              <SankeySvg data={data} layout={layout} narrow posterMode={posterMode} />
             </div>
           </>
         )
       ) : (
-        <div className="my-2.5 grid gap-2.5">
-          <div className="grid grid-cols-2 gap-2.5">
+        <div className="my-2.5 grid grid-cols-2 gap-2.5" data-sankey-breakdown>
+          <div
+            className={`rounded-lg border-t-2 p-2.5 ${
+              posterMode
+                ? "border-t-[#66baff] bg-[#101c18]"
+                : "border-t-blue-500 bg-workspace-surface"
+            }`}
+          >
+            <div className={`text-[11px] ${mutedText}`}>已向子钱包分发</div>
+            <div
+              className={`mt-0.5 font-mono text-lg font-extrabold ${
+                posterMode ? "text-[#66baff]" : "text-blue-600 dark:text-blue-400"
+              }`}
+            >
+              {formatTokensZh(data.distributed)}
+            </div>
+            <div className={`text-[11px] ${mutedText}`}>
+              {data.recipients} 个地址（7 日新地址 {data.freshRecipients}）
+            </div>
+          </div>
+
+          {data.toExchange > 0 ? (
             <div
               className={`rounded-lg border-t-2 p-2.5 ${
                 posterMode
-                  ? "border-t-[#66baff] bg-[#101c18]"
-                  : "border-t-blue-500 bg-workspace-surface"
+                  ? "border-t-[#ff7376] bg-[#101c18]"
+                  : "border-t-danger bg-workspace-surface"
               }`}
             >
-              <div className={`text-[11px] ${mutedText}`}>已向子钱包分发</div>
-              <div className={`mt-0.5 font-mono text-lg font-extrabold ${posterMode ? "text-[#66baff]" : "text-blue-600 dark:text-blue-400"}`}>
-                {formatTokensZh(data.distributed)}
+              <div className={`text-[11px] ${mutedText}`}>源地址另转交易所</div>
+              <div
+                className={`mt-0.5 font-mono text-lg font-extrabold ${
+                  posterMode ? "text-[#ff7376]" : "text-danger"
+                }`}
+              >
+                {formatTokensZh(data.toExchange)}
               </div>
-              <div className={`text-[11px] ${mutedText}`}>
-                {data.recipients} 个地址（7 日新地址 {data.freshRecipients}）
+              <div className={`text-[11px] ${mutedText}`}>非子钱包分发支出</div>
+            </div>
+          ) : null}
+
+          {data.otherOut > 0 ? (
+            <div
+              className={`rounded-lg border-t-2 p-2.5 ${
+                posterMode
+                  ? "border-t-[#facc15] bg-[#101c18]"
+                  : "border-t-warning bg-workspace-surface"
+              }`}
+            >
+              <div className={`text-[11px] ${mutedText}`}>源地址其他转出</div>
+              <div
+                className={`mt-0.5 font-mono text-lg font-extrabold ${
+                  posterMode ? "text-[#facc15]" : "text-warning"
+                }`}
+              >
+                {formatTokensZh(data.otherOut)}
               </div>
+              <div className={`text-[11px] ${mutedText}`}>非子钱包分发支出</div>
+            </div>
+          ) : null}
+
+          <div
+            className={`rounded-lg border-t-2 p-2.5 ${
+              posterMode
+                ? "border-t-[#c1fa53] bg-[#101c18]"
+                : "border-t-accent bg-workspace-surface"
+            }`}
+          >
+            <div className={`text-[11px] ${mutedText}`}>
+              源地址 {data.sourceAddress ? shortHex(data.sourceAddress) : ""} 剩余
             </div>
             <div
-              className={`rounded-lg border-t-2 p-2.5 ${
-                posterMode
-                  ? "border-t-[#c1fa53] bg-[#101c18]"
-                  : "border-t-accent bg-workspace-surface"
+              className={`mt-0.5 font-mono text-lg font-extrabold ${
+                posterMode ? "text-[#c1fa53]" : "text-accent"
               }`}
             >
-              <div className={`text-[11px] ${mutedText}`}>源地址 {data.sourceAddress ? shortHex(data.sourceAddress) : ""} 剩余</div>
-              <div className={`mt-0.5 font-mono text-lg font-extrabold ${posterMode ? "text-[#c1fa53]" : "text-accent"}`}>
-                {data.remaining !== null ? formatTokensZh(data.remaining) : "未知"}
-              </div>
-              <div className={`text-[11px] ${mutedText}`}>
-                {data.usedPriorHoldings ? "动用源地址原有持仓" : "未见交易所提币来源"}
-              </div>
+              {data.remaining !== null ? formatTokensZh(data.remaining) : "未知"}
+            </div>
+            <div className={`text-[11px] ${mutedText}`}>
+              {data.usedPriorHoldings
+                ? "动用源地址原有持仓"
+                : data.sourceConfidence === "unknown"
+                  ? "来源待核实"
+                  : "按已知流水推算"}
             </div>
           </div>
         </div>
@@ -373,13 +443,14 @@ export function ProbeSankeyFlow({
   );
 }
 
-/** Horizontal proportional bar chart for Phase-2 multisig withdrawals by exchange. */
+/** Horizontal proportional bar chart for Phase-2 multisig receipts by source exchange. */
 export function ProbeExchangeBars({
   symbol,
   chain,
   slices,
   totalTokens,
   inferredSigner,
+  sourceConfidence = "unverified_exchange",
   posterMode = false,
 }: {
   symbol: string;
@@ -387,6 +458,7 @@ export function ProbeExchangeBars({
   slices: readonly ProbeExchangeSlice[];
   totalTokens: number | null;
   inferredSigner: boolean;
+  sourceConfidence?: ProbeSourceConfidence;
   posterMode?: boolean;
 }) {
   const maxAmount = Math.max(1, ...slices.map((s) => s.amountTokens));
@@ -398,11 +470,29 @@ export function ProbeExchangeBars({
   const trackBg = posterMode ? "bg-[#21372b]" : "bg-workspace-surface-raised dark:bg-[#23312a]";
   const barFill = posterMode ? "bg-[#c1fa53]" : "bg-accent";
 
+  const chartTitle =
+    sourceConfidence === "confirmed_exchange"
+      ? "各所提币分布"
+      : sourceConfidence === "cross_chain_inferred"
+        ? "各来源分布（含跨链推断）"
+        : "各标记来源分布（待核实）";
+
+  const caveat = [
+    sourceConfidence === "confirmed_exchange"
+      ? "各所提币合计按已扫描链上记录统计，仅反映资金流出交易所，无法确认买卖成本。"
+      : sourceConfidence === "cross_chain_inferred"
+        ? "部分来源标签仅来自跨链推断，非本链直接核验的热钱包标签；入账量无法确认买卖成本。"
+        : "当前推送仅提供交易所名，未附带本链核验等级，暂按待核实展示；入账量无法确认买卖成本。",
+    inferredSigner ? "签名人当前仅按最新块状态推断，待节点补查提币区块核实。" : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
     <div data-probe-exchange-bars={symbol} className={containerClass}>
       <div className="mb-2.5 flex items-center gap-2 text-xs font-semibold">
         <BarChart3 aria-hidden className={`size-3.5 ${posterMode ? "text-[#c1fa53]" : "text-accent"}`} />
-        <span>各所提币分布</span>
+        <span>{chartTitle}</span>
         <span className={`ml-auto font-mono text-[11px] font-normal ${mutedText}`}>
           {CHAIN_LABELS[chain]} · {symbol}
         </span>
@@ -416,7 +506,7 @@ export function ProbeExchangeBars({
             return (
               <div
                 key={slice.exchange}
-                className="grid grid-cols-[4.5rem_minmax(0,1fr)_auto] items-center gap-2.5 text-xs"
+                className="grid grid-cols-[minmax(4.5rem,7.5rem)_minmax(0,1fr)_auto] items-center gap-2.5 text-xs"
               >
                 <span className="truncate font-semibold">{slice.exchange}</span>
                 <div className={`h-2.5 overflow-hidden rounded-full ${trackBg}`}>
@@ -428,7 +518,11 @@ export function ProbeExchangeBars({
                 <div className="text-right font-mono tabular-nums whitespace-nowrap">
                   <span className="font-bold">{slice.amountText}</span>
                   <span className={`ml-1.5 text-[11px] ${mutedText}`}>
-                    {slice.transfers !== null ? `${slice.transfers} 笔` : sharePct !== null ? `${sharePct.toFixed(0)}%` : ""}
+                    {slice.transfers !== null
+                      ? `${slice.transfers} 笔`
+                      : sharePct !== null
+                        ? `${sharePct.toFixed(0)}%`
+                        : ""}
                   </span>
                 </div>
               </div>
@@ -437,17 +531,13 @@ export function ProbeExchangeBars({
         </div>
       ) : (
         <p className={`py-4 text-center text-xs ${mutedText}`}>
-          合计提币 {formatTokensZh(totalTokens)}（暂无分交易所明细）
+          合计入账 {formatTokensZh(totalTokens)}（暂无分来源明细）
         </p>
       )}
 
       <div className={`mt-2.5 flex items-start gap-1.5 text-[11.5px] leading-relaxed ${mutedText}`}>
         <Info aria-hidden className="mt-0.5 size-3.5 shrink-0" />
-        <span>
-          {inferredSigner
-            ? "签名人当前仅按最新块状态推断，待节点补查提币区块核实；提币量不能直接等同实际买入成本。"
-            : "各所提币合计按已扫描链上记录统计，仅反映资金流出交易所，无法确认买卖成本。"}
-        </span>
+        <span>{caveat}</span>
       </div>
     </div>
   );
@@ -458,7 +548,7 @@ export function ProbeCaseFlowSummary({ item }: { item: ProbeCase }) {
   const firstHop = item.path[0];
   const keyHop = item.path.find((row) => row.highlight) ?? item.path[item.path.length - 1];
   const borderAccent =
-    item.tag === "交易所内部归集"
+    item.tag === "交易所内部归集" || item.tag === "大额转入"
       ? "border-t-muted"
       : item.amountTone === "sell"
         ? "border-t-danger"
@@ -466,7 +556,7 @@ export function ProbeCaseFlowSummary({ item }: { item: ProbeCase }) {
           ? "border-t-success"
           : "border-t-blue-500";
   const amountColor =
-    item.tag === "交易所内部归集"
+    item.tag === "交易所内部归集" || item.tag === "大额转入"
       ? "text-muted"
       : item.amountTone === "sell"
         ? "text-danger"
@@ -488,7 +578,9 @@ export function ProbeCaseFlowSummary({ item }: { item: ProbeCase }) {
       </div>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <div className={`rounded-lg border border-line border-t-2 ${borderAccent} bg-workspace-surface px-3 py-2.5`}>
-          <div className="text-[11px] font-medium text-muted">可追溯归因规模</div>
+          <div className="text-[11px] font-medium text-muted">
+            {item.tag === "大额转入" ? "大额收币规模（归属待核实）" : "可追溯归因规模"}
+          </div>
           <div className={`mt-0.5 font-mono text-lg font-extrabold tabular-nums ${amountColor}`}>
             {formatTokensZh(item.amountTokens)}
           </div>
