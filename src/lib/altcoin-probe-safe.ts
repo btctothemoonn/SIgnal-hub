@@ -1,3 +1,4 @@
+import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import type { ProbeChain } from "./altcoin-probe-types.ts";
 
 export type SafeInfo = { threshold: number; owners: string[] };
@@ -59,9 +60,13 @@ export async function probeSafe(chain: ProbeChain, address: string, options: Saf
     return typeof body.result === "string" ? body.result : "";
   }
 
-  const threshold = await call(GET_THRESHOLD, 1);
-  if (!/^0x[0-9a-f]{64}$/i.test(threshold) || BigInt(threshold) === BigInt(0)) return null;
-  return decodeSafe(threshold, await call(GET_OWNERS, 2));
+  try {
+    const threshold = await call(GET_THRESHOLD, 1);
+    if (!/^0x[0-9a-f]{64}$/i.test(threshold) || BigInt(threshold) === BigInt(0)) return null;
+    return decodeSafe(threshold, await call(GET_OWNERS, 2));
+  } catch (error) {
+    throw new Error(redactRpcError(error, rpcSecrets(process.env, [url])));
+  }
 }
 
 export function sharedOwners(a: SafeInfo, b: SafeInfo): string[] {

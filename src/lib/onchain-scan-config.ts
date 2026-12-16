@@ -1,5 +1,6 @@
 // 独立链上扫描 (phase 2) configuration. Runs on the Orca compute node only; the HK VPS never imports this file.
 // Coins, contracts and chains come from the cost study (Orca item 58, contracts.csv, verified 2026-12-15).
+import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -204,19 +205,13 @@ export function redactUrl(url: string) {
  * (the Alchemy key, the push secret) replaced, and long key-like tokens masked. Every stored or pushed error goes
  * through this.
  */
-export function safeMessage(error: unknown, secrets: readonly (string | null | undefined)[] = []) {
-  let text = error instanceof Error ? error.message : String(error);
-  for (const s of secrets) if (s && s.length >= 6) text = text.split(s).join("***");
-  return text
-    .replace(/https?:\/\/[^\s"'<>]+/g, (url) => redactUrl(url))
-    .replace(/\/v[23]\/[A-Za-z0-9_-]+/g, "/v2/***")
-    .replace(/\b[A-Za-z0-9_-]{24,}\b/g, (t) => (/^0x[0-9a-fA-F]+$/.test(t) ? t : "***"))
-    .slice(0, 240);
+export function safeMessage(error: unknown, secrets?: readonly (string | null | undefined)[]) {
+  return redactRpcError(error, secrets).slice(0, 240);
 }
 
 /** Secrets of this process that must never appear in stored or pushed text. */
 export function knownSecrets(env: EnvLike) {
-  return [readAlchemyKey(env), pushConfig(env).secret];
+  return [...rpcSecrets(env), pushConfig(env).secret];
 }
 
 export function scanDataDir(env: EnvLike) {

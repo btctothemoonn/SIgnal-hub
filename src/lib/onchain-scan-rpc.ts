@@ -4,6 +4,7 @@
 // too large, no state for that block, call reverted: these are normal results and do not trip the breaker).
 // Phase 2's own client: nothing here depends on the phase-1 ChainReader.
 import type { ProbeChain } from "./altcoin-probe-types.ts";
+import { rpcSecrets } from "./rpc-error.ts";
 import { safeMessage } from "./onchain-scan-config.ts";
 import type { RpcMeter } from "./onchain-scan-meter.ts";
 
@@ -92,7 +93,7 @@ export class ScanRpc implements RpcReader {
     const code = typeof error.code === "number" ? error.code : null;
     const message = typeof error.message === "string" ? error.message : "";
     const kind = classifyRpcError(code, message);
-    const detail = safeMessage(message).slice(0, 120);
+    const detail = safeMessage(message, rpcSecrets(process.env, [this.url])).slice(0, 120);
     if (kind === "rate_limit" || kind === "rpc") return this.fail(method, kind, `rpc ${code ?? "error"}`, code, detail);
     this.meter.success();
     return new RpcError(kind, `${this.chain} ${method} ${kind}: ${detail}`, code);

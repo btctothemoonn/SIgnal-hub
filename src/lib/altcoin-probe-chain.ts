@@ -4,6 +4,7 @@ import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { ProbeTransfer } from "./altcoin-probe-trace.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { probeMarketData } from "./altcoin-probe-market-data.ts";
+import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
 
 export type FetchLike = typeof fetch;
@@ -62,7 +63,7 @@ export class ChainReader {
         return parse(await response.json());
       } catch (error) { last = error; }
     }
-    throw last instanceof Error ? last : new Error("RPC unavailable");
+    throw new Error(last instanceof Error ? redactRpcError(last, rpcSecrets(process.env, this.urls)) : "RPC unavailable");
   }
 
   async rpc<T>(method: string, params: unknown[]): Promise<T> {

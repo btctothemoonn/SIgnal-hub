@@ -1,4 +1,5 @@
 // Everything the 重点监控币 page shows, read from the worker's store; the web process never calls an outside API.
+import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import { sgtDayStartMs } from "./sgt-day.ts";
 import { getWatchCoin, getWatchCoins, type WatchCoinConfig } from "./watch-coin-config.ts";
 import { BEARISH_KINDS, KIND_LABEL, makeResolver, type HourFlow, type TransferKind } from "./watch-coin-flows.ts";
@@ -97,11 +98,12 @@ export function downsample(points: WatchPoint[], bucketMs: number) {
   return [...buckets.values()];
 }
 
-function fresh<T>(row: { value: T | null; okAt: number | null; error: string | null } | null): Fresh<T> {
-  return row ? { value: row.value, okAt: row.okAt, error: row.error } : { value: null, okAt: null, error: null };
-}
-
 export function getWatchCoinData(env = process.env, nowMs = Date.now(), symbol?: string | null): WatchCoinView {
+  // Older snapshots can predate write-side redaction.
+  const safeError = (error?: string | null) => error ? redactRpcError(error, rpcSecrets(env)) : null;
+  function fresh<T>(row: { value: T | null; okAt: number | null; error: string | null } | null): Fresh<T> {
+    return { value: row?.value ?? null, okAt: row?.okAt ?? null, error: safeError(row?.error) };
+  }
   const watched = getWatchCoins(env);
   // Only watched coins are shown; anything else falls back to the first one.
   const coin = watched.find(c => c.symbol === symbol?.trim().toUpperCase()) ?? getWatchCoin(env);
@@ -223,7 +225,7 @@ export function getWatchCoinData(env = process.env, nowMs = Date.now(), symbol?:
       market, bithumb, tvl,
       holders: { ...holdersRow, rows: holders },
       chain: {
-        okAt: chainRow?.okAt ?? null, error: chainRow?.error ?? null,
+        okAt: chainRow?.okAt ?? null, error: safeError(chainRow?.error),
         cursorAt: store.readCursor(key)?.atMs ?? null, gaps: store.listGaps(key, nowMs - 30 * DAY_MS),
       },
       supply: {

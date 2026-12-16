@@ -1,6 +1,7 @@
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 // 山寨尽调 worker: open a case when the runner board flags a coin (主升中 / 庄撤退) or it gains ≥ 40% in 24h, then
 // every cycle re-read its last 24h of large transfers on ETH/BSC/Base, trace them, and write a ProbeCase card.
+import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -117,7 +118,7 @@ export function readProbeSnapshot(nowMs = Date.now(), store?: ProbeStore): Probe
     return {
       generatedAtMs: Number(s.meta("generatedAt") ?? 0) || nowMs,
       dayVerdict: cases.length ? s.meta(PROBE_ATTRIBUTION_VERSION + ":dayVerdict") : null,
-      cases, calendar: JSON.parse(s.meta("calendar") ?? "[]"), errors: JSON.parse(s.meta("errors") ?? "[]"),
+      cases, calendar: JSON.parse(s.meta("calendar") ?? "[]"), errors: JSON.parse(s.meta("errors") ?? "[]").map((error: string) => redactRpcError(error)),
       coverage: JSON.parse(s.meta("coverage") ?? "[]"),
     };
   } finally { if (own) s.close(); }
@@ -264,8 +265,8 @@ export function betterProbeCard(a: ProbeCase, b: ProbeCase) {
 }
 
 /** Reason text for a failed case scan; rate limits and spent budgets keep the previous card. */
-export function describeScanError(symbol: string, error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
+export function describeScanError(symbol: string, error: unknown, env: EnvLike = process.env) {
+  const message = redactRpcError(error, rpcSecrets(env));
   const limited = /budget used up|HTTP 429|rate.?limit|too many requests/i.test(message);
   return `${symbol}: ${limited ? `节点限流或请求预算用尽（${message}），本轮保留上一版卡片` : message}`.slice(0, 200);
 }
@@ -389,7 +390,7 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
             store.saveCard(row.id, card, row.pushed);
             pushed++;
           }
-        } catch (error) { errors.push(describeScanError(row.symbol, error)); }
+        } catch (error) { errors.push(describeScanError(row.symbol, error, env)); }
       }
     } finally { labelDb.close(); }
     store.setMeta("generatedAt", String(nowMs));
