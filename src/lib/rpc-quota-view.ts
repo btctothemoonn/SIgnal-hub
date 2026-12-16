@@ -1,5 +1,6 @@
 import type {
   AnkrEstimateQuota,
+  RpcRowState,
   RpcUsage,
   RpcUsageRow,
   ScanSharedBudget,
@@ -47,6 +48,8 @@ export type RowQuotaVisual = {
 };
 
 export type RowVisualModel = {
+  activeState: RpcRowState;
+  activeNote: string | null;
   quotaCell: RowQuotaVisual;
   todaySubLabel: string | null;
   monthSubLabel: string | null;
@@ -201,6 +204,8 @@ export function formatErrorRate(
 export function buildQuotaCardModel(input: {
   remaining: number | null | undefined;
   total: number | null | undefined;
+  /** Optional actual spent units; when > total, keeps truthful used & >100% while clamping remaining to 0. */
+  used?: number | null | undefined;
   expired: boolean;
   healthyLabel?: string;
   warningLabel?: string;
@@ -229,7 +234,7 @@ export function buildQuotaCardModel(input: {
       statusLabel: "未统计",
       remaining: null,
       total: total != null && Number.isFinite(total) ? total : null,
-      used: null,
+      used: input.used != null && Number.isFinite(input.used) && input.used >= 0 ? input.used : null,
       remainingPct: null,
       usedPct: null,
       remainingPctText: "—",
@@ -250,7 +255,7 @@ export function buildQuotaCardModel(input: {
       statusLabel: expired ? expiredLabel : safeRemaining === 0 ? "余量为 0" : unboundedLabel,
       remaining: safeRemaining,
       total: null,
-      used: null,
+      used: input.used != null && Number.isFinite(input.used) && input.used >= 0 ? input.used : null,
       remainingPct: null,
       usedPct: null,
       remainingPctText: "—",
@@ -268,7 +273,7 @@ export function buildQuotaCardModel(input: {
       statusLabel: expired ? expiredLabel : "上限为 0",
       remaining: safeRemaining,
       total: 0,
-      used: 0,
+      used: input.used != null && Number.isFinite(input.used) && input.used >= 0 ? input.used : 0,
       remainingPct: 0,
       usedPct: 0,
       remainingPctText: "0%",
@@ -278,13 +283,19 @@ export function buildQuotaCardModel(input: {
     };
   }
 
-  const used = Math.max(0, total - safeRemaining);
+  const actualUsed =
+    input.used != null && Number.isFinite(input.used) && input.used >= 0
+      ? input.used
+      : Math.max(0, total - safeRemaining);
   const pct = formatQuotaPercentages(safeRemaining, total);
+  const overCapRatio = actualUsed > total ? formatRatioPercentage(actualUsed, total) : null;
+  const usedPct = overCapRatio ? overCapRatio.pct : pct.usedPct;
+  const usedPctText = overCapRatio ? overCapRatio.text : pct.usedPctText;
 
   let capacityTone: Exclude<QuotaTone, "expired"> = "healthy";
   let capacityLabel = healthyLabel;
 
-  if (safeRemaining === 0) {
+  if (safeRemaining === 0 || actualUsed >= total) {
     capacityTone = "critical";
     capacityLabel = depletedLabel;
   } else if (pct.remainingPct <= QUOTA_CRITICAL_PCT) {
@@ -299,17 +310,17 @@ export function buildQuotaCardModel(input: {
   const statusLabel = expired ? expiredLabel : capacityLabel;
 
   return {
-    kind: safeRemaining === 0 ? "depleted" : "metered",
+    kind: safeRemaining === 0 || actualUsed >= total ? "depleted" : "metered",
     tone,
     capacityTone,
     statusLabel,
     remaining: safeRemaining,
     total,
-    used,
+    used: actualUsed,
     remainingPct: pct.remainingPct,
-    usedPct: pct.usedPct,
+    usedPct,
     remainingPctText: pct.remainingPctText,
-    usedPctText: pct.usedPctText,
+    usedPctText,
     fillPct: Math.max(0, Math.min(100, (safeRemaining / total) * 100)),
     expired,
   };
@@ -322,6 +333,7 @@ export function buildAnkrEstimateModel(ankr: AnkrEstimateQuota | null | undefine
   return buildQuotaCardModel({
     remaining: ankr.month?.remaining,
     total: ankr.cap,
+    used: ankr.month?.estUnits,
     expired: ankr.expired,
     healthyLabel: "估算充足",
     warningLabel: "估算偏低",
@@ -352,6 +364,7 @@ export function buildSharedBudgetModel(
     model: buildQuotaCardModel({
       remaining: slice?.remaining,
       total: slice?.cap,
+      used: slice?.used,
       expired: scanBudget.expired,
       healthyLabel: "预算充足",
       expiredLabel: "快照已过期",
@@ -392,6 +405,41 @@ export function formatCountdown(
   return { label: `剩 ${days} 天`, tone: days <= 3 ? "warning" : "neutral" };
 }
 
+function getRowActiveState(row: RpcUsageRow, period: "today" | "month"): RpcRowState {
+  return row.periodState?.[period] ?? row.state;
+}
+
+function getRowActiveNote(row: RpcUsageRow, period: "today" | "month"): string | null {
+  if (row.periodNote) return row.periodNote[period];
+  return row.accountingNote;
+}
+
+function isPureLocalRow(row: RpcUsageRow): boolean {
+  return row.origin === "local" || row.id.startsWith("local:");
+}
+
+function rowScanCallsForPeriod(row: RpcUsageRow, period: "today" | "month"): number | null {
+  if (row.scanCalls !== undefined && row.scanCalls !== null) {
+    return row.scanCalls[period];
+  }
+  if (isPureLocalRow(row)) return null;
+  if (row.quotaKind === "shared_chain" || row.quotaKind === "unbounded") {
+    return row[period]?.calls ?? null;
+  }
+  return null;
+}
+
+function rowLocalPublicCallsForPeriod(row: RpcUsageRow, period: "today" | "month"): number | null {
+  if (row.quotaKind !== "unbounded") return null;
+  if (row.localCalls !== undefined && row.localCalls !== null) {
+    return row.localCalls[period];
+  }
+  if (isPureLocalRow(row)) {
+    return row[period]?.calls ?? null;
+  }
+  return null;
+}
+
 export function summarizeRpcNodes(data: RpcUsage, period: "today" | "month") {
   let activeCount = 0;
   let staleCount = 0;
@@ -400,48 +448,73 @@ export function summarizeRpcNodes(data: RpcUsage, period: "today" | "month") {
 
   let publicCalls = 0;
   let hasPublicCalls = false;
-  let publicActiveChains = 0;
+  const publicActiveChainSet = new Set<string>();
+
+  let sitePublicCalls = 0;
+  let hasSitePublicCalls = false;
 
   let scanCalls = 0;
   let hasScanCalls = false;
-  let scanActiveChains = 0;
+  const scanActiveChainSet = new Set<string>();
 
   let failures = 0;
   let limited = 0;
   let opens = 0;
   let errorMeteredCalls = 0;
   let hasErrorTelemetry = false;
+  let hasLimitedTelemetry = false;
+  let hasOpensTelemetry = false;
 
   const blockpiRow = data.rows.find((row) => row.provider === "blockpi") ?? null;
 
   for (const row of data.rows) {
-    if (row.state === "已采集") activeCount += 1;
-    else if (row.state === "已过期") staleCount += 1;
-    else if (row.state === "未接入" || row.state === "未启用") inactiveCount += 1;
+    const activeState = getRowActiveState(row, period);
+    if (activeState === "已采集") activeCount += 1;
+    else if (activeState === "已过期") staleCount += 1;
+    else if (activeState === "未接入" || activeState === "未启用") inactiveCount += 1;
     else uncollectedCount += 1;
 
     const stats = row[period];
     if (row.quotaKind === "unbounded") {
-      if (row.state === "已采集") publicActiveChains += 1;
+      if (activeState === "已采集") publicActiveChainSet.add(row.chain ?? row.id);
       if (stats) {
         publicCalls += stats.calls;
         hasPublicCalls = true;
       }
-    }
-    if (row.quotaKind === "unbounded" || row.quotaKind === "shared_chain") {
-      if (row.state === "已采集") scanActiveChains += 1;
-      if (stats) {
-        scanCalls += stats.calls;
-        hasScanCalls = true;
+      const localPub = rowLocalPublicCallsForPeriod(row, period);
+      if (localPub != null) {
+        sitePublicCalls += localPub;
+        hasSitePublicCalls = true;
       }
+    }
+
+    const rowScan = rowScanCallsForPeriod(row, period);
+    if (rowScan != null) {
+      scanCalls += rowScan;
+      hasScanCalls = true;
+    }
+    const isScanActive =
+      row.scanFresh !== undefined
+        ? row.scanFresh
+        : !isPureLocalRow(row) &&
+          (row.quotaKind === "shared_chain" || row.quotaKind === "unbounded") &&
+          activeState === "已采集";
+    if (isScanActive && (row.quotaKind === "shared_chain" || row.quotaKind === "unbounded")) {
+      scanActiveChainSet.add(row.chain ?? row.id);
     }
 
     if (stats && stats.failures != null) {
       hasErrorTelemetry = true;
       failures += stats.failures;
       errorMeteredCalls += stats.calls;
-      if (stats.limited != null) limited += stats.limited;
-      if (stats.opens != null) opens += stats.opens;
+      if (stats.limited != null) {
+        hasLimitedTelemetry = true;
+        limited += stats.limited;
+      }
+      if (stats.opens != null) {
+        hasOpensTelemetry = true;
+        opens += stats.opens;
+      }
     }
   }
 
@@ -459,13 +532,14 @@ export function summarizeRpcNodes(data: RpcUsage, period: "today" | "month") {
     blockpiTodayPct: formatRatioPercentage(blockpiToday, data.plan?.total),
     blockpiMonthPct: formatRatioPercentage(blockpiMonth, data.plan?.total),
     publicCalls: hasPublicCalls ? publicCalls : null,
-    publicActiveChains,
+    publicActiveChains: publicActiveChainSet.size,
+    sitePublicCalls: hasSitePublicCalls ? sitePublicCalls : null,
     scanCalls: hasScanCalls ? scanCalls : null,
-    scanActiveChains,
+    scanActiveChains: scanActiveChainSet.size,
     hasNonPublicChain: Boolean(data.scanBudget?.hasNonPublic),
     failures: hasErrorTelemetry ? failures : null,
-    limited: hasErrorTelemetry ? limited : null,
-    opens: hasErrorTelemetry ? opens : null,
+    limited: hasLimitedTelemetry ? limited : null,
+    opens: hasOpensTelemetry ? opens : null,
     errorRate: hasErrorTelemetry ? formatErrorRate(failures, errorMeteredCalls) : null,
   };
 }
@@ -489,10 +563,10 @@ export function buildRowVisuals(
       if (row.today) publicTodayTotal += row.today.calls;
       if (row.month) publicMonthTotal += row.month.calls;
     }
-    if (row.quotaKind === "unbounded" || row.quotaKind === "shared_chain") {
-      if (row.today) scanTodayTotal += row.today.calls;
-      if (row.month) scanMonthTotal += row.month.calls;
-    }
+    const scanT = rowScanCallsForPeriod(row, "today");
+    const scanM = rowScanCallsForPeriod(row, "month");
+    if (scanT != null) scanTodayTotal += scanT;
+    if (scanM != null) scanMonthTotal += scanM;
   }
 
   const map = new Map<string, RowVisualModel>();
@@ -518,16 +592,17 @@ export function buildRowVisuals(
 
 function buildEmptyChainQuotaVisual(input: {
   row: RpcUsageRow;
+  activeState: RpcRowState;
   stats: RpcUsageRow["today"];
   periodLabel: string;
   scopeLabel: string;
 }): RowQuotaVisual {
-  const { row, stats, periodLabel, scopeLabel } = input;
-  const expired = row.state === "已过期";
+  const { row, activeState, stats, periodLabel, scopeLabel } = input;
+  const expired = activeState === "已过期";
   const scopeWithFreshness = expired ? `${scopeLabel} · 快照已过期` : scopeLabel;
 
   if (stats == null) {
-    const primaryLabel = row.state === "未统计" ? "未统计" : "该周期未统计";
+    const primaryLabel = activeState === "未统计" ? "未统计" : "该周期未统计";
     return {
       kind: "missing",
       tone: expired ? "expired" : "neutral",
@@ -579,13 +654,17 @@ function buildSingleRowVisual(
   },
 ): RowVisualModel {
   const { data, period, periodLabel, planModel, budgetResult, ankrModel } = ctx;
+  const activeState = getRowActiveState(row, period);
+  const activeNote = getRowActiveNote(row, period);
   const stats = row[period];
   const errorRate = stats ? formatErrorRate(stats.failures, stats.calls) : null;
 
   if (row.quotaKind === "inactive") {
     const reason =
-      row.state === "未接入" ? "未接入统计" : row.state === "未统计" ? "暂无调用记录" : "暂未启用";
+      activeState === "未接入" ? "未接入统计" : activeState === "未统计" ? "暂无调用记录" : "暂未启用";
     return {
+      activeState,
+      activeNote,
       quotaCell: {
         kind: "inactive",
         tone: "neutral",
@@ -606,22 +685,23 @@ function buildSingleRowVisual(
 
     let quotaCell: RowQuotaVisual;
     if (planModel.remainingPct != null) {
+      const expiredAria = planModel.expired ? "，样本已过期" : "";
       quotaCell = {
         kind: "quota",
         tone: planModel.tone,
         fillPct: planModel.fillPct,
         primaryLabel: `余 ${planModel.remainingPctText}`,
         secondaryLabel: planModel.expired ? "样本已过期" : `已用 ${planModel.usedPctText}`,
-        ariaLabel: `${row.name}套餐剩余 ${planModel.remainingPctText}，已用 ${planModel.usedPctText}`,
+        ariaLabel: `${row.name}套餐剩余 ${planModel.remainingPctText}，已用 ${planModel.usedPctText}${expiredAria}`,
       };
     } else if (planModel.kind === "unbounded") {
       quotaCell = {
         kind: "unconfigured",
-        tone: "neutral",
+        tone: planModel.expired ? "expired" : "neutral",
         fillPct: 0,
         primaryLabel: "未配置总额",
-        secondaryLabel: "已有余量样本",
-        ariaLabel: `${row.name}未配置套餐总额`,
+        secondaryLabel: planModel.expired ? "已有余量样本 · 样本已过期" : "已有余量样本",
+        ariaLabel: `${row.name}未配置套餐总额${planModel.expired ? "，样本已过期" : ""}`,
       };
     } else {
       quotaCell = {
@@ -635,6 +715,8 @@ function buildSingleRowVisual(
     }
 
     return {
+      activeState,
+      activeNote,
       quotaCell,
       todaySubLabel: todayPct ? `占套餐 ${todayPct.text}` : null,
       monthSubLabel: monthPct ? `占套餐 ${monthPct.text}` : null,
@@ -648,27 +730,28 @@ function buildSingleRowVisual(
       ankrCap != null ? formatRatioPercentage(row.today?.estUnits, ankrCap) : null;
     const monthCapRatio =
       ankrCap != null ? formatRatioPercentage(row.month?.estUnits, ankrCap) : null;
-    const expired = row.state === "已过期";
+    const expired = activeState === "已过期";
 
     let quotaCell: RowQuotaVisual;
     if (ankrCap != null) {
       if (ankrModel.remainingPct != null) {
+        const expiredAria = ankrModel.expired ? "，估算快照已过期" : "";
         quotaCell = {
           kind: "quota",
           tone: ankrModel.tone,
           fillPct: ankrModel.fillPct,
           primaryLabel: `月余估算 ${ankrModel.remainingPctText}`,
           secondaryLabel: ankrModel.expired
-            ? "估算快照已过期 · 非官方余额"
+            ? `月用估算 ${ankrModel.usedPctText} · 快照已过期`
             : `月用估算 ${ankrModel.usedPctText} · 非官方余额`,
-          ariaLabel: `Ankr 月度估算剩余 ${ankrModel.remainingPctText}，估算已用 ${ankrModel.usedPctText}，非官方余额`,
+          ariaLabel: `Ankr 月度估算剩余 ${ankrModel.remainingPctText}，估算已用 ${ankrModel.usedPctText}，非官方余额${expiredAria}`,
         };
       } else {
         quotaCell = {
           kind: "missing",
           tone: expired ? "expired" : "neutral",
           fillPct: 0,
-          primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+          primaryLabel: activeState === "未统计" ? "未统计" : "该周期未统计",
           secondaryLabel: expired ? "估算月上限 · 快照已过期" : "估算月上限 · 非官方余额",
           ariaLabel: `Ankr 月度估算${expired ? "该周期未统计，快照已过期" : "未统计"}`,
         };
@@ -678,7 +761,7 @@ function buildSingleRowVisual(
         kind: "missing",
         tone: expired ? "expired" : "neutral",
         fillPct: 0,
-        primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+        primaryLabel: activeState === "未统计" ? "未统计" : "该周期未统计",
         secondaryLabel: expired ? "未配置月上限 · 快照已过期" : "未配置月上限 · 本地估算",
         ariaLabel: `Ankr ${expired ? "该周期未统计，快照已过期" : "未配置月上限"}`,
       };
@@ -689,11 +772,13 @@ function buildSingleRowVisual(
         fillPct: 0,
         primaryLabel: stats.calls === 0 ? `${periodLabel} 0 次` : "未配置月上限",
         secondaryLabel: expired ? "本地估算用量 · 快照已过期" : "仅展示本地估算用量",
-        ariaLabel: `Ankr 未配置月上限，仅展示本地估算用量`,
+        ariaLabel: `Ankr 未配置月上限，仅展示本地估算用量${expired ? "，快照已过期" : ""}`,
       };
     }
 
     return {
+      activeState,
+      activeNote,
       quotaCell,
       todaySubLabel: formatEstimatedUnitsSubLabel(row.today?.estUnits, row.today?.estUnit, todayCapRatio),
       monthSubLabel: formatEstimatedUnitsSubLabel(row.month?.estUnits, row.month?.estUnit, monthCapRatio),
@@ -715,20 +800,22 @@ function buildSingleRowVisual(
             fillPct: bModel.fillPct,
             primaryLabel: `自设预算余 ${bModel.remainingPctText}`,
             secondaryLabel: bModel.expired
-              ? `${sliceText}上限快照已过期`
+              ? `${sliceText}已用 ${bModel.usedPctText} · 快照已过期`
               : `${sliceText}已用 ${bModel.usedPctText} · 三链共用`,
-            ariaLabel: `三链自设${sliceText}预算剩余 ${bModel.remainingPctText}，已用 ${bModel.usedPctText}`,
+            ariaLabel: `三链自设${sliceText}预算剩余 ${bModel.remainingPctText}，已用 ${bModel.usedPctText}${bModel.expired ? "，快照已过期" : ""}`,
           }
         : {
             kind: "missing",
             tone: bModel.expired ? "expired" : "neutral",
             fillPct: 0,
-            primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+            primaryLabel: activeState === "未统计" ? "未统计" : "该周期未统计",
             secondaryLabel: bModel.expired ? "三链共用上限 · 快照已过期" : "三链共用上限",
             ariaLabel: bModel.expired ? "三链自设预算该周期未统计，快照已过期" : "三链自设预算未统计",
           };
 
     return {
+      activeState,
+      activeNote,
       quotaCell,
       todaySubLabel: todayPct ? `占日上限 ${todayPct.text}` : null,
       monthSubLabel: monthPct ? `占月上限 ${monthPct.text}` : null,
@@ -740,7 +827,7 @@ function buildSingleRowVisual(
     const todayShare = formatRatioPercentage(row.today?.calls, ctx.publicTodayTotal);
     const monthShare = formatRatioPercentage(row.month?.calls, ctx.publicMonthTotal);
     const activeShare = period === "today" ? todayShare : monthShare;
-    const expired = row.state === "已过期";
+    const expired = activeState === "已过期";
 
     const quotaCell: RowQuotaVisual = activeShare
       ? {
@@ -753,12 +840,15 @@ function buildSingleRowVisual(
         }
       : buildEmptyChainQuotaVisual({
           row,
+          activeState,
           stats,
           periodLabel,
           scopeLabel: "无配额上限",
         });
 
     return {
+      activeState,
+      activeNote,
       quotaCell,
       todaySubLabel: todayShare ? `占公共 ${todayShare.text}` : null,
       monthSubLabel: monthShare ? `占公共 ${monthShare.text}` : null,
@@ -767,8 +857,10 @@ function buildSingleRowVisual(
   }
 
   if (row.quotaKind === "local_other") {
-    const expired = row.state === "已过期";
-    const scopeLabel = row.today?.estUnit ? "未配置上限 · 本地估算" : "无配额上限";
+    const expired = activeState === "已过期";
+    const isUnconfiguredPaid = row.provider === "alchemy";
+    const limitTag = isUnconfiguredPaid ? "未接入上限" : "无配额上限";
+    const scopeLabel = isUnconfiguredPaid ? "未接入上限 · 本地估算" : "无配额上限";
     const scopeWithFreshness = expired ? `${scopeLabel} · 快照已过期` : scopeLabel;
     const quotaCell: RowQuotaVisual =
       stats == null
@@ -776,20 +868,22 @@ function buildSingleRowVisual(
             kind: "missing",
             tone: expired ? "expired" : "neutral",
             fillPct: 0,
-            primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+            primaryLabel: activeState === "未统计" ? "未统计" : "该周期未统计",
             secondaryLabel: scopeWithFreshness,
-            ariaLabel: `${row.name}${row.state === "未统计" ? "未统计" : "该周期未统计"}`,
+            ariaLabel: `${row.name}${activeState === "未统计" ? "未统计" : "该周期未统计"}${expired ? "，快照已过期" : ""}`,
           }
         : {
-            kind: "unbounded_empty",
+            kind: isUnconfiguredPaid ? "unconfigured" : "unbounded_empty",
             tone: expired ? "expired" : "neutral",
             fillPct: 0,
-            primaryLabel: stats.calls === 0 ? `${periodLabel} 0 次` : "无配额上限",
+            primaryLabel: stats.calls === 0 ? `${periodLabel} 0 次` : limitTag,
             secondaryLabel: expired ? "站点本地计量 · 快照已过期" : "站点本地计量",
-            ariaLabel: `${row.name}站点本地计量，无配额上限`,
+            ariaLabel: `${row.name}站点本地计量，${limitTag}${expired ? "，快照已过期" : ""}`,
           };
 
     return {
+      activeState,
+      activeNote,
       quotaCell,
       todaySubLabel: formatEstimatedUnitsSubLabel(row.today?.estUnits, row.today?.estUnit),
       monthSubLabel: formatEstimatedUnitsSubLabel(row.month?.estUnits, row.month?.estUnit),
@@ -797,11 +891,13 @@ function buildSingleRowVisual(
     };
   }
 
-  // shared_chain: alchemy or custom mode chain sharing the 3-chain CU self-cap
-  const todayShare = formatRatioPercentage(row.today?.calls, ctx.scanTodayTotal);
-  const monthShare = formatRatioPercentage(row.month?.calls, ctx.scanMonthTotal);
+  // shared_chain: alchemy or custom mode chain sharing the 3-chain CU self-cap (pure scan component only!)
+  const scanToday = rowScanCallsForPeriod(row, "today");
+  const scanMonth = rowScanCallsForPeriod(row, "month");
+  const todayShare = formatRatioPercentage(scanToday, ctx.scanTodayTotal);
+  const monthShare = formatRatioPercentage(scanMonth, ctx.scanMonthTotal);
   const activeShare = period === "today" ? todayShare : monthShare;
-  const expired = row.state === "已过期";
+  const expired = activeState === "已过期";
 
   const quotaCell: RowQuotaVisual = activeShare
     ? {
@@ -814,12 +910,15 @@ function buildSingleRowVisual(
       }
     : buildEmptyChainQuotaVisual({
         row,
+        activeState,
         stats,
         periodLabel,
         scopeLabel: "共用三链自设预算",
       });
 
   return {
+    activeState,
+    activeNote,
     quotaCell,
     todaySubLabel: todayShare ? `占多链 ${todayShare.text}` : null,
     monthSubLabel: monthShare ? `占多链 ${monthShare.text}` : null,

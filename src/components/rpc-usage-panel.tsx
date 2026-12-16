@@ -152,7 +152,7 @@ function QuotaRingGauge({
 
   const ariaLabel =
     model.remainingPct != null
-      ? `${label}${remainingLabel} ${model.remainingPctText}，已用 ${model.usedPctText}`
+      ? `${label}${remainingLabel} ${model.remainingPctText}，已用 ${model.usedPctText}${model.expired ? "，样本已过期" : ""}`
       : `${label}${centerSubLabel}`;
 
   return (
@@ -938,7 +938,7 @@ export function RpcUsagePanel() {
               {
                 key: "ankr-note",
                 icon: "info",
-                text: "按 200 Credits/次估算，仅供预算参考，不代表 Ankr 官方账户余额。",
+                text: "按 JSON-RPC 请求项估算（200 Credits/项，批量按项计），仅供预算参考，不代表 Ankr 官方账户余额。",
               },
             ]}
           />
@@ -1045,7 +1045,9 @@ export function RpcUsagePanel() {
           </div>
           <p className="mt-1 text-[11px] text-muted">
             {summary.hasNonPublicChain
-              ? `三链共用自设 CU 预算 · ${summary.scanActiveChains} 条链正常采集`
+              ? summary.sitePublicCalls != null && summary.sitePublicCalls > 0
+                ? `${summary.scanActiveChains} 条链正常采集 · 另含站点公共节点 ${formatCount(summary.sitePublicCalls)} 次`
+                : `三链共用自设 CU 预算 · ${summary.scanActiveChains} 条链正常采集`
               : `无配额上限 · ${summary.publicActiveChains} 条链正常采集`}
           </p>
         </div>
@@ -1153,7 +1155,7 @@ export function RpcUsagePanel() {
                 const stats = row[period];
                 const visual = rowVisuals.get(row.id)!;
                 const isInactive = !row.unit;
-                const stateStyle = rowStateClass(row.state);
+                const stateStyle = rowStateClass(visual.activeState);
 
                 const todayText = row.today
                   ? `${formatCount(row.today.calls)} ${row.unit}`
@@ -1250,16 +1252,16 @@ export function RpcUsagePanel() {
                           className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${stateStyle.pill}`}
                         >
                           <span className={`h-1.5 w-1.5 rounded-full ${stateStyle.dot}`} />
-                          {row.state}
+                          {visual.activeState}
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
                         <span>{row.source}</span>
                       </div>
-                      {row.accountingNote && (
+                      {visual.activeNote && (
                         <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-workspace-surface-raised px-1.5 py-0.5 text-[10.5px] leading-snug text-muted">
                           <Info size={11} className="shrink-0 opacity-75" />
-                          <span>{row.accountingNote}</span>
+                          <span>{visual.activeNote}</span>
                         </div>
                       )}
                     </th>
@@ -1334,16 +1336,16 @@ export function RpcUsagePanel() {
         </div>
         <ul className="list-disc space-y-1 pl-4 marker:text-muted/60">
           <li>
-            BlockPI 按独立采集器保守记账（RU），含 WS 通知与套餐检查；站点侧回退调用（次）仅作副标提示，不与官方 RU 混加。套餐余量样本与本地授权账本各自独立。
+            BlockPI 按独立采集器保守记账（RU），含 WS 通知与套餐检查；站点侧 BlockPI 本地调用（按链计次）仅作副标列示，不与官方 RU 混加。套餐余量样本与本地授权账本各自独立。
           </li>
           <li>
-            Ankr 由站点本地计量按每次调用 200 Credits 估算，不代表官方账户精确余额，也不与 BlockPI RU 或多链 CU 相加；仅在配置 ANKR_MONTHLY_CAP 后展示月度估算剩余百分比。
+            Ankr 由站点本地计量按 JSON-RPC 请求项估算（200 Credits/项，批量按项计），不代表官方账户精确余额，也不与 BlockPI RU 或多链 CU 相加；仅在配置 ANKR_MONTHLY_CAP 后展示月度估算剩余百分比。
           </li>
           <li>
-            公共节点（PublicNode）按同链合并多链扫描与站点本地调用（单位均为次，无配额上限，百分比表示同周期调用占比与报错率）；若某链切至 Alchemy 或自定义节点，当月累计按链汇总，可能含切换前公共节点调用。
+            公共节点（PublicNode）按同链合并多链扫描与站点本地调用（单位均为次，无配额上限，百分比表示同周期调用占比与报错率）；若某链切至 Alchemy 或自定义节点，站点公共节点单独成行且不计入扫描统计，扫描链行当月累计可能含切换前公共节点调用。
           </li>
           <li>
-            「三链自设预算」展示 BSC / ETH / Base 三链共用的自设 CU 上限剩余比例，非第三方账号套餐总额。BlockPI 导出与站点本地落盘满 15 分钟、多链扫描快照满 2 小时标过期，跨 UTC 日或跨月缺新快照时显示未统计。
+            「三链自设预算」展示 BSC / ETH / Base 三链共用的自设 CU 上限剩余比例，非第三方账号套餐总额。BlockPI 导出与站点本地落盘满 15 分钟、多链扫描快照满 2 小时标过期，各周期按实际贡献来源独立判断新鲜度，跨 UTC 日或跨月缺新快照时显示未统计。
           </li>
         </ul>
       </footer>

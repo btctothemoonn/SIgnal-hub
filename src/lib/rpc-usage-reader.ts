@@ -32,6 +32,7 @@ export type RpcQuotaScope =
   | "shared_chain"
   | "local_other"
   | "inactive";
+export type RpcRowOrigin = "collector" | "scan" | "local" | "merged" | "shared_budget" | "inactive";
 export type ScanChainMode = "public" | "alchemy" | "custom";
 
 export type RpcPeriodMetrics = {
@@ -44,15 +45,31 @@ export type RpcPeriodMetrics = {
   estUnit?: string | null;
 };
 
+export type RpcSourceBreakdown = {
+  today: number | null;
+  month: number | null;
+};
+
 export type RpcUsageRow = {
   id: string;
   name: string;
   source: string;
   provider: RpcProviderKind;
+  origin?: RpcRowOrigin;
   chain: "bsc" | "ethereum" | "base" | "multi" | null;
   host: string | null;
   unit: string;
   state: RpcRowState;
+  /** Per-period freshness evaluated strictly from the sources that actually contributed to that period. */
+  periodState?: { today: RpcRowState; month: RpcRowState } | null;
+  /** Per-period accounting caveat (e.g. stale source for today vs month). */
+  periodNote?: { today: string | null; month: string | null } | null;
+  /** Pure scan-side call component for this row (never includes site-local calls). */
+  scanCalls?: RpcSourceBreakdown | null;
+  /** Pure site-local call component for this row (never includes multi-chain scan calls). */
+  localCalls?: RpcSourceBreakdown | null;
+  /** Whether the scan component on this row is currently fresh (used for deduplicated scanActiveChains). */
+  scanFresh?: boolean;
   quotaKind: RpcQuotaScope;
   accountingNote: string | null;
   since: string | null;
@@ -320,6 +337,145 @@ function validLocalSnapshot(local: LocalRpcUsage | null, now: number) {
   return local;
 }
 
+/**
+ * Evaluate freshness and note for one period strictly from the sources that actually contributed to it,
+ * so a fresh yesterday-only source can never mask an expired today contributor.
+ */
+function evaluateDualPeriodState(input: {
+  periodLabel: "今日" | "本月";
+  scanHasData: boolean;
+  localHasData: boolean;
+  scanContributes: boolean;
+  localContributes: boolean;
+  scanExpired: boolean;
+  localExpired: boolean;
+  legacyNoMonth?: boolean;
+}): { state: RpcRowState; note: string | null } {
+  const {
+    periodLabel,
+    scanHasData,
+    localHasData,
+    scanContributes,
+    localContributes,
+    scanExpired,
+    localExpired,
+    legacyNoMonth = false,
+  } = input;
+
+  if (!scanHasData && !localHasData) return { state: "未统计", note: null };
+
+  if (legacyNoMonth) {
+    return {
+      state: scanExpired && localExpired ? "已过期" : "已采集",
+      note: "多链扫描为旧格式缺少月累计，已暂隐合并月总计",
+    };
+  }
+
+  // Both sources contribute to this period
+  if (scanContributes && localContributes) {
+    if (scanExpired && localExpired) {
+      return { state: "已过期", note: null };
+    }
+    if (scanExpired) {
+      return {
+        state: "已采集",
+        note: `多链扫描快照已过期，${periodLabel}已合并但多链扫描未更新`,
+      };
+    }
+    if (localExpired) {
+      return {
+        state: "已采集",
+        note: `站点本地计量快照已过期，${periodLabel}已合并但本地计量未更新`,
+      };
+    }
+    return { state: "已采集", note: null };
+  }
+
+  // Only local contributes to this period
+  if (localContributes && !scanContributes) {
+    if (localExpired) {
+      return {
+        state: "已过期",
+        note: scanHasData
+          ? `站点本地计量快照已过期；多链扫描尚无${periodLabel}数据`
+          : null,
+      };
+    }
+    return {
+      state: "已采集",
+      note: scanHasData
+        ? scanExpired
+          ? `多链扫描快照已过期，${periodLabel}仅含站点本地计量`
+          : `多链扫描尚无${periodLabel}数据，${periodLabel}仅含站点本地计量`
+        : null,
+    };
+  }
+
+  // Only scan contributes to this period
+  if (scanContributes && !localContributes) {
+    if (scanExpired) {
+      return {
+        state: "已过期",
+        note: localHasData
+          ? `多链扫描快照已过期；站点本地计量尚无${periodLabel}数据`
+          : null,
+      };
+    }
+    return {
+      state: "已采集",
+      note: localHasData
+        ? localExpired
+          ? `站点本地计量快照已过期，${periodLabel}仅含多链扫描`
+          : `站点本地计量尚无${periodLabel}数据，${periodLabel}仅含多链扫描`
+        : null,
+    };
+  }
+
+  // Neither source contributes to this period (e.g. UTC day/month rollover)
+  const allExpired =
+    (!scanHasData || scanExpired) && (!localHasData || localExpired);
+  return {
+    state: allExpired ? "已过期" : "已采集",
+    note: null,
+  };
+}
+
+function formatBlockpiLocalNote(input: {
+  rows: readonly LocalRpcUsageRow[];
+  hasOfficial: boolean;
+  localPeriods: { today: boolean; month: boolean };
+  localExpired: boolean;
+}): string | null {
+  const { rows, hasOfficial, localPeriods, localExpired } = input;
+  if (!rows.length) return null;
+
+  const byChain = new Map<string, { today: number; month: number }>();
+  for (const r of rows) {
+    const label = formatChainName(r.chain);
+    const cur = byChain.get(label) ?? { today: 0, month: 0 };
+    if (localPeriods.today) cur.today += r.today.calls;
+    if (localPeriods.month) cur.month += r.month.calls;
+    byChain.set(label, cur);
+  }
+
+  const chainSegments: string[] = [];
+  for (const [chainLabel, totals] of [...byChain.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const parts: string[] = [];
+    if (totals.today > 0) parts.push(`今日 ${formatCountPlain(totals.today)} 次`);
+    if (totals.month > 0) parts.push(`本月 ${formatCountPlain(totals.month)} 次`);
+    if (parts.length > 0) {
+      chainSegments.push(`${chainLabel} ${parts.join(" / ")}`);
+    }
+  }
+  if (!chainSegments.length) return null;
+
+  const staleSuffix = localExpired ? "；本地计量快照已过期" : "";
+  if (hasOfficial) {
+    return `另含站点本地调用（${chainSegments.join("、")}；未计入上方 RU${staleSuffix}）`;
+  }
+  return `官方 RU 快照未采集；另记录站点本地调用（${chainSegments.join("、")}${staleSuffix}）`;
+}
+
 // Cache source reads only. Re-evaluate calendar and freshness boundaries on every GET.
 export function readRpcUsage(
   now = Date.now(),
@@ -344,6 +500,11 @@ export function readRpcUsage(
   const metrics = (calls: number): RpcPeriodMetrics => ({ calls, failures: null, limited: null, opens: null });
   const emptyBase = {
     host: null,
+    periodState: null,
+    periodNote: null,
+    scanCalls: null,
+    localCalls: null,
+    scanFresh: false,
     accountingNote: null,
     since: null,
     detailSince: null,
@@ -399,22 +560,14 @@ export function readRpcUsage(
       .filter((s): s is string => Boolean(s))
       .sort()[0] ?? null;
 
-  // ── 1. BlockPI (official RU ledger; never add site-side fallback calls into RU) ──
+  // ── 1. BlockPI (official RU ledger; list site-side BlockPI calls per chain objectively, never mix into RU) ──
   const localBlockpiRows = localRows.filter((r) => r.provider === "blockpi");
-  const localPiToday =
-    localBlockpiRows.length && localPeriods.today ? sumLocalTotals(localBlockpiRows, "today") : null;
-  const localPiMonth =
-    localBlockpiRows.length && localPeriods.month ? sumLocalTotals(localBlockpiRows, "month") : null;
-  let blockpiNote: string | null = null;
-  if ((localPiToday?.calls ?? 0) > 0 || (localPiMonth?.calls ?? 0) > 0) {
-    const parts: string[] = [];
-    if (localPiToday && localPiToday.calls > 0) parts.push(`今日 ${formatCountPlain(localPiToday.calls)} 次`);
-    if (localPiMonth && localPiMonth.calls > 0) parts.push(`本月 ${formatCountPlain(localPiMonth.calls)} 次`);
-    const staleSuffix = localExpired ? " · 本地计量已过期" : "";
-    blockpiNote = pi
-      ? `另含站点回退调用：${parts.join(" / ")}（未计入上方 RU${staleSuffix}）`
-      : `官方 RU 快照未采集；另记录站点回退调用：${parts.join(" / ")}${staleSuffix}`;
-  }
+  const blockpiNote = formatBlockpiLocalNote({
+    rows: localBlockpiRows,
+    hasOfficial: Boolean(pi),
+    localPeriods,
+    localExpired,
+  });
 
   const blockpiRow: RpcUsageRow = {
     ...emptyBase,
@@ -422,6 +575,7 @@ export function readRpcUsage(
     name: "BlockPI",
     source: "BSC 归档节点",
     provider: "blockpi",
+    origin: "collector",
     chain: "bsc",
     unit: "RU",
     quotaKind: "plan",
@@ -443,6 +597,7 @@ export function readRpcUsage(
             name: "三链自设预算",
             source: sharedBudgetSourceLabel(scanBudget.modes, scanBudget.hosts),
             provider: "shared_budget",
+            origin: "shared_budget",
             chain: "multi",
             unit: "CU",
             quotaKind: "shared_budget",
@@ -456,7 +611,7 @@ export function readRpcUsage(
         ]
       : [];
 
-  // ── 3. Ankr (site-side local meter; Credits are ESTIMATES, cap only from ANKR_MONTHLY_CAP) ──
+  // ── 3. Ankr (site-side local meter; Credits are ESTIMATES per JSON-RPC request item, cap only from ANKR_MONTHLY_CAP) ──
   const localAnkrRows = localRows.filter((r) => r.provider === "ankr");
   let ankrEstimate: AnkrEstimateQuota | null = null;
   let ankrRow: RpcUsageRow;
@@ -483,16 +638,18 @@ export function readRpcUsage(
       ...emptyBase,
       id: "ankr",
       name: "Ankr",
-      source: `${ankrChains.join(" / ")} 归档节点 · 本地估算 (${ANKR_CREDITS_PER_CALL} Credits/次)`,
+      source: `${ankrChains.join(" / ")} 归档节点 · 按 JSON-RPC 请求项估算（${ANKR_CREDITS_PER_CALL} Credits/项）`,
       provider: "ankr",
+      origin: "local",
       chain: ankrChains.length === 1 && localAnkrRows[0].chain === "bsc" ? "bsc" : "multi",
       unit: "次",
       state: ankrState,
       quotaKind: "ankr_estimate",
+      localCalls: { today: todaySum?.calls ?? null, month: monthSum?.calls ?? null },
       accountingNote:
         ankrCap != null
-          ? "Credits 按每次调用估算，非 Ankr 官方账单余额"
-          : "Credits 按每次调用估算；未配置 ANKR_MONTHLY_CAP，不展示上限百分比",
+          ? "Credits 按 JSON-RPC 请求项估算（200 Credits/项，批量按项计），非 Ankr 官方账单余额"
+          : "Credits 按 JSON-RPC 请求项估算（200 Credits/项，批量按项计）；未配置 ANKR_MONTHLY_CAP，不展示上限百分比",
       since: local.since,
       at: localFlushed,
       today: todaySum
@@ -523,6 +680,7 @@ export function readRpcUsage(
       name: "Ankr",
       source: "BSC 归档节点",
       provider: "ankr",
+      origin: "inactive",
       chain: "bsc",
       state: local ? "未统计" : "未接入",
       quotaKind: "inactive",
@@ -530,7 +688,7 @@ export function readRpcUsage(
     };
   }
 
-  // ── 4. Multi-chain rows (BSC / ETH / Base) + PublicNode dual-source merge ──
+  // ── 4. Multi-chain rows (BSC / ETH / Base) + PublicNode dual-source merge with per-period freshness ──
   const localPublicByChain = new Map<string, LocalRpcUsageRow[]>();
   for (const r of localRows) {
     if (r.provider !== "publicnode") continue;
@@ -555,22 +713,26 @@ export function readRpcUsage(
     localPublicByChain.delete(key);
 
     if (isSharedPaid) {
-      // Never mix site-side PublicNode calls into an Alchemy/custom scan row: emit a dedicated PublicNode row instead.
+      // Never mix site-side PublicNode calls into an Alchemy/custom scan row: emit a dedicated site PublicNode row instead.
       if (local && localPubGroup.length > 0) {
         const lToday = localPeriods.today ? sumLocalTotals(localPubGroup, "today") : null;
         const lMonth = localPeriods.month ? sumLocalTotals(localPubGroup, "month") : null;
+        const localState: RpcRowState = localExpired ? "已过期" : lToday || lMonth ? "已采集" : "未统计";
         extraPublicRows.push({
           ...emptyBase,
           id: `local:publicnode:${key}`,
           name: `PublicNode · ${label}`,
           source: "PublicNode · 站点公共节点",
           provider: "public",
+          origin: "local",
           chain: key,
           unit: "次",
           quotaKind: "unbounded",
+          localCalls: { today: lToday?.calls ?? null, month: lMonth?.calls ?? null },
           since: local.since,
           at: localFlushed,
-          state: localExpired ? "已过期" : lToday || lMonth ? "已采集" : "未统计",
+          state: localState,
+          periodState: { today: localState, month: localState },
           today: lToday
             ? { calls: lToday.calls, failures: lToday.failures, limited: lToday.limited, opens: null }
             : null,
@@ -589,27 +751,33 @@ export function readRpcUsage(
         accountingNote = "按链汇总调用，额度计入三链共用自设预算";
       }
 
+      const scanState: RpcRowState = !scanHasData ? "未统计" : scanExpired ? "已过期" : "已采集";
       return {
+        ...emptyBase,
         id: `chain:${key}`,
         name: label,
         source: chainSourceLabel(mode, entry?.host ?? null),
         provider: mode,
+        origin: "scan",
         chain: key,
         host: entry?.host ?? null,
         unit: "次",
         quotaKind: "shared_chain",
+        scanCalls: scanHasData ? { today: scanToday?.calls ?? null, month: scanMonth?.calls ?? null } : null,
+        scanFresh: scanHasData && !scanExpired,
         accountingNote,
         since: t?.since ?? null,
         detailSince: t?.detailSince ?? null,
         at: scan?.at ?? null,
         lastSuccessMs: t?.lastSuccessMs ?? null,
-        state: !scanHasData ? "未统计" : scanExpired ? "已过期" : "已采集",
+        state: scanState,
+        periodState: { today: scanState, month: scanState },
         today: scanToday,
         month: scanMonth,
       };
     }
 
-    // Public mode (or no scan snapshot): merge scan PublicNode + local PublicNode for this chain.
+    // Public mode (or no scan snapshot): merge scan PublicNode + local PublicNode for this chain, keeping source breakdowns & per-period freshness.
     const localHasData = Boolean(local && localPubGroup.length > 0);
     const lTodaySum = localHasData && localPeriods.today ? sumLocalTotals(localPubGroup, "today") : null;
     const lMonthSum = localHasData && localPeriods.month ? sumLocalTotals(localPubGroup, "month") : null;
@@ -626,27 +794,25 @@ export function readRpcUsage(
     const scanLegacyNoMonth = Boolean(scanHasData && scanPeriods.month && t && t.month == null);
     const mergedMonth = scanLegacyNoMonth ? null : mergePublicMetrics(scanMonth, localMonth);
 
-    let rowState: RpcRowState;
-    if (!scanHasData && !localHasData) {
-      rowState = "未统计";
-    } else if (mergedBoth) {
-      rowState = scanExpired && localExpired ? "已过期" : "已采集";
-    } else if (scanHasData) {
-      rowState = scanExpired ? "已过期" : "已采集";
-    } else {
-      rowState = localExpired ? "已过期" : "已采集";
-    }
-
-    let accountingNote: string | null = null;
-    if (mergedBoth) {
-      if (scanExpired && !localExpired) {
-        accountingNote = "多链扫描快照已过期，当前最新数据仅含站点本地计量";
-      } else if (!scanExpired && localExpired) {
-        accountingNote = "站点本地计量快照已过期，当前最新数据仅含多链扫描";
-      } else if (scanLegacyNoMonth) {
-        accountingNote = "多链扫描为旧格式缺少月累计，已暂隐合并月总计";
-      }
-    }
+    const todayEval = evaluateDualPeriodState({
+      periodLabel: "今日",
+      scanHasData,
+      localHasData,
+      scanContributes: scanToday != null,
+      localContributes: localToday != null,
+      scanExpired,
+      localExpired,
+    });
+    const monthEval = evaluateDualPeriodState({
+      periodLabel: "本月",
+      scanHasData,
+      localHasData,
+      scanContributes: scanMonth != null,
+      localContributes: localMonth != null,
+      scanExpired,
+      localExpired,
+      legacyNoMonth: mergedBoth && scanLegacyNoMonth,
+    });
 
     const mergedAt =
       scanHasData && localHasData
@@ -660,21 +826,30 @@ export function readRpcUsage(
     const mergedDetailSince =
       t?.detailSince && mergedSince && t.detailSince > mergedSince ? t.detailSince : null;
 
+    const origin: RpcRowOrigin = mergedBoth ? "merged" : scanHasData ? "scan" : localHasData ? "local" : "scan";
+
     return {
+      ...emptyBase,
       id: `chain:${key}`,
       name: label,
       source: chainSourceLabel(mode, entry?.host ?? null, mergedBoth),
       provider: "public",
+      origin,
       chain: key,
       host: entry?.host ?? null,
       unit: "次",
       quotaKind: "unbounded",
-      accountingNote,
+      scanCalls: scanHasData ? { today: scanToday?.calls ?? null, month: scanMonth?.calls ?? null } : null,
+      localCalls: localHasData ? { today: localToday?.calls ?? null, month: localMonth?.calls ?? null } : null,
+      scanFresh: scanHasData && !scanExpired,
+      accountingNote: todayEval.note ?? monthEval.note,
       since: mergedSince,
       detailSince: mergedDetailSince,
       at: mergedAt,
       lastSuccessMs: t?.lastSuccessMs ?? null,
-      state: rowState,
+      state: todayEval.state,
+      periodState: { today: todayEval.state, month: monthEval.state },
+      periodNote: { today: todayEval.note, month: monthEval.note },
       today: mergedToday,
       month: mergedMonth,
     };
@@ -685,18 +860,22 @@ export function readRpcUsage(
     if (!local || group.length === 0) continue;
     const lToday = localPeriods.today ? sumLocalTotals(group, "today") : null;
     const lMonth = localPeriods.month ? sumLocalTotals(group, "month") : null;
+    const localState: RpcRowState = localExpired ? "已过期" : lToday || lMonth ? "已采集" : "未统计";
     extraPublicRows.push({
       ...emptyBase,
       id: `local:publicnode:${chainKey}`,
       name: `PublicNode · ${formatChainName(chainKey)}`,
       source: "PublicNode · 站点公共节点",
       provider: "public",
+      origin: "local",
       chain: null,
       unit: "次",
       quotaKind: "unbounded",
+      localCalls: { today: lToday?.calls ?? null, month: lMonth?.calls ?? null },
       since: local.since,
       at: localFlushed,
-      state: localExpired ? "已过期" : lToday || lMonth ? "已采集" : "未统计",
+      state: localState,
+      periodState: { today: localState, month: localState },
       today: lToday
         ? { calls: lToday.calls, failures: lToday.failures, limited: lToday.limited, opens: null }
         : null,
@@ -713,16 +892,20 @@ export function readRpcUsage(
     const drpcChains = [...new Set(localDrpcRows.map((r) => formatChainName(r.chain)))];
     const dToday = localPeriods.today ? sumLocalTotals(localDrpcRows, "today") : null;
     const dMonth = localPeriods.month ? sumLocalTotals(localDrpcRows, "month") : null;
+    const dState: RpcRowState = localExpired ? "已过期" : dToday || dMonth ? "已采集" : "未统计";
     drpcRow = {
       ...emptyBase,
       id: "drpc",
       name: "dRPC",
       source: `${drpcChains.join(" / ")} 备用节点 · 本地计量`,
       provider: "drpc",
+      origin: "local",
       chain: null,
       unit: "次",
-      state: localExpired ? "已过期" : dToday || dMonth ? "已采集" : "未统计",
+      state: dState,
+      periodState: { today: dState, month: dState },
       quotaKind: "local_other",
+      localCalls: { today: dToday?.calls ?? null, month: dMonth?.calls ?? null },
       since: local.since,
       at: localFlushed,
       today: dToday
@@ -739,6 +922,7 @@ export function readRpcUsage(
       name: "dRPC",
       source: "备用节点",
       provider: "drpc",
+      origin: "inactive",
       chain: null,
       state: "未启用",
       quotaKind: "inactive",
@@ -753,17 +937,21 @@ export function readRpcUsage(
     const chains = [...new Set(localAlchemyRows.map((r) => formatChainName(r.chain)))];
     const aToday = localPeriods.today ? sumLocalTotals(localAlchemyRows, "today") : null;
     const aMonth = localPeriods.month ? sumLocalTotals(localAlchemyRows, "month") : null;
+    const aState: RpcRowState = localExpired ? "已过期" : aToday || aMonth ? "已采集" : "未统计";
     extraLocalOtherRows.push({
       ...emptyBase,
       id: "local:alchemy",
       name: "Alchemy (站点)",
       source: `${chains.join(" / ")} · 站点本地估算 (CU)`,
       provider: "alchemy",
+      origin: "local",
       chain: "multi",
       unit: "次",
-      state: localExpired ? "已过期" : aToday || aMonth ? "已采集" : "未统计",
+      state: aState,
+      periodState: { today: aState, month: aState },
       quotaKind: "local_other",
-      accountingNote: "站点本地按方法 CU 估算，独立于三链自设 CU 预算",
+      localCalls: { today: aToday?.calls ?? null, month: aMonth?.calls ?? null },
+      accountingNote: "站点本地按方法 CU 估算，未接入上限，独立于三链自设 CU 预算",
       since: local.since,
       at: localFlushed,
       today: aToday
@@ -794,16 +982,20 @@ export function readRpcUsage(
     const chains = [...new Set(localCustomRows.map((r) => formatChainName(r.chain)))];
     const cToday = localPeriods.today ? sumLocalTotals(localCustomRows, "today") : null;
     const cMonth = localPeriods.month ? sumLocalTotals(localCustomRows, "month") : null;
+    const cState: RpcRowState = localExpired ? "已过期" : cToday || cMonth ? "已采集" : "未统计";
     extraLocalOtherRows.push({
       ...emptyBase,
       id: "local:custom",
       name: "自定义节点 (站点)",
       source: `${chains.join(" / ")} · 站点本地计量`,
       provider: "custom",
+      origin: "local",
       chain: "multi",
       unit: "次",
-      state: localExpired ? "已过期" : cToday || cMonth ? "已采集" : "未统计",
+      state: cState,
+      periodState: { today: cState, month: cState },
       quotaKind: "local_other",
+      localCalls: { today: cToday?.calls ?? null, month: cMonth?.calls ?? null },
       accountingNote: "未匹配已知提供商 host 的站点调用，无配置上限",
       since: local.since,
       at: localFlushed,

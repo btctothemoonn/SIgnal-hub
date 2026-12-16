@@ -547,13 +547,14 @@ test("RPC panel displays Ankr 200M estimated cap, hides remaining % when cap is 
         rows: [
           {
             ...base.rows[0],
-            accountingNote: "另含站点回退调用：今日 18 次 / 本月 142 次（未计入上方 RU）",
+            accountingNote: "另含站点本地调用（BSC 今日 18 次 / 本月 142 次；未计入上方 RU）",
           },
           {
             id: "ankr",
             name: "Ankr",
-            source: "BSC 归档节点 · 本地估算 (200 Credits/次)",
+            source: "BSC 归档节点 · 按 JSON-RPC 请求项估算（200 Credits/项）",
             provider: "ankr",
+            origin: "local",
             chain: "bsc",
             host: null,
             unit: "次",
@@ -561,8 +562,8 @@ test("RPC panel displays Ankr 200M estimated cap, hides remaining % when cap is 
             quotaKind: "ankr_estimate",
             accountingNote:
               ankrCap != null
-                ? "Credits 按每次调用估算，非 Ankr 官方账单余额"
-                : "Credits 按每次调用估算；未配置 ANKR_MONTHLY_CAP，不展示上限百分比",
+                ? "Credits 按 JSON-RPC 请求项估算（200 Credits/项，批量按项计），非 Ankr 官方账单余额"
+                : "Credits 按 JSON-RPC 请求项估算（200 Credits/项，批量按项计）；未配置 ANKR_MONTHLY_CAP，不展示上限百分比",
             since: "2026-12-01",
             detailSince: null,
             at: BASE_NOW - 3 * 60_000,
@@ -599,10 +600,12 @@ test("RPC panel displays Ankr 200M estimated cap, hides remaining % when cap is 
   await expect(ankrRow).toContainText("估算 300K Credits · 占上限 0.2%");
   await expect(ankrRow).toContainText("估算 9M Credits · 占上限 4.5%");
 
-  // BlockPI shows site fallback caveat without mixing into RU
+  // BlockPI shows objective per-chain site local calls without mixing into RU
   const blockpiRow = page.getByTestId("rpc-row-blockpi");
   await expect(blockpiRow).toContainText("125,000 RU");
-  await expect(blockpiRow).toContainText("另含站点回退调用");
+  await expect(blockpiRow).toContainText("另含站点本地调用");
+  await expect(blockpiRow).toContainText("BSC 今日 18 次 / 本月 142 次");
+  await expect(blockpiRow).not.toContainText("回退");
 
   // Merged PublicNode source visible
   await expect(page.getByTestId("rpc-row-chain:bsc")).toContainText("全站合并");
@@ -624,6 +627,258 @@ test("RPC panel displays Ankr 200M estimated cap, hides remaining % when cap is 
   await expect(ankrRow).toContainText("估算 9M Credits");
   await expect(ankrRow).not.toContainText("月余估算");
   await expect(ankrRow).not.toContainText("占上限");
+
+  expect(errors).toEqual([]);
+});
+
+test("P2 regressions: Ankr over-cap (1200/1000=120%), isolated scan vs site PublicNode, and bidirectional cross-day expiry", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  let includeReverseCrossDay = false;
+
+  await page.route("**/api/rpc-usage", async (route) => {
+    const base = buildMockUsage();
+    const extraRows = includeReverseCrossDay
+      ? [
+          // P2 #3 Direction B: Base merged with yesterday fresh local (today=null) + today expired scan (today=已过期, month=已采集)
+          {
+            id: "chain:base",
+            name: "Base",
+            source: "PublicNode · 公共节点（全站合并）",
+            provider: "public",
+            origin: "merged",
+            chain: "base",
+            host: "base-rpc.publicnode.com",
+            unit: "次",
+            state: "已过期",
+            periodState: { today: "已过期", month: "已采集" },
+            periodNote: {
+              today: "多链扫描快照已过期；站点本地计量尚无今日数据",
+              month: "多链扫描快照已过期，本月已合并但多链扫描未更新",
+            },
+            scanCalls: { today: 4, month: 14 },
+            localCalls: { today: null, month: 5 },
+            scanFresh: false,
+            quotaKind: "unbounded",
+            accountingNote: "多链扫描快照已过期；站点本地计量尚无今日数据",
+            since: "2026-12-01",
+            detailSince: null,
+            at: BASE_NOW - 3 * 3600_000,
+            lastSuccessMs: null,
+            today: { calls: 4, failures: 0, limited: 0, opens: null },
+            month: { calls: 19, failures: 0, limited: 0, opens: null },
+          },
+        ]
+      : [];
+    await route.fulfill({
+      json: {
+        ...base,
+        ankrEstimate: {
+          at: BASE_NOW - 3 * 60_000,
+          since: "2026-12-01",
+          expired: false,
+          chains: ["BSC"],
+          cap: 1_000,
+          today: { calls: 6, estUnits: 1_200, failures: 1, limited: 0 },
+          month: { calls: 6, estUnits: 1_200, failures: 1, limited: 0, remaining: 0 },
+        },
+        scanBudget: {
+          at: BASE_NOW - 5 * 60_000,
+          expired: false,
+          hasNonPublic: true,
+          chains: ["BSC"],
+          modes: ["alchemy"],
+          hosts: ["bnb-mainnet.g.alchemy.com"],
+          today: { used: 26, cap: 300_000, remaining: 299_974 },
+          month: { used: 26, cap: 9_000_000, remaining: 8_999_974 },
+        },
+        rows: [
+          base.rows[0],
+          {
+            id: "ankr",
+            name: "Ankr",
+            source: "BSC 归档节点 · 按 JSON-RPC 请求项估算（200 Credits/项）",
+            provider: "ankr",
+            origin: "local",
+            chain: "bsc",
+            host: null,
+            unit: "次",
+            state: "已采集",
+            quotaKind: "ankr_estimate",
+            accountingNote: "Credits 按 JSON-RPC 请求项估算（200 Credits/项，批量按项计），非 Ankr 官方账单余额",
+            since: "2026-12-01",
+            detailSince: null,
+            at: BASE_NOW - 3 * 60_000,
+            lastSuccessMs: null,
+            today: { calls: 6, failures: 1, limited: 0, opens: null, estUnits: 1_200, estUnit: "Credits" },
+            month: { calls: 6, failures: 1, limited: 0, opens: null, estUnits: 1_200, estUnit: "Credits" },
+          },
+          // P2 #2: BSC-only Alchemy scan (1 call) + site PublicNode BSC (7 calls)
+          {
+            id: "chain:bsc",
+            name: "BSC",
+            source: "Alchemy · 共用三链自设预算",
+            provider: "alchemy",
+            origin: "scan",
+            chain: "bsc",
+            host: "bnb-mainnet.g.alchemy.com",
+            unit: "次",
+            state: "已采集",
+            periodState: { today: "已采集", month: "已采集" },
+            scanCalls: { today: 1, month: 1 },
+            localCalls: null,
+            scanFresh: true,
+            quotaKind: "shared_chain",
+            accountingNote: "按链汇总，可能含切换前公共节点调用",
+            since: "2026-12-01",
+            detailSince: "2026-12-02",
+            at: BASE_NOW - 5 * 60_000,
+            lastSuccessMs: BASE_NOW - 5 * 60_000,
+            today: { calls: 1, failures: 0, limited: 0, opens: null },
+            month: { calls: 1, failures: 0, limited: 0, opens: null },
+          },
+          {
+            id: "local:publicnode:bsc",
+            name: "PublicNode · BSC",
+            source: "PublicNode · 站点公共节点",
+            provider: "public",
+            origin: "local",
+            chain: "bsc",
+            host: null,
+            unit: "次",
+            state: "已采集",
+            periodState: { today: "已采集", month: "已采集" },
+            scanCalls: null,
+            localCalls: { today: 7, month: 7 },
+            scanFresh: false,
+            quotaKind: "unbounded",
+            accountingNote: null,
+            since: "2026-12-01",
+            detailSince: null,
+            at: BASE_NOW - 3 * 60_000,
+            lastSuccessMs: null,
+            today: { calls: 7, failures: 0, limited: 0, opens: null },
+            month: { calls: 7, failures: 0, limited: 0, opens: null },
+          },
+          // P2 #3 Direction A: ETH merged with yesterday fresh scan + today expired local (today=已过期, month=已采集)
+          {
+            id: "chain:ethereum",
+            name: "ETH",
+            source: "PublicNode · 公共节点（全站合并）",
+            provider: "public",
+            origin: "merged",
+            chain: "ethereum",
+            host: "ethereum-rpc.publicnode.com",
+            unit: "次",
+            state: "已过期",
+            periodState: { today: "已过期", month: "已采集" },
+            periodNote: {
+              today: "站点本地计量快照已过期；多链扫描尚无今日数据",
+              month: "站点本地计量快照已过期，本月已合并但本地计量未更新",
+            },
+            scanCalls: { today: null, month: 20 },
+            localCalls: { today: 3, month: 3 },
+            scanFresh: false,
+            quotaKind: "unbounded",
+            accountingNote: "站点本地计量快照已过期；多链扫描尚无今日数据",
+            since: "2026-12-01",
+            detailSince: null,
+            at: BASE_NOW - 25 * 60_000,
+            lastSuccessMs: null,
+            today: { calls: 3, failures: 0, limited: 0, opens: null },
+            month: { calls: 23, failures: 0, limited: 0, opens: null },
+          },
+          ...extraRows,
+          // P3 #6: site-side Alchemy without cap -> "未接入上限"
+          {
+            id: "local:alchemy",
+            name: "Alchemy (站点)",
+            source: "BSC · 站点本地估算 (CU)",
+            provider: "alchemy",
+            origin: "local",
+            chain: "multi",
+            host: null,
+            unit: "次",
+            state: "已采集",
+            quotaKind: "local_other",
+            accountingNote: "站点本地按方法 CU 估算，未接入上限，独立于三链自设 CU 预算",
+            since: "2026-12-01",
+            detailSince: null,
+            at: BASE_NOW - 3 * 60_000,
+            lastSuccessMs: null,
+            today: { calls: 4, failures: 0, limited: 0, opens: null, estUnits: 104, estUnit: "CU" },
+            month: { calls: 4, failures: 0, limited: 0, opens: null, estUnits: 104, estUnit: "CU" },
+          },
+        ],
+      },
+    });
+  });
+
+  await loginToRpc(page);
+
+  // P2 #1: Verify all 4 places agree on 1,200 Credits / 120% used & 0 / 0% remaining
+  const ankrCard = page.getByTestId("rpc-quota-card-ankr");
+  await expect(ankrCard).toContainText("估算已耗尽");
+  await expect(ankrCard).toContainText("0%");
+  await expect(ankrCard).toContainText("120%");
+  await expect(ankrCard).toContainText("1,200");
+  await expect(ankrCard.locator('dd[title="1,200 Credits"]')).toBeVisible();
+  await expect(ankrCard.locator('[role="img"]')).toHaveAttribute("aria-label", /已用 120%/);
+
+  const ankrRow = page.getByTestId("rpc-row-ankr");
+  await expect(ankrRow).toContainText("月余估算 0%");
+  await expect(ankrRow).toContainText("月用估算 120%");
+  await expect(ankrRow).toContainText("估算 1,200 Credits · 占上限 120%");
+  await expect(ankrRow).toContainText("200 Credits/项");
+
+  // P2 #2: Verify KPI card shows pure scan 1 次 / 1 条链 + separate site PublicNode 10 次, and BSC share is 100% (not 12.5%)
+  const overview = page.locator('section[aria-label="RPC 节点运行概览"]');
+  await expect(overview).toContainText(/多链扫描调用 \(今日\)\s*1\s*次/);
+  await expect(overview).toContainText("1 条链正常采集 · 另含站点公共节点 10 次");
+  // P3 #5: no row has opens telemetry -> 熔断 未统计 (not 0)
+  await expect(overview).toContainText("熔断 未统计");
+
+  const bscRow = page.getByTestId("rpc-row-chain:bsc");
+  await expect(bscRow).toContainText("占多链调用 100%");
+  await expect(bscRow).not.toContainText("12.5%");
+
+  // P2 #3 Direction A: ETH cross-day expired on today -> switches to 已采集 on month
+  const ethRow = page.getByTestId("rpc-row-chain:ethereum");
+  await expect(ethRow).toContainText("已过期");
+  await expect(ethRow).toContainText("站点本地计量快照已过期；多链扫描尚无今日数据");
+  await expect(ethRow.locator('[role="progressbar"]')).toHaveAttribute("aria-label", /快照已过期/);
+
+  await page.getByRole("button", { name: "本月", exact: true }).click();
+  await expect(ethRow).toContainText("已采集");
+  await expect(ethRow).toContainText("本月已合并但本地计量未更新");
+
+  // P2 #3 Direction B: Base cross-day expired scan sole today contributor -> 已过期 on today, 已采集 on month
+  includeReverseCrossDay = true;
+  await page.getByRole("button", { name: "刷新快照" }).click();
+  const baseRow = page.getByTestId("rpc-row-chain:base");
+  await expect(baseRow).toContainText("已采集");
+  await expect(baseRow).toContainText("本月已合并但多链扫描未更新");
+
+  await page.getByRole("button", { name: "今日", exact: true }).click();
+  await expect(baseRow).toContainText("已过期");
+  await expect(baseRow).toContainText("多链扫描快照已过期；站点本地计量尚无今日数据");
+  await expect(baseRow.locator('[role="progressbar"]')).toHaveAttribute("aria-label", /快照已过期/);
+
+  // P3 #6: site-side Alchemy shows 未接入上限
+  const localAlchemyRow = page.getByTestId("rpc-row-local:alchemy");
+  await expect(localAlchemyRow).toContainText("未接入上限");
+  await expect(localAlchemyRow).not.toContainText("无配额上限");
+
+  for (const width of [1440, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 960 });
+    const noOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    );
+    expect(noOverflow, `P2 regressions no overflow at ${width}px`).toBe(true);
+  }
 
   expect(errors).toEqual([]);
 });

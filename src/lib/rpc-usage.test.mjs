@@ -340,10 +340,12 @@ test("Step 1A+1B: Ankr estimated cap/no-cap, PublicNode dual-source merge, Block
       { atMs: flushedAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc", failed: true, limited: false },
       { atMs: flushedAt, url: "https://ethereum-rpc.publicnode.com", chain: "ethereum" },
       { atMs: flushedAt, url: "https://ethereum-rpc.publicnode.com", chain: "ethereum" },
-      // BlockPI site fallback (3 calls today -> must NOT be added to RU!)
+      // BlockPI site local calls on BSC (3) and ETH (2) -> listed per chain objectively, must NOT be added to RU!
       { atMs: flushedAt, url: "https://bsc.blockpi.network/v1/rpc/secret", chain: "bsc" },
       { atMs: flushedAt, url: "https://bsc.blockpi.network/v1/rpc/secret", chain: "bsc" },
       { atMs: flushedAt, url: "https://bsc.blockpi.network/v1/rpc/secret", chain: "bsc", failed: true, limited: true },
+      { atMs: flushedAt, url: "https://ethereum.blockpi.network/v1/rpc/secret", chain: "ethereum" },
+      { atMs: flushedAt, url: "https://ethereum.blockpi.network/v1/rpc/secret", chain: "ethereum" },
       // Other local providers: dRPC, site Alchemy, site custom
       { atMs: flushedAt, url: "https://lb.drpc.org/ogrpc?network=bsc", chain: "bsc" },
       {
@@ -380,15 +382,18 @@ test("Step 1A+1B: Ankr estimated cap/no-cap, PublicNode dual-source merge, Block
   assert.equal(ankrRow?.today?.limited, 1);
   assert.equal(ankrRow?.month?.calls, 5);
   assert.equal(ankrRow?.month?.estUnits, 1000);
-  assert.match(ankrRow?.accountingNote ?? "", /估算/);
+  assert.match(ankrRow?.source ?? "", /按 JSON-RPC 请求项估算（200 Credits\/项）/);
+  assert.match(ankrRow?.accountingNote ?? "", /200 Credits\/项/);
 
-  // BlockPI official RU stays untouched (1000 / 5000), fallback calls appear in accountingNote only
+  // BlockPI official RU stays untouched (1000 / 5000); site local calls listed per chain objectively without inferring fallback
   const blockpiRow = withCap.rows.find((r) => r.id === "blockpi");
   assert.equal(blockpiRow?.today?.calls, 1000);
   assert.equal(blockpiRow?.month?.calls, 5000);
-  assert.match(blockpiRow?.accountingNote ?? "", /站点回退调用/);
-  assert.match(blockpiRow?.accountingNote ?? "", /今日 3 次/);
+  assert.match(blockpiRow?.accountingNote ?? "", /另含站点本地调用/);
+  assert.match(blockpiRow?.accountingNote ?? "", /BSC 今日 3 次 \/ 本月 3 次/);
+  assert.match(blockpiRow?.accountingNote ?? "", /ETH 今日 2 次 \/ 本月 2 次/);
   assert.match(blockpiRow?.accountingNote ?? "", /未计入上方 RU/);
+  assert.equal(/回退/.test(blockpiRow?.accountingNote ?? ""), false);
 
   // PublicNode BSC merged (scan 10 + local 4 = 14 today; scan 100 + local 5 = 105 month; failures 1 + 1 = 2)
   const bscRow = withCap.rows.find((r) => r.id === "chain:bsc");
@@ -480,10 +485,101 @@ test("Step 1A+1B: PublicNode partial-stale merge keeps fresh side alive and isol
   const bscLocalPub = separated.rows.find((r) => r.id === "local:publicnode:bsc");
   assert.equal(bscAlchemy?.provider, "alchemy");
   assert.equal(bscAlchemy?.quotaKind, "shared_chain");
+  assert.equal(bscAlchemy?.scanCalls?.today, 1);
+  assert.equal(bscAlchemy?.scanFresh, true);
   assert.ok(bscLocalPub);
   assert.equal(bscLocalPub.provider, "public");
+  assert.equal(bscLocalPub.origin, "local");
+  assert.equal(bscLocalPub.scanCalls, null);
+  assert.equal(bscLocalPub.localCalls?.today, 7);
   assert.equal(bscLocalPub.today?.calls, 7);
 
   probeDb.close();
   scanStore.db.close();
+});
+
+test("P2 #3: cross-UTC-day freshness never lets a yesterday fresh source mask an expired today sole contributor (both directions)", async (t) => {
+  // Direction A (exact repro): 00:30 UTC; scan at yesterday 23:55 (< 2h, today=null), local at today 00:05 (>= 15m expired, today=7)
+  {
+    const root = temp(t);
+    mkdirSync(join(root, "market-alerts"));
+    const now = Date.parse("2026-12-16T00:30:00Z");
+    const scanAt = Date.parse("2026-12-15T23:55:00Z");
+    const localAt = Date.parse("2026-12-16T00:05:00Z");
+
+    const probeDb = new DatabaseSync(join(root, "market-alerts", "altcoin-probe.sqlite"));
+    const scanStore = openScanStore(":memory:");
+    const scanMeter = new RpcMeter(scanStore, scanBudget(env), () => scanAt);
+    for (let i = 0; i < 20; i++) scanMeter.reserve("bsc", ["eth_call"]);
+    const payload = buildPushPayload(scanStore, scanMeter, env, scanAt);
+    assert.equal(applyOnchainIngest(probeDb, JSON.stringify(payload), scanAt).status, 200);
+
+    await writeLocalBuckets(
+      root,
+      Array.from({ length: 7 }, () => ({ atMs: localAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc" })),
+      localAt,
+    );
+
+    const usage = readRpcUsage(now, root, {});
+    const bsc = usage.rows.find((r) => r.id === "chain:bsc");
+    assert.equal(bsc?.today?.calls, 7);
+    assert.equal(bsc?.month?.calls, 27);
+    assert.equal(bsc?.state, "已过期");
+    assert.equal(bsc?.periodState?.today, "已过期");
+    assert.match(bsc?.periodNote?.today ?? "", /站点本地计量快照已过期/);
+    assert.match(bsc?.periodNote?.today ?? "", /多链扫描尚无今日数据/);
+    assert.equal(/当前最新数据仅含多链扫描/.test(bsc?.periodNote?.today ?? ""), false);
+    assert.equal(bsc?.periodState?.month, "已采集");
+    assert.match(bsc?.periodNote?.month ?? "", /本月已合并但本地计量未更新/);
+
+    probeDb.close();
+    scanStore.db.close();
+  }
+
+  // Direction B: 02:30 UTC; local at yesterday 23:50 (expired, today=null), scan at today 00:10 (> 2h expired, today=10)
+  // and same-day reverse: scan expired today 00:05 (> 2h) while local is fresh today 02:25 (< 15m)
+  {
+    const root = temp(t);
+    mkdirSync(join(root, "market-alerts"));
+    const now = Date.parse("2026-12-16T02:30:00Z");
+    const scanAt = Date.parse("2026-12-16T00:10:00Z");
+    const localYesterday = Date.parse("2026-12-15T23:50:00Z");
+
+    const probeDb = new DatabaseSync(join(root, "market-alerts", "altcoin-probe.sqlite"));
+    const scanStore = openScanStore(":memory:");
+    const scanMeter = new RpcMeter(scanStore, scanBudget(env), () => scanAt);
+    for (let i = 0; i < 10; i++) scanMeter.reserve("bsc", ["eth_call"]);
+    const payload = buildPushPayload(scanStore, scanMeter, env, scanAt);
+    assert.equal(applyOnchainIngest(probeDb, JSON.stringify(payload), scanAt).status, 200);
+
+    await writeLocalBuckets(
+      root,
+      Array.from({ length: 5 }, () => ({ atMs: localYesterday, url: "https://bsc-rpc.publicnode.com", chain: "bsc" })),
+      localYesterday,
+    );
+
+    const bothStaleToday = readRpcUsage(now, root, {});
+    const bsc = bothStaleToday.rows.find((r) => r.id === "chain:bsc");
+    assert.equal(bsc?.today?.calls, 10);
+    assert.equal(bsc?.month?.calls, 15);
+    assert.equal(bsc?.state, "已过期");
+    assert.equal(bsc?.periodState?.today, "已过期");
+    assert.match(bsc?.periodNote?.today ?? "", /多链扫描快照已过期/);
+    assert.match(bsc?.periodNote?.today ?? "", /站点本地计量尚无今日数据/);
+
+    // Now local refreshes today at 02:25 UTC while scan stays expired at 00:10 UTC
+    const localFreshAt = Date.parse("2026-12-16T02:25:00Z");
+    await writeLocalBuckets(
+      root,
+      Array.from({ length: 3 }, () => ({ atMs: localFreshAt, url: "https://bsc-rpc.publicnode.com", chain: "bsc" })),
+      localFreshAt,
+    );
+    const localFresh = readRpcUsage(now + 61_000, root, {});
+    const bsc2 = localFresh.rows.find((r) => r.id === "chain:bsc");
+    assert.equal(bsc2?.periodState?.today, "已采集");
+    assert.match(bsc2?.periodNote?.today ?? "", /多链扫描快照已过期，今日已合并但多链扫描未更新/);
+
+    probeDb.close();
+    scanStore.db.close();
+  }
 });

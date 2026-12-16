@@ -657,3 +657,250 @@ test("buildAnkrEstimateModel and buildRowVisuals handle Ankr with 200M cap (esti
   assert.equal(rolledVisual?.quotaCell.primaryLabel, "该周期未统计");
   assert.match(rolledVisual?.quotaCell.secondaryLabel ?? "", /快照已过期/);
 });
+
+test("P2 #1/#2/#3 and P3 #5/#6 regressions: over-cap Ankr, isolated scan stats, per-period expiry, null opens & site Alchemy label", () => {
+  const now = Date.parse("2026-12-16T00:30:00Z");
+  const planModel = buildQuotaCardModel({ remaining: 1_000, total: 10_000, expired: true });
+  const emptyBudget = buildSharedBudgetModel(null, "today");
+
+  // P2 #1: Ankr over-cap (cap=1000, used=1200) -> remaining 0 / 0%, used 1200 / 120% everywhere
+  const overCapData = {
+    day: "2026-12-16",
+    month: "2026-12",
+    now,
+    sample: { checked: now - 7 * 3_600_000, remaining: 1_000 },
+    plan: { total: 10_000, expires: now + 86_400_000 },
+    grant: null,
+    scanBudget: null,
+    sampleExpired: true,
+    grantExpired: false,
+    ankrEstimate: {
+      at: now - 3 * 60_000,
+      since: "2026-12-01",
+      expired: false,
+      chains: ["BSC"],
+      cap: 1_000,
+      today: { calls: 6, estUnits: 1_200, failures: 1, limited: 0 },
+      month: { calls: 6, estUnits: 1_200, failures: 1, limited: 0, remaining: 0 },
+    },
+    rows: [
+      {
+        id: "blockpi",
+        name: "BlockPI",
+        source: "BSC 归档节点",
+        provider: "blockpi",
+        origin: "collector",
+        chain: "bsc",
+        host: null,
+        unit: "RU",
+        state: "已过期",
+        quotaKind: "plan",
+        accountingNote: null,
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 20 * 60_000,
+        lastSuccessMs: null,
+        today: { calls: 100, failures: null, limited: null, opens: null },
+        month: { calls: 9_000, failures: null, limited: null, opens: null },
+      },
+      {
+        id: "ankr",
+        name: "Ankr",
+        source: "BSC 归档节点 · 按 JSON-RPC 请求项估算（200 Credits/项）",
+        provider: "ankr",
+        origin: "local",
+        chain: "bsc",
+        host: null,
+        unit: "次",
+        state: "已采集",
+        quotaKind: "ankr_estimate",
+        accountingNote: "Credits 按 JSON-RPC 请求项估算（200 Credits/项，批量按项计），非 Ankr 官方账单余额",
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 3 * 60_000,
+        lastSuccessMs: null,
+        today: { calls: 6, failures: 1, limited: 0, opens: null, estUnits: 1_200, estUnit: "Credits" },
+        month: { calls: 6, failures: 1, limited: 0, opens: null, estUnits: 1_200, estUnit: "Credits" },
+      },
+      {
+        id: "local:alchemy",
+        name: "Alchemy (站点)",
+        source: "BSC · 站点本地估算 (CU)",
+        provider: "alchemy",
+        origin: "local",
+        chain: "multi",
+        host: null,
+        unit: "次",
+        state: "已采集",
+        quotaKind: "local_other",
+        accountingNote: "站点本地按方法 CU 估算，未接入上限，独立于三链自设 CU 预算",
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 3 * 60_000,
+        lastSuccessMs: null,
+        today: { calls: 4, failures: 0, limited: 0, opens: null, estUnits: 104, estUnit: "CU" },
+        month: { calls: 4, failures: 0, limited: 0, opens: null, estUnits: 104, estUnit: "CU" },
+      },
+    ],
+  };
+
+  const overModel = buildAnkrEstimateModel(overCapData.ankrEstimate);
+  assert.equal(overModel.remaining, 0);
+  assert.equal(overModel.remainingPctText, "0%");
+  assert.equal(overModel.fillPct, 0);
+  assert.equal(overModel.used, 1_200);
+  assert.equal(overModel.usedPct, 120);
+  assert.equal(overModel.usedPctText, "120%");
+  assert.equal(overModel.statusLabel, "估算已耗尽");
+
+  const overVisuals = buildRowVisuals(overCapData, "today", planModel, emptyBudget, overModel);
+  const ankrVis = overVisuals.get("ankr");
+  assert.equal(ankrVis?.quotaCell.primaryLabel, "月余估算 0%");
+  assert.match(ankrVis?.quotaCell.secondaryLabel ?? "", /月用估算 120%/);
+  assert.match(ankrVis?.quotaCell.ariaLabel ?? "", /估算已用 120%/);
+  assert.equal(ankrVis?.monthSubLabel, "估算 1,200 Credits · 占上限 120%");
+
+  // P3 #5: ARIA includes expiry cue on expired BlockPI plan; opens is null (未统计) when no opens telemetry exists
+  assert.match(overVisuals.get("blockpi")?.quotaCell.ariaLabel ?? "", /样本已过期/);
+  const onlyLocalSummary = summarizeRpcNodes(overCapData, "today");
+  assert.equal(onlyLocalSummary.failures, 1);
+  assert.equal(onlyLocalSummary.limited, 0);
+  assert.equal(onlyLocalSummary.opens, null);
+
+  // P3 #6: site-side Alchemy without cap shows "未接入上限", never "无配额上限"
+  const localAlchemyVis = overVisuals.get("local:alchemy");
+  assert.equal(localAlchemyVis?.quotaCell.primaryLabel, "未接入上限");
+  assert.equal(/无配额上限/.test(localAlchemyVis?.quotaCell.primaryLabel ?? ""), false);
+
+  // P2 #2: BSC-only Alchemy scan (1 call) + site PublicNode BSC (7 calls) -> scanCalls=1, scanActiveChains=1, BSC scan share=100%
+  const isolatedData = {
+    day: "2026-12-16",
+    month: "2026-12",
+    now,
+    sample: null,
+    plan: null,
+    grant: null,
+    ankrEstimate: null,
+    sampleExpired: false,
+    grantExpired: false,
+    scanBudget: {
+      at: now - 60_000,
+      expired: false,
+      hasNonPublic: true,
+      chains: ["BSC"],
+      modes: ["alchemy"],
+      hosts: ["bnb-mainnet.g.alchemy.com"],
+      today: { used: 26, cap: 300_000, remaining: 299_974 },
+      month: { used: 26, cap: 9_000_000, remaining: 8_999_974 },
+    },
+    rows: [
+      {
+        id: "chain:bsc",
+        name: "BSC",
+        source: "Alchemy · 共用三链自设预算",
+        provider: "alchemy",
+        origin: "scan",
+        chain: "bsc",
+        host: "bnb-mainnet.g.alchemy.com",
+        unit: "次",
+        state: "已采集",
+        periodState: { today: "已采集", month: "已采集" },
+        scanCalls: { today: 1, month: 1 },
+        localCalls: null,
+        scanFresh: true,
+        quotaKind: "shared_chain",
+        accountingNote: "按链汇总，可能含切换前公共节点调用",
+        since: "2026-12-01",
+        detailSince: "2026-12-02",
+        at: now - 60_000,
+        lastSuccessMs: now - 60_000,
+        today: { calls: 1, failures: 0, limited: 0, opens: 0 },
+        month: { calls: 1, failures: 0, limited: 0, opens: 0 },
+      },
+      {
+        id: "local:publicnode:bsc",
+        name: "PublicNode · BSC",
+        source: "PublicNode · 站点公共节点",
+        provider: "public",
+        origin: "local",
+        chain: "bsc",
+        host: null,
+        unit: "次",
+        state: "已采集",
+        periodState: { today: "已采集", month: "已采集" },
+        scanCalls: null,
+        localCalls: { today: 7, month: 7 },
+        scanFresh: false,
+        quotaKind: "unbounded",
+        accountingNote: null,
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 60_000,
+        lastSuccessMs: null,
+        today: { calls: 7, failures: 0, limited: 0, opens: null },
+        month: { calls: 7, failures: 0, limited: 0, opens: null },
+      },
+    ],
+  };
+
+  const isolatedSummary = summarizeRpcNodes(isolatedData, "today");
+  assert.equal(isolatedSummary.scanCalls, 1);
+  assert.equal(isolatedSummary.scanActiveChains, 1);
+  assert.equal(isolatedSummary.sitePublicCalls, 7);
+  assert.equal(isolatedSummary.opens, 0);
+
+  const isolatedVisuals = buildRowVisuals(
+    isolatedData,
+    "today",
+    buildQuotaCardModel({ remaining: null, total: null, expired: false }),
+    buildSharedBudgetModel(isolatedData.scanBudget, "today"),
+  );
+  assert.equal(isolatedVisuals.get("chain:bsc")?.quotaCell.primaryLabel, "占多链调用 100%");
+  assert.equal(isolatedVisuals.get("local:publicnode:bsc")?.quotaCell.primaryLabel, "占公共调用 100%");
+
+  // P2 #3: per-period freshness in buildRowVisuals updates activeState, activeNote, tone and ARIA across today/month
+  const perPeriodData = {
+    ...isolatedData,
+    scanBudget: null,
+    rows: [
+      {
+        id: "chain:bsc",
+        name: "BSC",
+        source: "PublicNode · 公共节点（全站合并）",
+        provider: "public",
+        origin: "merged",
+        chain: "bsc",
+        host: "bsc-rpc.publicnode.com",
+        unit: "次",
+        state: "已过期",
+        periodState: { today: "已过期", month: "已采集" },
+        periodNote: {
+          today: "站点本地计量快照已过期；多链扫描尚无今日数据",
+          month: "站点本地计量快照已过期，本月已合并但本地计量未更新",
+        },
+        scanCalls: { today: null, month: 20 },
+        localCalls: { today: 7, month: 7 },
+        scanFresh: true,
+        quotaKind: "unbounded",
+        accountingNote: "站点本地计量快照已过期；多链扫描尚无今日数据",
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 25 * 60_000,
+        lastSuccessMs: null,
+        today: { calls: 7, failures: 0, limited: 0, opens: null },
+        month: { calls: 27, failures: 0, limited: 0, opens: 0 },
+      },
+    ],
+  };
+
+  const todayVis = buildRowVisuals(perPeriodData, "today", planModel, emptyBudget).get("chain:bsc");
+  assert.equal(todayVis?.activeState, "已过期");
+  assert.equal(todayVis?.quotaCell.tone, "expired");
+  assert.match(todayVis?.quotaCell.ariaLabel ?? "", /快照已过期/);
+  assert.match(todayVis?.activeNote ?? "", /站点本地计量快照已过期/);
+
+  const monthVis = buildRowVisuals(perPeriodData, "month", planModel, emptyBudget).get("chain:bsc");
+  assert.equal(monthVis?.activeState, "已采集");
+  assert.equal(monthVis?.quotaCell.tone, "info");
+  assert.match(monthVis?.activeNote ?? "", /本月已合并但本地计量未更新/);
+});
