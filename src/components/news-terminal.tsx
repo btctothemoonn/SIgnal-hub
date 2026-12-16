@@ -221,6 +221,7 @@ export function NewsTerminal({
   const [copied, setCopied] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const chartCardRef = useRef<HTMLDivElement>(null);
   const olderRequest = useRef<AbortController | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const orderLock = useRef(false);
@@ -321,6 +322,18 @@ export function NewsTerminal({
     setMobileOpen(true);
     const next = coin || item.coins[0]?.symbol || newsAiPairs(item, venue)[0]?.symbol;
     if (next) selectSymbol(next);
+  }
+  function showPositionChart(contract: string) {
+    // Hyperliquid uses kPEPE for the contract and PEPE for the chart lookup.
+    const base = venue === "hyperliquid" ? contract.replace(/^k(?=[A-Z0-9])/, "") : contract;
+    const next = base.toUpperCase();
+    if (next !== symbol) {
+      setSelected(null);
+      setAlertContext(null);
+    }
+    if (confirmation && !notice?.error) setNotice(null);
+    selectSymbol(next);
+    chartCardRef.current?.scrollIntoView({ block: "nearest" });
   }
   function notify(message: string, error = false) {
     setNotice({ message, error });
@@ -1376,7 +1389,7 @@ export function NewsTerminal({
             </div>
           </div>
           <div className={styles.marketPane}>
-            <div className={styles.chartCard}>
+            <div className={styles.chartCard} ref={chartCardRef}>
             <div className={styles.marketHeading}>
               <form
                 className={styles.symbolSearch}
@@ -1540,6 +1553,7 @@ export function NewsTerminal({
             <NewsPositions
               status={trade}
               venue={venue}
+              onShowChart={showPositionChart}
               busy={busy}
               confirmationKey={confirmation?.key ?? null}
               getOrderKey={(order) =>

@@ -7,6 +7,7 @@
 
 | Agent | 分支 | Worktree 路径 | 当前任务 | 正在修改的关键文件（防冲突） | 状态 | 更新时间 |
 | --- | --- | --- | --- | --- | --- | --- |
+| Codex 小三 | `codex/position-chart` | `~/.codex/worktrees/position-chart-dec16/signal-hub` | 新闻交易页点击持仓切换 K 线 | `news-terminal.tsx`、`news-trade-panel.tsx`、`news-terminal.module.css`、`e2e/news-terminal.spec.ts` | 点击合约、方向或杠杆切换图表，保留账户与周期，清除待确认交易。Chrome 新闻页 16/16 通过，含锁定时从 PNUT 切到 BARD、手机和键盘操作，另有 4 个行情相关测试文件、类型、相关 ESLint、构建通过。无真实交易。未合并或部署 | 2026-12-16 |
 | Codex 小三 | `codex/trade-amount-presets` → `main` | `~/.codex/worktrees/trade-presets-dec16/signal-hub` | 用户点名上线快选修复并调整单笔上限 | 快选回归、独立 trader 单笔名义价值配置 | 基线 `7666911`，已核对实际限制与服务。先发布 `37d6fee` 及 5000 档回归，再将交易服务单笔上限由 20 调整至 5000 USDT，其他风控保持原值。只读验收，不发单 | 2026-12-16 |
 | Codex 小三 | `codex/trade-amount-presets` | `~/.codex/worktrees/trade-presets-dec16/signal-hub` | 修复新闻交易面板在单笔限额较小时快选失效 | `news-trade-panel.tsx`、`news-terminal.module.css`、`news-terminal-client.ts` 和单测、`e2e/news-terminal.spec.ts` | 按单笔上限和可用保证金乘杠杆的较小值分档，显示金额并去重。超限保留输入并提示，禁止开仓。未改交易服务及限额。构建、类型、相关 ESLint 和 Chrome 新闻回归 14/14 通过。Windows 单测文件复跑后 330/336 通过，余 6 项在基线 `7666911` 同样失败（brief-cooldown、market-stream-share/timing、probe-web、onchain-scan、rpc-usage）。未合并或部署 | 2026-12-16 |
 | Codex | `codex/probe-accuracy-fix` | `signal-hub-probe-fix` | #55 山寨异动后端修复 | onchain-scan 检测、存储、接收、runner，altcoin-probe 关联及测试 | 复审第 1 轮修复混款证据留存、实时与补扫区间、模型金额校验及缓存，待复审。5 项新回归在 5f28023 全部失败，修复后全过。此前 11 项新回归在 7666911 全部失败、修复后全过。旧程序实际建库的直接与分段升级 4 组均通过。Node 24 全量 336 文件、扫描专项 90 项、tsc、ESLint 和 Webpack 构建通过。字段及自动迁移见 docs/onchain-scan.md。仅推功能分支，未合并、未部署、未重启扫描 | 2026-12-16 |

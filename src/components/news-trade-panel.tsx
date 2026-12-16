@@ -380,6 +380,7 @@ export function NewsTradePanel({
 export function NewsPositions({
   status,
   venue,
+  onShowChart,
   busy,
   confirmationKey,
   getOrderKey,
@@ -389,6 +390,7 @@ export function NewsPositions({
 }: {
   status: TradeStatus | null;
   venue: TradeVenue;
+  onShowChart: (symbol: string) => void;
   busy: boolean;
   confirmationKey?: string | null;
   getOrderKey?: (order: Partial<TradeRequest>) => string;
@@ -459,17 +461,18 @@ export function NewsPositions({
                 {positions.map((position) => (
                   <tr key={`${position.symbol}-${position.side}`}>
                     <td>
-                      <strong>{position.symbol}</strong>
-                      <span
-                        className={
-                          position.side === "long"
-                            ? styles.positive
-                            : styles.negative
-                        }
+                      <button
+                        type="button"
+                        className={styles.positionChart}
+                        title={`查看 ${position.symbol} K 线`}
+                        onClick={() => onShowChart(position.symbol)}
                       >
-                        {position.side === "long" ? " 多" : " 空"}{" "}
-                        {position.leverage}×
-                      </span>
+                        <strong>{position.symbol}</strong>
+                        <span className={position.side === "long" ? styles.positive : styles.negative}>
+                          {position.side === "long" ? "多" : "空"} {position.leverage}×
+                        </span>
+                        <span className="sr-only">查看 K 线</span>
+                      </button>
                     </td>
                     <td>{formatNewsMoney(position.notional)}</td>
                     <td>

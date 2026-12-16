@@ -491,6 +491,7 @@
   font-weight: 700;
 }
 .chartCard {
+  scroll-margin-top: 64px;
   container-type: inline-size;
   border-radius: 18px;
   border: 1px solid var(--news-border);
@@ -1116,6 +1117,22 @@
 }
 .positions td small {
   color: var(--muted);
+}
+.positionChart {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 9px 6px;
+  margin: -9px -6px;
+  border-radius: 6px;
+}
+.positionChart strong {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.positionChart:hover,
+.positionChart:focus-visible {
+  background: var(--accent-soft);
 }
 .rowActions {
   display: flex;

@@ -86,6 +86,65 @@ async function setup(page: Page, options: {
   return orders;
 }
 
+test("a locked position opens its chart on desktop and mobile without trading", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const orders = await setup(page, { tradeStatus: {
+    ...status,
+    accounts: status.accounts.map(account => ({
+      ...account,
+      positions: account.positions.map(p => ({ ...p, symbol: "BARD", leverage: 1 })),
+    })),
+  } });
+  const search = page.getByRole("textbox", { name: "行情币种" });
+  await search.fill("PNUT");
+  await search.press("Enter");
+  await expect(page.getByText("Price · PNUTUSDT")).toBeVisible();
+  const interval = page.getByRole("button", { name: "15m", exact: true });
+  await interval.click();
+  const positions = page.locator("[data-news-positions]");
+  await expect(positions.getByRole("button", { name: "平仓", exact: true })).toBeDisabled();
+  const chart = positions.getByRole("button", { name: /BARD.*K 线/ });
+  await chart.getByText("多 1×").click();
+  await expect(search).toHaveValue("BARD");
+  await expect(page.getByText("Price · BARDUSDT")).toBeVisible();
+  await expect(interval).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-news-chart] canvas").first()).toBeInViewport();
+  await page.setViewportSize({ width: 390, height: 700 });
+  await page.getByRole("button", { name: feed.items[0].title, exact: true }).click();
+  await expect(search).toHaveValue("SOL");
+  await chart.getByText("BARD").click();
+  await expect(search).toHaveValue("BARD");
+  await expect(page.getByText("Price · BARDUSDT")).toBeVisible();
+  await expect(page.locator("[data-news-chart] canvas").first()).toBeInViewport();
+  await expect(page.locator("[data-news-chart-reactions]")).toHaveCount(0);
+  expect(orders).toHaveLength(0);
+});
+
+test("position chart keyboard navigation cancels a pending close and keeps the venue", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const orders = await setup(page, { tradeStatus: {
+    ...status,
+    accounts: status.accounts.map(account => ({
+      ...account,
+      positions: account.positions.map(p => ({ ...p, symbol: "kPEPE", side: "short" as const })),
+    })),
+  } });
+  const venue = page.getByRole("combobox", { name: "交易账户" });
+  await venue.selectOption("hyperliquid");
+  await page.getByLabel("交易 PIN", { exact: true }).fill("123456");
+  await page.getByRole("button", { name: "解锁", exact: true }).click();
+  const positions = page.locator("[data-news-positions]");
+  const close = positions.getByRole("button", { name: "平仓", exact: true });
+  await close.click();
+  await expect(positions.getByText("确认平仓")).toBeVisible();
+  await positions.getByRole("button", { name: /kPEPE.*K 线/ }).press("Enter");
+  await expect(page.getByRole("textbox", { name: "行情币种" })).toHaveValue("PEPE");
+  await expect(venue).toHaveValue("hyperliquid");
+  await expect(close).toBeEnabled();
+  await expect(page.getByText(/5 秒内再次点击确认平仓/)).toHaveCount(0);
+  expect(orders).toHaveLength(0);
+});
+
 test("news amount shortcuts split the order cap and clear pending confirmation", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1600, height: 1000 });
   const orders = await setup(page, { tradeStatus: {
