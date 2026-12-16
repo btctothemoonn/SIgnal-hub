@@ -78,10 +78,12 @@ try {
   const calls = [];
   const pages = { latest: { items: [raw(5), raw(4)], next_cursor: "older" }, older: { items: [raw(3), raw(2, 1794826800000)], next_cursor: "oldest" } };
   const client = { listNews: async (args) => { calls.push(args); return pages[args.before ?? "latest"]; } };
-  const partial = await fillEqnChannelGap(store, client, "main", { maxPages: 1 });
+  // Keep both pages within the 30-day retention window of the fixed news fixtures.
+  const scanNow = Date.parse("2026-11-16T11:01:00Z");
+  const partial = await fillEqnChannelGap(store, client, "main", { maxPages: 1, now: scanNow });
   assert.equal(partial.complete, false);
   assert.equal(store.getState("watermark:main").no, 2, "never advance persisted watermark before filling gap");
-  await fillEqnChannelGap(store, client, "main", { maxPages: 3 });
+  await fillEqnChannelGap(store, client, "main", { maxPages: 3, now: scanNow });
   assert.equal(calls[0].before, undefined, "scan starts at newest, NOT old watermark");
   assert.equal(calls[1].before, "older");
   assert.equal(store.getState("watermark:main").no, 5);
