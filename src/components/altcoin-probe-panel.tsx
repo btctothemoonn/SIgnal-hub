@@ -107,6 +107,7 @@ const TAG_STYLE_BY_TAG: Partial<Record<ProbeTag | string, string>> = {
   提币拆分: "border border-blue-500/25 bg-blue-500/12 text-blue-600 dark:text-blue-400",
   批量分发: "border border-blue-500/25 bg-blue-500/12 text-blue-600 dark:text-blue-400",
   多签提币: "border border-success/25 bg-success-soft text-success",
+  多签收币: "border border-success/25 bg-success-soft text-success",
   量化空军: "border border-warning/25 bg-warning-soft text-warning",
   做市商: "border border-line bg-workspace-surface-raised text-foreground",
   囤币: "border border-success/25 bg-success-soft text-success",
@@ -663,6 +664,7 @@ function UnifiedDetailPanel({
             slices={item.exchangeBars}
             totalTokens={item.amountTokens}
             inferredSigner={onchainEvent?.facts.signerSource !== "event_block"}
+            sourceConfidence={item.sourceConfidence}
           />
         ) : null}
 

@@ -96,7 +96,9 @@ export function OnchainEventAuditDetails({
         ? `${sourceCheck.cleanExchange} ${formatTokensZh(num(f.originAmount))}`
         : sourceCheck.confidence === "cross_chain_inferred" && sourceCheck.cleanExchange
           ? `疑似 ${sourceCheck.cleanExchange}（跨链推断） ${formatTokensZh(num(f.originAmount))}`
-          : "未见本链交易所提币（来源待核实）";
+          : sourceCheck.confidence === "unverified_exchange" && sourceCheck.cleanExchange
+            ? `标记来源 ${sourceCheck.cleanExchange}（核验等级待核实） ${formatTokensZh(num(f.originAmount))}`
+            : "未见本链交易所提币（来源待核实）";
 
     return (
       <div className="grid gap-3">
