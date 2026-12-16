@@ -482,6 +482,39 @@ export function buildRowVisuals(
   return map;
 }
 
+function buildEmptyChainQuotaVisual(input: {
+  row: RpcUsageRow;
+  stats: RpcUsageRow["today"];
+  periodLabel: string;
+  scopeLabel: string;
+}): RowQuotaVisual {
+  const { row, stats, periodLabel, scopeLabel } = input;
+  const expired = row.state === "已过期";
+  const scopeWithFreshness = expired ? `${scopeLabel} · 快照已过期` : scopeLabel;
+
+  if (stats == null) {
+    const primaryLabel = row.state === "未统计" ? "未统计" : "该周期未统计";
+    return {
+      kind: "missing",
+      tone: expired ? "expired" : "neutral",
+      fillPct: 0,
+      primaryLabel,
+      secondaryLabel: scopeWithFreshness,
+      ariaLabel: `${row.name}${primaryLabel}，${scopeWithFreshness}`,
+    };
+  }
+
+  const primaryLabel = `${periodLabel} 0 次`;
+  return {
+    kind: "unbounded_empty",
+    tone: expired ? "expired" : "neutral",
+    fillPct: 0,
+    primaryLabel,
+    secondaryLabel: scopeWithFreshness,
+    ariaLabel: `${row.name}${primaryLabel}，${scopeWithFreshness}`,
+  };
+}
+
 function buildSingleRowVisual(
   row: RpcUsageRow,
   ctx: {
@@ -573,17 +606,17 @@ function buildSingleRowVisual(
             fillPct: bModel.fillPct,
             primaryLabel: `自设预算余 ${bModel.remainingPctText}`,
             secondaryLabel: bModel.expired
-              ? `${sliceText}上限快照过期`
+              ? `${sliceText}上限快照已过期`
               : `${sliceText}已用 ${bModel.usedPctText} · 三链共用`,
             ariaLabel: `三链自设${sliceText}预算剩余 ${bModel.remainingPctText}，已用 ${bModel.usedPctText}`,
           }
         : {
             kind: "missing",
-            tone: "neutral",
+            tone: bModel.expired ? "expired" : "neutral",
             fillPct: 0,
-            primaryLabel: "未统计",
-            secondaryLabel: "三链共用上限",
-            ariaLabel: "三链自设预算未统计",
+            primaryLabel: row.state === "未统计" ? "未统计" : "该周期未统计",
+            secondaryLabel: bModel.expired ? "三链共用上限 · 快照已过期" : "三链共用上限",
+            ariaLabel: bModel.expired ? "三链自设预算该周期未统计，快照已过期" : "三链自设预算未统计",
           };
 
     return {
@@ -598,24 +631,23 @@ function buildSingleRowVisual(
     const todayShare = formatRatioPercentage(row.today?.calls, ctx.publicTodayTotal);
     const monthShare = formatRatioPercentage(row.month?.calls, ctx.publicMonthTotal);
     const activeShare = period === "today" ? todayShare : monthShare;
+    const expired = row.state === "已过期";
 
     const quotaCell: RowQuotaVisual = activeShare
       ? {
           kind: "share",
-          tone: row.state === "已过期" ? "expired" : "info",
+          tone: expired ? "expired" : "info",
           fillPct: activeShare.fillPct,
           primaryLabel: `占公共调用 ${activeShare.text}`,
-          secondaryLabel: "无配额上限",
-          ariaLabel: `${row.name}${periodLabel}占公共节点调用 ${activeShare.text}，无配额上限`,
+          secondaryLabel: expired ? "无配额上限 · 快照已过期" : "无配额上限",
+          ariaLabel: `${row.name}${periodLabel}占公共节点调用 ${activeShare.text}，${expired ? "无配额上限，快照已过期" : "无配额上限"}`,
         }
-      : {
-          kind: "unbounded_empty",
-          tone: "neutral",
-          fillPct: 0,
-          primaryLabel: "无配额上限",
-          secondaryLabel: row.state === "未统计" ? "暂无调用快照" : `${periodLabel} 0 次`,
-          ariaLabel: `${row.name}无配额上限`,
-        };
+      : buildEmptyChainQuotaVisual({
+          row,
+          stats,
+          periodLabel,
+          scopeLabel: "无配额上限",
+        });
 
     return {
       quotaCell,
@@ -629,24 +661,23 @@ function buildSingleRowVisual(
   const todayShare = formatRatioPercentage(row.today?.calls, ctx.scanTodayTotal);
   const monthShare = formatRatioPercentage(row.month?.calls, ctx.scanMonthTotal);
   const activeShare = period === "today" ? todayShare : monthShare;
+  const expired = row.state === "已过期";
 
   const quotaCell: RowQuotaVisual = activeShare
     ? {
         kind: "share",
-        tone: row.state === "已过期" ? "expired" : "accent",
+        tone: expired ? "expired" : "accent",
         fillPct: activeShare.fillPct,
         primaryLabel: `占多链调用 ${activeShare.text}`,
-        secondaryLabel: "共用三链自设预算",
-        ariaLabel: `${row.name}${periodLabel}占多链调用 ${activeShare.text}，共用三链自设预算`,
+        secondaryLabel: expired ? "共用三链自设预算 · 快照已过期" : "共用三链自设预算",
+        ariaLabel: `${row.name}${periodLabel}占多链调用 ${activeShare.text}，${expired ? "共用三链自设预算，快照已过期" : "共用三链自设预算"}`,
       }
-    : {
-        kind: "unbounded_empty",
-        tone: "neutral",
-        fillPct: 0,
-        primaryLabel: "共用三链预算",
-        secondaryLabel: row.state === "未统计" ? "暂无调用快照" : `${periodLabel} 0 次`,
-        ariaLabel: `${row.name}共用三链自设预算`,
-      };
+    : buildEmptyChainQuotaVisual({
+        row,
+        stats,
+        periodLabel,
+        scopeLabel: "共用三链自设预算",
+      });
 
   return {
     quotaCell,

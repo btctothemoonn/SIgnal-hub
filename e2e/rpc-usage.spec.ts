@@ -145,8 +145,9 @@ function buildAlchemyMixedUsage() {
       chains: ["BSC", "ETH"],
       modes: ["custom", "alchemy"],
       hosts: ["bsc-paid.example.com", "eth-mainnet.g.alchemy.com"],
-      today: { used: 55_000, cap: 300_000, remaining: 245_000 },
-      month: { used: 1_650_000, cap: 9_000_000, remaining: 7_350_000 },
+      // Distinct daily (90% remaining) vs monthly (20% remaining) budgets for clear period-toggle verification.
+      today: { used: 30_000, cap: 300_000, remaining: 270_000 },
+      month: { used: 7_200_000, cap: 9_000_000, remaining: 1_800_000 },
     },
     rows: [
       {
@@ -182,8 +183,8 @@ function buildAlchemyMixedUsage() {
         detailSince: null,
         at: BASE_NOW - 8 * 60_000,
         lastSuccessMs: null,
-        today: { calls: 55_000, failures: null, limited: null, opens: null },
-        month: { calls: 1_650_000, failures: null, limited: null, opens: null },
+        today: { calls: 30_000, failures: null, limited: null, opens: null },
+        month: { calls: 7_200_000, failures: null, limited: null, opens: null },
       },
       {
         id: "ankr",
@@ -359,13 +360,15 @@ test("RPC unified panel removes region labels, shows row-level quota/share perce
   expect(errors).toEqual([]);
 });
 
-test("RPC panel displays shared 3-chain CU self-budget and provider-switch caveat for alchemy/custom modes", async ({
+test("RPC panel displays shared 3-chain CU self-budget, distinct daily/monthly toggle and provider-switch caveat", async ({
   page,
 }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  let apiCalls = 0;
 
   await page.route("**/api/rpc-usage", async (route) => {
+    apiCalls += 1;
     await route.fulfill({ json: buildAlchemyMixedUsage() });
   });
 
@@ -374,17 +377,20 @@ test("RPC panel displays shared 3-chain CU self-budget and provider-switch cavea
   const mainText = await page.locator("main").innerText();
   expect(mainText).not.toMatch(/香港|Orca/i);
 
+  // Hero card defaults to monthly self-budget (20% remaining -> warning "余量偏低")
   const budgetCard = page.getByTestId("rpc-quota-card-budget");
   await expect(budgetCard).toBeVisible();
   await expect(budgetCard).toContainText("多链扫描 · 自设预算剩余");
   await expect(budgetCard).toContainText("非账号套餐总额");
-  await expect(budgetCard).toContainText("81.7%");
+  await expect(budgetCard).toContainText("20%");
+  await expect(budgetCard).toContainText("余量偏低");
 
+  // Initial period is "今日": shared budget row shows daily 90% remaining, BSC 50%, ETH 30%
   const sharedRow = page.getByTestId("rpc-row-shared-cu-budget");
   await expect(sharedRow).toContainText("三链自设预算");
-  await expect(sharedRow).toContainText("自设预算余 81.7%");
-  await expect(sharedRow).toContainText("占日上限 18.3%");
-  await expect(sharedRow).toContainText("占月上限 18.3%");
+  await expect(sharedRow).toContainText("自设预算余 90%");
+  await expect(sharedRow).toContainText("占日上限 10%");
+  await expect(sharedRow).toContainText("占月上限 80%");
 
   const ethRow = page.getByTestId("rpc-row-chain:ethereum");
   await expect(ethRow).toContainText("Alchemy");
@@ -395,6 +401,20 @@ test("RPC panel displays shared 3-chain CU self-budget and provider-switch cavea
   const bscRow = page.getByTestId("rpc-row-chain:bsc");
   await expect(bscRow).toContainText("bsc-paid.example.com");
   await expect(bscRow).toContainText("占多链调用 50%");
+  expect(apiCalls).toBe(1);
+
+  // Switch period to "本月": percentages update cleanly without refetching
+  await page.getByRole("button", { name: "本月", exact: true }).click();
+  await expect(sharedRow).toContainText("自设预算余 20%");
+  await expect(bscRow).toContainText("占多链调用 70%");
+  await expect(ethRow).toContainText("占多链调用 20%");
+  expect(apiCalls).toBe(1);
+
+  // Switch back to "今日": restores daily 90% and 50%
+  await page.getByRole("button", { name: "今日", exact: true }).click();
+  await expect(sharedRow).toContainText("自设预算余 90%");
+  await expect(bscRow).toContainText("占多链调用 50%");
+  expect(apiCalls).toBe(1);
 
   for (const width of [1440, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 960 });
@@ -407,7 +427,7 @@ test("RPC panel displays shared 3-chain CU self-budget and provider-switch cavea
   expect(errors).toEqual([]);
 });
 
-test("RPC quota panel gracefully handles depleted, unbounded, missing and failed states", async ({
+test("RPC quota panel gracefully handles depleted (0%), missing-period fallback and failed states", async ({
   page,
 }) => {
   const errors: string[] = [];
@@ -419,14 +439,45 @@ test("RPC quota panel gracefully handles depleted, unbounded, missing and failed
       await route.fulfill({ status: 500, json: { error: "boom" } });
       return;
     }
+    const base = buildAlchemyMixedUsage();
     await route.fulfill({
-      json: buildMockUsage({
+      json: {
+        ...base,
         sample: { checked: BASE_NOW - 10 * 60_000, remaining: 0 },
         plan: { total: 50_000_000, expires: BASE_NOW + 10 * 86_400_000 },
         grant: null,
+        scanBudget: {
+          ...base.scanBudget,
+          today: { used: 300_000, cap: 300_000, remaining: 0 },
+          month: { used: 9_000_000, cap: 9_000_000, remaining: 0 },
+        },
+        rows: [
+          base.rows[0],
+          {
+            ...base.rows[1],
+            today: { calls: 300_000, failures: null, limited: null, opens: null },
+            month: { calls: 9_000_000, failures: null, limited: null, opens: null },
+          },
+          base.rows[2],
+          // Cross-day expired shared_chain: today=null, month has calls -> must say 该周期未统计 (never 今日 0 次)
+          {
+            ...base.rows[3],
+            state: "已过期",
+            today: null,
+            month: { calls: 4_000, failures: 2, limited: 0, opens: 0 },
+          },
+          // Legacy unbounded chain missing month: today has calls, month=null -> month must say 该周期未统计 (never 本月 0 次)
+          {
+            ...base.rows[5],
+            state: "已采集",
+            today: { calls: 50, failures: 0, limited: null, opens: null },
+            month: null,
+          },
+          base.rows[6],
+        ],
         sampleExpired: false,
         grantExpired: false,
-      }),
+      },
     });
   });
 
@@ -438,10 +489,29 @@ test("RPC quota panel gracefully handles depleted, unbounded, missing and failed
 
   const blockpiCard = page.getByTestId("rpc-quota-card-blockpi");
   const grantCard = page.getByTestId("rpc-quota-card-grant");
+  const budgetCard = page.getByTestId("rpc-quota-card-budget");
   await expect(blockpiCard).toContainText("已耗尽");
   await expect(blockpiCard).toContainText("0%");
   await expect(blockpiCard).toContainText("100%");
   await expect(grantCard).toContainText("未统计");
+  await expect(budgetCard).toContainText("已耗尽");
+  await expect(budgetCard).toContainText("0%");
+
+  await expect(page.getByTestId("rpc-row-blockpi")).toContainText("余 0%");
+  await expect(page.getByTestId("rpc-row-shared-cu-budget")).toContainText("自设预算余 0%");
+
+  // Missing today on expired shared_chain must show "该周期未统计" + "快照已过期", never "今日 0 次"
+  const bscRow = page.getByTestId("rpc-row-chain:bsc");
+  await expect(bscRow).toContainText("该周期未统计");
+  await expect(bscRow).toContainText("快照已过期");
+  await expect(bscRow).not.toContainText("今日 0 次");
+
+  // Switch to "本月": BSC shows month share, Base (month=null) shows "该周期未统计", never "本月 0 次"
+  await page.getByRole("button", { name: "本月", exact: true }).click();
+  await expect(bscRow).toContainText("占多链调用 100%");
+  const baseRow = page.getByTestId("rpc-row-chain:base");
+  await expect(baseRow).toContainText("该周期未统计");
+  await expect(baseRow).not.toContainText("本月 0 次");
 
   expect(errors).toEqual([]);
 });

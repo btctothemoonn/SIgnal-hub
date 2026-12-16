@@ -506,12 +506,16 @@ function RowQuotaBar({ visual }: { visual: RowQuotaVisual }) {
       <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
         <span
           className={`font-semibold leading-tight ${
-            isBarActive ? palette.text : "text-muted"
+            isBarActive || visual.tone === "expired" ? palette.text : "text-muted"
           }`}
         >
           {visual.primaryLabel}
         </span>
-        <span className="shrink-0 text-[10px] font-medium text-muted lg:hidden">
+        <span
+          className={`shrink-0 text-[10px] font-medium lg:hidden ${
+            visual.tone === "expired" ? "text-warning" : "text-muted"
+          }`}
+        >
           {visual.secondaryLabel}
         </span>
       </div>
@@ -540,7 +544,11 @@ function RowQuotaBar({ visual }: { visual: RowQuotaVisual }) {
         ) : null}
       </div>
 
-      <div className="hidden text-[11px] leading-tight text-muted lg:block">
+      <div
+        className={`hidden text-[11px] leading-tight lg:block ${
+          visual.tone === "expired" ? "text-warning" : "text-muted"
+        }`}
+      >
         {visual.secondaryLabel}
       </div>
     </div>

@@ -323,7 +323,7 @@ test("summarizeRpcNodes and buildRowVisuals compute unified metrics, quota bars,
   assert.equal(visualsMonth.get("chain:bsc")?.quotaCell.primaryLabel, "占公共调用 60.3%");
 });
 
-test("buildRowVisuals renders shared 3-chain CU self-cap without splitting per-chain quota", () => {
+test("buildRowVisuals renders shared 3-chain CU self-cap with distinct daily/monthly percentages and period toggle", () => {
   const now = Date.parse("2026-12-16T08:00:00Z");
   const mock = {
     day: "2026-12-16",
@@ -339,8 +339,8 @@ test("buildRowVisuals renders shared 3-chain CU self-cap without splitting per-c
       chains: ["BSC", "ETH", "Base"],
       modes: ["alchemy"],
       hosts: ["bnb-mainnet.g.alchemy.com"],
-      today: { used: 55_000, cap: 300_000, remaining: 245_000 },
-      month: { used: 1_650_000, cap: 9_000_000, remaining: 7_350_000 },
+      today: { used: 30_000, cap: 300_000, remaining: 270_000 },
+      month: { used: 7_200_000, cap: 9_000_000, remaining: 1_800_000 },
     },
     sampleExpired: false,
     grantExpired: false,
@@ -348,7 +348,7 @@ test("buildRowVisuals renders shared 3-chain CU self-cap without splitting per-c
       {
         id: "shared-cu-budget",
         name: "三链自设预算",
-        source: "Alchemy · 三链共用自设 CU 上限（非账号套餐总额）",
+        source: "Alchemy · 三链共用 CU 上限",
         provider: "shared_budget",
         chain: "multi",
         host: null,
@@ -360,8 +360,8 @@ test("buildRowVisuals renders shared 3-chain CU self-cap without splitting per-c
         detailSince: null,
         at: now - 5 * 60_000,
         lastSuccessMs: null,
-        today: { calls: 55_000, failures: null, limited: null, opens: null },
-        month: { calls: 1_650_000, failures: null, limited: null, opens: null },
+        today: { calls: 30_000, failures: null, limited: null, opens: null },
+        month: { calls: 7_200_000, failures: null, limited: null, opens: null },
       },
       {
         id: "chain:bsc",
@@ -403,21 +403,145 @@ test("buildRowVisuals renders shared 3-chain CU self-cap without splitting per-c
   };
 
   const planModel = buildQuotaCardModel({ remaining: null, total: null, expired: false });
-  const budgetRes = buildSharedBudgetModel(mock.scanBudget, "today");
-  assert.equal(budgetRes.slicePeriod, "today");
-  assert.equal(budgetRes.model.remainingPctText, "81.7%");
+  const todayBudget = buildSharedBudgetModel(mock.scanBudget, "today");
+  assert.equal(todayBudget.slicePeriod, "today");
+  assert.equal(todayBudget.model.remainingPctText, "90%");
+  assert.equal(todayBudget.model.tone, "healthy");
 
-  const visuals = buildRowVisuals(mock, "today", planModel, budgetRes);
-  assert.equal(visuals.get("shared-cu-budget")?.quotaCell.primaryLabel, "自设预算余 81.7%");
-  assert.equal(visuals.get("shared-cu-budget")?.todaySubLabel, "占日上限 18.3%");
-  assert.equal(visuals.get("shared-cu-budget")?.monthSubLabel, "占月上限 18.3%");
-  assert.equal(visuals.get("chain:bsc")?.quotaCell.kind, "share");
-  assert.equal(visuals.get("chain:bsc")?.quotaCell.primaryLabel, "占多链调用 60%");
-  assert.equal(visuals.get("chain:bsc")?.quotaCell.secondaryLabel, "共用三链自设预算");
-  assert.equal(visuals.get("chain:ethereum")?.quotaCell.primaryLabel, "占多链调用 40%");
+  const monthBudget = buildSharedBudgetModel(mock.scanBudget, "month");
+  assert.equal(monthBudget.slicePeriod, "month");
+  assert.equal(monthBudget.model.remainingPctText, "20%");
+  assert.equal(monthBudget.model.tone, "warning");
 
-  // Fallback to month slice if today rolled over
+  const visualsToday = buildRowVisuals(mock, "today", planModel, todayBudget);
+  assert.equal(visualsToday.get("shared-cu-budget")?.quotaCell.primaryLabel, "自设预算余 90%");
+  assert.equal(visualsToday.get("shared-cu-budget")?.todaySubLabel, "占日上限 10%");
+  assert.equal(visualsToday.get("shared-cu-budget")?.monthSubLabel, "占月上限 80%");
+  assert.equal(visualsToday.get("chain:bsc")?.quotaCell.kind, "share");
+  assert.equal(visualsToday.get("chain:bsc")?.quotaCell.primaryLabel, "占多链调用 60%");
+  assert.equal(visualsToday.get("chain:bsc")?.quotaCell.secondaryLabel, "共用三链自设预算");
+  assert.equal(visualsToday.get("chain:ethereum")?.quotaCell.primaryLabel, "占多链调用 40%");
+
+  const visualsMonth = buildRowVisuals(mock, "month", planModel, monthBudget);
+  assert.equal(visualsMonth.get("shared-cu-budget")?.quotaCell.primaryLabel, "自设预算余 20%");
+  assert.equal(visualsMonth.get("shared-cu-budget")?.quotaCell.tone, "warning");
+  assert.equal(visualsMonth.get("chain:bsc")?.quotaCell.primaryLabel, "占多链调用 80%");
+  assert.equal(visualsMonth.get("chain:ethereum")?.quotaCell.primaryLabel, "占多链调用 20%");
+
+  // Fallback to month slice (20%) when today rolled over
   const rolled = buildSharedBudgetModel({ ...mock.scanBudget, today: null }, "today");
   assert.equal(rolled.slicePeriod, "month");
-  assert.equal(rolled.model.remainingPctText, "81.7%");
+  assert.equal(rolled.model.remainingPctText, "20%");
+});
+
+test("buildRowVisuals distinguishes missing periods (day/month rollover, legacy) from real zero calls on unbounded and shared_chain rows", () => {
+  const now = Date.parse("2026-12-16T08:00:00Z");
+  const planModel = buildQuotaCardModel({ remaining: null, total: null, expired: false });
+  const emptyBudget = buildSharedBudgetModel(null, "today");
+
+  const makeChainRow = (id, quotaKind, overrides) => ({
+    id,
+    name: id.toUpperCase(),
+    source: quotaKind === "unbounded" ? "PublicNode · 公共节点" : "Alchemy · 共用三链自设预算",
+    provider: quotaKind === "unbounded" ? "public" : "alchemy",
+    chain: "bsc",
+    host: null,
+    unit: "次",
+    state: "已采集",
+    quotaKind,
+    accountingNote: null,
+    since: "2026-12-01",
+    detailSince: "2026-12-02",
+    at: now - 5 * 60_000,
+    lastSuccessMs: now - 6 * 60_000,
+    today: null,
+    month: null,
+    ...overrides,
+  });
+
+  for (const quotaKind of ["unbounded", "shared_chain"]) {
+    const scopeText = quotaKind === "unbounded" ? "无配额上限" : "共用三链自设预算";
+
+    // 1. Cross-day (same month): today=null, month.calls=10, state="已过期"
+    const crossDayData = {
+      day: "2026-12-16",
+      month: "2026-12",
+      now,
+      sample: null,
+      plan: null,
+      grant: null,
+      scanBudget: null,
+      sampleExpired: false,
+      grantExpired: false,
+      rows: [
+        makeChainRow("chain:cross-day", quotaKind, {
+          state: "已过期",
+          today: null,
+          month: { calls: 10, failures: 0, limited: 0, opens: 0 },
+        }),
+      ],
+    };
+    const crossDayToday = buildRowVisuals(crossDayData, "today", planModel, emptyBudget).get("chain:cross-day");
+    assert.equal(crossDayToday?.quotaCell.kind, "missing");
+    assert.equal(crossDayToday?.quotaCell.tone, "expired");
+    assert.equal(crossDayToday?.quotaCell.primaryLabel, "该周期未统计");
+    assert.equal(crossDayToday?.quotaCell.secondaryLabel, `${scopeText} · 快照已过期`);
+    assert.equal(crossDayToday?.todaySubLabel, null);
+
+    const crossDayMonth = buildRowVisuals(crossDayData, "month", planModel, emptyBudget).get("chain:cross-day");
+    assert.equal(crossDayMonth?.quotaCell.kind, "share");
+    assert.equal(crossDayMonth?.quotaCell.tone, "expired");
+    assert.match(crossDayMonth?.quotaCell.secondaryLabel ?? "", /快照已过期/);
+
+    // 2. Cross-month: today=null, month=null, state="已过期"
+    const crossMonthData = {
+      ...crossDayData,
+      rows: [makeChainRow("chain:cross-month", quotaKind, { state: "已过期", today: null, month: null })],
+    };
+    for (const p of ["today", "month"]) {
+      const cell = buildRowVisuals(crossMonthData, p, planModel, emptyBudget).get("chain:cross-month")?.quotaCell;
+      assert.equal(cell?.kind, "missing");
+      assert.equal(cell?.tone, "expired");
+      assert.equal(cell?.primaryLabel, "该周期未统计");
+      assert.equal(cell?.secondaryLabel, `${scopeText} · 快照已过期`);
+    }
+
+    // 3. Legacy payload lacking month: today.calls=12, month=null, state="已采集"
+    const legacyData = {
+      ...crossDayData,
+      rows: [
+        makeChainRow("chain:legacy", quotaKind, {
+          state: "已采集",
+          today: { calls: 12, failures: 0, limited: null, opens: null },
+          month: null,
+        }),
+      ],
+    };
+    const legacyMonth = buildRowVisuals(legacyData, "month", planModel, emptyBudget).get("chain:legacy")?.quotaCell;
+    assert.equal(legacyMonth?.kind, "missing");
+    assert.equal(legacyMonth?.tone, "neutral");
+    assert.equal(legacyMonth?.primaryLabel, "该周期未统计");
+    assert.equal(legacyMonth?.secondaryLabel, scopeText);
+
+    // 4. Real calls === 0 (period object present): shows 0 次 instead of 该周期未统计
+    const zeroData = {
+      ...crossDayData,
+      rows: [
+        makeChainRow("chain:zero", quotaKind, {
+          state: "已采集",
+          today: { calls: 0, failures: 0, limited: 0, opens: 0 },
+          month: { calls: 0, failures: 0, limited: 0, opens: 0 },
+        }),
+      ],
+    };
+    const zeroToday = buildRowVisuals(zeroData, "today", planModel, emptyBudget).get("chain:zero")?.quotaCell;
+    assert.equal(zeroToday?.kind, "unbounded_empty");
+    assert.equal(zeroToday?.primaryLabel, "今日 0 次");
+    assert.equal(zeroToday?.secondaryLabel, scopeText);
+
+    const zeroMonth = buildRowVisuals(zeroData, "month", planModel, emptyBudget).get("chain:zero")?.quotaCell;
+    assert.equal(zeroMonth?.kind, "unbounded_empty");
+    assert.equal(zeroMonth?.primaryLabel, "本月 0 次");
+    assert.equal(zeroMonth?.secondaryLabel, scopeText);
+  }
 });
