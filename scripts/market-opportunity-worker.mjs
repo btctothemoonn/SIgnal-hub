@@ -7,6 +7,7 @@ import { MARKET_BRIEF_INTERVAL_MS } from "../src/lib/market-alert-brief-types.ts
 import { runMarketSignalsCycle } from "../src/lib/market-signals-worker.ts";
 import { runWatchCoinCycles } from "../src/lib/watch-coin-worker.ts";
 import { runAltcoinProbeCycle } from "../src/lib/altcoin-probe-worker.ts";
+import { startRpcLocalMeter, stopRpcLocalMeter } from "../src/lib/rpc-local-meter.ts";
 import {
   installWorkerShutdown,
   loadWorkerEnv,
@@ -29,6 +30,10 @@ if (!config.enabled) {
   logWorker("market.opportunity.disabled");
   process.exit(0);
 }
+
+// RPC usage of watch-coin and altcoin-probe (docs/rpc-usage.md): counted in memory, written once a minute off the event
+// loop, and drained (at most 2 s) when the loops below stop.
+startRpcLocalMeter(process.env);
 
 // Independent async loop: summarization must not delay the market scan cadence.
 const briefTask = isMarketLegacyAiEnabled() ? (async () => {
@@ -119,4 +124,5 @@ await briefTask;
 await signalsTask;
 await watchCoinTask;
 await altcoinProbeTask;
+await stopRpcLocalMeter();
 closeMarketAlertsStore();

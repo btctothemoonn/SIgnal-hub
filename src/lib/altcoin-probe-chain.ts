@@ -4,6 +4,7 @@ import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { ProbeTransfer } from "./altcoin-probe-trace.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { probeMarketData } from "./altcoin-probe-market-data.ts";
+import { meterRpcFetch } from "./rpc-local-meter.ts";
 
 export type FetchLike = typeof fetch;
 
@@ -43,7 +44,8 @@ export class ChainReader {
   // Plain fields, not parameter properties: the worker runs this file with Node's strip-only TypeScript.
   constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200, headers?: VerifiedHeaderCache) {
     this.headers = headers;
-    this.chain = chain; this.urls = urls; this.fetchImpl = fetchImpl; this.budget = budget;
+    // Usage meter (rpc-local-meter.ts) around every RPC attempt, Safe probes included; results pass through unchanged.
+    this.chain = chain; this.urls = urls; this.fetchImpl = meterRpcFetch(fetchImpl, { consumer: "altcoin-probe", chain }); this.budget = budget;
   }
 
   private async request<T>(payload: unknown, parse: (value: unknown) => T): Promise<T> {

@@ -10,6 +10,7 @@ import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts
 import type { PushEvent } from "./important-push-types.ts";
 import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs } from "./sgt-day.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchCoinStore } from "./watch-coin-store.ts";
+import { meterRpcFetch } from "./rpc-local-meter.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -784,9 +785,11 @@ export async function runWatchCoinCycle(input: {
   const fetchImpl = input.fetchImpl ?? fetch;
   const store = input.store ?? openWatchCoinStore(watchCoinDbPath(env));
   const archiveEndpoints = archiveRpc(env);
+  // Usage meter (rpc-local-meter.ts): counts each RPC attempt, passes calls and results through unchanged.
+  const bscFetch = meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "bsc" });
   const chain: Chain = {
-    live: rpcClient([...archiveEndpoints, ...coin.chain.rpc], fetchImpl),
-    archive: archiveEndpoints.length ? rpcClient(archiveEndpoints, fetchImpl) : null,
+    live: rpcClient([...archiveEndpoints, ...coin.chain.rpc], bscFetch),
+    archive: archiveEndpoints.length ? rpcClient(archiveEndpoints, bscFetch) : null,
   };
   const rpc = chain.live;
   const key = coin.symbol;
@@ -840,7 +843,7 @@ export async function runWatchCoinCycle(input: {
       return value;
     });
     if (coin.ethereum) {
-      const eth = rpcClient(ethereumRpc(coin, env), fetchImpl);
+      const eth = rpcClient(ethereumRpc(coin, env), meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "ethereum" }));
       await step("lockups", async () => {
         const previous = store.readSnapshot<LockupState[]>(key, "lockups")?.value ?? null;
         const current = await refreshLockups(coin, eth);
