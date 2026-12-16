@@ -215,6 +215,8 @@ process.once("message", m => {
 export type ChildWriterOptions = {
   /** Test only: make the child hang inside its transaction, or exit right after COMMIT without answering. */
   fault?: "stall" | "crash-after-commit";
+  /** Test only: replaces the child_process spawn. */
+  spawn?: () => ChildProcess | null;
 };
 
 /**
@@ -226,47 +228,62 @@ export class ChildWriter implements RpcLocalWriter {
   private path: string;
   private fault: ChildWriterOptions["fault"];
   private child: ChildProcess | null = null;
-  constructor(path: string, options: ChildWriterOptions = {}) { this.path = path; this.fault = options.fault; }
+  private spawnImpl: () => ChildProcess | null;
+  constructor(path: string, options: ChildWriterOptions = {}) {
+    this.path = path; this.fault = options.fault; this.spawnImpl = options.spawn ?? spawnWriter;
+  }
 
   /** The running child, for tests. */
   get pid() { return this.child?.pid ?? null; }
 
   write(buckets: RpcLocalBucket[], nowMs: number): Promise<RpcLocalWriteResult> {
     return new Promise(resolve => {
-      let sent = false;
-      const child = spawnWriter();
+      const child = this.spawnImpl();
       if (!child) {
         resolve({ status: "not_written", reason: "spawn_failed" });
         return;
       }
+      this.child = child;
+      let sent = false;
+      let settled = false;
+      let exitGrace: ReturnType<typeof setTimeout> | undefined;
       const finish = (result: RpcLocalWriteResult) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        clearTimeout(exitGrace);
         if (this.child === child) this.child = null;
         resolve(result);
       };
-      this.child = child;
       // Any end without an answer after the counts were handed over may have committed: unknown.
       const lost = (reason: string) => finish(sent ? { status: "unknown", reason } : { status: "not_written", reason });
       // A hung write is killed after this long; its counts are then unknown and dropped.
       const timer = setTimeout(() => { kill(child); lost("write_timeout"); }, RPC_LOCAL_RULES.writeTimeoutMs);
       timer.unref?.();
-      child.once("error", () => lost("writer_error"));
-      // "close" comes after the IPC channel is drained too, so an answer already sent is never mistaken for a loss.
-      child.once("close", () => lost("writer_exit"));
+      // Persistent for the child's whole life: a failed spawn (EAGAIN, ENOMEM) and any later IPC error (EPIPE) land
+      // here instead of becoming an uncaught exception in the worker.
+      child.on("error", () => { kill(child); lost("writer_error"); });
+      // The IPC channel closes after every message on it was delivered, and also when the child is killed.
+      child.on("disconnect", () => lost("writer_exit"));
+      // Exit can overtake a last message still in the pipe: give it a moment before calling the write lost.
+      child.on("exit", () => { exitGrace = setTimeout(() => lost("writer_exit"), 200); exitGrace.unref?.(); });
       child.once("message", (m: { ok?: boolean; unknown?: boolean; reason?: string }) => {
         if (m?.ok) finish({ status: "written" });
         else finish({ status: m?.unknown ? "unknown" : "not_written", reason: typeof m?.reason === "string" ? m.reason.slice(0, 40) : "error" });
       });
-      try {
-        sent = true;
-        child.send({
-          path: this.path, buckets, now: nowMs, schema: SCHEMA, fault: this.fault,
-          busyMs: RPC_LOCAL_RULES.writeBusyMs, retentionDays: RPC_LOCAL_RULES.retentionDays,
-        });
-      } catch {
-        kill(child);
-        lost("send_failed");
-      }
+      // Only a child that really started gets the counts; until then a failure means nothing was written.
+      child.once("spawn", () => {
+        if (settled) return;
+        const failed = () => { kill(child); finish({ status: "not_written", reason: "send_failed" }); };
+        try {
+          // A message that did not go out whole cannot be parsed, so a send error means not written.
+          child.send({
+            path: this.path, buckets, now: nowMs, schema: SCHEMA, fault: this.fault,
+            busyMs: RPC_LOCAL_RULES.writeBusyMs, retentionDays: RPC_LOCAL_RULES.retentionDays,
+          }, error => { if (error) failed(); });
+          sent = true;
+        } catch { failed(); }
+      });
     });
   }
 
@@ -313,6 +330,8 @@ export class RpcLocalMeter {
   writes = 0;
   failedWrites = 0;
   droppedCalls = 0;
+  /** Set by drain(): counts that come back from a failed write are dropped instead of waiting for a next minute. */
+  private draining = false;
 
   constructor(options: RpcLocalMeterOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -384,13 +403,17 @@ export class RpcLocalMeter {
       try { result = await writer.write([...batch.values()], this.now()); } catch { result = { status: "unknown", reason: "writer_error" }; }
       if (result.status === "written") { this.writes += 1; return true; }
       this.failedWrites += 1;
-      if (result.status === "not_written") this.restore(batch);
-      else for (const b of batch.values()) this.droppedCalls += b.calls;
+      if (result.status === "not_written" && !this.draining) this.restore(batch);
+      else this.drop(batch.values());
       this.warn(result.reason);
       return false;
     })();
     this.inflight = done.finally(() => { this.inflight = null; });
     return this.inflight;
+  }
+
+  private drop(buckets: Iterable<RpcLocalBucket>) {
+    for (const b of buckets) this.droppedCalls += b.calls;
   }
 
   private restore(batch: Map<string, RpcLocalBucket>) {
@@ -412,6 +435,7 @@ export class RpcLocalMeter {
     if (options.writer || path !== this.path) { this.writer?.abandon(); this.writer = options.writer ?? null; }
     this.path = path;
     this.enabled = true;
+    this.draining = false;
     if (!this.timer) {
       this.timer = setInterval(() => { void this.flush(); }, options.intervalMs ?? RPC_LOCAL_RULES.flushIntervalMs);
       this.timer.unref?.();
@@ -427,15 +451,19 @@ export class RpcLocalMeter {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.enabled = false;
+    this.draining = true;
+    // True only if the write already in flight and the last one both landed.
     const work = (async () => {
-      if (this.inflight) await this.inflight;
-      return this.flush();
+      const earlier = this.inflight ? await this.inflight : true;
+      const last = await this.flush();
+      return earlier && last;
     })();
     // Referenced on purpose: it keeps the process up for the last write, and it is the one deadline for all of it.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const limit = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, totalMs)); });
     let ok = false;
     try { ok = await Promise.race([work, limit]); } catch { ok = false; } finally { clearTimeout(timer); }
+    this.drop(this.pending.values());
     this.pending.clear();
     try { this.writer?.abandon(); } catch { /* ignore */ }
     this.writer = null;

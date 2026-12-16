@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 import {
   ANKR_CREDITS_PER_CALL, ChildWriter, classifyRpcProvider, estimateRpcUnits, isRateLimitError, meterRpcFetch, readLocalRpcUsage,
@@ -311,7 +312,10 @@ test("a stuck write never holds the stop past its one deadline (review R2 #1)", 
   assert.ok(took < 650, `took ${took.toFixed(0)} ms`);
   assert.ok(await waitFor(() => !alive(pid), 2000), "the stuck writer was killed");
   assert.equal(await inflight, false);
-  assert.equal(rpcLocalMeter.droppedCalls, 1, "the killed write's counts are dropped, not replayed");
+  const settledIn = performance.now() - started - took;
+  console.log(`# the killed write settled ${settledIn.toFixed(0)} ms after the stop returned`);
+  assert.ok(settledIn < 1000, "settled on disconnect/exit, not on the 30 s write timer");
+  assert.equal(rpcLocalMeter.droppedCalls, 2, "the killed write's count and the cleared pending count are both dropped");
   assert.deepEqual(rpcLocalMeter.pendingBuckets(), []);
   assert.equal(rows(path).length, 0, "the killed transaction left nothing behind");
 
@@ -355,6 +359,85 @@ test("a writer that dies after COMMIT and before answering is never replayed (re
   assert.equal(await meter.flush(), true);
   assert.equal(rows(path)[0].calls, 1, "one RPC stays one row count (was 2 in the review)");
   await meter.drain(2000);
+
+  // The same crash while drain waits on it: flush and drain both report false, nothing is written twice.
+  const root2 = tempRoot();
+  const path2 = join(root2, "market-alerts", "rpc-local-usage.sqlite");
+  const meter2 = meterAt(root2, { now: DAY1 }, { writer: new ChildWriter(path2, { fault: "crash-after-commit" }) });
+  meter2.begin(ankr, rpcBody("eth_call"), { consumer: "altcoin-probe", chain: "bsc" });
+  const inflight = meter2.flush();
+  assert.equal(await meter2.drain(2000), false, "an unknown in-flight write is not reported as success");
+  assert.equal(await inflight, false);
+  assert.equal(rows(path2)[0].calls, 1);
+  assert.equal(meter2.droppedCalls, 1);
+});
+
+class FakeChild extends EventEmitter {
+  constructor(script) { super(); this.connected = false; this.pid = undefined; this.script = script; this.sends = 0; }
+  kill() { return false; }
+  unref() {}
+  disconnect() {}
+  send(message, callback) {
+    this.sends += 1;
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+    process.nextTick(() => (callback ? callback(epipe) : this.emit("error", epipe)));
+    return false;
+  }
+}
+
+test("a failed spawn and a later EPIPE never crash the worker; the batch waits for the next minute", async () => {
+  const eagain = Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN", errno: -11, syscall: "spawn" });
+  const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+  const children = [];
+  // 1) The spawn fails asynchronously, then a stray EPIPE follows on the same child (the reviewer's sequence).
+  const failing = () => {
+    const child = new FakeChild();
+    children.push(child);
+    process.nextTick(() => child.emit("error", eagain));
+    setTimeout(() => child.emit("error", epipe), 20);
+    return child;
+  };
+  const meter = meterAt(tempRoot(), { now: DAY1 }, { writer: new ChildWriter("/unused.sqlite", { spawn: failing }) });
+  const rpc = meterRpcFetch(async () => json({ jsonrpc: "2.0", id: 1, result: "0x2a" }), { consumer: "watch-coin", chain: "bsc" }, meter);
+  const call = async () => (await (await rpc("https://rpc.ankr.com/bsc", { method: "POST", body: rpcBody("eth_call") })).json()).result;
+  assert.equal(await call(), "0x2a");
+  assert.equal(await meter.flush(), false);
+  await new Promise(r => setTimeout(r, 50)); // the stray EPIPE has fired by now
+  assert.equal(children[0].sends, 0, "nothing is sent to a child that never started");
+  assert.equal(await call(), "0x2a", "RPC keeps working");
+  assert.deepEqual(meter.pendingBuckets().map(b => b.calls), [2], "the failed batch went back to memory");
+  assert.equal(meter.droppedCalls, 0);
+
+  // 2) The child starts but the send fails with EPIPE: also not written, also kept.
+  const sendFails = () => { const child = new FakeChild(); children.push(child); process.nextTick(() => child.emit("spawn")); return child; };
+  const meter2 = meterAt(tempRoot(), { now: DAY1 }, { writer: new ChildWriter("/unused.sqlite", { spawn: sendFails }) });
+  meter2.begin("https://rpc.ankr.com/bsc", rpcBody("eth_call"), { consumer: "watch-coin", chain: "bsc" });
+  assert.equal(await meter2.flush(), false);
+  children.at(-1).emit("error", epipe); // a late error still has a listener
+  assert.deepEqual(meter2.pendingBuckets().map(b => b.calls), [1]);
+});
+
+test("with no processes left to spawn (RLIMIT_NPROC=0) a flush fails quietly and the worker lives on", { skip: process.platform !== "linux" || process.getuid?.() === 0 || spawnSync("prlimit", ["--version"]).status !== 0 }, () => {
+  const script = join(tempRoot(), "nproc.mjs");
+  writeFileSync(script, `import { spawnSync } from "node:child_process";
+import { RpcLocalMeter, meterRpcFetch } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "rpc-local-meter.ts")).href)};
+const lines = [];
+const m = new RpcLocalMeter({ log: l => lines.push(l) }); m.path = process.argv[2] + "/x.sqlite"; m.enabled = true;
+const rpc = meterRpcFetch(async () => new Response('{"jsonrpc":"2.0","id":1,"result":"0x1"}'), { consumer: "watch-coin", chain: "bsc" }, m);
+const call = async () => (await (await rpc("https://rpc.ankr.com/bsc", { body: '{"method":"eth_call"}' })).json()).result;
+const first = await call();
+const limited = spawnSync("prlimit", ["--pid", String(process.pid), "--nproc=0:"]).status;
+const flushed = await m.flush();
+await new Promise(r => setTimeout(r, 300));
+const second = await call();
+console.log(JSON.stringify({ first, limited, flushed, second, pending: m.pendingBuckets().map(b => b.calls), lines }));
+`);
+  const run = spawnSync(process.execPath, [...process.execArgv, "--no-warnings", script, tempRoot()], { encoding: "utf8", timeout: 20_000 });
+  assert.equal(run.status, 0, run.stderr);
+  const out = JSON.parse(run.stdout.trim());
+  assert.equal(out.limited, 0, "prlimit applied");
+  assert.deepEqual(out, { first: "0x1", limited: 0, flushed: false, second: "0x1", pending: [2], lines: [out.lines[0]] });
+  assert.equal(JSON.parse(out.lines[0]).event, "rpc.local_meter.write_failed");
 });
 
 test("an off meter is a pure pass-through: same response object, no counting", async () => {
