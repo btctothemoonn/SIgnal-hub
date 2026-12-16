@@ -51,10 +51,19 @@ export type OnchainChainStatus = {
   lastError: string | null;
 };
 
+export type RpcCounts = { calls: number; failures: number; limited: number; opens: number };
+export type RpcTotals = {
+  today: RpcCounts;
+  month: RpcCounts;
+  since: string | null;
+  detailSince: string;
+  lastSuccessMs: number | null;
+};
+
 export type OnchainStatus = {
   generatedAtMs: number;
   chains: OnchainChainStatus[];
-  usage: { day: string; cu: number; capCu: number; usd: number; monthCu?: number; monthCapCu?: number; headerCalls: number; headerCap: number; breaker: { until: number; reason: string } | null; byChain: Record<string, { calls: number; cu: number; failures: number; blocked: number }> };
+  usage: { totals?: Record<string, RpcTotals>; day: string; cu: number; capCu: number; usd: number; monthCu?: number; monthCapCu?: number; headerCalls: number; headerCap: number; breaker: { until: number; reason: string } | null; byChain: Record<string, { calls: number; cu: number; failures: number; blocked: number }> };
   coverage: string[];
 };
 
@@ -169,6 +178,24 @@ export function fitPayload(p: OnchainPushPayload): OnchainPushPayload {
   return out;
 }
 
+export function validRpcTotals(value: unknown, generated: number, day: unknown): value is Record<ProbeChain, RpcTotals> {
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const date = (d: unknown): d is string => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)
+    && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0, 10) === d;
+  const fields = ["calls", "failures", "limited", "opens"] as const;
+  const counts = (v: unknown): v is RpcCounts => isObj(v) && Object.keys(v).length === fields.length
+    && fields.every(k => count(v[k])) && Number(v.limited) <= Number(v.failures);
+  if (!count(generated) || generated >= 1e13 || !date(day) || new Date(generated).toISOString().slice(0, 10) !== day
+    || !isObj(value) || Object.keys(value).length !== CHAINS.size) return false;
+  return Object.entries(value).every(([chain, v]) => {
+    if (!CHAINS.has(chain) || !isObj(v) || Object.keys(v).length !== 5) return false;
+    const { today, month, since, detailSince, lastSuccessMs } = v;
+    return counts(today) && counts(month) && fields.every(k => today[k] <= month[k])
+      && (since === null || (date(since) && since <= day)) && date(detailSince) && detailSince <= day
+      && (lastSuccessMs === null || (count(lastSuccessMs) && lastSuccessMs > 0 && lastSuccessMs <= generated));
+  });
+}
+
 /** Receiver side: the envelope only. Single bad events or profiles are skipped (and counted), never fail the push. */
 export function payloadProblem(value: unknown): string | null {
   if (!isObj(value)) return "payload is not an object";
@@ -180,5 +207,6 @@ export function payloadProblem(value: unknown): string | null {
   if (!Array.isArray(profiles) || profiles.length > PUSH_LIMITS.maxProfiles) return "bad profiles";
   if (!isObj(status) || !Array.isArray(status.chains) || !isObj(status.usage) || !Array.isArray(status.coverage) || status.coverage.length > PUSH_LIMITS.maxCoverage
       || !status.coverage.every((c) => isStr(c, 400))) return "bad status";
+  if (status.usage.totals !== undefined && !validRpcTotals(status.usage.totals, Number(value.generatedAtMs), status.usage.day)) return "bad rpc totals";
   return null;
 }

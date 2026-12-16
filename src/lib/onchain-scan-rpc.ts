@@ -121,7 +121,7 @@ export class ScanRpc implements RpcReader {
     if (json.error) throw this.answer(method, json.error);
     if (!("result" in json)) throw this.fail(method, "bad_response", "no result");
     if (valid && !valid(json.result)) throw this.fail(method, "bad_response", method === "eth_blockNumber" ? "bad height" : "bad result");
-    this.meter.success();
+    this.meter.success(this.chain);
     return json.result as T;
   }
 }

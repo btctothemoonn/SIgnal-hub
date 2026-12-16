@@ -105,6 +105,8 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     CREATE INDEX IF NOT EXISTS transfer_log_time ON transfer_log(chain, at_ms);
     CREATE TABLE IF NOT EXISTS rpc_usage (day TEXT NOT NULL, chain TEXT NOT NULL, method TEXT NOT NULL, calls INTEGER NOT NULL,
       cu INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, chain, method));
+    CREATE TABLE IF NOT EXISTS rpc_daily_detail (day TEXT, chain TEXT, limited INTEGER NOT NULL, opens INTEGER NOT NULL,
+      PRIMARY KEY (day, chain));
     CREATE TABLE IF NOT EXISTS usage_events (at_ms INTEGER NOT NULL, chain TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS usage_events_time ON usage_events(at_ms);
     CREATE TABLE IF NOT EXISTS withdrawal (chain TEXT NOT NULL, contract TEXT NOT NULL, tx TEXT NOT NULL, log_index INTEGER NOT NULL,
@@ -392,6 +394,7 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       db.prepare("DELETE FROM subwallet WHERE until_ms < ?").run(nowMs - 7 * DAY_MS);
       db.prepare("DELETE FROM subwallet_event WHERE event_id NOT IN (SELECT DISTINCT event_id FROM subwallet)").run();
       db.prepare("DELETE FROM usage_events WHERE at_ms < ?").run(nowMs - 30 * DAY_MS);
+      db.prepare("DELETE FROM rpc_daily_detail WHERE day < ?").run(utcDay(nowMs - 400 * DAY_MS));
       db.prepare("DELETE FROM rpc_usage WHERE day < ?").run(utcDay(nowMs - 400 * DAY_MS));
       db.prepare("DELETE FROM price WHERE at_ms < ?").run(nowMs - 7 * DAY_MS);
       db.prepare("DELETE FROM safe_episode_entry WHERE episode_id IN (SELECT id FROM safe_episode WHERE last_ms < ?)").run(keep);

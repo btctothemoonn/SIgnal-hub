@@ -8,7 +8,7 @@
 // - Failure reasons are categories ("HTTP 429", "rpc 429", "network", "timeout"), never raw error text, and are passed
 //   through safeMessage before they are stored.
 import type { ProbeChain } from "./altcoin-probe-types.ts";
-import { DEFAULT_METHOD_CU, METHOD_CU, safeMessage, USD_PER_MILLION_CU, type ScanBudget } from "./onchain-scan-config.ts";
+import { DEFAULT_METHOD_CU, METHOD_CU, SCAN_CHAINS, safeMessage, USD_PER_MILLION_CU, type ScanBudget } from "./onchain-scan-config.ts";
 import { utcDay, type ScanStore } from "./onchain-scan-store.ts";
 
 export class ScanBudgetError extends Error {
@@ -39,6 +39,17 @@ export class RpcMeter {
   private parent: RpcMeter | null;
   constructor(store: ScanStore, budget: ScanBudget, now: () => number = Date.now, opts: { parent?: RpcMeter } = {}) {
     this.store = store; this.budget = budget; this.now = now; this.parent = opts.parent ?? null;
+    // Seed once, within the retained event window. Exclude the partially pruned oldest day.
+    if (!store.meta("rpcDetailSince")) this.tx(() => {
+      if (store.meta("rpcDetailSince")) return;
+      const since = utcDay(now() - 29 * DAY);
+      store.db.prepare(`INSERT INTO rpc_daily_detail
+        SELECT date(at_ms/1000,'unixepoch'), chain,
+          SUM(kind='rpc_failure' AND (detail LIKE '% HTTP 429' OR detail LIKE '% rpc 429')),
+          SUM(kind='breaker_open') FROM usage_events
+        WHERE at_ms>=? AND kind IN ('rpc_failure','breaker_open') GROUP BY 1,2`).run(Date.parse(since));
+      store.setMeta("rpcDetailSince", since);
+    });
   }
 
   private tx<T>(fn: () => T): T {
@@ -57,9 +68,16 @@ export class RpcMeter {
     this.store.db.prepare("INSERT INTO usage_events (at_ms, chain, kind, detail) VALUES (?,?,?,?)").run(this.now(), chain, kind, safeMessage(detail).slice(0, 300));
   }
 
+  private detail(chain: string, limited: number, opens: number, at = this.now()) {
+    this.store.db.prepare(`INSERT INTO rpc_daily_detail VALUES (?,?,?,?)
+      ON CONFLICT(day,chain) DO UPDATE SET limited=limited+excluded.limited, opens=opens+excluded.opens`)
+      .run(utcDay(at), chain, limited, opens);
+  }
+
   private open(chain: string, until: number, reason: string) {
     const safe = safeMessage(reason);
     this.store.setMeta("breaker", JSON.stringify({ until, reason: safe, openedAt: this.now() }));
+    this.detail(chain, 0, 1);
     this.event(chain, "breaker_open", `${safe}; until ${new Date(until).toISOString()}`);
   }
 
@@ -139,9 +157,13 @@ export class RpcMeter {
   failure(chain: ProbeChain, methods: readonly string[], category: string, kind = "failure") {
     this.parent?.failure(chain, methods, category, kind);
     this.tx(() => {
+      const at = this.now();
+      if (category === "HTTP 429" || category === "rpc 429") this.detail(chain, methods.length || 1, 0, at);
       this.event(chain, "rpc_failure", `${kind} ${methods.join("+") || "?"} ${category}`);
       for (const m of methods.length ? methods : ["unknown"]) {
-        this.store.db.prepare("UPDATE rpc_usage SET failures=failures+1 WHERE day=? AND chain=? AND method=?").run(utcDay(this.now()), chain, m);
+        // A response can land after UTC midnight, before the first reservation of the new day.
+        this.store.db.prepare(`INSERT INTO rpc_usage(day,chain,method,calls,cu,failures) VALUES(?,?,?,0,0,1)
+          ON CONFLICT(day,chain,method) DO UPDATE SET failures=failures+1`).run(utcDay(at), chain, m);
       }
       const streak = Number(this.store.meta("failureStreak") ?? 0) + 1;
       this.store.setMeta("failureStreak", String(streak));
@@ -152,9 +174,31 @@ export class RpcMeter {
     });
   }
 
-  success() {
-    this.parent?.success();
+  success(chain?: ProbeChain) {
+    this.parent?.success(chain);
+    if (chain) this.store.setMeta(`rpcLastSuccess:${chain}`, String(this.now()));
     if ((this.store.meta("failureStreak") ?? "0") !== "0") this.store.setMeta("failureStreak", "0");
+  }
+
+  private totals(day: string) {
+    const first = day.slice(0, 7) + "-01";
+    const aggregate = this.store.db.prepare(`SELECT
+      SUM(calls) calls, SUM(failures) failures, SUM(limited) limited, SUM(opens) opens FROM (
+        SELECT day,chain,calls,failures,0 limited,0 opens FROM rpc_usage
+        UNION ALL SELECT day,chain,0,0,limited,opens FROM rpc_daily_detail
+      ) WHERE chain=? AND day BETWEEN ? AND ?`);
+    return Object.fromEntries(SCAN_CHAINS.map(chain => {
+      const row = this.store.db.prepare("SELECT MIN(day) since FROM rpc_usage WHERE chain=?").get(chain) as { since: string | null };
+      const counts = (start: string) => {
+        const r = aggregate.get(chain, start, day)!;
+        return { calls: Number(r.calls), failures: Number(r.failures), limited: Number(r.limited), opens: Number(r.opens) };
+      };
+      return [chain, {
+        since: row.since, detailSince: this.store.meta("rpcDetailSince")!,
+        lastSuccessMs: Number(this.store.meta(`rpcLastSuccess:${chain}`)) || null,
+        today: counts(day), month: counts(first),
+      }];
+    }));
   }
 
   /** Today's usage for the log command and the pushed status. */
@@ -173,7 +217,7 @@ export class RpcMeter {
       day, cu, capCu: this.budget.dailyCu, usd: (cu / 1e6) * USD_PER_MILLION_CU,
       monthCu: this.monthCu(), monthCapCu: this.budget.monthlyCu,
       headerCalls: this.todayHeaders(), headerCap: this.budget.dailyHeaderCalls,
-      byChain, breaker: this.breaker(),
+      totals: this.totals(day), byChain, breaker: this.breaker(),
       methods: rows.map((r) => ({ ...r, calls: Number(r.calls), cu: Number(r.cu), failures: Number(r.failures), blocked: Number(r.blocked) })),
     };
   }

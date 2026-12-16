@@ -21,7 +21,7 @@ import { ScanRpc, type FetchLike } from "./onchain-scan-rpc.ts";
 import type { ScanStore } from "./onchain-scan-store.ts";
 import { pollSubwallets, registerSubwallets, subwalletStats } from "./onchain-scan-subwallets.ts";
 import { signPush, SIGNATURE_HEADER, TIMESTAMP_HEADER } from "./onchain-scan-ingest.ts";
-import { fitPayload, listFact, ONCHAIN_PUSH_VERSION, type OnchainChainStatus, type OnchainEvent, type OnchainProfile, type OnchainPushPayload } from "./onchain-scan-types.ts";
+import { validRpcTotals, fitPayload, listFact, ONCHAIN_PUSH_VERSION, type OnchainChainStatus, type OnchainEvent, type OnchainProfile, type OnchainPushPayload } from "./onchain-scan-types.ts";
 
 const PRICE_TTL_MS = 10 * 60_000;
 const BALANCE_TTL_MS = 6 * 3600_000;
@@ -194,7 +194,7 @@ function priceNotes(store: ScanStore, nowMs: number) {
 }
 
 /** Current events, profiles and status for the push, all read from the local store. */
-export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike, nowMs: number): OnchainPushPayload {
+export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike, nowMs: number, generatedAtMs = nowMs): OnchainPushPayload {
   const events: OnchainEvent[] = [];
   const profiles: OnchainProfile[] = [];
   for (const chain of SCAN_CHAINS) {
@@ -237,12 +237,16 @@ export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike
     "仅统计单笔 ≥ 2 万美元的交易所提币；不含 Sui 等非 EVM 链；补 Gas 只看余额变化（不读原生币转账）",
   ].map((t) => safeMessage(t, env));
   return fitPayload({
-    v: ONCHAIN_PUSH_VERSION, batchId: `orca-${nowMs}-${randomUUID().slice(0, 8)}`, generatedAtMs: nowMs,
+    v: ONCHAIN_PUSH_VERSION, batchId: `orca-${generatedAtMs}-${randomUUID().slice(0, 8)}`, generatedAtMs,
     events: events.sort((a, b) => b.updatedMs - a.updatedMs), profiles,
     status: {
-      generatedAtMs: nowMs, chains, coverage,
+      generatedAtMs, chains, coverage,
       usage: { day: usage.day, cu: usage.cu, capCu: usage.capCu, usd: usage.usd, monthCu: usage.monthCu, monthCapCu: usage.monthCapCu, headerCalls: usage.headerCalls, headerCap: usage.headerCap,
-        breaker: usage.breaker ? { until: usage.breaker.until, reason: safeMessage(usage.breaker.reason, env) } : null, byChain: usage.byChain },
+        breaker: usage.breaker ? { until: usage.breaker.until, reason: safeMessage(usage.breaker.reason, env) } : null,
+        byChain: usage.byChain,
+        // Optional diagnostics must never prevent delivery of the business snapshot.
+        totals: validRpcTotals(usage.totals, generatedAtMs, usage.day) ? usage.totals : undefined,
+      },
     },
   });
 }
@@ -309,7 +313,7 @@ export async function runOnchainScanTick(input: { env: EnvLike; fetchImpl: Fetch
   if (nowMs - Number(store.meta("lastPruneMs") ?? 0) >= 3600_000) { store.prune(nowMs, SCAN_CHAINS); store.setMeta("lastPruneMs", String(nowMs)); }
   let push: Record<string, unknown> | null = null;
   if (input.push !== false) {
-    const payload = buildPushPayload(store, meter, env, nowMs);
+    const payload = buildPushPayload(store, meter, env, nowMs, clock());
     const digest = payloadDigest(payload);
     const lastPush = JSON.parse(store.meta("lastPush") ?? "null") as { atMs: number; digest: string } | null;
     if (!lastPush || lastPush.digest !== digest || nowMs - lastPush.atMs >= SCAN_RULES.pushHeartbeatMs) {

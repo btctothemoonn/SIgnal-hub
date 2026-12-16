@@ -114,6 +114,9 @@ export function applyOnchainIngest(db: DatabaseSync, body: string, nowMs: number
   try { payload = JSON.parse(body) as OnchainPushPayload; } catch { return { status: 400, body: { ok: false, error: "invalid json" } }; }
   const problem = payloadProblem(payload);
   if (problem) return { status: 400, body: { ok: false, error: problem } };
+  if (payload.status.usage.totals && payload.generatedAtMs > nowMs + PUSH_LIMITS.maxSkewMs) {
+    return { status: 400, body: { ok: false, error: "future rpc snapshot" } };
+  }
   const events = payload.events.filter((e) => eventProblem(e) === null);
   const profiles = payload.profiles.filter((p) => profileProblem(p) === null);
   const rejected = { rejectedEvents: payload.events.length - events.length, rejectedProfiles: payload.profiles.length - profiles.length };

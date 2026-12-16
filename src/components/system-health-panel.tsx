@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { RefreshCw } from "lucide-react";
 
 type SystemHealthStatus = "ok" | "unknown" | "warning" | "error";
@@ -102,6 +103,9 @@ export function SystemHealthPanel() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Link href="/settings/rpc" prefetch={false} className="whitespace-nowrap rounded-md border border-line px-3 py-1.5 text-xs font-semibold text-accent hover:bg-accent-soft">
+            RPC 用量 →
+          </Link>
           {snapshot ? (
             <span
               className={`rounded-md border px-3 py-1 text-xs font-semibold ${statusClass(
