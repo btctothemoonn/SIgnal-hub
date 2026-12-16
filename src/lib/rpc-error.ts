@@ -20,7 +20,8 @@ function decoded(value: string) {
 }
 
 function isDiagnostic(value: string) {
-  return /^0x[0-9a-f]+$/i.test(value) || /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value);
+  return /^0x[0-9a-f]+$/i.test(value) || /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value)
+    || /^[A-Za-z][A-Za-z0-9]*(?:Error|Exception)$/.test(value);
 }
 
 // Apply heuristics only to unknown strings. Exact configured credentials take priority.
@@ -105,21 +106,48 @@ function diagnosticUrl(match: string) {
   }
   const label = (url ? (bare ? url.host : url.origin) : "***") + match.slice(end);
   const possibleWrap = url && end === match.length && (url.pathname !== "/" || url.search !== "");
-  return { label, previousUrl: possibleWrap ? raw : "" };
+  return { label, raw: raw + match.slice(end), possibleWrap };
 }
 
-function maskText(text: string, known: string[], previousUrl: string) {
-  // Independent URLs have already been separated. Keep line breaks and the first word of
-  // diagnostics such as HTTP 429. Only mask a known split or a mixed token.
-  if (previousUrl) {
-    text = text.replace(/^(\r?\n[ \t]*)([\w+-]+=*)(?=$|[\s,;)'"\]}])/, (match, gap, token: string) => {
-      const splitKey = known.some(key => key.length > token.length && key.endsWith(token)
-        && previousUrl.endsWith(key.slice(0, -token.length)));
-      const mixed = token.length >= MIN_SECRET && /[a-z][A-Z]/.test(token) && /\d/.test(token) && !isDiagnostic(token);
-      return splitKey || mixed ? gap + "***" : match;
-    });
+// Preserve offsets and case outside percent escapes, including unrelated diagnostics.
+function normalizeEscapes(text: string) {
+  return text.replace(/%(?:25)?[0-9a-f]{2}/gi, escape => escape.toUpperCase());
+}
+
+function maskSecret(text: string, secret: string) {
+  if (!secret.includes("%")) return text.replaceAll(secret, "***");
+  if (!text.includes("%")) return text;
+  const comparable = normalizeEscapes(text);
+  let result = "", start = 0;
+  for (let at = comparable.indexOf(secret); at >= 0; at = comparable.indexOf(secret, start)) {
+    result += text.slice(start, at) + "***";
+    start = at + secret.length;
   }
-  for (const secret of known) text = text.replaceAll(secret, "***");
+  return result + text.slice(start);
+}
+
+function maskText(text: string, known: string[], previous?: ReturnType<typeof diagnosticUrl>) {
+  const gap = previous && /^\r?\n[ \t]*/.exec(text)?.[0];
+  if (previous && gap) {
+    // Only a match crossing the line break counts. Use the longest matching suffix, even
+    // when the next character is a colon, period or slash rather than a word boundary.
+    const rest = text.slice(gap.length);
+    const joined = normalizeEscapes(previous.raw + rest);
+    const boundary = previous.raw.length;
+    let hidden = 0;
+    for (const key of known) {
+      const at = joined.lastIndexOf(key, boundary - 1);
+      if (at >= 0) hidden = Math.max(hidden, at + key.length - boundary);
+    }
+    if (hidden > 0) text = gap + "***" + rest.slice(hidden);
+    else if (previous.possibleWrap) {
+      const token = /^([\w+-]+=*)(?=$|[\s,;)'"\]}])/.exec(rest)?.[0];
+      if (token && token.length >= MIN_SECRET && /[a-z][A-Z]/.test(token) && /\d/.test(token) && !isDiagnostic(token)) {
+        text = gap + "***" + rest.slice(token.length);
+      }
+    }
+  }
+  for (const secret of known) text = maskSecret(text, secret);
   return text
     .replace(/((?:key|token|auth|secret)(?:=|%(?:25)?3d|\\u003d))[^&\s"']+/gi, "$1***")
     .replace(/(\/(?:v[23]|v1\/rpc)\/)[A-Za-z0-9_-]+/gi, "$1***")
@@ -132,15 +160,16 @@ export function redactRpcError(error: unknown, secrets?: readonly (string | null
     const message = error instanceof Error ? error.message : String(error);
     const text = message.replace(/\\(?:\/|u002f)/gi, "/");
     const known = (secrets ?? rpcSecrets()).filter((s): s is string => !!s && s.length >= MIN_SECRET)
-      .sort((a, b) => b.length - a.length);
-    let result = "", start = 0, previousUrl = "";
+      .map(normalizeEscapes).sort((a, b) => b.length - a.length);
+    let result = "", start = 0;
+    let previous: ReturnType<typeof diagnosticUrl> | undefined;
     for (const match of text.matchAll(URL_IN_TEXT)) {
       const url = diagnosticUrl(match[0]);
-      result += maskText(text.slice(start, match.index), known, previousUrl) + url.label;
-      previousUrl = url.previousUrl;
+      result += maskText(text.slice(start, match.index), known, previous) + url.label;
+      previous = url;
       start = match.index + match[0].length;
     }
-    return result + maskText(text.slice(start), known, previousUrl);
+    return result + maskText(text.slice(start), known, previous);
   } catch { return "[redaction failed]"; }
 }
 

@@ -12,7 +12,7 @@ import { applyOnchainIngest, openOnchainDb, readOnchainSnapshot } from "./onchai
 import { ONCHAIN_PUSH_VERSION } from "./onchain-scan-types.ts";
 import { RpcError, ScanRpc } from "./onchain-scan-rpc.ts";
 import { readerFor, safeMessage } from "./onchain-scan-runner.ts";
-import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
+import { redactRpcError, redactedRpcException, rpcSecrets } from "./rpc-error.ts";
 import { openWatchCoinStore } from "./watch-coin-store.ts";
 import { getWatchCoinData } from "./watch-coin-view.ts";
 import { runWatchCoinCycle } from "./watch-coin-worker.ts";
@@ -21,6 +21,46 @@ const ankr = "https://rpc.ankr.com/bsc/AnkrKey_Z-91";
 const blockpi = "https://bsc.blockpi.network/v1/rpc/BlockPi-Key_29";
 const drpc = "https://lb.drpc.org/ogrpc?network=bsc&dkey=dRpc_7#secret";
 const env = { HOME: "/nonexistent", WATCH_COIN_BSC_RPC: ankr + "," + blockpi, PROBE_ETH_RPC: drpc, ONCHAIN_SCAN_BASE_RPC: "short_9" };
+
+test("a known wrapped key is masked before punctuation or a trailing QuickNode slash", () => {
+  const dotted = "https://rpc.ankr.com/bsc/MySecret.\nPartTwo123: HTTP 429";
+  assert.doesNotMatch(redactRpcError(dotted, ["MySecret.PartTwo123"]), /MySecret|PartTwo123/);
+  for (const [url, ending, expected] of [
+    ["https://rpc.ankr.com/bsc/MySecretPartTwo123", ": HTTP 429", ": HTTP 429"],
+    ["https://rpc.ankr.com/bsc/MySecretPartTwo123", ". Request failed", ". Request failed"],
+    ["https://node.quiknode.pro/MySecretPartTwo123/", "/: HTTP 429", ": HTTP 429"],
+  ]) {
+    const config = { HOME: env.HOME, WATCH_COIN_BSC_RPC: url };
+    for (const newline of ["\n", "\r\n  "]) {
+      const input = url.split("PartTwo123")[0] + newline + "PartTwo123" + ending;
+      assert.equal(redactRpcError(input, rpcSecrets(config)), new URL(url).origin + newline + "***" + expected);
+      if (ending.includes("429")) assert.match(describeScanError("CT", input, config), /节点限流[\s\S]*: HTTP 429/);
+    }
+  }
+});
+
+test("only the hex digits of single and double percent escapes are case insensitive", () => {
+  const config = { HOME: env.HOME, DRPC_KEY: "KeyWith123+Secret", ALCHEMY_API_KEY: "Ab+C/De" };
+  const secrets = rpcSecrets(config);
+  for (const encoded of ["KeyWith123%2BSecret", "KeyWith123%2bSecret", "KeyWith123%252BSecret", "KeyWith123%252bSecret",
+    "Ab%2BC%2FDe", "Ab%2bC%2fDe", "Ab%2bC%2FDe", "Ab%252BC%252FDe", "Ab%252bC%252fDe", "Ab%252BC%252fDe"]) {
+    assert.equal(redactRpcError("bad " + encoded + " " + encoded, secrets), "bad *** ***");
+    assert.equal(safeMessage(encoded, config), "***");
+  }
+  const other = "keyWith123%252bSecret Ab%2bc%2FDe %3a";
+  assert.equal(redactRpcError(other, secrets), other);
+});
+
+test("custom camel-case error and exception names survive unless configured as credentials", () => {
+  for (const name of ["TransactionNotFoundError", "RpcTransportDisconnectedException", "Http2ConnectionAbortedError"]) {
+    const original = Object.assign(new Error("bad " + ankr), { name });
+    const clean = redactedRpcException(original, env, [ankr]);
+    assert.equal(clean.name, name);
+    assert.equal(clean.message, "bad https://rpc.ankr.com");
+    assert.equal(redactRpcError(name + ": retry", []), name + ": retry");
+    assert.equal(redactRpcError(name, [name]), "***");
+  }
+});
 
 test("newlines start independent RPC URLs and diagnostics, including the probe rate limit marker", () => {
   const first = "https://rpc.ankr.com/bsc/K";
