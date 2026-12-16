@@ -29,6 +29,10 @@ assert.deepEqual(small.percentages, [
 const standard = tradeAmountPresets(500, 500, 3);
 assert.deepEqual(standard.fixed, [50, 100, 200]);
 assert.deepEqual(standard.percentages.map(p => p.amount), [125, 250, 375, 500]);
+const raised = tradeAmountPresets(5000, 4303.81, 5);
+assert.deepEqual(raised.fixed, [50, 100, 200, 500]);
+assert.deepEqual(raised.percentages.map(p => p.amount), [1250, 2500, 3750, 5000]);
+assert.deepEqual(tradeAmountPresets(5000, 4303.81, 1).percentages.map(p => p.amount), [1075, 2151, 3227, 4303]);
 const limitedByBalance = tradeAmountPresets(500, 4.9, 2);
 assert.equal(limitedByBalance.capped, false);
 assert.deepEqual(limitedByBalance.percentages.map(p => p.amount), [2, 4, 7, 9]);
