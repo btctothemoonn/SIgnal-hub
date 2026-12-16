@@ -54,7 +54,7 @@ export function readerFor(chain: ProbeChain, env: EnvLike, fetchImpl: FetchLike,
   const rpc = scanRpc(chain, env);
   const attempts = Number(env.ONCHAIN_SCAN_RPC_ATTEMPTS ?? 1) || 1;
   const backoff = Number(env.ONCHAIN_SCAN_RPC_BACKOFF_MS);
-  return { rpc, reader: new ScanRpc(chain, rpc.url, fetchImpl, meter, { attempts, ...(Number.isFinite(backoff) && backoff >= 0 && env.ONCHAIN_SCAN_RPC_BACKOFF_MS?.trim() ? { backoffMs: backoff } : {}) }) };
+  return { rpc, reader: new ScanRpc(chain, rpc.url, fetchImpl, meter, { env, attempts, ...(Number.isFinite(backoff) && backoff >= 0 && env.ONCHAIN_SCAN_RPC_BACKOFF_MS?.trim() ? { backoffMs: backoff } : {}) }) };
 }
 
 export type ChainTick = {

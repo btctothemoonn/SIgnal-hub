@@ -158,7 +158,7 @@ async function enrichSources(chain: ProbeChain, base: LabelLookup, trace: TraceR
   const safes = new Map<string, SafeInfo>();
   for (const a of safeCandidates(trace)) {
     try {
-      const info = await probeSafe(chain, a, { rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: fetchImpl });
+      const info = await probeSafe(chain, a, { env, rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: fetchImpl });
       if (info) safes.set(a, info);
     } catch { /* not decisive; leave unlabelled */ }
   }
@@ -221,7 +221,7 @@ async function buildCard(row: CaseRow, ctx: {
   const needsEvidence = row.card?.verdictSource === "minimax" || getAlphaSummaryProviderCandidates(ctx.env).length > 0;
   let best: { card: ProbeCase; evidence?: string } | null = null;
   for (const { chain, address } of contracts) {
-    const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers);
+    const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers, ctx.env);
     const decimals = await reader.decimals(address);
     let totalSupply: number | null = null;
     try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }

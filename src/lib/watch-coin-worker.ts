@@ -10,7 +10,7 @@ import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts
 import type { PushEvent } from "./important-push-types.ts";
 import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs } from "./sgt-day.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchCoinStore } from "./watch-coin-store.ts";
-import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
+import { redactRpcError, redactedRpcException, rpcSecrets } from "./rpc-error.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -100,11 +100,13 @@ function labeler(coin: WatchCoinConfig, resolve: Resolver, holders: readonly str
 
 // Keep the original range/retry classifier input independent of the logging policy.
 function isRangeLimit(error: unknown) {
-  const text = (error instanceof Error ? error.message : String(error))
-    .replace(/(key|token|apikey)=[^&\s]+/gi, "$1=…")
-    .replace(/\/[0-9a-f]{24,}/gi, "/…")
-    .slice(0, 200);
-  return RANGE_LIMIT.test(text) && !/rate|429|credits/i.test(text);
+  try {
+    const text = (error instanceof Error ? error.message : String(error))
+      .replace(/(key|token|apikey)=[^&\s]+/gi, "$1=…")
+      .replace(/\/[0-9a-f]{24,}/gi, "/…")
+      .slice(0, 200);
+    return RANGE_LIMIT.test(text) && !/rate|429|credits/i.test(text);
+  } catch { return false; }
 }
 
 async function getJson<T>(fetchImpl: FetchLike, url: string): Promise<T> {
@@ -113,7 +115,7 @@ async function getJson<T>(fetchImpl: FetchLike, url: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-function rpcClient(endpoints: readonly string[], fetchImpl: FetchLike) {
+function rpcClient(endpoints: readonly string[], fetchImpl: FetchLike, env: EnvLike) {
   return async function rpc<T>(method: string, params: unknown[]): Promise<T> {
     let lastError: unknown = new Error("no rpc endpoint");
     for (const url of endpoints) {
@@ -130,7 +132,7 @@ function rpcClient(endpoints: readonly string[], fetchImpl: FetchLike) {
         return body.result as T;
       } catch (error) { lastError = error; }
     }
-    throw Object.assign(new Error(redactRpcError(lastError, rpcSecrets(process.env, endpoints))), {
+    throw Object.assign(redactedRpcException(lastError, env, endpoints), {
       rangeLimit: method === "eth_getLogs" && isRangeLimit(lastError),
     });
   };
@@ -791,8 +793,8 @@ export async function runWatchCoinCycle(input: {
   // Usage meter (rpc-local-meter.ts): counts each RPC attempt, passes calls and results through unchanged.
   const bscFetch = meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "bsc" });
   const chain: Chain = {
-    live: rpcClient([...archiveEndpoints, ...coin.chain.rpc], bscFetch),
-    archive: archiveEndpoints.length ? rpcClient(archiveEndpoints, bscFetch) : null,
+    live: rpcClient([...archiveEndpoints, ...coin.chain.rpc], bscFetch, env),
+    archive: archiveEndpoints.length ? rpcClient(archiveEndpoints, bscFetch, env) : null,
   };
   const rpc = chain.live;
   const key = coin.symbol;
@@ -847,7 +849,7 @@ export async function runWatchCoinCycle(input: {
       return value;
     });
     if (coin.ethereum) {
-      const eth = rpcClient(ethereumRpc(coin, env), meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "ethereum" }));
+      const eth = rpcClient(ethereumRpc(coin, env), meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "ethereum" }), env);
       await step("lockups", async () => {
         const previous = store.readSnapshot<LockupState[]>(key, "lockups")?.value ?? null;
         const current = await refreshLockups(coin, eth);

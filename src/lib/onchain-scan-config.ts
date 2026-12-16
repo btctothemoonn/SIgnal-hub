@@ -211,7 +211,12 @@ export function safeMessage(error: unknown, secrets?: readonly (string | null | 
 
 /** Secrets of this process that must never appear in stored or pushed text. */
 export function knownSecrets(env: EnvLike) {
-  return [...rpcSecrets(env), pushConfig(env).secret];
+  const secrets = rpcSecrets(env);
+  try {
+    const { secret } = pushConfig(env);
+    if (secret) secrets.push(secret);
+  } catch { /* The default push secret path may also need an unavailable home directory. */ }
+  return secrets;
 }
 
 export function scanDataDir(env: EnvLike) {

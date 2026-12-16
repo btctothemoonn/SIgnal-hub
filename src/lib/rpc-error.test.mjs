@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ChainReader } from "./altcoin-probe-chain.ts";
@@ -9,8 +10,8 @@ import { probeSafe } from "./altcoin-probe-safe.ts";
 import { describeScanError, openProbeStore, readProbeSnapshot } from "./altcoin-probe-worker.ts";
 import { applyOnchainIngest, openOnchainDb, readOnchainSnapshot } from "./onchain-scan-ingest.ts";
 import { ONCHAIN_PUSH_VERSION } from "./onchain-scan-types.ts";
-import { ScanRpc } from "./onchain-scan-rpc.ts";
-import { safeMessage } from "./onchain-scan-runner.ts";
+import { RpcError, ScanRpc } from "./onchain-scan-rpc.ts";
+import { readerFor, safeMessage } from "./onchain-scan-runner.ts";
 import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import { openWatchCoinStore } from "./watch-coin-store.ts";
 import { getWatchCoinData } from "./watch-coin-view.ts";
@@ -20,6 +21,118 @@ const ankr = "https://rpc.ankr.com/bsc/AnkrKey_Z-91";
 const blockpi = "https://bsc.blockpi.network/v1/rpc/BlockPi-Key_29";
 const drpc = "https://lb.drpc.org/ogrpc?network=bsc&dkey=dRpc_7#secret";
 const env = { HOME: "/nonexistent", WATCH_COIN_BSC_RPC: ankr + "," + blockpi, PROBE_ETH_RPC: drpc, ONCHAIN_SCAN_BASE_RPC: "short_9" };
+
+test("unknown token fallback preserves chain identifiers, system codes and ordinary words", () => {
+  const diagnostics = [
+    "tx 0x" + "abcdef01".repeat(8) + " reverted",
+    "contract 0x742d35Cc6634C0532925a3b844Bc454e4438f44e failed",
+    "ERR_HTTP2_SESSION_CLOSED UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "abcdefghijklmnopqrstuvwxyz".slice(0, 12).repeat(3),
+  ].join(" ");
+  assert.equal(redactRpcError(diagnostics, []), diagnostics);
+  for (const token of ["mqKu2HY7_cLA8938iFbvRWMvJF", "b94381af870d8d284ca19efd", "YtRpsvUmJINhAzjeQmlGLxBw"]) {
+    assert.equal(redactRpcError("bad " + token, []), "bad ***");
+  }
+  const configured = "0x" + "aa".repeat(32);
+  assert.equal(redactRpcError(configured, [configured]), "***");
+});
+
+test("known credentials exclude short userinfo and public route labels, and cover inner path keys", () => {
+  const keys = rpcSecrets({ HOME: env.HOME, DRPC_KEY: "abc",
+    WATCH_COIN_BASE_RPC: "https://a:b@1rpc.io/bnb,https://rpc.example/api",
+    PROBE_BSC_RPC: "https://rpc.example.com/mainnet/testnet/api/jsonrpc/public/ws/wss,https://rpc.example.com/v1/SecretSeg123/ws",
+    ONCHAIN_SCAN_ETH_RPC: "https://rpc.ankr.com/eth/plainword/ws",
+  }, ["https://bsc.blockpi.network/v1/rpc/anotherkey/ws", "https://rpc.test/v2/morekeys/eth", "https://rpc.test/v3/thirdkey/eth"]);
+  assert.ok(keys.every(k => k.length >= 6));
+  const publicText = "swap bnb on bsc failed api mainnet testnet jsonrpc public ws wss abc";
+  assert.equal(redactRpcError(publicText, [...keys, "a", "b", "bnb"]), publicText);
+  assert.equal(redactRpcError("SecretSeg123 plainword anotherkey morekeys thirdkey", keys), "*** *** *** *** ***");
+  const key = "abc+def/:@";
+  const encoded = encodeURIComponent(key);
+  assert.equal(redactRpcError(key + " " + encoded, rpcSecrets({ DRPC_API_KEY: key })), "*** ***");
+});
+
+test("encoded, escaped, scheme-less and line-wrapped RPC URLs keep the host only", () => {
+  const values = [
+    "https://rpc.ankr.com/bsc/SecretK", "https://bsc.blockpi.network/v1/rpc/SecretK",
+    "https://eth-mainnet.g.alchemy.com/v2/SecretK", "https://lb.drpc.org/ogrpc?network=bsc&dkey=SecretK",
+    "https://bsc-rpc.publicnode.com/path/SecretK", "wss://lb.drpc.org/eth?key=SecretK",
+  ];
+  for (const url of values) {
+    const { host, origin } = new URL(url);
+    for (const variant of [encodeURIComponent(url), url.replaceAll("/", "\\/"), url.replaceAll("/", "\\u002f")]) {
+      assert.equal(redactRpcError("bad " + variant, []), "bad " + origin);
+    }
+    assert.equal(redactRpcError(url.split("://")[1], []), host);
+  }
+  for (const value of ["%3Fnetwork%3Dbsc%26dkey%3DSecretK", "dkey=SecretK", "dkey\\u003dSecretK",
+    "dkey%3dSecretK", "/v1/rpc/SecretK", "/v3/SecretK"]) {
+    assert.doesNotMatch(redactRpcError(value, []), /SecretK/);
+  }
+  for (const newline of ["\n", "\r\n  "]) {
+    const clean = redactRpcError("https://rpc.ankr.com/bsc/MySecret" + newline + "PartTwo123 failed", []);
+    assert.match(clean, /rpc\.ankr\.com/);
+    assert.doesNotMatch(clean, /MySecret|PartTwo123/);
+    assert.match(clean, / failed$/);
+  }
+});
+
+test("URL redaction preserves enclosing punctuation and IPv6 brackets", () => {
+  for (const [open, close] of [["(", ")"], ["'", "'"], ["[", "]"], ["{", "}"], ["('", "'),"]]) {
+    assert.equal(redactRpcError(open + ankr + close + " end", []), open + "https://rpc.ankr.com" + close + " end");
+  }
+  assert.equal(redactRpcError("http://[::1]", []), "http://[::1]");
+  assert.equal(redactRpcError("[http://[::1]:8080/path]", []), "[http://[::1]:8080]");
+});
+
+test("failed conversions and secret discovery never expose the original error or escape the boundary", () => {
+  const fail = () => { throw new Error("SecretK"); };
+  for (const error of [Object.create(null), { toString: fail }, Object.defineProperty(new Error(), "message", { get: fail })]) {
+    assert.equal(redactRpcError(error), "[redaction failed]");
+  }
+  assert.equal(redactRpcError("SecretK", new Proxy([], { get: fail })), "[redaction failed]");
+  const broken = Object.defineProperty({ DRPC_KEY: "SecretK" }, "HOME", { get: fail });
+  assert.equal(redactRpcError("failed SecretK", rpcSecrets(broken)), "failed ***");
+  assert.doesNotThrow(() => rpcSecrets(new Proxy({}, { get: fail })));
+});
+
+test("unavailable home directory still allows configured keys and typed scanner errors", async (t) => {
+  const mock = t.mock.method(os, "homedir", () => { throw new Error("no home"); });
+  syncBuiltinESMExports();
+  try {
+    const injected = { DRPC_KEY: "InjectedKey", PROBE_ETH_RPC: ankr };
+    assert.equal(redactRpcError("InjectedKey AnkrKey_Z-91", rpcSecrets(injected)), "*** ***");
+    const fetcher = async () => Response.json({ error: { code: 429, message: "limit InjectedKey" } });
+    assert.equal(safeMessage("limit InjectedKey", injected), "limit ***");
+    const scanner = new ScanRpc("bsc", ankr, fetcher, { reserve() {}, failure() {} }, { env: injected });
+    await assert.rejects(scanner.latest(), error => error instanceof RpcError && error.transient &&
+      error.kind === "rate_limit" && error.message.endsWith("limit ***"));
+    assert.ok(mock.mock.callCount() >= 2);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("explicit env reaches RPC readers, preserves exception names and scanner retry classification", async () => {
+  const injected = { HOME: env.HOME, DRPC_KEY: "InjectedKey", ONCHAIN_SCAN_BSC_RPC: "https://node.test" };
+  for (const name of ["TimeoutError", "AbortError"]) {
+    const fetcher = async () => { throw new DOMException("failed InjectedKey", name); };
+    const expected = { name, message: "failed ***" };
+    await assert.rejects(new ChainReader("bsc", [ankr], fetcher, 200, undefined, injected).latest(), expected);
+    await assert.rejects(probeSafe("bsc", "0x" + "1".repeat(40), { fetcher, env: injected }), expected);
+  }
+  let attempts = 0;
+  const fetcher = async () => Response.json({ error: { code: 429, message: "limit InjectedKey" } });
+  const meter = { reserve() { attempts++; }, failure() {} };
+  const { reader } = readerFor("bsc", { ...injected, ONCHAIN_SCAN_RPC_ATTEMPTS: "2", ONCHAIN_SCAN_RPC_BACKOFF_MS: "0" }, fetcher, meter);
+  await assert.rejects(reader.latest(), { kind: "rate_limit", transient: true, message: "bsc eth_blockNumber rpc 429: limit ***" });
+  assert.equal(attempts, 2);
+  const error = Object.defineProperty({ code: 429 }, "message", { get() { throw new Error("InjectedKey"); } });
+  const badReply = async () => ({ ok: true, json: async () => ({ error }) });
+  await assert.rejects(new ScanRpc("bsc", ankr, badReply, meter).latest(), error =>
+    error instanceof RpcError && error.kind === "rate_limit" && error.message.endsWith("[redaction failed]"));
+});
 
 test("market opportunity worker redacts thrown errors and completed-cycle arrays in JSON logs", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "rpc-logs-"));
