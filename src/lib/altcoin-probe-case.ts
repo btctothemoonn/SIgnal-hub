@@ -259,7 +259,7 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
   const amountUsd = total * price;
   const recipients = addrs.length > 1 ? `${addrs.length} 个地址` : `地址 ${short(addrs[0])}`;
   return {
-    ...common, tag: "提币新地址",
+    ...common, tag: "提币新地址", withdrawal: true,
     headline: mixed ? `${recipients}共提出 ${wan(total)}枚（${exchanges}）` : `${recipients}从 ${exchanges} 提出 ${wan(total)}枚`,
     detail: `${big.length} 笔 · ≈ ${usdWan(amountUsd)}${supplyPct(total)}`,
     amountTokens: total, amountUsd, amountTone: "neutral",
@@ -270,11 +270,11 @@ export function buildProbeCase(input: CaseInput): ProbeCase | null {
     ],
     path: big.map(w => ({ transfers: [{...w.transfer, creditedAmount: w.amount}], fromMs: w.atMs, toMs: w.atMs, from: exName(w), to: `地址 ${short(w.to)}`, amount: w.amount, amountText: wan(w.amount), highlight: true })),
     markers: big.slice(0, 8).map(w => ({ atMs: w.atMs, amount: w.amount, text: `${hm(w.atMs)} ${exName(w)} → ${short(w.to)} ${wan(w.amount)}` })),
-    why: ["币从交易所 **提到未标注地址**", addrs.length > 1 ? `分散到 **${addrs.length} 个地址**` : "集中到 **一个地址**", "提币通常是囤币或场外交割，不是直接卖压",
+    why: ["币从交易所 **提到未标注地址**", addrs.length > 1 ? `分散到 **${addrs.length} 个地址**` : "集中到 **一个地址**", "仅凭提币无法判断后续用途",
       ...(inferredAmount ? [`其中 **${wan(inferredAmount)}枚** 的转出钱包仅有 **跨链推断** 标签，交易所身份待核实`] : [])],
     next: ["接收地址会不会 **再转回交易所**", "是否 **继续提币**", "解锁与项目方动向"],
     verdict: mixed ? `${input.symbol} 有 ${wan(total)}枚转到未标注地址（${exchanges}），推断部分待核实`
-      : `${input.symbol} 有 ${wan(total)}枚（约 ${usdWan(amountUsd)}）从 ${exchanges} 提到未标注地址，偏囤币信号`,
+      : `${input.symbol} 有 ${wan(total)}枚（约 ${usdWan(amountUsd)}）从 ${exchanges} 提到未标注地址，用途待核实`,
   };
 }
 

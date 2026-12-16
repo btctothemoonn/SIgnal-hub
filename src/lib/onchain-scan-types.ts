@@ -32,7 +32,11 @@ export type OnchainEvent = {
   symbol: string;
   chain: ProbeChain;
   contract: string;
+  /** On-chain start, scanner recognition and HK acceptance are distinct clocks. */
   firstSeenMs: number;
+  firstDetectedMs?: number | null;
+  firstReceivedMs?: number | null;
+  historicalBackfill?: boolean | null;
   updatedMs: number;
   headline: string;
   /** Kind-specific numbers (dispersal: recipients, distributed, follow-ups, sub-wallet balances; multisig: safes, exchanges). */
@@ -140,6 +144,8 @@ export function eventProblem(e: unknown): string | null {
   if (!["dispersal", "multisig"].includes(e.kind as string)) return "bad event kind";
   if (!CHAINS.has(e.chain as string) || !isStr(e.symbol, 30) || !isStr(e.contract, 42)) return "bad event chain";
   if (!isNum(e.firstSeenMs) || !isNum(e.updatedMs)) return "bad event time";
+  if (e.firstDetectedMs != null && (!isNum(e.firstDetectedMs) || Number(e.firstDetectedMs) < 0)) return "bad detection time";
+  if (e.historicalBackfill != null && typeof e.historicalBackfill !== "boolean") return "bad backfill flag";
   if (!isStr(e.headline, PUSH_LIMITS.maxHeadlineChars)) return "bad event headline";
   if (!isObj(e.facts) || Object.keys(e.facts).length > 80) return "bad event facts";
   for (const v of Object.values(e.facts)) if (!(v === null || typeof v === "boolean" || isNum(v) || isStr(v, PUSH_LIMITS.maxFactChars))) return "bad event fact";

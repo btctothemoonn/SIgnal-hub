@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { runWithAiProviderFallback } from "./ai-provider-fallback.ts";
 import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
+import { linkDispersals } from "./altcoin-probe-dispersal.ts";
 import { buildProbeCase, CASE_RULES, shouldPush } from "./altcoin-probe-case.ts";
 import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike } from "./altcoin-probe-chain.ts";
 import { createLabelLookup, openProbeLabelDb } from "./altcoin-probe-labels.ts";
@@ -106,7 +107,8 @@ export function readProbeSnapshot(nowMs = Date.now(), store?: ProbeStore): Probe
   const own = !store;
   const s = store ?? openProbeStore();
   try {
-    const cases = s.openCases(nowMs).map(r => r.card).filter((c): c is ProbeCase => !!c).sort((a, b) => b.amountUsd - a.amountUsd);
+    const cases = s.openCases(nowMs).map(r => r.card && linkDispersals(s.db, r.card))
+      .filter((c): c is ProbeCase => !!c).sort((a, b) => b.amountUsd - a.amountUsd);
     return {
       generatedAtMs: Number(s.meta("generatedAt") ?? 0) || nowMs,
       dayVerdict: cases.length ? s.meta(PROBE_ATTRIBUTION_VERSION + ":dayVerdict") : null,
@@ -225,12 +227,13 @@ async function buildCard(row: CaseRow, ctx: {
     const trace = lookup === labelled ? first : traceTransfers(chain, transfers, lookup);
     const source = trace.flows[0]?.sources[0];
     const hl = source ? await hyperliquidPosition(source, asset, ctx.fetchImpl) : null;
-    const card = buildProbeCase({
+    const base = buildProbeCase({
       symbol: asset, chain, contract: address, trigger: row.trigger, nowMs: ctx.nowMs, openedAtMs: row.openedAtMs, price,
       change24hPct: ctx.change24h.get(row.perp) ?? 0, totalSupply, closes: tokenCloses, trace, positioning, hlPosition: hl,
       activeReceipts: await activeReceipts(reader, trace, transfers, price),
       coverage: unsupportedNote ? [unsupportedNote] : [],
     });
+    const card = base && linkDispersals(ctx.store.db, base);
     if (card && (!best || betterProbeCard(card, best.card))) {
       // Do not retain one chain's full trace while reading the next chain or awaiting the model.
       best = { card, evidence: needsEvidence ? modelEvidence(card, trace) : undefined };
@@ -249,7 +252,7 @@ async function buildCard(row: CaseRow, ctx: {
 
 /** Across chains: a pushable card first, then non-大额转入, then verified over 待核实-only, then the bigger amount. */
 export function betterProbeCard(a: ProbeCase, b: ProbeCase) {
-  const key = (c: ProbeCase) => [Number(shouldPush(c)), Number(c.tag !== "大额转入"), Number(!c.unverifiedSource), c.amountUsd];
+  const key = (c: ProbeCase) => [Number(shouldPush(c)), Number(c.tag !== "大额转入" || !!c.dispersals), Number(!c.unverifiedSource), c.amountUsd];
   const ka = key(a), kb = key(b);
   for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i] > kb[i];
   return false;
@@ -263,19 +266,19 @@ export function describeScanError(symbol: string, error: unknown) {
 }
 
 function canRewrite(card: ProbeCase) {
-  return card.tag !== "大额转入" && card.tag !== "交易所内部归集" && !card.unverifiedSource;
+  return (card.tag !== "大额转入" || !!card.dispersals) && card.tag !== "交易所内部归集" && !card.unverifiedSource;
 }
 
 function modelEvidence(card: ProbeCase, trace: TraceResult) {
   if (!canRewrite(card)) return;
   // The per-wallet qualification must survive the model layer, including mixed-grade withdrawals.
-  if (card.tag === "提币新地址" && card.path.some(leg =>
+  if ((card.tag === "提币新地址" || card.dispersals) && card.path.some(leg =>
     leg.transfers?.some(t => trace.nodes.get(t.from)?.entity?.source === "inferred"))) return;
 
   // Compare exact chain evidence, not a rounded headline. The mixed card only displays pending totals,
   // so include the underlying senders, recipients, reasons and log identities before discarding the trace.
   const hash = createHash("sha256").update(JSON.stringify([
-    card.chain, card.contract, card.tag, card.headline, card.amountTokens, card.pending, card.stats[1],
+    card.chain, card.contract, card.tag, card.headline, card.amountTokens, card.pending, card.stats[1], ...(card.dispersals ? [card.dispersals] : []),
   ]));
   for (const leg of card.path) hash.update(JSON.stringify(leg));
   for (const landing of trace.pending) hash.update(JSON.stringify(landing));
@@ -289,9 +292,11 @@ export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchL
   const providers = getAlphaSummaryProviderCandidates(env);
   if (!providers.length) return card;
   const facts = { symbol: card.symbol, tag: card.tag, headline: card.headline, detail: card.detail, change24hPct: card.change24hPct,
-    path: card.path.map(p => `${p.from} → ${p.to} ${p.amountText}`), derivatives: card.derivatives, ruleWhy: card.why, ruleNext: card.next };
+    dispersals: card.dispersals, path: card.path.map(p => `${p.from} → ${p.to} ${p.amountText}`), derivatives: card.derivatives, ruleWhy: card.why, ruleNext: card.next };
   const prompt = [
     "你是链上异动分析员。只根据下面 JSON 里的事实写，不得编造任何数字、地址、人名或事件；不给买卖建议。",
+    ...(card.dispersals ? ["分发是提币后的子流水，严禁与提币金额相加。说明已分发和源地址余额，不能推断囤币或新地址。"]
+      : card.tag === "提币新地址" ? ["只描述提币，不推断新地址或囤币动机。"] : []),
     "返回 JSON：{\"verdict\":\"一句话判断（≤40字）\",\"why\":[\"3条依据，每条≤30字，可用**加粗**\"],\"next\":[\"3条接下来看，每条≤30字\"]}",
     JSON.stringify(facts),
   ].join("\n");
@@ -309,6 +314,7 @@ export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchL
         return parseAi(payload.choices?.[0]?.message?.content ?? "");
       },
     });
+    if ((card.dispersals || card.tag === "提币新地址") && /囤币|新地址/.test(JSON.stringify(value))) return card;
     return { ...card, verdict: value.verdict, why: value.why, next: value.next, verdictSource: "minimax" };
   } catch { return card; }
 }
