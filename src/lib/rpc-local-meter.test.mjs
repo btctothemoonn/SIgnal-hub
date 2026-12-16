@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
-  ANKR_CREDITS_PER_CALL, classifyRpcProvider, estimateRpcUnits, isRateLimitError, meterRpcFetch, readLocalRpcUsage,
+  ANKR_CREDITS_PER_CALL, ChildWriter, classifyRpcProvider, estimateRpcUnits, isRateLimitError, meterRpcFetch, readLocalRpcUsage,
   rpcBodyOutcome, RpcLocalMeter, rpcLocalMeter, rpcLocalUsageDbPath, rpcMethods, startRpcLocalMeter, stopRpcLocalMeter,
 } from "./rpc-local-meter.ts";
 import { ChainReader } from "./altcoin-probe-chain.ts";
@@ -95,6 +95,12 @@ test("outcomes follow the request shape and the calling client's own parse", () 
   // ChainReader batch: any array passes (items are re-read singly); anything else fails.
   assert.equal(rpcBodyOutcome([{ id: 1, result: null }, { id: 2, error: { code: -32000, message: "x" } }], BATCH), "ok");
   assert.equal(rpcBodyOutcome([], BATCH), "ok");
+  // Review R2 #2: a null item makes loadHeaders throw (r.id) and move on; a rate-limited item is limited.
+  assert.equal(rpcBodyOutcome([null], BATCH), "failure");
+  assert.equal(rpcBodyOutcome([{ id: 1, result: {} }, undefined], BATCH), "failure");
+  assert.equal(rpcBodyOutcome([{ id: 1, result: null }, { id: 2, error: { code: 429, message: "x" } }], BATCH), "limited");
+  assert.equal(rpcBodyOutcome([null, { id: 2, error: { code: -32005, message: "too many requests" } }], BATCH), "limited");
+  assert.equal(rpcBodyOutcome([{ id: 2, error: { code: 3, message: "execution reverted: rate limit" } }], BATCH), "ok");
   assert.equal(rpcBodyOutcome({ id: 1, result: "0x1" }, BATCH), "failure");
   assert.equal(rpcBodyOutcome({ error: { code: 429, message: "slow down" } }, BATCH), "limited");
 });
@@ -180,11 +186,11 @@ test("a failed write keeps calls and results unchanged, logs one line without se
   const written = [];
   const writer = {
     async write(buckets) {
-      if (broken) return { ok: false, reason: "SQLITE_IOERR" };
+      if (broken) return { status: "not_written", reason: "SQLITE_IOERR" };
       written.push(...buckets);
-      return { ok: true };
+      return { status: "written" };
     },
-    async close() {},
+    abandon() {},
   };
   const meter = meterAt(root, clock, { log: line => lines.push(line), writer });
   const ankr = `https://rpc.ankr.com/bsc/${KEY}`;
@@ -204,7 +210,7 @@ test("a failed write keeps calls and results unchanged, logs one line without se
   assert.equal(written.length, 1);
 });
 
-test("the real writer thread reports a disk failure as one secret-free line", async () => {
+test("the real writer process reports a disk failure as one secret-free line", async () => {
   const root = tempRoot();
   mkdirSync(join(root, "market-alerts"));
   chmodSync(join(root, "market-alerts"), 0o500);
@@ -245,13 +251,13 @@ test("a locked database never stalls the event loop; the write lands once the lo
   const maxLate = Math.max(...lateness);
   console.log(`# timer lateness while locked: max ${maxLate.toFixed(2)} ms over ${lateness.length} ticks`);
   assert.ok(maxLate < 10, `5 ms timer ran ${maxLate.toFixed(1)} ms late`);
-  assert.equal(await pending, true, "the writer thread waited for the lock, then wrote");
+  assert.equal(await pending, true, "the writer process waited for the lock, then wrote");
   assert.equal(rows(meter.path)[0].calls, 2);
   await meter.drain(2000);
 });
 
 test("drain writes the rest within its limit and drops it after; process.exit does no I/O", async () => {
-  const hang = { closed: false, write: () => new Promise(() => {}), async close() { this.closed = true; } };
+  const hang = { closed: false, write: () => new Promise(() => {}), abandon() { this.closed = true; } };
   const stuck = meterAt(tempRoot(), { now: DAY1 }, { writer: hang });
   stuck.begin("https://bsc-rpc.publicnode.com", rpcBody("eth_call"), { consumer: "watch-coin", chain: "bsc" });
   const started = performance.now();
@@ -282,6 +288,73 @@ console.log(await stopRpcLocalMeter());
   const exited = run(abrupt, "exit");
   assert.equal(exited.status, 3, exited.stderr);
   assert.equal(existsSync(join(abrupt, "market-alerts")), false, "no exit-time write");
+});
+
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const waitFor = async (check, ms) => { const end = performance.now() + ms; while (!check() && performance.now() < end) await new Promise(r => setTimeout(r, 10)); return check(); };
+
+test("a stuck write never holds the stop past its one deadline (review R2 #1)", async () => {
+  const root = tempRoot();
+  const path = rpcLocalUsageDbPath({ SIGNAL_HUB_RUNTIME_DIR: root });
+  const writer = new ChildWriter(path, { fault: "stall" });
+  rpcLocalMeter.start(path, { writer });
+  rpcLocalMeter.begin("https://bsc-rpc.publicnode.com", rpcBody("eth_call"), { consumer: "watch-coin", chain: "bsc" });
+  const inflight = rpcLocalMeter.flush();
+  assert.ok(await waitFor(() => writer.pid !== null, 2000));
+  const pid = writer.pid;
+  await new Promise(r => setTimeout(r, 300)); // the child is now inside its transaction, blocked
+  rpcLocalMeter.begin("https://bsc-rpc.publicnode.com", rpcBody("eth_call"), { consumer: "watch-coin", chain: "bsc" });
+  const started = performance.now();
+  assert.equal(await stopRpcLocalMeter(500), false);
+  const took = performance.now() - started;
+  console.log(`# stopRpcLocalMeter(500) with a stuck write returned in ${took.toFixed(0)} ms`);
+  assert.ok(took < 650, `took ${took.toFixed(0)} ms`);
+  assert.ok(await waitFor(() => !alive(pid), 2000), "the stuck writer was killed");
+  assert.equal(await inflight, false);
+  assert.equal(rpcLocalMeter.droppedCalls, 1, "the killed write's counts are dropped, not replayed");
+  assert.deepEqual(rpcLocalMeter.pendingBuckets(), []);
+  assert.equal(rows(path).length, 0, "the killed transaction left nothing behind");
+
+  // Whole process: the default 2 s stop with a stuck write ends the process within the deadline plus a margin.
+  const script = join(tempRoot(), "stall.mjs");
+  writeFileSync(script, `import { ChildWriter, rpcLocalMeter, stopRpcLocalMeter } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "rpc-local-meter.ts")).href)};
+const path = process.argv[2] + "/x.sqlite";
+const writer = new ChildWriter(path, { fault: "stall" });
+rpcLocalMeter.start(path, { writer });
+rpcLocalMeter.begin("https://rpc.ankr.com/bsc/x", '{"method":"eth_call"}', { consumer: "watch-coin", chain: "bsc" });
+void rpcLocalMeter.flush();
+await new Promise(r => setTimeout(r, 300));
+const t0 = performance.now();
+const ok = await stopRpcLocalMeter();
+console.log(JSON.stringify({ ok, ms: Math.round(performance.now() - t0), pid: writer.pid }));
+`);
+  const t0 = performance.now();
+  const child = spawnSync(process.execPath, [...process.execArgv, "--no-warnings", script, tempRoot()], { encoding: "utf8", timeout: 20_000 });
+  const wall = performance.now() - t0;
+  assert.equal(child.status, 0, child.stderr);
+  const out = JSON.parse(child.stdout.trim());
+  console.log(`# default stop with a stuck write: stop ${out.ms} ms, whole process ${wall.toFixed(0)} ms`);
+  assert.equal(out.ok, false);
+  assert.ok(out.ms >= 1900 && out.ms < 2150, `stop took ${out.ms} ms`);
+  assert.ok(wall < 4000, `process lived ${wall.toFixed(0)} ms`);
+});
+
+test("a writer that dies after COMMIT and before answering is never replayed (review R2 #3)", async () => {
+  const root = tempRoot();
+  const path = join(root, "market-alerts", "rpc-local-usage.sqlite");
+  const lines = [];
+  const meter = meterAt(root, { now: DAY1 }, { log: line => lines.push(line), writer: new ChildWriter(path, { fault: "crash-after-commit" }) });
+  const ankr = `https://rpc.ankr.com/bsc/${KEY}`;
+  const reader = new ChainReader("bsc", [ankr], meterRpcFetch(async () => json({ jsonrpc: "2.0", id: 1, result: "0x2a" }), { consumer: "altcoin-probe", chain: "bsc" }, meter));
+  assert.equal(await reader.latest(), 42);
+  assert.equal(await meter.flush(), false, "no answer: outcome unknown");
+  assert.equal(rows(path)[0].calls, 1, "the commit did land");
+  assert.deepEqual(meter.pendingBuckets(), [], "so the counts are not put back");
+  assert.equal(meter.droppedCalls, 1);
+  assert.equal(JSON.parse(lines[0]).reason, "writer_exit");
+  assert.equal(await meter.flush(), true);
+  assert.equal(rows(path)[0].calls, 1, "one RPC stays one row count (was 2 in the review)");
+  await meter.drain(2000);
 });
 
 test("an off meter is a pure pass-through: same response object, no counting", async () => {
@@ -327,6 +400,40 @@ test("a batch-shaped answer to a single call fails that node once and falls back
   await assert.rejects(response.json(), TypeError, "a second read is the caller's own error");
   const base = meter.pendingBuckets().find(b => b.chain === "base");
   assert.deepEqual([base.calls, base.failures], [2, 1], "one failure per attempt, never two");
+});
+
+const HASH5 = `0x${"ab".repeat(32)}`;
+const header5 = { number: "0x5", timestamp: "0x6553f100", hash: HASH5 };
+function headerNode(batchAnswer) {
+  return async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (Array.isArray(body)) return json(url.includes("ankr") ? batchAnswer : body.map(r => ({ jsonrpc: "2.0", id: r.id, result: header5 })));
+    return json({ jsonrpc: "2.0", id: body.id, result: header5 });
+  };
+}
+
+test("a [null] batch answer fails that node once and the headers come from the next one (review R2 #2)", async () => {
+  const meter = meterAt(tempRoot(), { now: DAY1 });
+  const urls = [`https://rpc.ankr.com/bsc/${KEY}`, "https://bsc-rpc.publicnode.com"];
+  const reader = new ChainReader("bsc", urls, meterRpcFetch(headerNode([null]), { consumer: "altcoin-probe", chain: "bsc" }, meter));
+  await reader.loadHeaders(new Map([[5, HASH5]]));
+  assert.equal(await reader.blockTime(5), 0x6553f100 * 1000);
+  const byProvider = Object.fromEntries(meter.pendingBuckets().map(b => [b.provider, b]));
+  assert.deepEqual([byProvider.ankr.calls, byProvider.ankr.failures, byProvider.ankr.limited], [1, 1, 0]);
+  assert.deepEqual([byProvider.publicnode.calls, byProvider.publicnode.failures], [1, 0]);
+});
+
+test("a 429 item inside a batch is limited, once, even though the item is re-read singly (review R2 #2)", async () => {
+  const meter = meterAt(tempRoot(), { now: DAY1 });
+  const urls = [`https://rpc.ankr.com/bsc/${KEY}`, "https://bsc-rpc.publicnode.com"];
+  const answer = [{ jsonrpc: "2.0", id: 5, error: { code: 429, message: "Too Many Requests" } }];
+  const reader = new ChainReader("bsc", urls, meterRpcFetch(headerNode(answer), { consumer: "altcoin-probe", chain: "bsc" }, meter));
+  await reader.loadHeaders(new Map([[5, HASH5]]));
+  assert.equal(await reader.blockTime(5), 0x6553f100 * 1000);
+  const [ankr, ...others] = meter.pendingBuckets();
+  assert.equal(ankr.provider, "ankr");
+  assert.deepEqual([ankr.calls, ankr.failures, ankr.limited], [2, 1, 1], "batch attempt limited; the single re-read was fine");
+  assert.equal(others.length, 0, "the batch array was accepted, so no fallback to the second node");
 });
 
 test("watch-coin and altcoin-probe hooks feed the worker-wide meter when it is started", async () => {
