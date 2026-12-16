@@ -9,27 +9,35 @@ import {
   Clock3,
   Database,
   Flame,
+  Gauge,
   Info,
   RefreshCw,
-  ShieldCheck,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import type { RpcUsage } from "@/lib/rpc-usage-reader";
 import {
   buildQuotaCardModel,
+  buildRowVisuals,
+  buildSharedBudgetModel,
   formatCompactNumber,
-  formatCountdown,
   formatCount,
+  formatCountdown,
+  formatCu,
+  formatRatioPercentage,
   formatRelativeAge,
   formatRu,
+  formatUnitCount,
   formatUtcStamp,
   summarizeRpcNodes,
+  type ErrorRateBadge,
   type QuotaCardModel,
   type QuotaTone,
+  type RowQuotaVisual,
 } from "@/lib/rpc-quota-view";
 
-const TABLE_FIELDS = ["今日", "本月", "报错", "其中 429", "触发熔断", "最近成功"] as const;
+const TABLE_FIELDS = ["今日", "本月", "报错", "429", "熔断", "最近成功"] as const;
 
 type TonePalette = {
   text: string;
@@ -40,18 +48,28 @@ type TonePalette = {
   dot: string;
 };
 
-function getTonePalette(tone: QuotaTone, primaryAccent = false): TonePalette {
+function getTonePalette(tone: QuotaTone | "info" | "accent", primaryAccent = false): TonePalette {
+  if (tone === "info") {
+    return {
+      text: "text-info",
+      badge: "border-info/30 bg-info/10 text-info",
+      bar: "bg-info/80",
+      stroke: "var(--info)",
+      glow: "from-info/[0.08] via-info/[0.02] to-transparent",
+      dot: "bg-info",
+    };
+  }
+  if (tone === "accent" || (tone === "healthy" && primaryAccent)) {
+    return {
+      text: "text-accent",
+      badge: "border-accent/30 bg-accent-soft text-accent",
+      bar: "bg-accent",
+      stroke: "var(--accent)",
+      glow: "from-accent/[0.09] via-accent/[0.02] to-transparent",
+      dot: "bg-accent",
+    };
+  }
   if (tone === "healthy") {
-    if (primaryAccent) {
-      return {
-        text: "text-accent",
-        badge: "border-accent/30 bg-accent-soft text-accent",
-        bar: "bg-accent",
-        stroke: "var(--accent)",
-        glow: "from-accent/[0.09] via-accent/[0.02] to-transparent",
-        dot: "bg-accent",
-      };
-    }
     return {
       text: "text-success",
       badge: "border-success/30 bg-success-soft text-success",
@@ -91,14 +109,23 @@ function getTonePalette(tone: QuotaTone, primaryAccent = false): TonePalette {
   };
 }
 
+function errorRateTextClass(tone: ErrorRateBadge["tone"]) {
+  if (tone === "healthy") return "text-success";
+  if (tone === "critical") return "text-danger";
+  if (tone === "warning") return "text-warning";
+  return "text-muted";
+}
+
 function QuotaRingGauge({
   model,
   palette,
   label,
+  compact = false,
 }: {
   model: QuotaCardModel;
   palette: TonePalette;
   label: string;
+  compact?: boolean;
 }) {
   const radius = 44;
   const circumference = 2 * Math.PI * radius;
@@ -128,7 +155,9 @@ function QuotaRingGauge({
     <div
       role="img"
       aria-label={ariaLabel}
-      className="relative flex h-[96px] w-[96px] shrink-0 items-center justify-center sm:h-[108px] sm:w-[108px]"
+      className={`relative flex shrink-0 items-center justify-center ${
+        compact ? "h-[88px] w-[88px] sm:h-[94px] sm:w-[94px]" : "h-[96px] w-[96px] sm:h-[108px] sm:w-[108px]"
+      }`}
     >
       <svg
         viewBox="0 0 108 108"
@@ -182,6 +211,8 @@ function QuotaSpotlightCard({
   heroCaption,
   usedLabel,
   totalLabel,
+  unit = "RU",
+  compact = false,
   model,
   primaryAccent,
   icon,
@@ -194,9 +225,11 @@ function QuotaSpotlightCard({
   heroCaption: string;
   usedLabel: string;
   totalLabel: string;
+  unit?: "RU" | "CU";
+  compact?: boolean;
   model: QuotaCardModel;
   primaryAccent?: boolean;
-  icon: "package" | "grant";
+  icon: "package" | "grant" | "budget";
   footerLines: Array<{
     key: string;
     icon: "clock" | "calendar" | "info";
@@ -239,7 +272,13 @@ function QuotaSpotlightCard({
               <span
                 className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${palette.badge}`}
               >
-                {icon === "package" ? <Sparkles size={14} /> : <ShieldCheck size={14} />}
+                {icon === "package" ? (
+                  <Sparkles size={14} />
+                ) : icon === "budget" ? (
+                  <Gauge size={14} />
+                ) : (
+                  <ShieldCheck size={14} />
+                )}
               </span>
               <h2 className="truncate text-sm font-bold text-foreground sm:text-[15px]">
                 {title}
@@ -263,21 +302,23 @@ function QuotaSpotlightCard({
               <span className="text-xs font-semibold text-muted">{heroCaption}</span>
               {compactRemaining && (
                 <span className="rounded-md bg-workspace-surface-raised px-1.5 py-0.5 text-[11px] font-semibold text-muted tabular-nums">
-                  ≈ {compactRemaining} RU
+                  ≈ {compactRemaining} {unit}
                 </span>
               )}
             </div>
 
-            <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+            <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
               <strong
-                className={`break-all text-3xl font-extrabold leading-none tracking-tight tabular-nums sm:text-[2.125rem] ${
-                  model.kind === "missing" ? "text-muted" : palette.text
-                }`}
+                className={`font-extrabold leading-none tracking-tight tabular-nums ${
+                  compact
+                    ? "text-2xl xl:text-[1.75rem]"
+                    : "break-all text-3xl sm:text-[2.125rem]"
+                } ${model.kind === "missing" ? "text-muted" : palette.text}`}
               >
                 {model.remaining == null ? "未统计" : formatCount(model.remaining)}
               </strong>
               {model.remaining != null && (
-                <span className="text-sm font-bold text-muted">RU</span>
+                <span className="text-sm font-bold text-muted">{unit}</span>
               )}
             </div>
 
@@ -286,21 +327,21 @@ function QuotaSpotlightCard({
                 <>
                   {totalLabel}{" "}
                   <span className="font-semibold text-foreground/85">
-                    {formatRu(model.total)}
+                    {formatUnitCount(model.total, unit)}
                   </span>
                   {compactTotal ? ` (${compactTotal})` : ""}
                 </>
               ) : model.kind === "unbounded" ? (
                 "已采到余量样本，暂无经审核的套餐总额配置"
               ) : model.kind === "zero-cap" ? (
-                `${totalLabel} 0 RU`
+                `${totalLabel} 0 ${unit}`
               ) : (
                 "暂未读取到有效本地快照"
               )}
             </p>
           </div>
 
-          <QuotaRingGauge model={model} palette={palette} label={title} />
+          <QuotaRingGauge model={model} palette={palette} label={title} compact={compact} />
         </div>
 
         {/* High-contrast horizontal progress bar with dual percentage readout */}
@@ -365,12 +406,12 @@ function QuotaSpotlightCard({
               className={`mt-0.5 truncate font-bold ${
                 model.kind === "missing" ? "text-muted" : palette.text
               }`}
-              title={formatRu(model.remaining)}
+              title={formatUnitCount(model.remaining, unit)}
             >
               {model.remaining == null ? "未统计" : formatCount(model.remaining)}
             </dd>
             <dd className="text-[10px] text-muted">
-              {model.remainingPct != null ? `${model.remainingPctText} 剩余` : "RU"}
+              {model.remainingPct != null ? `${model.remainingPctText} 剩余` : unit}
             </dd>
           </div>
 
@@ -378,7 +419,7 @@ function QuotaSpotlightCard({
             <dt className="text-[11px] font-medium text-muted">{usedLabel}</dt>
             <dd
               className="mt-0.5 truncate font-bold text-foreground"
-              title={formatRu(model.used)}
+              title={formatUnitCount(model.used, unit)}
             >
               {model.used == null ? "未统计" : formatCount(model.used)}
             </dd>
@@ -393,12 +434,12 @@ function QuotaSpotlightCard({
             <dt className="text-[11px] font-medium text-muted">{totalLabel}</dt>
             <dd
               className="mt-0.5 truncate font-bold text-foreground"
-              title={formatRu(model.total)}
+              title={formatUnitCount(model.total, unit)}
             >
               {model.total == null ? "未配置" : formatCount(model.total)}
             </dd>
             <dd className="text-[10px] text-muted">
-              {compactTotal ? `≈ ${compactTotal} RU` : model.total != null ? "RU" : "无上限数据"}
+              {compactTotal ? `≈ ${compactTotal} ${unit}` : model.total != null ? unit : "无上限数据"}
             </dd>
           </div>
         </dl>
@@ -444,6 +485,65 @@ function QuotaSpotlightCard({
         })}
       </div>
     </article>
+  );
+}
+
+function RowQuotaBar({ visual }: { visual: RowQuotaVisual }) {
+  const palette = getTonePalette(visual.tone, visual.kind === "quota" && visual.tone === "healthy");
+  const isBarActive = visual.kind === "quota" || visual.kind === "share";
+
+  if (visual.kind === "inactive") {
+    return (
+      <div className="flex items-center justify-between gap-2 text-xs text-muted lg:block">
+        <span className="font-medium text-muted">{visual.primaryLabel}</span>
+        <span className="text-[11px] text-muted/85 lg:mt-0.5 lg:block">{visual.secondaryLabel}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-w-0 space-y-1.5 text-left" aria-label={visual.ariaLabel}>
+      <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+        <span
+          className={`font-semibold leading-tight ${
+            isBarActive ? palette.text : "text-muted"
+          }`}
+        >
+          {visual.primaryLabel}
+        </span>
+        <span className="shrink-0 text-[10px] font-medium text-muted lg:hidden">
+          {visual.secondaryLabel}
+        </span>
+      </div>
+
+      <div
+        role="progressbar"
+        aria-label={visual.ariaLabel}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={isBarActive ? Math.round(visual.fillPct * 10) / 10 : undefined}
+        className="relative h-1.5 w-full overflow-hidden rounded-full bg-foreground/[0.08]"
+      >
+        {isBarActive ? (
+          <div
+            className={`h-full rounded-full transition-[width] duration-500 ease-out ${palette.bar}`}
+            style={{ width: `${Math.max(0, Math.min(100, visual.fillPct))}%` }}
+          />
+        ) : visual.kind === "unconfigured" || visual.kind === "unbounded_empty" ? (
+          <div
+            className="h-full w-full opacity-35"
+            style={{
+              backgroundImage:
+                "repeating-linear-gradient(90deg, var(--muted) 0, var(--muted) 4px, transparent 4px, transparent 8px)",
+            }}
+          />
+        ) : null}
+      </div>
+
+      <div className="hidden text-[11px] leading-tight text-muted lg:block">
+        {visual.secondaryLabel}
+      </div>
+    </div>
   );
 }
 
@@ -584,9 +684,24 @@ export function RpcUsagePanel() {
     [data],
   );
 
+  const heroBudget = useMemo(
+    () => (data?.scanBudget ? buildSharedBudgetModel(data.scanBudget, "month") : null),
+    [data],
+  );
+
+  const rowBudget = useMemo(
+    () => buildSharedBudgetModel(data?.scanBudget, period),
+    [data, period],
+  );
+
   const summary = useMemo(
     () => (data ? summarizeRpcNodes(data, period) : null),
     [data, period],
+  );
+
+  const rowVisuals = useMemo(
+    () => (data && planModel ? buildRowVisuals(data, period, planModel, rowBudget) : null),
+    [data, period, planModel, rowBudget],
   );
 
   if (failed && !data) {
@@ -619,7 +734,7 @@ export function RpcUsagePanel() {
     );
   }
 
-  if (!data || !planModel || !grantModel || !summary) {
+  if (!data || !planModel || !grantModel || !summary || !rowVisuals) {
     return <LoadingSkeleton />;
   }
 
@@ -630,8 +745,22 @@ export function RpcUsagePanel() {
 
   const blockpiBurnText =
     summary.blockpiToday != null || summary.blockpiMonth != null
-      ? `今日消耗 ${formatRu(summary.blockpiToday)} · 本月累计 ${formatRu(summary.blockpiMonth)}`
+      ? `今日消耗 ${formatRu(summary.blockpiToday)}${summary.blockpiTodayPct ? ` (${summary.blockpiTodayPct.text})` : ""} · 本月累计 ${formatRu(summary.blockpiMonth)}${summary.blockpiMonthPct ? ` (${summary.blockpiMonthPct.text})` : ""}`
       : null;
+
+  const showSharedBudgetCard = Boolean(data.scanBudget?.hasNonPublic && heroBudget);
+  const scanBudgetAge = formatRelativeAge(data.scanBudget?.at, data.now);
+  const scanTodayPct = formatRatioPercentage(data.scanBudget?.today?.used, data.scanBudget?.today?.cap);
+  const scanBudgetBurnText = data.scanBudget
+    ? data.scanBudget.today
+      ? `今日 ${formatCu(data.scanBudget.today.used)} / ${formatCount(data.scanBudget.today.cap)}${scanTodayPct ? ` (${scanTodayPct.text})` : ""}${data.scanBudget.month ? ` · 本月累计 ${formatCu(data.scanBudget.month.used)}` : ""}`
+      : data.scanBudget.month
+        ? `本月累计 ${formatCu(data.scanBudget.month.used)}`
+        : null
+    : null;
+
+  const blockpiActiveValue = period === "today" ? summary.blockpiToday : summary.blockpiMonth;
+  const blockpiActivePct = period === "today" ? summary.blockpiTodayPct : summary.blockpiMonthPct;
 
   return (
     <div className="space-y-5 pb-10 tabular-nums">
@@ -662,15 +791,20 @@ export function RpcUsagePanel() {
         </button>
       </div>
 
-      {/* Hero Section: Glanceable Remaining Quota & Percentage Spotlight */}
-      <section aria-label="BlockPI 套餐和本地授权" className="grid gap-4 lg:grid-cols-2">
+      {/* Hero Section: Glanceable Remaining Quota & Self-Budget Spotlight */}
+      <section
+        aria-label="RPC 套餐额度与自设预算"
+        className={`grid gap-4 ${showSharedBudgetCard ? "lg:grid-cols-3" : "lg:grid-cols-2"}`}
+      >
         <QuotaSpotlightCard
           testId="rpc-quota-card-blockpi"
           title="BlockPI · 套餐剩余额度"
-          subtitle="香港 BTW · BSC 主力节点（套餐余量样本）"
+          subtitle="BSC 归档节点 · 套餐余量样本"
           heroCaption="当前剩余额度"
           usedLabel="已用"
           totalLabel="套餐总额"
+          unit="RU"
+          compact={showSharedBudgetCard}
           model={planModel}
           primaryAccent
           icon="package"
@@ -698,11 +832,13 @@ export function RpcUsagePanel() {
 
         <QuotaSpotlightCard
           testId="rpc-quota-card-grant"
-          title="香港 BTW · 本地授权名义余量"
+          title="BlockPI · 本地授权名义余量"
           subtitle="按授权上限扣除累计记账，不按月重置"
           heroCaption="当前名义余量"
           usedLabel="已扣减"
           totalLabel="授权上限"
+          unit="RU"
+          compact={showSharedBudgetCard}
           model={grantModel}
           icon="grant"
           footerLines={[
@@ -719,6 +855,40 @@ export function RpcUsagePanel() {
             },
           ]}
         />
+
+        {showSharedBudgetCard && heroBudget && data.scanBudget && (
+          <QuotaSpotlightCard
+            testId="rpc-quota-card-budget"
+            title="多链扫描 · 自设预算剩余"
+            subtitle="BSC / ETH / Base 三链共用自设 CU 上限（非账号套餐总额）"
+            heroCaption={heroBudget.slicePeriod === "today" ? "今日自设预算剩余" : "本月自设预算剩余"}
+            usedLabel={heroBudget.slicePeriod === "today" ? "今日已用" : "本月已用"}
+            totalLabel={heroBudget.slicePeriod === "today" ? "三链日上限" : "三链月上限"}
+            unit="CU"
+            compact={showSharedBudgetCard}
+            model={heroBudget.model}
+            icon="budget"
+            burnMeta={scanBudgetBurnText}
+            footerLines={[
+              {
+                key: "scan-at",
+                icon: "clock",
+                text: `快照 ${formatUtcStamp(data.scanBudget.at)} UTC · 满 2 小时过期`,
+                pill: scanBudgetAge
+                  ? {
+                      label: scanBudgetAge,
+                      tone: data.scanBudget.expired ? "warning" : "neutral",
+                    }
+                  : null,
+              },
+              {
+                key: "scope",
+                icon: "info",
+                text: `已切付费/自定义链：${data.scanBudget.chains.join(" / ")}，三链共用预算不拆分。`,
+              },
+            ]}
+          />
+        )}
       </section>
 
       {/* Mid Overview KPI Strip */}
@@ -728,7 +898,7 @@ export function RpcUsagePanel() {
       >
         <div className="rounded-2xl border border-line bg-panel p-4">
           <div className="flex items-center justify-between text-xs font-semibold text-muted">
-            <span>活跃采集节点</span>
+            <span>活跃节点 / 提供商</span>
             <Database size={14} className="text-accent" />
           </div>
           <div className="mt-2 flex items-baseline gap-1.5">
@@ -739,7 +909,7 @@ export function RpcUsagePanel() {
           </div>
           <p className="mt-1 text-[11px] text-muted">
             {summary.staleCount > 0 ? (
-              <span className="font-semibold text-warning">{summary.staleCount} 节点已过期</span>
+              <span className="font-semibold text-warning">{summary.staleCount} 项快照已过期</span>
             ) : (
               "全部在线节点新鲜"
             )}
@@ -754,15 +924,14 @@ export function RpcUsagePanel() {
           </div>
           <div className="mt-2 flex items-baseline gap-1">
             <strong className="truncate text-2xl font-extrabold tracking-tight text-foreground">
-              {period === "today"
-                ? formatCount(summary.blockpiToday)
-                : formatCount(summary.blockpiMonth)}
+              {formatCount(blockpiActiveValue)}
             </strong>
-            {(period === "today" ? summary.blockpiToday : summary.blockpiMonth) != null && (
+            {blockpiActiveValue != null && (
               <span className="text-xs font-semibold text-muted">RU</span>
             )}
           </div>
           <p className="mt-1 truncate text-[11px] text-muted">
+            {blockpiActivePct ? `占套餐 ${blockpiActivePct.text} · ` : ""}
             {period === "today"
               ? `本月累计 ${formatRu(summary.blockpiMonth)}`
               : `今日消耗 ${formatRu(summary.blockpiToday)}`}
@@ -771,19 +940,25 @@ export function RpcUsagePanel() {
 
         <div className="rounded-2xl border border-line bg-panel p-4">
           <div className="flex items-center justify-between text-xs font-semibold text-muted">
-            <span>Orca 公共节点 ({periodLabel})</span>
+            <span>
+              {summary.hasNonPublicChain
+                ? `多链扫描调用 (${periodLabel})`
+                : `公共节点调用 (${periodLabel})`}
+            </span>
             <Activity size={14} className="text-info" />
           </div>
           <div className="mt-2 flex items-baseline gap-1">
             <strong className="truncate text-2xl font-extrabold tracking-tight text-foreground">
-              {formatCount(summary.orcaCalls)}
+              {formatCount(summary.hasNonPublicChain ? summary.scanCalls : summary.publicCalls)}
             </strong>
-            {summary.orcaCalls != null && (
+            {(summary.hasNonPublicChain ? summary.scanCalls : summary.publicCalls) != null && (
               <span className="text-xs font-semibold text-muted">次</span>
             )}
           </div>
           <p className="mt-1 text-[11px] text-muted">
-            无配额上限 · {summary.orcaActiveChains} 条链正常采集
+            {summary.hasNonPublicChain
+              ? `三链共用自设 CU 预算 · ${summary.scanActiveChains} 条链正常采集`
+              : `无配额上限 · ${summary.publicActiveChains} 条链正常采集`}
           </p>
         </div>
 
@@ -816,10 +991,20 @@ export function RpcUsagePanel() {
               <span className="text-xs font-semibold text-muted">次报错</span>
             )}
           </div>
-          <p className="mt-1 text-[11px] text-muted">
-            {summary.failures != null
-              ? `429 限流 ${formatCount(summary.limited)} · 熔断 ${formatCount(summary.opens)}`
-              : "暂无报错周期统计"}
+          <p className="mt-1 truncate text-[11px] text-muted">
+            {summary.failures != null ? (
+              <>
+                {summary.errorRate ? (
+                  <span className={`font-semibold ${errorRateTextClass(summary.errorRate.tone)}`}>
+                    {summary.errorRate.label}
+                  </span>
+                ) : null}
+                {summary.errorRate ? " · " : ""}
+                429 {formatCount(summary.limited)} · 熔断 {formatCount(summary.opens)}
+              </>
+            ) : (
+              "暂无报错周期统计"
+            )}
           </p>
         </div>
       </section>
@@ -836,10 +1021,10 @@ export function RpcUsagePanel() {
 
           <div
             role="group"
-            aria-label="报错与熔断统计周期"
+            aria-label="占比与报错统计周期"
             className="inline-flex items-center gap-1 rounded-xl border border-line bg-panel p-1 text-xs"
           >
-            <span className="px-2 text-[11px] font-medium text-muted">报错与熔断</span>
+            <span className="px-2 text-[11px] font-medium text-muted">占比与报错</span>
             {(["today", "month"] as const).map((p) => {
               const active = p === period;
               return (
@@ -861,27 +1046,26 @@ export function RpcUsagePanel() {
           </div>
         </div>
 
-        <div className="lg:overflow-hidden lg:rounded-2xl lg:border lg:border-line lg:bg-panel">
+        <div className="lg:overflow-x-auto lg:rounded-2xl lg:border lg:border-line lg:bg-panel">
           <table className="block w-full text-sm lg:table">
             <thead className="hidden border-b border-line bg-workspace-surface-raised/50 text-right text-xs font-semibold text-muted lg:table-header-group">
               <tr>
-                <th className="px-5 py-3.5 text-left">节点 / 来源</th>
+                <th className="px-4 py-3.5 text-left">节点 / 提供商</th>
+                <th className="w-[172px] px-3 py-3.5 text-left">额度 / 占比</th>
                 {TABLE_FIELDS.map((field) => (
-                  <th key={field} className="px-3 py-3.5">
+                  <th key={field} className="whitespace-nowrap px-2.5 py-3.5">
                     {field}
                   </th>
                 ))}
-                <th className="px-5 py-3.5">快照 / 记录起点</th>
+                <th className="whitespace-nowrap px-4 py-3.5">快照 / 起点</th>
               </tr>
             </thead>
             <tbody className="grid gap-3 sm:grid-cols-2 lg:table-row-group lg:divide-y lg:divide-line">
               {data.rows.map((row) => {
                 const stats = row[period];
+                const visual = rowVisuals.get(row.id)!;
                 const isInactive = !row.unit;
                 const stateStyle = rowStateClass(row.state);
-                const isBlockpi = row.name === "BlockPI";
-                const isOrcaPublic = row.source === "Orca 公共节点";
-                const blockpiBadgePalette = getTonePalette(planModel.tone, true);
 
                 const todayText = row.today
                   ? `${formatCount(row.today.calls)} ${row.unit}`
@@ -898,6 +1082,8 @@ export function RpcUsagePanel() {
                   {
                     label: TABLE_FIELDS[0],
                     text: todayText,
+                    sub: visual.todaySubLabel,
+                    subClass: "text-muted",
                     toneClass:
                       todayText === "未统计"
                         ? "text-xs font-normal text-muted"
@@ -906,6 +1092,8 @@ export function RpcUsagePanel() {
                   {
                     label: TABLE_FIELDS[1],
                     text: monthText,
+                    sub: visual.monthSubLabel,
+                    subClass: "text-muted",
                     toneClass:
                       monthText === "未统计"
                         ? "text-xs font-normal text-muted"
@@ -914,6 +1102,8 @@ export function RpcUsagePanel() {
                   {
                     label: TABLE_FIELDS[2],
                     text: formatCount(failuresVal),
+                    sub: visual.errorRate?.label ?? null,
+                    subClass: visual.errorRate ? errorRateTextClass(visual.errorRate.tone) : "text-muted",
                     toneClass:
                       failuresVal == null
                         ? "text-xs font-normal text-muted"
@@ -924,6 +1114,8 @@ export function RpcUsagePanel() {
                   {
                     label: TABLE_FIELDS[3],
                     text: formatCount(limitedVal),
+                    sub: null,
+                    subClass: "text-muted",
                     toneClass:
                       limitedVal == null
                         ? "text-xs font-normal text-muted"
@@ -934,6 +1126,8 @@ export function RpcUsagePanel() {
                   {
                     label: TABLE_FIELDS[4],
                     text: formatCount(opensVal),
+                    sub: null,
+                    subClass: "text-muted",
                     toneClass:
                       opensVal == null
                         ? "text-xs font-normal text-muted"
@@ -944,20 +1138,23 @@ export function RpcUsagePanel() {
                   {
                     label: TABLE_FIELDS[5],
                     text: lastSuccessText,
+                    sub: null,
+                    subClass: "text-muted",
                     toneClass: "text-xs font-normal text-muted",
                   },
                 ];
 
                 return (
                   <tr
-                    key={row.name}
-                    className={`grid grid-cols-3 gap-y-3 rounded-2xl border border-line bg-panel p-4 transition-colors lg:table-row lg:rounded-none lg:border-0 lg:bg-transparent lg:p-0 lg:hover:bg-workspace-surface-raised/50 ${
+                    key={row.id}
+                    data-testid={`rpc-row-${row.id}`}
+                    className={`grid grid-cols-3 gap-y-2.5 rounded-2xl border border-line bg-panel p-4 transition-colors lg:table-row lg:rounded-none lg:border-0 lg:bg-transparent lg:p-0 lg:hover:bg-workspace-surface-raised/50 ${
                       isInactive ? "opacity-70" : ""
                     }`}
                   >
                     <th
                       scope="row"
-                      className="col-span-3 text-left font-normal lg:px-5 lg:py-4"
+                      className="col-span-3 text-left font-normal lg:px-4 lg:py-3.5"
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-bold text-foreground">{row.name}</span>
@@ -967,49 +1164,57 @@ export function RpcUsagePanel() {
                           <span className={`h-1.5 w-1.5 rounded-full ${stateStyle.dot}`} />
                           {row.state}
                         </span>
-                        {isBlockpi && planModel.remainingPct != null && (
-                          <span
-                            className={`rounded-md border px-1.5 py-0.5 text-[11px] font-semibold ${blockpiBadgePalette.badge}`}
-                          >
-                            余 {planModel.remainingPctText}
-                          </span>
-                        )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
                         <span>{row.source}</span>
-                        {isOrcaPublic && (
-                          <span className="rounded bg-workspace-surface-raised px-1.5 py-0.5 text-[10px] font-medium text-muted">
-                            无配额上限
-                          </span>
-                        )}
                       </div>
+                      {row.accountingNote && (
+                        <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-workspace-surface-raised px-1.5 py-0.5 text-[10.5px] leading-snug text-muted">
+                          <Info size={11} className="shrink-0 opacity-75" />
+                          <span>{row.accountingNote}</span>
+                        </div>
+                      )}
                     </th>
+
+                    {/* Quota / Share Percentage Cell */}
+                    <td className="col-span-3 rounded-xl bg-workspace-surface-raised/55 px-3 py-2.5 lg:table-cell lg:rounded-none lg:bg-transparent lg:px-3 lg:py-3.5 lg:align-middle">
+                      <RowQuotaBar visual={visual.quotaCell} />
+                    </td>
 
                     {cells.map((cell, idx) => (
                       <td
                         key={cell.label}
-                        className={`lg:px-3 lg:py-4 lg:text-right ${
+                        className={`lg:px-2.5 lg:py-3.5 lg:text-right lg:align-middle ${
                           idx < 2
-                            ? "col-span-3 flex items-center justify-between rounded-lg bg-workspace-surface-raised/55 px-3 py-2 lg:table-cell lg:rounded-none lg:bg-transparent"
+                            ? "col-span-3 flex items-center justify-between gap-2 rounded-lg bg-workspace-surface-raised/55 px-3 py-2 lg:table-cell lg:rounded-none lg:bg-transparent"
                             : idx === 5
-                              ? "col-span-3 flex items-center justify-between border-t border-line/70 pt-2.5 lg:table-cell lg:border-0 lg:pt-4"
+                              ? "col-span-3 flex items-center justify-between border-t border-line/70 pt-2.5 lg:table-cell lg:border-0 lg:pt-3.5"
                               : "col-span-1 flex flex-col gap-0.5 lg:table-cell"
                         } ${isInactive ? "hidden lg:table-cell" : ""} ${cell.toneClass}`}
                       >
                         <span className="text-[11px] font-normal text-muted lg:hidden">
                           {cell.label}
                         </span>
-                        <span>{isInactive ? "—" : cell.text}</span>
+                        <div className="flex flex-col items-end lg:block">
+                          <span className="whitespace-nowrap">{isInactive ? "—" : cell.text}</span>
+                          {!isInactive && cell.sub && (
+                            <span
+                              className={`block whitespace-nowrap text-[10.5px] font-medium ${cell.subClass}`}
+                            >
+                              {cell.sub}
+                            </span>
+                          )}
+                        </div>
                       </td>
                     ))}
 
                     <td
-                      className={`col-span-3 text-xs leading-5 text-muted lg:px-5 lg:py-4 lg:text-right ${
+                      className={`col-span-3 text-xs leading-5 text-muted lg:px-4 lg:py-3.5 lg:text-right lg:align-middle ${
                         isInactive ? "hidden lg:table-cell" : ""
                       }`}
                     >
                       {row.at ? (
-                        <div>
+                        <div className="whitespace-nowrap">
                           <span className="lg:hidden">快照 </span>
                           <span className="text-foreground/80">{formatUtcStamp(row.at)}</span>
                         </div>
@@ -1018,9 +1223,11 @@ export function RpcUsagePanel() {
                       ) : (
                         "—"
                       )}
-                      {row.since && <div className="text-[11px]">自 {row.since} 起</div>}
+                      {row.since && <div className="whitespace-nowrap text-[11px]">自 {row.since} 起</div>}
                       {row.detailSince && row.since && row.detailSince > row.since && (
-                        <div className="text-[11px]">429 / 熔断自 {row.detailSince} 起</div>
+                        <div className="whitespace-nowrap text-[11px]">
+                          429 / 熔断自 {row.detailSince} 起
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -1037,15 +1244,18 @@ export function RpcUsagePanel() {
           <Info size={13} className="text-accent" />
           统计口径与过期说明
         </div>
-        <ul className="space-y-1 pl-4 list-disc marker:text-muted/60">
+        <ul className="list-disc space-y-1 pl-4 marker:text-muted/60">
           <li>
-            BlockPI 按香港 BTW 采集器保守记账，含 WS 通知和套餐检查，不含网站请求。套餐样本与本地记账独立。
+            BlockPI 按独立采集器保守记账（RU），含 WS 通知与套餐检查，暂不含站点自身回退调用；套餐余量样本与本地授权账本各自独立。
           </li>
           <li>
-            Orca 按链统计公共 RPC 调用（无配额上限），含重试，排除本地拒绝。报错按节点故障计，429 为其中的明确状态码；三链共用熔断，仅记在触发链。
+            多链扫描（BSC / ETH / Base）按链统计调用（含重试，排除本地拒绝）；当某链切换至 Alchemy 或自定义节点时，当月累计调用按链汇总，可能包含切换前公共节点的历史调用。
           </li>
           <li>
-            只累计有记录的时段。香港导出满 15 分钟、Orca 推送超过 2 小时标记过期，跨日或跨月缺少新快照时显示未统计。
+            「三链自设预算」展示 BSC / ETH / Base 三链共用的自设 CU 上限剩余比例，不代表第三方账号套餐总额，也不拆分为单链独立配额；公共节点无配额上限，百分比表示同周期调用占比与报错率。
+          </li>
+          <li>
+            只累计有记录的时段。BlockPI 导出快照满 15 分钟、多链扫描快照超过 2 小时标记过期，跨 UTC 日或跨月缺少新快照时显示未统计。
           </li>
         </ul>
       </footer>

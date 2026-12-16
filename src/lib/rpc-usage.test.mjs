@@ -26,12 +26,18 @@ test("meter keeps day 1 through a 31-day month, counts exact 429, shared opening
   const meter = new RpcMeter(store, { ...scanBudget(env), failureThreshold: 3 }, () => now);
   const before = buildPushPayload(store, meter, env, now);
   let hits = 0;
-  const rpc = new ScanRpc("bsc", "", async () => {
-    hits++;
-    if (hits === 1) return new Response("", { status: 429 });
-    if (hits === 2) return Response.json({ result: "0x10" });
-    return Response.json({ error: { code: 3, message: "revert" } });
-  }, meter, { attempts: 2, backoffMs: 0 });
+  const rpc = new ScanRpc(
+    "bsc",
+    "",
+    async () => {
+      hits++;
+      if (hits === 1) return new Response("", { status: 429 });
+      if (hits === 2) return Response.json({ result: "0x10" });
+      return Response.json({ error: { code: 3, message: "revert" } });
+    },
+    meter,
+    { attempts: 2, backoffMs: 0 },
+  );
   assert.equal(await rpc.latest(), 16);
   now++;
   await assert.rejects(rpc.latest());
@@ -61,7 +67,7 @@ function temp(t) {
   return root;
 }
 
-test("ingest validation, duplicate and older push, legacy status, independent failures and UTC rollover", t => {
+test("ingest validation, duplicate and older push, legacy status, independent failures and UTC rollover", (t) => {
   const root = temp(t);
   mkdirSync(join(root, "market-alerts"));
   const db = new DatabaseSync(join(root, "market-alerts/altcoin-probe.sqlite"));
@@ -70,7 +76,7 @@ test("ingest validation, duplicate and older push, legacy status, independent fa
   const meter = new RpcMeter(store, scanBudget(env), () => now);
   meter.reserve("base", ["test"]);
   const p = buildPushPayload(store, meter, env, now);
-  const send = v => applyOnchainIngest(db, JSON.stringify(v), now);
+  const send = (v) => applyOnchainIngest(db, JSON.stringify(v), now);
   for (const bad of [{ since: "2026-02-31" }, { month: {} }, { lastSuccessMs: now + 1 }, { extra: "x" }]) {
     const copy = structuredClone(p);
     Object.assign(copy.status.usage.totals.base, bad);
@@ -82,15 +88,22 @@ test("ingest validation, duplicate and older push, legacy status, independent fa
   assert.equal(send(p).status, 200);
   assert.equal(send(p).body.duplicate, true);
   assert.equal(send({ ...p, generatedAtMs: now - 1, batchId: "old-packet" }).body.stale, true);
+
   const first = readRpcUsage(now, root);
   assert.equal(first.rows.length, 6);
+  for (const row of first.rows) {
+    assert.equal(/香港|Orca/i.test(`${row.name} ${row.source} ${row.accountingNote ?? ""}`), false);
+  }
   assert.equal(first.rows[0].state, "未统计");
   assert.equal(first.rows[4].month.calls, 1);
   assert.equal(first.rows[4].today.failures, 0);
   assert.equal(first.rows[2].today, null);
+  assert.equal(first.scanBudget?.hasNonPublic, false);
   assert.equal(readRpcUsage(now + 1000, root).rows[4].today, null);
   assert.equal(readRpcUsage(now + 1000, root).rows[4].month, null);
+  assert.equal(readRpcUsage(now + 1000, root).scanBudget, null);
   assert.equal(readRpcUsage(now + day, root).rows[4].state, "已过期");
+
   delete p.status.usage.totals;
   assert.equal(send({ ...p, generatedAtMs: now + 1, batchId: "legacy-packet" }).status, 200);
   const legacy = readRpcUsage(now + 1, root).rows[4];
@@ -101,19 +114,102 @@ test("ingest validation, duplicate and older push, legacy status, independent fa
   store.db.close();
 });
 
-test("collector snapshot is numeric and atomic, locked ledger preserves prior export, expiry at six hours", t => {
+test("reader supports alchemy and custom modes with shared 3-chain CU self-cap and provider-switch caveat", (t) => {
+  const root = temp(t);
+  mkdirSync(join(root, "market-alerts"));
+  const db = new DatabaseSync(join(root, "market-alerts/altcoin-probe.sqlite"));
+  const store = openScanStore(":memory:");
+  const now = start + 15 * day + 3600_000;
+  const meter = new RpcMeter(store, scanBudget(env), () => now);
+  meter.reserve("bsc", ["eth_getLogs"]);
+  meter.reserve("ethereum", ["eth_call"]);
+  meter.reserve("base", ["eth_blockNumber"]);
+
+  const mixedEnv = {
+    ...env,
+    ALCHEMY_API_KEY: "alchemy_demo_key_12345678",
+    ONCHAIN_SCAN_BSC_RPC: "https://bsc-paid.example.com/v2/secret",
+  };
+  const payload = buildPushPayload(store, meter, mixedEnv, now);
+  // Simulate Base still on public while BSC is custom and ETH is alchemy.
+  payload.status.chains = payload.status.chains.map((c) =>
+    c.chain === "base" ? { ...c, mode: "public", host: "base-rpc.publicnode.com" } : c,
+  );
+  assert.equal(applyOnchainIngest(db, JSON.stringify(payload), now).status, 200);
+
+  const usage = readRpcUsage(now, root);
+  assert.equal(usage.rows.length, 7);
+  assert.equal(usage.scanBudget?.hasNonPublic, true);
+  assert.deepEqual(usage.scanBudget?.chains, ["BSC", "ETH"]);
+  assert.equal(usage.scanBudget?.today?.used, 96);
+  assert.equal(usage.scanBudget?.today?.cap, 300_000);
+  assert.equal(usage.scanBudget?.today?.remaining, 299_904);
+  assert.equal(usage.scanBudget?.month?.used, 96);
+  assert.equal(usage.scanBudget?.month?.cap, 9_000_000);
+
+  const sharedRow = usage.rows.find((r) => r.id === "shared-cu-budget");
+  assert.ok(sharedRow);
+  assert.equal(sharedRow.name, "三链自设预算");
+  assert.equal(sharedRow.unit, "CU");
+  assert.equal(sharedRow.quotaKind, "shared_budget");
+  assert.match(sharedRow.accountingNote ?? "", /非第三方账号套餐总额/);
+  assert.equal(sharedRow.today?.calls, 96);
+  assert.equal(sharedRow.month?.calls, 96);
+
+  const bscRow = usage.rows.find((r) => r.id === "chain:bsc");
+  assert.ok(bscRow);
+  assert.equal(bscRow.provider, "custom");
+  assert.equal(bscRow.quotaKind, "shared_chain");
+  assert.match(bscRow.source, /bsc-paid\.example\.com/);
+  assert.match(bscRow.accountingNote ?? "", /切换前公共节点调用/);
+
+  const ethRow = usage.rows.find((r) => r.id === "chain:ethereum");
+  assert.ok(ethRow);
+  assert.equal(ethRow.provider, "alchemy");
+  assert.equal(ethRow.quotaKind, "shared_chain");
+  assert.match(ethRow.source, /Alchemy/);
+  assert.match(ethRow.accountingNote ?? "", /切换前公共节点调用/);
+
+  const baseRow = usage.rows.find((r) => r.id === "chain:base");
+  assert.ok(baseRow);
+  assert.equal(baseRow.provider, "public");
+  assert.equal(baseRow.quotaKind, "unbounded");
+  assert.equal(baseRow.accountingNote, null);
+
+  // Across UTC midnight (same month): today budget clears, month budget stays available.
+  const nextDay = readRpcUsage(now + day, root);
+  assert.equal(nextDay.scanBudget?.today, null);
+  assert.equal(nextDay.scanBudget?.month?.used, 96);
+  assert.equal(nextDay.rows.find((r) => r.id === "shared-cu-budget")?.state, "已过期");
+
+  // Across UTC month rollover: both today and month clear even when non-public chains exist.
+  const nextMonth = readRpcUsage(start + 31 * day, root);
+  assert.equal(nextMonth.scanBudget?.today, null);
+  assert.equal(nextMonth.scanBudget?.month, null);
+  assert.equal(nextMonth.rows.find((r) => r.id === "shared-cu-budget")?.state, "已过期");
+
+  for (const row of usage.rows) {
+    assert.equal(/香港|Orca/i.test(`${row.name} ${row.source} ${row.accountingNote ?? ""}`), false);
+  }
+
+  db.close();
+  store.db.close();
+});
+
+test("collector snapshot is numeric and atomic, locked ledger preserves prior export, expiry at six hours", (t) => {
   const root = temp(t);
   const dir = join(root, ".hermes/btw-shadow/muse-gap");
   mkdirSync(dir, { recursive: true });
   const db = new DatabaseSync(join(dir, "bsc.sqlite3"));
-  const at = Math.floor(Date.now()/1000);
+  const at = Math.floor(Date.now() / 1000);
   db.exec(`CREATE TABLE meter(provider,day,units);
-    INSERT INTO meter VALUES('BLOCKPI',${Math.floor(at/86400)},17),('ANKR',1,999);
+    INSERT INTO meter VALUES('BLOCKPI',${Math.floor(at / 86400)},17),('ANKR',1,999);
     CREATE TABLE package_sample(checked,remaining,accounted,ceiling);
     INSERT INTO package_sample VALUES(${at},120,10,100);
     CREATE TABLE grant_pi(id,checked,accounted,ceiling,until_s);
     INSERT INTO grant_pi VALUES(1,${at},10,100,${at + 86400});`);
-  const run = () => spawnSync("python3", ["scripts/export-rpc-usage.py", root], { env: { HOME: root, PATH: process.env.PATH } });
+  const run = () =>
+    spawnSync("python3", ["scripts/export-rpc-usage.py", root], { env: { HOME: root, PATH: process.env.PATH } });
   assert.equal(run().status, 0);
   const file = join(root, "rpc-blockpi.json");
   const data = readFileSync(file, "utf8");
@@ -132,17 +228,19 @@ test("collector snapshot is numeric and atomic, locked ledger preserves prior ex
   assert.equal(readRpcUsage(deadline + 60_000, root).sample, null);
 });
 
-test("route checks admin session before cached reads and never allows client caching", async t => {
-  const env = { ADMIN_PASSWORD: randomUUID(), ADMIN_SESSION_SECRET: randomUUID(), SIGNAL_HUB_RUNTIME_DIR: temp(t) };
+test("route checks admin session before cached reads and never allows client caching", async (t) => {
+  const envVars = { ADMIN_PASSWORD: randomUUID(), ADMIN_SESSION_SECRET: randomUUID(), SIGNAL_HUB_RUNTIME_DIR: temp(t) };
   const saved = process.env;
-  process.env = { ...saved, ...env };
-  t.after(() => { process.env = saved; });
-  const get = value => GET({ cookies: { get: () => ({ value }) } });
-  const response = get(createAdminSessionToken(env));
+  process.env = { ...saved, ...envVars };
+  t.after(() => {
+    process.env = saved;
+  });
+  const get = (value) => GET({ cookies: { get: () => ({ value }) } });
+  const response = get(createAdminSessionToken(envVars));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   assert.equal((await response.json()).rows.length, 6);
-  for (const token of [undefined, "bad", createAdminSessionToken(env, 0)]) {
+  for (const token of [undefined, "bad", createAdminSessionToken(envVars, 0)]) {
     const rejected = get(token);
     assert.equal(rejected.status, 401);
     assert.equal(rejected.headers.get("Cache-Control"), "private, no-store");

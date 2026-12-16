@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildQuotaCardModel,
+  buildRowVisuals,
+  buildSharedBudgetModel,
   formatCompactNumber,
   formatCountdown,
+  formatErrorRate,
   formatQuotaPercentages,
+  formatRatioPercentage,
   formatRelativeAge,
   summarizeRpcNodes,
 } from "./rpc-quota-view.ts";
@@ -38,6 +42,24 @@ test("formatQuotaPercentages keeps exact boundaries and complementary remaining/
   const exactHalf = formatQuotaPercentages(25_000_000, 50_000_000);
   assert.equal(exactHalf.remainingPctText, "50%");
   assert.equal(exactHalf.usedPctText, "50%");
+});
+
+test("formatRatioPercentage and formatErrorRate handle edge cases without NaN", () => {
+  assert.equal(formatRatioPercentage(null, 100), null);
+  assert.equal(formatRatioPercentage(10, 0), null);
+  assert.deepEqual(formatRatioPercentage(0, 100), { pct: 0, fillPct: 0, text: "0%" });
+  assert.deepEqual(formatRatioPercentage(1, 50_000), { pct: 0.002, fillPct: 1, text: "<0.1%" });
+  assert.deepEqual(formatRatioPercentage(420, 690), { pct: 60.9, fillPct: 60.9, text: "60.9%" });
+  assert.deepEqual(formatRatioPercentage(125_000, 50_000_000), { pct: 0.3, fillPct: 0.3, text: "0.3%" });
+  assert.deepEqual(formatRatioPercentage(100, 100), { pct: 100, fillPct: 100, text: "100%" });
+  assert.deepEqual(formatRatioPercentage(120, 100), { pct: 120, fillPct: 100, text: "120%" });
+
+  assert.equal(formatErrorRate(null, 100), null);
+  assert.deepEqual(formatErrorRate(0, 0), { label: "无调用", tone: "neutral" });
+  assert.deepEqual(formatErrorRate(2, 0), { label: "跨日失败", tone: "warning" });
+  assert.deepEqual(formatErrorRate(0, 180), { label: "正常 100%", tone: "healthy" });
+  assert.deepEqual(formatErrorRate(2, 420), { label: "报错 0.5%", tone: "warning" });
+  assert.deepEqual(formatErrorRate(15, 100), { label: "报错 15%", tone: "critical" });
 });
 
 test("buildQuotaCardModel classifies healthy, warning, critical, depleted and expired states", () => {
@@ -128,34 +150,57 @@ test("formatCompactNumber, formatRelativeAge and formatCountdown format human-re
   assert.deepEqual(formatCountdown(now + 14 * 86_400_000, now), { label: "剩 14 天", tone: "neutral" });
 });
 
-test("summarizeRpcNodes aggregates active nodes, BlockPI burn, Orca calls and error telemetry", () => {
+test("summarizeRpcNodes and buildRowVisuals compute unified metrics, quota bars, share bars and error rates", () => {
+  const now = Date.parse("2026-12-16T08:00:00Z");
   const mock = {
     day: "2026-12-16",
     month: "2026-12",
-    now: Date.parse("2026-12-16T08:00:00Z"),
-    sample: { checked: Date.parse("2026-12-16T07:45:00Z"), remaining: 36_420_000 },
+    now,
+    sample: { checked: now - 15 * 60_000, remaining: 36_420_000 },
     plan: { total: 50_000_000, expires: Date.parse("2027-01-15T00:00:00Z") },
     grant: { ceiling: 10_000_000, until: Date.parse("2026-12-20T00:00:00Z"), left: 6_450_000 },
+    scanBudget: {
+      at: now - 10 * 60_000,
+      expired: false,
+      hasNonPublic: false,
+      chains: [],
+      modes: [],
+      hosts: [],
+      today: { used: 55_000, cap: 300_000, remaining: 245_000 },
+      month: { used: 1_650_000, cap: 9_000_000, remaining: 7_350_000 },
+    },
     sampleExpired: false,
     grantExpired: false,
     rows: [
       {
+        id: "blockpi",
         name: "BlockPI",
-        source: "香港 BTW · BSC",
+        source: "BSC 归档节点",
+        provider: "blockpi",
+        chain: "bsc",
+        host: null,
         unit: "RU",
         state: "已采集",
+        quotaKind: "plan",
+        accountingNote: null,
         since: "2026-12-01",
         detailSince: null,
-        at: Date.parse("2026-12-16T07:55:00Z"),
+        at: now - 5 * 60_000,
         lastSuccessMs: null,
         today: { calls: 125_000, failures: null, limited: null, opens: null },
         month: { calls: 2_840_000, failures: null, limited: null, opens: null },
       },
       {
+        id: "ankr",
         name: "Ankr",
-        source: "香港 · BSC",
+        source: "BSC 归档节点",
+        provider: "ankr",
+        chain: "bsc",
+        host: null,
         unit: "",
         state: "未接入",
+        quotaKind: "inactive",
+        accountingNote: null,
         since: null,
         detailSince: null,
         at: null,
@@ -164,46 +209,70 @@ test("summarizeRpcNodes aggregates active nodes, BlockPI burn, Orca calls and er
         month: null,
       },
       {
+        id: "chain:bsc",
         name: "BSC",
-        source: "Orca 公共节点",
+        source: "PublicNode · 公共节点",
+        provider: "public",
+        chain: "bsc",
+        host: "bsc-rpc.publicnode.com",
         unit: "次",
         state: "已采集",
+        quotaKind: "unbounded",
+        accountingNote: null,
         since: "2026-12-01",
         detailSince: "2026-12-02",
-        at: Date.parse("2026-12-16T07:50:00Z"),
-        lastSuccessMs: Date.parse("2026-12-16T07:49:00Z"),
+        at: now - 10 * 60_000,
+        lastSuccessMs: now - 11 * 60_000,
         today: { calls: 420, failures: 2, limited: 1, opens: 0 },
         month: { calls: 12_300, failures: 18, limited: 7, opens: 1 },
       },
       {
+        id: "chain:ethereum",
         name: "ETH",
-        source: "Orca 公共节点",
+        source: "PublicNode · 公共节点",
+        provider: "public",
+        chain: "ethereum",
+        host: "ethereum-rpc.publicnode.com",
         unit: "次",
         state: "已采集",
+        quotaKind: "unbounded",
+        accountingNote: null,
         since: "2026-12-01",
         detailSince: "2026-12-02",
-        at: Date.parse("2026-12-16T07:50:00Z"),
-        lastSuccessMs: Date.parse("2026-12-16T07:49:00Z"),
+        at: now - 10 * 60_000,
+        lastSuccessMs: now - 11 * 60_000,
         today: { calls: 180, failures: 0, limited: 0, opens: 0 },
         month: { calls: 5_100, failures: 3, limited: 1, opens: 0 },
       },
       {
+        id: "chain:base",
         name: "Base",
-        source: "Orca 公共节点",
+        source: "PublicNode · 公共节点",
+        provider: "public",
+        chain: "base",
+        host: "base-rpc.publicnode.com",
         unit: "次",
         state: "已过期",
+        quotaKind: "unbounded",
+        accountingNote: null,
         since: "2026-12-01",
         detailSince: "2026-12-02",
-        at: Date.parse("2026-12-16T04:00:00Z"),
-        lastSuccessMs: Date.parse("2026-12-16T03:58:00Z"),
+        at: now - 4 * 3_600_000,
+        lastSuccessMs: now - 4 * 3_600_000,
         today: { calls: 90, failures: 1, limited: 0, opens: 0 },
         month: { calls: 3_000, failures: 4, limited: 2, opens: 0 },
       },
       {
+        id: "drpc",
         name: "dRPC",
         source: "备用节点",
+        provider: "drpc",
+        chain: null,
+        host: null,
         unit: "",
         state: "未启用",
+        quotaKind: "inactive",
+        accountingNote: null,
         since: null,
         detailSince: null,
         at: null,
@@ -219,15 +288,136 @@ test("summarizeRpcNodes aggregates active nodes, BlockPI burn, Orca calls and er
   assert.equal(today.staleCount, 1);
   assert.equal(today.inactiveCount, 2);
   assert.equal(today.blockpiToday, 125_000);
-  assert.equal(today.orcaCalls, 690);
-  assert.equal(today.orcaActiveChains, 2);
+  assert.equal(today.blockpiTodayPct?.text, "0.3%");
+  assert.equal(today.blockpiMonthPct?.text, "5.7%");
+  assert.equal(today.publicCalls, 690);
+  assert.equal(today.publicActiveChains, 2);
   assert.equal(today.failures, 3);
   assert.equal(today.limited, 1);
   assert.equal(today.opens, 0);
+  assert.equal(today.errorRate?.label, "报错 0.4%");
 
   const month = summarizeRpcNodes(mock, "month");
-  assert.equal(month.orcaCalls, 20_400);
+  assert.equal(month.publicCalls, 20_400);
   assert.equal(month.failures, 25);
   assert.equal(month.limited, 10);
   assert.equal(month.opens, 1);
+
+  const planModel = buildQuotaCardModel({
+    remaining: mock.sample.remaining,
+    total: mock.plan.total,
+    expired: false,
+  });
+  const visualsToday = buildRowVisuals(mock, "today", planModel, buildSharedBudgetModel(mock.scanBudget, "today"));
+  assert.equal(visualsToday.get("blockpi")?.quotaCell.primaryLabel, "余 72.8%");
+  assert.equal(visualsToday.get("blockpi")?.todaySubLabel, "占套餐 0.3%");
+  assert.equal(visualsToday.get("blockpi")?.monthSubLabel, "占套餐 5.7%");
+  assert.equal(visualsToday.get("chain:bsc")?.quotaCell.primaryLabel, "占公共调用 60.9%");
+  assert.equal(visualsToday.get("chain:bsc")?.quotaCell.secondaryLabel, "无配额上限");
+  assert.equal(visualsToday.get("chain:bsc")?.errorRate?.label, "报错 0.5%");
+  assert.equal(visualsToday.get("chain:ethereum")?.errorRate?.label, "正常 100%");
+  assert.equal(visualsToday.get("ankr")?.quotaCell.secondaryLabel, "未接入统计");
+  assert.equal(visualsToday.get("drpc")?.quotaCell.secondaryLabel, "暂未启用");
+
+  const visualsMonth = buildRowVisuals(mock, "month", planModel, buildSharedBudgetModel(mock.scanBudget, "month"));
+  assert.equal(visualsMonth.get("chain:bsc")?.quotaCell.primaryLabel, "占公共调用 60.3%");
+});
+
+test("buildRowVisuals renders shared 3-chain CU self-cap without splitting per-chain quota", () => {
+  const now = Date.parse("2026-12-16T08:00:00Z");
+  const mock = {
+    day: "2026-12-16",
+    month: "2026-12",
+    now,
+    sample: null,
+    plan: null,
+    grant: null,
+    scanBudget: {
+      at: now - 5 * 60_000,
+      expired: false,
+      hasNonPublic: true,
+      chains: ["BSC", "ETH", "Base"],
+      modes: ["alchemy"],
+      hosts: ["bnb-mainnet.g.alchemy.com"],
+      today: { used: 55_000, cap: 300_000, remaining: 245_000 },
+      month: { used: 1_650_000, cap: 9_000_000, remaining: 7_350_000 },
+    },
+    sampleExpired: false,
+    grantExpired: false,
+    rows: [
+      {
+        id: "shared-cu-budget",
+        name: "三链自设预算",
+        source: "Alchemy · 三链共用自设 CU 上限（非账号套餐总额）",
+        provider: "shared_budget",
+        chain: "multi",
+        host: null,
+        unit: "CU",
+        state: "已采集",
+        quotaKind: "shared_budget",
+        accountingNote: "BSC / ETH / Base 三链共用此自设 CU 上限，非第三方账号套餐总额",
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 5 * 60_000,
+        lastSuccessMs: null,
+        today: { calls: 55_000, failures: null, limited: null, opens: null },
+        month: { calls: 1_650_000, failures: null, limited: null, opens: null },
+      },
+      {
+        id: "chain:bsc",
+        name: "BSC",
+        source: "Alchemy · 共用三链自设预算",
+        provider: "alchemy",
+        chain: "bsc",
+        host: "bnb-mainnet.g.alchemy.com",
+        unit: "次",
+        state: "已采集",
+        quotaKind: "shared_chain",
+        accountingNote: "按链汇总，可能含切换前公共节点调用",
+        since: "2026-12-01",
+        detailSince: "2026-12-02",
+        at: now - 5 * 60_000,
+        lastSuccessMs: now - 6 * 60_000,
+        today: { calls: 600, failures: 0, limited: 0, opens: 0 },
+        month: { calls: 8_000, failures: 2, limited: 1, opens: 0 },
+      },
+      {
+        id: "chain:ethereum",
+        name: "ETH",
+        source: "Alchemy · 共用三链自设预算",
+        provider: "alchemy",
+        chain: "ethereum",
+        host: "eth-mainnet.g.alchemy.com",
+        unit: "次",
+        state: "已采集",
+        quotaKind: "shared_chain",
+        accountingNote: "按链汇总，可能含切换前公共节点调用",
+        since: "2026-12-01",
+        detailSince: "2026-12-02",
+        at: now - 5 * 60_000,
+        lastSuccessMs: now - 6 * 60_000,
+        today: { calls: 400, failures: 1, limited: 0, opens: 0 },
+        month: { calls: 2_000, failures: 1, limited: 0, opens: 0 },
+      },
+    ],
+  };
+
+  const planModel = buildQuotaCardModel({ remaining: null, total: null, expired: false });
+  const budgetRes = buildSharedBudgetModel(mock.scanBudget, "today");
+  assert.equal(budgetRes.slicePeriod, "today");
+  assert.equal(budgetRes.model.remainingPctText, "81.7%");
+
+  const visuals = buildRowVisuals(mock, "today", planModel, budgetRes);
+  assert.equal(visuals.get("shared-cu-budget")?.quotaCell.primaryLabel, "自设预算余 81.7%");
+  assert.equal(visuals.get("shared-cu-budget")?.todaySubLabel, "占日上限 18.3%");
+  assert.equal(visuals.get("shared-cu-budget")?.monthSubLabel, "占月上限 18.3%");
+  assert.equal(visuals.get("chain:bsc")?.quotaCell.kind, "share");
+  assert.equal(visuals.get("chain:bsc")?.quotaCell.primaryLabel, "占多链调用 60%");
+  assert.equal(visuals.get("chain:bsc")?.quotaCell.secondaryLabel, "共用三链自设预算");
+  assert.equal(visuals.get("chain:ethereum")?.quotaCell.primaryLabel, "占多链调用 40%");
+
+  // Fallback to month slice if today rolled over
+  const rolled = buildSharedBudgetModel({ ...mock.scanBudget, today: null }, "today");
+  assert.equal(rolled.slicePeriod, "month");
+  assert.equal(rolled.model.remainingPctText, "81.7%");
 });

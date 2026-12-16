@@ -1,4 +1,4 @@
-import type { RpcUsage } from "./rpc-usage-reader.ts";
+import type { RpcUsage, RpcUsageRow, ScanSharedBudget } from "./rpc-usage-reader.ts";
 
 export type QuotaTone = "healthy" | "warning" | "critical" | "expired" | "neutral";
 export type QuotaKind = "metered" | "depleted" | "unbounded" | "zero-cap" | "missing";
@@ -21,6 +21,33 @@ export type QuotaCardModel = {
   expired: boolean;
 };
 
+export type RatioPercentage = {
+  pct: number;
+  fillPct: number;
+  text: string;
+};
+
+export type ErrorRateBadge = {
+  label: string;
+  tone: "healthy" | "warning" | "critical" | "neutral";
+};
+
+export type RowQuotaVisual = {
+  kind: "quota" | "share" | "unconfigured" | "unbounded_empty" | "missing" | "inactive";
+  tone: QuotaTone | "info" | "accent";
+  fillPct: number;
+  primaryLabel: string;
+  secondaryLabel: string;
+  ariaLabel: string;
+};
+
+export type RowVisualModel = {
+  quotaCell: RowQuotaVisual;
+  todaySubLabel: string | null;
+  monthSubLabel: string | null;
+  errorRate: ErrorRateBadge | null;
+};
+
 export const QUOTA_WARNING_PCT = 30;
 export const QUOTA_CRITICAL_PCT = 10;
 
@@ -29,12 +56,20 @@ export function formatCount(value?: number | null): string {
   return Math.round(value).toLocaleString("en-US");
 }
 
-export function formatRu(value?: number | null): string {
+export function formatUnitCount(value: number | null | undefined, unit: string): string {
   if (value == null || !Number.isFinite(value)) return "未统计";
-  return `${formatCount(value)} RU`;
+  return unit ? `${formatCount(value)} ${unit}` : formatCount(value);
 }
 
-/** Compact shorthand (e.g. 36.42M / 850K) for large numbers so big RU balances scan immediately. */
+export function formatRu(value?: number | null): string {
+  return formatUnitCount(value, "RU");
+}
+
+export function formatCu(value?: number | null): string {
+  return formatUnitCount(value, "CU");
+}
+
+/** Compact shorthand (e.g. 36.42M / 850K) for large numbers so big balances scan immediately. */
 export function formatCompactNumber(value?: number | null): string | null {
   if (value == null || !Number.isFinite(value) || value < 10_000) return null;
   if (value >= 1_000_000_000) {
@@ -85,6 +120,72 @@ export function formatQuotaPercentages(
     usedPct: usedTenths / 10,
     remainingPctText: formatTenthsPct(remTenths),
     usedPctText: formatTenthsPct(usedTenths),
+  };
+}
+
+/** Percentage of part / total for call share, quota burn, or error rate. Never returns NaN. */
+export function formatRatioPercentage(
+  part: number | null | undefined,
+  total: number | null | undefined,
+): RatioPercentage | null {
+  if (
+    part == null ||
+    total == null ||
+    !Number.isFinite(part) ||
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    part < 0
+  ) {
+    return null;
+  }
+  if (part === 0) {
+    return { pct: 0, fillPct: 0, text: "0%" };
+  }
+  const raw = (part / total) * 100;
+  if (raw < 0.1) {
+    return { pct: raw, fillPct: 1, text: "<0.1%" };
+  }
+  if (part === total) {
+    return { pct: 100, fillPct: 100, text: "100%" };
+  }
+  if (raw > 99.9 && raw < 100) {
+    return { pct: raw, fillPct: raw, text: ">99.9%" };
+  }
+  const tenths = Math.round(raw * 10);
+  return {
+    pct: tenths / 10,
+    fillPct: Math.min(100, tenths / 10),
+    text: formatTenthsPct(tenths),
+  };
+}
+
+export function formatErrorRate(
+  failures: number | null | undefined,
+  calls: number | null | undefined,
+): ErrorRateBadge | null {
+  if (
+    failures == null ||
+    calls == null ||
+    !Number.isFinite(failures) ||
+    !Number.isFinite(calls) ||
+    failures < 0 ||
+    calls < 0
+  ) {
+    return null;
+  }
+  if (calls === 0) {
+    return failures === 0
+      ? { label: "无调用", tone: "neutral" }
+      : { label: "跨日失败", tone: "warning" };
+  }
+  if (failures === 0) {
+    return { label: "正常 100%", tone: "healthy" };
+  }
+  const ratio = formatRatioPercentage(failures, calls);
+  if (!ratio) return null;
+  return {
+    label: `报错 ${ratio.text}`,
+    tone: ratio.pct >= 10 ? "critical" : "warning",
   };
 }
 
@@ -199,6 +300,34 @@ export function buildQuotaCardModel(input: {
   };
 }
 
+export function buildSharedBudgetModel(
+  scanBudget: ScanSharedBudget | null | undefined,
+  preferredPeriod: "today" | "month",
+): { model: QuotaCardModel; slicePeriod: "today" | "month" | null } {
+  if (!scanBudget) {
+    return {
+      slicePeriod: null,
+      model: buildQuotaCardModel({ remaining: null, total: null, expired: false }),
+    };
+  }
+  const preferred = scanBudget[preferredPeriod];
+  const fallbackPeriod: "today" | "month" = preferredPeriod === "month" ? "today" : "month";
+  const slice = preferred ?? scanBudget[fallbackPeriod] ?? null;
+  const slicePeriod = preferred ? preferredPeriod : scanBudget[fallbackPeriod] ? fallbackPeriod : null;
+
+  return {
+    slicePeriod,
+    model: buildQuotaCardModel({
+      remaining: slice?.remaining,
+      total: slice?.cap,
+      expired: scanBudget.expired,
+      healthyLabel: "预算充足",
+      expiredLabel: "快照已过期",
+      unboundedLabel: "未配置上限",
+    }),
+  };
+}
+
 export function formatUtcStamp(ms?: number | null): string {
   if (!ms || !Number.isFinite(ms)) return "未统计";
   return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
@@ -237,16 +366,21 @@ export function summarizeRpcNodes(data: RpcUsage, period: "today" | "month") {
   let inactiveCount = 0;
   let uncollectedCount = 0;
 
-  let orcaCalls = 0;
-  let hasOrcaCalls = false;
-  let orcaActiveChains = 0;
+  let publicCalls = 0;
+  let hasPublicCalls = false;
+  let publicActiveChains = 0;
+
+  let scanCalls = 0;
+  let hasScanCalls = false;
+  let scanActiveChains = 0;
 
   let failures = 0;
   let limited = 0;
   let opens = 0;
+  let errorMeteredCalls = 0;
   let hasErrorTelemetry = false;
 
-  const blockpiRow = data.rows.find((row) => row.name === "BlockPI") ?? null;
+  const blockpiRow = data.rows.find((row) => row.provider === "blockpi") ?? null;
 
   for (const row of data.rows) {
     if (row.state === "已采集") activeCount += 1;
@@ -255,21 +389,32 @@ export function summarizeRpcNodes(data: RpcUsage, period: "today" | "month") {
     else uncollectedCount += 1;
 
     const stats = row[period];
-    if (row.source === "Orca 公共节点") {
-      if (row.state === "已采集") orcaActiveChains += 1;
+    if (row.quotaKind === "unbounded") {
+      if (row.state === "已采集") publicActiveChains += 1;
       if (stats) {
-        orcaCalls += stats.calls;
-        hasOrcaCalls = true;
+        publicCalls += stats.calls;
+        hasPublicCalls = true;
+      }
+    }
+    if (row.quotaKind === "unbounded" || row.quotaKind === "shared_chain") {
+      if (row.state === "已采集") scanActiveChains += 1;
+      if (stats) {
+        scanCalls += stats.calls;
+        hasScanCalls = true;
       }
     }
 
     if (stats && stats.failures != null) {
       hasErrorTelemetry = true;
       failures += stats.failures;
+      errorMeteredCalls += stats.calls;
       if (stats.limited != null) limited += stats.limited;
       if (stats.opens != null) opens += stats.opens;
     }
   }
+
+  const blockpiToday = blockpiRow?.today?.calls ?? null;
+  const blockpiMonth = blockpiRow?.month?.calls ?? null;
 
   return {
     totalCount: data.rows.length,
@@ -277,12 +422,236 @@ export function summarizeRpcNodes(data: RpcUsage, period: "today" | "month") {
     staleCount,
     inactiveCount,
     uncollectedCount,
-    blockpiToday: blockpiRow?.today?.calls ?? null,
-    blockpiMonth: blockpiRow?.month?.calls ?? null,
-    orcaCalls: hasOrcaCalls ? orcaCalls : null,
-    orcaActiveChains,
+    blockpiToday,
+    blockpiMonth,
+    blockpiTodayPct: formatRatioPercentage(blockpiToday, data.plan?.total),
+    blockpiMonthPct: formatRatioPercentage(blockpiMonth, data.plan?.total),
+    publicCalls: hasPublicCalls ? publicCalls : null,
+    publicActiveChains,
+    scanCalls: hasScanCalls ? scanCalls : null,
+    scanActiveChains,
+    hasNonPublicChain: Boolean(data.scanBudget?.hasNonPublic),
     failures: hasErrorTelemetry ? failures : null,
     limited: hasErrorTelemetry ? limited : null,
     opens: hasErrorTelemetry ? opens : null,
+    errorRate: hasErrorTelemetry ? formatErrorRate(failures, errorMeteredCalls) : null,
+  };
+}
+
+export function buildRowVisuals(
+  data: RpcUsage,
+  period: "today" | "month",
+  planModel: QuotaCardModel,
+  budgetResult: { model: QuotaCardModel; slicePeriod: "today" | "month" | null },
+): Map<string, RowVisualModel> {
+  const periodLabel = period === "today" ? "今日" : "本月";
+
+  let publicTodayTotal = 0;
+  let publicMonthTotal = 0;
+  let scanTodayTotal = 0;
+  let scanMonthTotal = 0;
+
+  for (const row of data.rows) {
+    if (row.quotaKind === "unbounded") {
+      if (row.today) publicTodayTotal += row.today.calls;
+      if (row.month) publicMonthTotal += row.month.calls;
+    }
+    if (row.quotaKind === "unbounded" || row.quotaKind === "shared_chain") {
+      if (row.today) scanTodayTotal += row.today.calls;
+      if (row.month) scanMonthTotal += row.month.calls;
+    }
+  }
+
+  const map = new Map<string, RowVisualModel>();
+
+  for (const row of data.rows) {
+    const visual = buildSingleRowVisual(row, {
+      data,
+      period,
+      periodLabel,
+      planModel,
+      budgetResult,
+      publicTodayTotal,
+      publicMonthTotal,
+      scanTodayTotal,
+      scanMonthTotal,
+    });
+    map.set(row.id, visual);
+  }
+
+  return map;
+}
+
+function buildSingleRowVisual(
+  row: RpcUsageRow,
+  ctx: {
+    data: RpcUsage;
+    period: "today" | "month";
+    periodLabel: string;
+    planModel: QuotaCardModel;
+    budgetResult: { model: QuotaCardModel; slicePeriod: "today" | "month" | null };
+    publicTodayTotal: number;
+    publicMonthTotal: number;
+    scanTodayTotal: number;
+    scanMonthTotal: number;
+  },
+): RowVisualModel {
+  const { data, period, periodLabel, planModel, budgetResult } = ctx;
+  const stats = row[period];
+  const errorRate = stats ? formatErrorRate(stats.failures, stats.calls) : null;
+
+  if (row.quotaKind === "inactive") {
+    const reason = row.state === "未接入" ? "未接入统计" : "暂未启用";
+    return {
+      quotaCell: {
+        kind: "inactive",
+        tone: "neutral",
+        fillPct: 0,
+        primaryLabel: "—",
+        secondaryLabel: reason,
+        ariaLabel: `${row.name}${reason}`,
+      },
+      todaySubLabel: null,
+      monthSubLabel: null,
+      errorRate: null,
+    };
+  }
+
+  if (row.quotaKind === "plan") {
+    const todayPct = formatRatioPercentage(row.today?.calls, data.plan?.total);
+    const monthPct = formatRatioPercentage(row.month?.calls, data.plan?.total);
+
+    let quotaCell: RowQuotaVisual;
+    if (planModel.remainingPct != null) {
+      quotaCell = {
+        kind: "quota",
+        tone: planModel.tone,
+        fillPct: planModel.fillPct,
+        primaryLabel: `余 ${planModel.remainingPctText}`,
+        secondaryLabel: planModel.expired ? "样本已过期" : `已用 ${planModel.usedPctText}`,
+        ariaLabel: `${row.name}套餐剩余 ${planModel.remainingPctText}，已用 ${planModel.usedPctText}`,
+      };
+    } else if (planModel.kind === "unbounded") {
+      quotaCell = {
+        kind: "unconfigured",
+        tone: "neutral",
+        fillPct: 0,
+        primaryLabel: "未配置总额",
+        secondaryLabel: "已有余量样本",
+        ariaLabel: `${row.name}未配置套餐总额`,
+      };
+    } else {
+      quotaCell = {
+        kind: "missing",
+        tone: "neutral",
+        fillPct: 0,
+        primaryLabel: "未统计",
+        secondaryLabel: "暂无套餐快照",
+        ariaLabel: `${row.name}暂未统计配额`,
+      };
+    }
+
+    return {
+      quotaCell,
+      todaySubLabel: todayPct ? `占套餐 ${todayPct.text}` : null,
+      monthSubLabel: monthPct ? `占套餐 ${monthPct.text}` : null,
+      errorRate,
+    };
+  }
+
+  if (row.quotaKind === "shared_budget") {
+    const todayPct = formatRatioPercentage(data.scanBudget?.today?.used, data.scanBudget?.today?.cap);
+    const monthPct = formatRatioPercentage(data.scanBudget?.month?.used, data.scanBudget?.month?.cap);
+    const { model: bModel, slicePeriod } = budgetResult;
+    const sliceText = slicePeriod === "today" ? "日" : "月";
+
+    const quotaCell: RowQuotaVisual =
+      bModel.remainingPct != null
+        ? {
+            kind: "quota",
+            tone: bModel.tone,
+            fillPct: bModel.fillPct,
+            primaryLabel: `自设预算余 ${bModel.remainingPctText}`,
+            secondaryLabel: bModel.expired
+              ? `${sliceText}上限快照过期`
+              : `${sliceText}已用 ${bModel.usedPctText} · 三链共用`,
+            ariaLabel: `三链自设${sliceText}预算剩余 ${bModel.remainingPctText}，已用 ${bModel.usedPctText}`,
+          }
+        : {
+            kind: "missing",
+            tone: "neutral",
+            fillPct: 0,
+            primaryLabel: "未统计",
+            secondaryLabel: "三链共用上限",
+            ariaLabel: "三链自设预算未统计",
+          };
+
+    return {
+      quotaCell,
+      todaySubLabel: todayPct ? `占日上限 ${todayPct.text}` : null,
+      monthSubLabel: monthPct ? `占月上限 ${monthPct.text}` : null,
+      errorRate: null,
+    };
+  }
+
+  if (row.quotaKind === "unbounded") {
+    const todayShare = formatRatioPercentage(row.today?.calls, ctx.publicTodayTotal);
+    const monthShare = formatRatioPercentage(row.month?.calls, ctx.publicMonthTotal);
+    const activeShare = period === "today" ? todayShare : monthShare;
+
+    const quotaCell: RowQuotaVisual = activeShare
+      ? {
+          kind: "share",
+          tone: row.state === "已过期" ? "expired" : "info",
+          fillPct: activeShare.fillPct,
+          primaryLabel: `占公共调用 ${activeShare.text}`,
+          secondaryLabel: "无配额上限",
+          ariaLabel: `${row.name}${periodLabel}占公共节点调用 ${activeShare.text}，无配额上限`,
+        }
+      : {
+          kind: "unbounded_empty",
+          tone: "neutral",
+          fillPct: 0,
+          primaryLabel: "无配额上限",
+          secondaryLabel: row.state === "未统计" ? "暂无调用快照" : `${periodLabel} 0 次`,
+          ariaLabel: `${row.name}无配额上限`,
+        };
+
+    return {
+      quotaCell,
+      todaySubLabel: todayShare ? `占公共 ${todayShare.text}` : null,
+      monthSubLabel: monthShare ? `占公共 ${monthShare.text}` : null,
+      errorRate,
+    };
+  }
+
+  // shared_chain: alchemy or custom mode chain sharing the 3-chain CU self-cap
+  const todayShare = formatRatioPercentage(row.today?.calls, ctx.scanTodayTotal);
+  const monthShare = formatRatioPercentage(row.month?.calls, ctx.scanMonthTotal);
+  const activeShare = period === "today" ? todayShare : monthShare;
+
+  const quotaCell: RowQuotaVisual = activeShare
+    ? {
+        kind: "share",
+        tone: row.state === "已过期" ? "expired" : "accent",
+        fillPct: activeShare.fillPct,
+        primaryLabel: `占多链调用 ${activeShare.text}`,
+        secondaryLabel: "共用三链自设预算",
+        ariaLabel: `${row.name}${periodLabel}占多链调用 ${activeShare.text}，共用三链自设预算`,
+      }
+    : {
+        kind: "unbounded_empty",
+        tone: "neutral",
+        fillPct: 0,
+        primaryLabel: "共用三链预算",
+        secondaryLabel: row.state === "未统计" ? "暂无调用快照" : `${periodLabel} 0 次`,
+        ariaLabel: `${row.name}共用三链自设预算`,
+      };
+
+  return {
+    quotaCell,
+    todaySubLabel: todayShare ? `占多链 ${todayShare.text}` : null,
+    monthSubLabel: monthShare ? `占多链 ${monthShare.text}` : null,
+    errorRate,
   };
 }
