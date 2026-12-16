@@ -291,6 +291,15 @@ export function formatTokensZh(value: number | null | undefined, withUnit = true
   return `${sign}${body}${withUnit ? "枚" : ""}`;
 }
 
+// Match the precision of the linked batch's ledger summary, including sub-token limits.
+export function formatLedgerTokens(value: unknown): string {
+  const amount = finiteNumber(value);
+  if (amount === null) return "未知";
+  if (amount >= 10_000) return `${Number((amount / 10_000).toFixed(4))} 万枚`;
+  if (amount > 0 && amount < 0.0001) return "<0.0001枚";
+  return `${amount.toLocaleString("en-US", { maximumFractionDigits: 4 })}枚`;
+}
+
 export function formatApproxUsdZh(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value) || value <= 0) return "—";
   if (value < 1_000) return `≈ $${Math.round(value).toLocaleString("en-US")}`;
@@ -592,8 +601,8 @@ export function isNoiseProbeCase(c: ProbeCase): { isNoise: boolean; reason: stri
 
 function classifyProbeCaseCategory(c: ProbeCase, isNoise: boolean): ProbeItemCategory {
   if (isNoise) return "noise";
-  // Unknown-owner high-activity large receipt ("大额转入") is NOT exchange inflow selling pressure.
-  if (c.tag === "大额转入") return "other";
+  // The backend keeps the neutral tag when a later split matches the original receipt.
+  if (c.tag === "大额转入") return c.dispersals?.length ? "dispersal" : "other";
   const inflowTags: ReadonlySet<ProbeTag> = new Set(["项目方充值", "大户充值", "量化空军"]);
   const outflowTags: ReadonlySet<ProbeTag> = new Set(["名人买入", "提币新地址", "囤币"]);
   if (inflowTags.has(c.tag) || c.amountTone === "sell") return "inflow";
@@ -823,8 +832,34 @@ function resolveSubwalletTracking(
   return { state: "unknown", trackUntilMs };
 }
 
+// Old senders reported observations under exchangeAmount / secondaryAmount.
+// A new sender may emit explicit null limits for a batch predating attribution.
+export function describeSubwalletOutflows(f: OnchainEvent["facts"]) {
+  const hasAllocation = [
+    "attributableTotalUpper", "attributionUncertain", "walletTotalOut", "walletExchangeAmount",
+    "walletSecondaryAmount", "walletSwapAmount", "walletBackToSource",
+  ].some(key => Object.hasOwn(f, key));
+  const destination = (count: unknown, observed: unknown, limit: unknown) => {
+    const recipients = finiteNumber(count) ?? 0;
+    const wallet = formatLedgerTokens(hasAllocation ? observed : limit);
+    const text = hasAllocation
+      ? `${recipients} 个地址 · 钱包 ${wallet} · 本批上限 ${formatLedgerTokens(limit)}`
+      : `${recipients} 个地址 · 钱包 ${wallet}`;
+    return { recipients, wallet, text };
+  };
+  return {
+    total: hasAllocation ? { wallet: formatLedgerTokens(f.walletTotalOut), upper: formatLedgerTokens(f.attributableTotalUpper) } : null,
+    uncertain: f.attributionUncertain === true,
+    exchange: destination(f.exchangeRecipients, f.walletExchangeAmount, f.exchangeAmount),
+    secondary: destination(f.secondaryRecipients, f.walletSecondaryAmount, f.secondaryAmount),
+  };
+}
+
+type SubwalletOutflows = ReturnType<typeof describeSubwalletOutflows>;
+
 function buildDispersalStatusPills(
   facts: OnchainEvent["facts"],
+  outflows: SubwalletOutflows,
   sourceConfidence: ProbeSourceConfidence,
   trackState: SubwalletTrackState,
   trackUntilMs: number | null,
@@ -848,6 +883,9 @@ function buildDispersalStatusPills(
     pills.push({ label: "72h 追踪中", tone: "blue" });
   }
 
+  if (outflows.uncertain) {
+    pills.push({ label: "归因不确定", tone: "warning" });
+  }
   if (sourceConfidence === "unknown" || sourceConfidence === "unverified_exchange") {
     pills.push({ label: "来源待核实", tone: "warning" });
   } else if (sourceConfidence === "cross_chain_inferred") {
@@ -858,38 +896,31 @@ function buildDispersalStatusPills(
   if (gasTopups && gasTopups > 0) {
     pills.push({ label: `追踪期补 Gas ${gasTopups}`, tone: "warning" });
   }
-  const exchangeRecipients = finiteNumber(facts.exchangeRecipients);
-  const exchangeAmount = finiteNumber(facts.exchangeAmount);
-  if (exchangeRecipients && exchangeRecipients > 0) {
-    pills.push({
-      label: `回流交易所 ${exchangeAmount ? formatTokensZh(exchangeAmount, false) : `${exchangeRecipients} 地址`}`,
-      tone: "danger",
-    });
+  if (outflows.exchange.recipients > 0) {
+    pills.push({ label: `回流交易所 ${outflows.exchange.recipients} 地址`, tone: "danger" });
   }
-  const secondaryRecipients = finiteNumber(facts.secondaryRecipients);
-  if (secondaryRecipients && secondaryRecipients > 0) {
-    pills.push({ label: `二次转出 ${secondaryRecipients} 地址`, tone: "warning" });
+  if (outflows.secondary.recipients > 0) {
+    pills.push({ label: `二次转出 ${outflows.secondary.recipients} 地址`, tone: "warning" });
   }
   return pills;
 }
 
 function buildDispersalWatchPoint(
   facts: OnchainEvent["facts"],
+  outflows: SubwalletOutflows,
   trackState: SubwalletTrackState,
   trackUntilMs: number | null,
 ): string {
-  const exchangeRecipients = finiteNumber(facts.exchangeRecipients) ?? 0;
-  const exchangeAmount = finiteNumber(facts.exchangeAmount) ?? 0;
-  if (exchangeRecipients > 0) {
-    return `已有 ${exchangeRecipients} 个收款地址回流交易所（${formatTokensZh(exchangeAmount)}），警惕后续集中抛压。`;
+  const { exchange, secondary } = outflows;
+  if (exchange.recipients > 0) {
+    return `已有 ${exchange.recipients} 个收款地址回流交易所（钱包转出 ${exchange.wallet}），继续核对资金来源。`;
   }
   const gasTopups = finiteNumber(facts.gasTopups) ?? 0;
   if (gasTopups > 0) {
     return `追踪期内 ${gasTopups} 个子钱包补充 Gas，重点观察是否紧接二次转出或回流交易所。`;
   }
-  const secondaryRecipients = finiteNumber(facts.secondaryRecipients) ?? 0;
-  if (secondaryRecipients > 0) {
-    return `已有 ${secondaryRecipients} 个子钱包出现二次转出，继续跟踪资金是否汇总至交易所。`;
+  if (secondary.recipients > 0) {
+    return `已有 ${secondary.recipients} 个子钱包出现二次转出，继续跟踪资金是否汇总至交易所。`;
   }
   if (facts.status === "closed") {
     if (trackState === "active" && trackUntilMs !== null) {
@@ -952,7 +983,8 @@ function buildProbeCaseStatusPills(
     pills.push({ label: "来源跨链推断", tone: "warning" });
   }
   if (c.pending) {
-    pills.push({ label: `含待核实 ${formatTokensZh(c.pending.amount, false)}`, tone: "warning" });
+    const separate = c.amountTokens > 0 && !c.unverifiedSource;
+    pills.push({ label: `${separate ? "另有 " : ""}${formatLedgerTokens(c.pending.amount)}待核实`, tone: "warning" });
   }
   if (c.unverifiedSource) {
     pills.push({ label: "来源待核实", tone: "warning" });
@@ -986,6 +1018,12 @@ function normalizeOnchainEvent(
   if (e.kind === "dispersal") {
     const isClosed = f.status === "closed";
     const { state: trackState, trackUntilMs } = resolveSubwalletTracking(e, snapshotRefMs);
+    const outflows = describeSubwalletOutflows(f);
+    const { total, uncertain, exchange: returned, secondary } = outflows;
+    const attribution = total
+      ? `钱包实际总转出 ${total.wallet}，本批可归因上限 ${total.upper}${uncertain ? "，归因不确定" : ""}。`
+      : "";
+    const watchPoint = attribution + buildDispersalWatchPoint(f, outflows, trackState, trackUntilMs);
     const sourceCheck = classifyDispersalSource(e, profiles);
     const exchange = sourceCheck.cleanExchange;
     const sourceConfidence = sourceCheck.confidence;
@@ -1095,15 +1133,15 @@ function normalizeOnchainEvent(
       {
         icon: "shield",
         label: "后续动向",
-        text: `回流交易所 ${finiteNumber(f.exchangeRecipients) ?? 0} 个地址（${formatTokensZh(finiteNumber(f.exchangeAmount) ?? 0)}）；二次转出 ${finiteNumber(f.secondaryRecipients) ?? 0} 个地址（${formatTokensZh(finiteNumber(f.secondaryAmount) ?? 0)}）${
-          f.balanceStopped ? "；余额查询已达上限，转账继续跟踪。" : "。"
+        text: `回流交易所 ${returned.text}。二次转出 ${secondary.text}。${
+          f.balanceStopped ? "余额查询已达上限，转账继续跟踪。" : ""
         }`,
-        warn: (finiteNumber(f.exchangeRecipients) ?? 0) > 0 || (gasTopups ?? 0) > 0,
+        warn: uncertain || returned.recipients > 0 || (gasTopups ?? 0) > 0,
       },
       {
         icon: "eye",
         label: "后续观察",
-        text: buildDispersalWatchPoint(f, trackState, trackUntilMs),
+        text: watchPoint,
         emphasize: true,
       },
     ];
@@ -1183,8 +1221,8 @@ function normalizeOnchainEvent(
       heading,
       subtitle: subtitleParts.join(" · "),
       pathSummary,
-      watchPoint: buildDispersalWatchPoint(f, trackState, trackUntilMs),
-      statusPills: buildDispersalStatusPills(f, sourceConfidence, trackState, trackUntilMs),
+      watchPoint,
+      statusPills: buildDispersalStatusPills(f, outflows, sourceConfidence, trackState, trackUntilMs),
       structuredFacts,
       sankey,
       exchangeBars: [],
@@ -1351,8 +1389,13 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
   const hasInferredText =
     CROSS_CHAIN_PATTERN.test(c.headline) || c.why.some((line) => CROSS_CHAIN_PATTERN.test(line));
   const hasCrossChainSweep = Boolean(c.internalSweeps?.some((s) => s.from.status === "跨链推断"));
-  const hasInferredFlow = hasInferredPath || hasInferredText;
-  const isUnknownRecipient = c.tag === "大额转入";
+  // A deposit's path and amount already exclude pending transfers. Both the rule
+  // and AI can mention those other transfers in the explanation.
+  const hasDepositPath = (c.tag === "大户充值" || c.tag === "项目方充值") && c.path.length > 0;
+  const hasInferredFlow = hasInferredPath || (!hasDepositPath && hasInferredText);
+  const linkedSplit = category === "dispersal";
+  const isWithdrawal = c.tag === "提币新地址" || (linkedSplit && c.withdrawal === true);
+  const isUnknownRecipient = c.tag === "大额转入" && !isWithdrawal;
 
   let sourceConfidence: ProbeSourceConfidence;
   let sourceEvidenceNote: string | null = null;
@@ -1367,11 +1410,13 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
     confirmedAmountUsd = 0;
   } else if (isUnknownRecipient) {
     sourceConfidence = "unknown";
-    sourceEvidenceNote = "收款地址归属未知（仅因高活跃记录提示），不计入交易所抛压或已证实规模。";
+    sourceEvidenceNote = linkedSplit
+      ? "已按原始转账匹配后续分发，资金来源仍待核实，未计入已证实规模。"
+      : "收款地址归属未知（仅因高活跃记录提示），不计入交易所抛压或已证实规模。";
     confirmedAmountUsd = 0;
   } else if (hasInferredFlow) {
     sourceConfidence = "cross_chain_inferred";
-    if (c.tag === "提币新地址" && c.path.length > 0) {
+    if (isWithdrawal && c.path.length > 0) {
       const confirmedTokens = c.path
         .filter((row) => !CROSS_CHAIN_PATTERN.test(row.from) && !CROSS_CHAIN_PATTERN.test(row.to))
         .reduce((sum, row) => sum + (Number.isFinite(row.amount) ? row.amount : 0), 0);
@@ -1424,7 +1469,7 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
       : []),
     {
       icon: "time",
-      label: "路径摘要",
+      label: linkedSplit ? "分发路径" : "路径摘要",
       text: c.detail || buildProbePathSummary(c),
     },
     ...(derivativesSummary
@@ -1472,7 +1517,7 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
     symbol: c.symbol,
     chain: c.chain,
     contract: c.contract,
-    tag: c.tag,
+    tag: linkedSplit ? "批量分发" : c.tag,
     tone,
     sourceConfidence,
     sourceEvidenceNote,
@@ -1482,7 +1527,7 @@ function normalizeProbeCase(c: ProbeCase): UnifiedProbeItem {
     amountTokens: c.amountTokens,
     amountUsd: c.amountUsd,
     confirmedAmountUsd,
-    amountDisplay: formatTokensZh(c.amountTokens),
+    amountDisplay: linkedSplit ? formatLedgerTokens(c.amountTokens) : formatTokensZh(c.amountTokens),
     amountSubDisplay: formatApproxUsdZh(c.amountUsd),
     title: displayHeadline,
     heading: displayHeadline,
@@ -1706,7 +1751,8 @@ export function buildOverviewMetrics(
     ];
   }
 
-  const dispersalCount = items.filter((item) => item.category === "dispersal").length;
+  // A linked case and its independent scan share one distribution event.
+  const dispersalCount = items.filter((item) => item.sourceKind === "onchain" && item.category === "dispersal").length;
   const multisigCount = items.filter((item) => item.category === "multisig").length;
   const totalRecipients = items.reduce((sum, item) => sum + (item.sankey?.recipients ?? 0), 0);
   const gasTopups = items.reduce(

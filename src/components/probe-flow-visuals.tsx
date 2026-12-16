@@ -7,6 +7,7 @@ import {
   CHAIN_LABELS,
   computeSankeyBranches,
   formatApproxUsdZh,
+  formatLedgerTokens,
   formatTokensZh,
   shortHex,
   type ProbeExchangeSlice,
@@ -547,6 +548,9 @@ export function ProbeExchangeBars({
 export function ProbeCaseFlowSummary({ item }: { item: ProbeCase }) {
   const firstHop = item.path[0];
   const keyHop = item.path.find((row) => row.highlight) ?? item.path[item.path.length - 1];
+  const amountLabel = item.dispersals?.length
+    ? (item.withdrawal ? "分发前提币数量" : "分发前转入数量")
+    : item.tag === "大额转入" ? "大额收币规模（归属待核实）" : "可追溯归因规模";
   const borderAccent =
     item.tag === "交易所内部归集" || item.tag === "大额转入"
       ? "border-t-muted"
@@ -579,10 +583,10 @@ export function ProbeCaseFlowSummary({ item }: { item: ProbeCase }) {
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <div className={`rounded-lg border border-line border-t-2 ${borderAccent} bg-workspace-surface px-3 py-2.5`}>
           <div className="text-[11px] font-medium text-muted">
-            {item.tag === "大额转入" ? "大额收币规模（归属待核实）" : "可追溯归因规模"}
+            {amountLabel}
           </div>
           <div className={`mt-0.5 font-mono text-lg font-extrabold tabular-nums ${amountColor}`}>
-            {formatTokensZh(item.amountTokens)}
+            {item.dispersals?.length ? formatLedgerTokens(item.amountTokens) : formatTokensZh(item.amountTokens)}
           </div>
           <div className="mt-0.5 text-[11.5px] text-muted">{formatApproxUsdZh(item.amountUsd)}</div>
         </div>
