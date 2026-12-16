@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import {
   getAlphaSummaryModel,
   getAlphaSummaryProviderCandidates,
+  getAlphaSummaryRequestProviders,
+  getSummarySamplingOptions,
   isMiniMaxBaseUrl,
 } from "./alpha-summary.ts";
 import {
@@ -1432,6 +1434,17 @@ function inputHashForCandidates(candidates: DailyBriefCandidate[]) {
     .digest("hex");
 }
 
+function getDailyBriefProviders(env: EnvLike) {
+  const baseUrl = env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
+  if (
+    env.DAILY_BRIEF_PROVIDER?.trim().toLowerCase() === "shared" ||
+    (baseUrl && baseUrl !== "https://api.openai.com/v1")
+  ) {
+    return getAlphaSummaryProviderCandidates(env);
+  }
+  return getAlphaSummaryRequestProviders(env);
+}
+
 async function requestDailyBrief({
   prompt,
   provider,
@@ -1443,6 +1456,7 @@ async function requestDailyBrief({
 }) {
   const response = await fetch(`${provider.baseUrl}/chat/completions`, {
     method: "POST",
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${provider.apiKey}`,
@@ -1457,7 +1471,7 @@ async function requestDailyBrief({
         },
         { role: "user", content: prompt },
       ],
-      temperature: 0.2,
+      ...getSummarySamplingOptions(provider, env),
       ...(isMiniMaxBaseUrl(provider.baseUrl)
         ? {}
         : { response_format: { type: "json_object" } }),
@@ -1503,7 +1517,7 @@ async function runDailyBriefAi({
   assessedAt: string;
   existingBrief: DailyBriefContent | null;
 }) {
-  const providers = getAlphaSummaryProviderCandidates(env);
+  const providers = getDailyBriefProviders(env);
   const result = await runWithAiProviderFallback({
     providers,
     cooldownMs: positiveInt(
@@ -1545,7 +1559,7 @@ function emptySnapshot({
   status?: DailyBriefSnapshot["status"];
   error?: string | null;
 }): DailyBriefSnapshot {
-  const providers = getAlphaSummaryProviderCandidates(env);
+  const providers = getDailyBriefProviders(env);
   return {
     success: status === "empty",
     status,
@@ -1704,7 +1718,7 @@ async function runGetOrCreateDailyInvestmentBrief({
   collectCandidates: NonNullable<DailyBriefRequestDeps["collectCandidates"]>;
   requestBrief?: DailyBriefRequestDeps["requestBrief"];
 }): Promise<DailyBriefSnapshot> {
-  const providers = getAlphaSummaryProviderCandidates(env);
+  const providers = getDailyBriefProviders(env);
   const maxItemsPerGroup = maxItemsPerGroupFromEnv(env);
   const db = openDailyBriefDb(dbPath);
   try {
@@ -1757,7 +1771,7 @@ async function runGetOrCreateDailyInvestmentBrief({
         briefDateKey: getSnapshotBriefDateKey(fallbackWithContent),
         lastAttemptAt: attemptedAt,
         error:
-          "MINIMAX_API_KEY, AI_SUMMARY_API_KEY, DEEPSEEK_API_KEY, or OPENAI_API_KEY is required",
+          "请配置首页 OpenAI 密钥和模型（ALPHA_SUMMARY_API_KEY、ALPHA_SUMMARY_MODEL），或配置共享 AI 服务。",
       };
       writeFailedDailyBriefAttempt({
         snapshot,
