@@ -364,6 +364,19 @@ try {
   assert.doesNotMatch(text(oDetail), /从 Bitget 提出/);
   assert.match(text(oDetail), /来源待核实/);
 
+  // The expanded audit, overview and poster must use the same wallet / batch distinction.
+  const attributed = structuredClone(onchainSnapshot);
+  Object.assign(attributed.events[0].facts, {
+    walletTotalOut: 207_000, attributableTotalUpper: 7_000, attributionUncertain: true,
+    secondaryRecipients: 1, walletSecondaryAmount: 207_000, secondaryAmount: 7_000,
+  });
+  const current = await render({ snapshot: combinedProbe, onchainSnapshot: attributed });
+  const audit = current.findByProps({ "data-probe-detail": "o-disp-v1" }).findByType("dl");
+  assert.match(text(audit), /钱包实际总转出20\.7 万枚/);
+  assert.match(text(audit), /本批可归因上限7,000枚/);
+  assert.match(text(audit), /归因不确定/);
+  assert.match(text(audit), /二次转出1 个地址.*20\.7 万枚.*7,000枚/);
+
   // Daily Poster preview matches downgraded wording.
   await act(async () => {
     combined.findByProps({ "data-probe-daily-btn": true }).props.onClick();
@@ -372,11 +385,14 @@ try {
   assert.doesNotMatch(text(poster), /从 Bitget 提出/);
   assert.doesNotMatch(text(poster), /从 OKX、Gate 提出/);
   assert.match(text(poster), /批量分发，来源待核实/);
+  assert.match(text(poster), /归因不确定/);
+  assert.match(text(poster), /钱包实际总转出 20\.7 万枚.*本批可归因上限 7,000枚/);
   await act(async () => {
     poster.findByProps({ "data-poster-back": true }).props.onClick();
   });
 
   // Noise hiding toggle.
+  await render({ snapshot: combinedProbe, onchainSnapshot });
   await act(async () => {
     combined.findByProps({ "data-probe-hide-noise": true }).props.onClick();
   });

@@ -7,6 +7,7 @@ import type { OnchainEvent, OnchainProfile, OnchainSnapshot } from "@/lib/onchai
 import {
   CHAIN_LABELS,
   classifyDispersalSource,
+  describeSubwalletOutflows,
   EXPLORER_BASES,
   formatShanghaiDateTime,
   formatTokensZh,
@@ -61,11 +62,14 @@ export function TxExplorerLink({
   );
 }
 
-function FactCell({ label, value }: { label: string; value: string }) {
+function FactCell({ label, value, note }: { label: string; value: string; note?: string }) {
   return (
     <div className="min-w-0">
       <dt className="text-[11px] text-muted">{label}</dt>
-      <dd className="mt-0.5 break-words font-mono text-xs tabular-nums text-foreground">{value}</dd>
+      <dd className="mt-0.5 break-words font-mono text-xs tabular-nums text-foreground">
+        {value}
+        {note ? <span className="block text-warning">{note}</span> : null}
+      </dd>
     </div>
   );
 }
@@ -83,6 +87,7 @@ export function OnchainEventAuditDetails({
 
   if (event.kind === "dispersal") {
     const sourceCheck = classifyDispersalSource(event, profiles);
+    const outflows = describeSubwalletOutflows(f);
     const checked = num(f.checked) ?? 0;
     const gas = checked
       ? `${f.withGas ?? 0} 有 Gas · ${f.gasTopups ?? 0} 追踪期补 Gas`
@@ -124,14 +129,18 @@ export function OnchainEventAuditDetails({
             label="新地址（7 日内首次收币）"
             value={`${f.freshRecipients ?? 0} / ${f.recipients ?? 0}`}
           />
-          <FactCell
-            label="回流交易所"
-            value={`${f.exchangeRecipients ?? 0} 个地址 · ${formatTokensZh(num(f.exchangeAmount))}`}
-          />
-          <FactCell
-            label="二次转出"
-            value={`${f.secondaryRecipients ?? 0} 个地址 · ${formatTokensZh(num(f.secondaryAmount))}`}
-          />
+          {outflows.total ? (
+            <>
+              <FactCell label="钱包实际总转出" value={outflows.total.wallet} />
+              <FactCell
+                label="本批可归因上限"
+                value={outflows.total.upper}
+                note={outflows.uncertain ? "归因不确定" : undefined}
+              />
+            </>
+          ) : null}
+          <FactCell label="回流交易所" value={outflows.exchange.text} />
+          <FactCell label="二次转出" value={outflows.secondary.text} />
           <FactCell label="子钱包 Gas" value={gas} />
           <FactCell label="子钱包持币" value={held} />
           <FactCell label="地址数变化" value={String(f.growth || "—")} />

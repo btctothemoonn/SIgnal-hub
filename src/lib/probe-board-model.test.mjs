@@ -166,6 +166,25 @@ const emptyProbeSnap = (nowMs = BASE_MS) => ({
   assert.doesNotMatch(item73.watchPoint, /仅保留复盘参考|仅供复盘|72 小时追踪窗口已结束/);
   assert.match(item73.watchPoint, /子钱包仍持续追踪至/);
 
+  // A different wallet's deposit funds most of the first child's 207k transfer.
+  // Replay separately so the subsequent 81h / 145h exchange-return checks stay unchanged.
+  const mixed = openScanStore(":memory:");
+  try {
+    seedScanTransfers(mixed, "bsc", LAB, [
+      [T0, 100, 0, OKX_BSC_INFERRED, SRC, 1_000_000],
+      ...initialLegs,
+      [T0 + 2 * H, 301, 0, hexAddr(77), hexAddr(0x5000), 200_000],
+      [T0 + 3 * H, 302, 0, hexAddr(0x5000), hexAddr(78), 207_000],
+    ]);
+    const nowMs = T0 + 4 * H;
+    detectContract(mixed, { chain: "bsc", contract: LAB, lookup, price: 0.1, nowMs });
+    const ev = batchEvent(mixed, batches(mixed, "bsc", LAB)[0], "LAB", 18);
+    const [item] = normalizeProbeItems(emptyProbeSnap(nowMs), makeOnchainSnap([ev], nowMs));
+    assert.match(item.watchPoint, /钱包实际总转出 20\.7 万枚.*本批可归因上限 7,000枚.*归因不确定/);
+  } finally {
+    mixed.close();
+  }
+
   // Continue replay to t=81h: 2 recipients return 8,000 tokens to exchange.
   seedScanTransfers(store, "bsc", LAB, [
     [T0 + 72.5 * H, 7_150, 0, MID_WALLET, OKX_BSC_INFERRED, 1_000],
