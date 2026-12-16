@@ -196,23 +196,30 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     return transaction(() => { write(updated); bump(); return true; });
   }
   // Recheck untagged rows written by the older parser. Preserve provider-supplied tags.
-  const pairMigration = "migration:textCoins:v3";
-  const expandedPairMigration = "migration:textCoins:v4";
-  const tradfiMigration = "migration:textCoins:v5";
-  if (!getState(pairMigration) || !getState(expandedPairMigration) || !getState(tradfiMigration)) {
+  const priorMigrations = ["migration:textCoins:v3", "migration:textCoins:v4", "migration:textCoins:v5"];
+  const tagMigration = "migration:textCoins:v6";
+  const needsFullScan = () => priorMigrations.some(key => !getState(key));
+  if (needsFullScan() || !getState(tagMigration)) {
     transaction(() => {
-      if (getState(pairMigration) && getState(expandedPairMigration) && getState(tradfiMigration)) return;
-      const batch = db.prepare("SELECT rowid,json FROM eqn_news WHERE rowid>? AND json_array_length(json,'$.coins')=0 ORDER BY rowid LIMIT 100");
+      const fullScan = needsFullScan();
+      if (!fullScan && getState(tagMigration)) return;
+      const tagFilter = fullScan ? "" : "AND (instr(search, '#') OR instr(search, '＃'))";
+      const batch = db.prepare(`SELECT rowid,json FROM eqn_news WHERE rowid>? ${tagFilter}
+        AND json_array_length(json,'$.coins')=0 ORDER BY rowid LIMIT 100`);
       let after = 0;
       for (let rows = batch.all(after); rows.length; rows = batch.all(after)) {
         for (const candidate of rows) {
           const row = decode(candidate)!;
           const coins = inferEqnNewsCoins(row.title, row.original);
-          if (coins.length) { const updated = { ...row, coins }; updated.score = scoreEqnNews(updated); write(updated); }
+          if (!coins.length) continue;
+          const updated = { ...row, coins };
+          if (row.aiPairs) updated.aiPairs = row.aiPairs.filter(pair => !coins.some(c => c.symbol === pair.symbol));
+          updated.score = scoreEqnNews(updated);
+          write(updated);
         }
         after = Number(rows[rows.length - 1].rowid);
       }
-      db.prepare("INSERT OR REPLACE INTO eqn_news_state VALUES(?,'true'),(?,'true'),(?,'true')").run(pairMigration, expandedPairMigration, tradfiMigration);
+      for (const key of [...priorMigrations, tagMigration]) setState(key, true);
       bump();
     });
   }

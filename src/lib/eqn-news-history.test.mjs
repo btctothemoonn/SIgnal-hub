@@ -11,6 +11,45 @@ import { openEqnNewsStore } from "./eqn-news-store.ts";
 const time = Date.UTC(2026, 10, 30);
 const make = (zh, fields = {}) => normalizeEqnNews({ time, zh, ...fields }, "mcp", time);
 
+const armStory = "*Arm与Anthropic达成合作，共同推进物理AI的模型硬件标准 #ARM • #ANT";
+
+test("show both watchlist tickers from Tradfin hashtags on WS and history records", () => {
+  const ws = normalizeEqnNews({ timestamp: time, source_name: "Tradfin", news_title: armStory, coins_included: [] }, "ws");
+  assert.deepEqual(ws.coins.map(c => c.symbol), ["ARM", "ANT"]);
+  assert.deepEqual(make(armStory, { en: "#ARM • #ANT" }).coins.map(c => c.symbol), ["ARM", "ANT"]);
+  assert.deepEqual(make("更新", { body: "消息＃AVGO · #SAMSUNG #AVGO" }).coins.map(c => c.symbol), ["AVGO", "SAMSUNG"]);
+  assert.deepEqual(make("#AI #NEWS #123 #Arm #ARM_news #ANTx word#ARM https://example.org/#ANT").coins, []);
+  assert.deepEqual(make(armStory, { coins: ["SOL"] }).coins.map(c => c.symbol), ["SOL"]);
+  assert.deepEqual(make("BTCUSDT $ETH #ARM #ANT #MU #PLTR").coins.map(c => c.symbol), ["BTC", "ETH", "ARM", "ANT", "MU"]);
+});
+
+test("reindex untagged stories after v5 once and preserve provider symbols", () => {
+  const dir = mkdtempSync(join(tmpdir(), "eqn-tags-"));
+  const path = join(dir, "history.sqlite");
+  let store = openEqnNewsStore(path);
+  try {
+    store.upsert({ ...make(armStory, { no: 1 }), coins: [], score: 0, aiPairs: [
+      { symbol: "ARM", venue: "binance", pair: "ARMUSDT" },
+      { symbol: "BTC", venue: "binance", pair: "BTCUSDT" },
+    ] });
+    store.upsert(make(armStory, { no: 2, coins: ["SOL"] }));
+    store.setState("migration:textCoins:v6", null);
+    store.close();
+    store = openEqnNewsStore(path);
+    for (const coin of ["ARM", "ANT"]) assert.deepEqual(store.feed({ coin }).items.map(x => x.id), ["1"]);
+    assert.equal(store.get("1").score, 10);
+    assert.deepEqual(store.get("1").aiPairs.map(p => p.symbol), ["BTC"]);
+    assert.deepEqual(store.get("2").coins.map(c => c.symbol), ["SOL"]);
+    const revision = store.feedRevision();
+    store.close();
+    store = openEqnNewsStore(path);
+    assert.equal(store.feedRevision(), revision);
+  } finally {
+    store.close();
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
 test("infer canonical TradFi tickers from unambiguous mentions", () => {
   for (const [symbol, examples] of Object.entries({
     TSLA: ["TSLA盘后上涨", "特斯拉交付量创新高", "Tesla raises guidance"],
