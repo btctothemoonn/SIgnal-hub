@@ -6,6 +6,7 @@ declare module "node:sqlite" {
 
   export class StatementSync {
     all(...anonymousParameters: unknown[]): Array<Record<string, unknown>>;
+    iterate(...anonymousParameters: unknown[]): IterableIterator<Record<string, unknown>>;
     get(...anonymousParameters: unknown[]): Record<string, unknown> | undefined;
     run(...anonymousParameters: unknown[]): StatementResultingChanges;
   }
