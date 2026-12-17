@@ -7,6 +7,8 @@ import {
   ArrowDown,
   ArrowDownLeft,
   ArrowUpRight,
+  Bell,
+  BellOff,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -57,6 +59,21 @@ import { prefetchNewsMarket } from "@/lib/news-market-client";
 import { useNewsMarket } from "./use-news-market";
 import { useSgtDayStart } from "./use-sgt-day";
 import { changeForSgtDay } from "@/lib/sgt-day";
+import {
+  countSelectedNewsSoundRules,
+  hasActiveNewsSoundRules,
+  isNewsSoundChannelEnabled,
+  isNewsSoundSourceEnabled,
+  NEWS_SOUND_MORE_CHANNELS,
+  NEWS_SOUND_PRIMARY_CHANNELS,
+} from "@/lib/news-sound-config";
+import {
+  subscribeNewsStream,
+  toggleNewsSoundChannelSetting,
+  toggleNewsSoundSourceSetting,
+  useNewsSoundState,
+} from "@/lib/news-sound-runtime";
+import { NewsSoundSettings } from "./news-sound-settings";
 
 const NewsCandleChart = dynamic(
   () => import("./news-candle-chart").then((module) => module.NewsCandleChart),
@@ -69,15 +86,9 @@ const NewsCandleChart = dynamic(
     ),
   },
 );
-const CHANNELS = [
+const CHANNELS: readonly (readonly [string, string])[] = [
   ["all", "全部"],
-  ["main", "主站"],
-  ["binance", "币安"],
-  ["korea", "韩国"],
-  ["alpha", "Alpha"],
-  ["tradfi", "TradFi"],
-  ["pricechange", "异动"],
-  ["oi", "OI"],
+  ...NEWS_SOUND_PRIMARY_CHANNELS.map((channel) => [channel.key, channel.label] as const),
 ];
 const PREFS_KEY = "signal-hub:news-terminal:v1";
 const DEFAULT_DRAFT: OrderDraft = {
@@ -194,8 +205,9 @@ export function NewsTerminal({
   const [compact, setCompact] = useState(false);
   const [original, setOriginal] = useState(false);
   const [immediate, setImmediate] = useState(false);
-  const [sound, setSound] = useState(false);
+  const [showSoundSettings, setShowSoundSettings] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const { prefs: soundPrefs } = useNewsSoundState();
   const [sourceList, setSourceList] = useState<NewsSourceSummary[]>([]);
   const [sourceSaving, setSourceSaving] = useState(false);
   const [symbol, setSymbol] = useState(initialSymbol ?? "BTC");
@@ -231,9 +243,6 @@ export function NewsTerminal({
   const searchRef = useRef<HTMLInputElement>(null);
   const orderLock = useRef(false);
   const orderIntent = useRef<{ key: string; id: string } | null>(null);
-  const soundEnabled = useRef(false);
-  const audioRef = useRef<AudioContext | null>(null);
-  const previousLatest = useRef<string | null>(null);
   const assetId = selected?.coins.find(coin => coin.symbol === symbol)?.assetId || "";
   const { market: matchingMarket, loading: marketLoading, error: marketError, live: marketLive } = useNewsMarket({ symbol, venue, interval, assetId }, revision);
   const currentAccount = trade?.accounts.find(
@@ -282,13 +291,13 @@ export function NewsTerminal({
       if (event.key === "Escape") {
         setMobileOpen(false);
         setShowSettings(false);
+        setShowSoundSettings(false);
         setConfirmation(null);
       }
     };
     window.addEventListener("keydown", focusSearch);
     return () => {
       window.removeEventListener("keydown", focusSearch);
-      void audioRef.current?.close();
     };
   }, [initialSymbol]);
 
@@ -343,18 +352,6 @@ export function NewsTerminal({
   function notify(message: string, error = false) {
     setNotice({ message, error });
   }
-  function tone() {
-    if (!soundEnabled.current || !audioRef.current) return;
-    const audio = audioRef.current;
-    const oscillator = audio.createOscillator();
-    const gain = audio.createGain();
-    oscillator.frequency.value = 700;
-    gain.gain.value = 0.04;
-    oscillator.connect(gain);
-    gain.connect(audio.destination);
-    oscillator.start();
-    oscillator.stop(audio.currentTime + 0.12);
-  }
 
   const loadFeedRef = useRef<(() => void) | null>(null);
   const storyOpened = useRef(false);
@@ -371,15 +368,13 @@ export function NewsTerminal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialStory]);
 
-  useEffect(() => {
-    const events = new EventSource("/api/eqn-news/stream");
-    events.onmessage = () => {
-      loadFeedRef.current?.();
-    };
-    return () => {
-      events.close();
-    };
-  }, []);
+  useEffect(
+    () =>
+      subscribeNewsStream(() => {
+        loadFeedRef.current?.();
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (!confirmation) return;
@@ -415,14 +410,6 @@ export function NewsTerminal({
           setFeed(data);
           setPendingFeed(null);
         }
-        if (
-          !initial &&
-          previousLatest.current &&
-          data.items[0]?.id !== previousLatest.current &&
-          data.items[0]?.score >= 80
-        )
-          tone();
-        previousLatest.current = data.items[0]?.id || null;
       } catch (error) {
         if (!controller.signal.aborted)
           setFeedError(error instanceof Error ? error.message : "新闻加载失败");
@@ -501,7 +488,7 @@ export function NewsTerminal({
       .then((data) => setSourceList(data.sources))
       .catch(() => { /* The feed-derived source list remains available. */ });
     return () => controller.abort();
-  }, [showSettings]);
+  }, [showSettings, showSoundSettings]);
 
   async function toggleSource(target: NewsSourceSummary) {
     if (sourceSaving) return;
@@ -795,6 +782,12 @@ export function NewsTerminal({
         ).entries(),
       ];
   const blockedCount = sourceList.filter((item) => item.blocked).length;
+  const soundActive = hasActiveNewsSoundRules(soundPrefs);
+  const soundSelectedCount = countSelectedNewsSoundRules(soundPrefs);
+  const selectedSourceLabel = source
+    ? sources.find(([value]) => value.toLowerCase() === source.toLowerCase())?.[1] ?? source
+    : "";
+  const selectedSourceSoundOn = source ? isNewsSoundSourceEnabled(soundPrefs, source) : false;
   const currentDetail = selected && detailContext === `${selected.id}|${symbol}|${venue}` ? detail : null;
   const newsForChart = currentDetail?.relatedNews || feed?.items || [];
   const newCount =
@@ -848,19 +841,62 @@ export function NewsTerminal({
           role="tablist"
           aria-label="新闻频道"
         >
-          {CHANNELS.map(([key, label]) => (
-            <button
-              role="tab"
-              aria-selected={channel === key}
-              key={key}
-              onClick={() => {
-                setChannel(key);
-                setFeedLoading(true);
-              }}
-            >
-              {label}
-            </button>
-          ))}
+          {CHANNELS.map(([key, label]) => {
+            if (key === "all") {
+              return (
+                <button
+                  role="tab"
+                  aria-selected={channel === key}
+                  key={key}
+                  onClick={() => {
+                    setChannel(key);
+                    setFeedLoading(true);
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            }
+            const channelSoundOn = isNewsSoundChannelEnabled(soundPrefs, key);
+            return (
+              <div
+                key={key}
+                role="presentation"
+                className={[
+                  styles.channelTabGroup,
+                  channel === key ? styles.channelTabGroupActive : "",
+                ].join(" ")}
+              >
+                <button
+                  role="tab"
+                  aria-selected={channel === key}
+                  onClick={() => {
+                    setChannel(key);
+                    setFeedLoading(true);
+                  }}
+                >
+                  {label}
+                </button>
+                <button
+                  type="button"
+                  className={[
+                    styles.channelSoundButton,
+                    channelSoundOn ? styles.channelSoundButtonActive : "",
+                  ].join(" ")}
+                  aria-pressed={channelSoundOn}
+                  aria-label={`${label}提示音`}
+                  title={
+                    channelSoundOn
+                      ? `关闭「${label}」提示音`
+                      : `开启「${label}」提示音`
+                  }
+                  onClick={() => toggleNewsSoundChannelSetting(key)}
+                >
+                  {channelSoundOn ? <Bell size={11} /> : <BellOff size={11} />}
+                </button>
+              </div>
+            );
+          })}
         </div>
         <div className={styles.searchTools}>
           <label className={styles.search}>
@@ -880,43 +916,77 @@ export function NewsTerminal({
               <kbd>/</kbd>
             )}
           </label>
-          <label className={styles.sourceFilter} title="新闻来源">
-            <Filter size={13} />
-            <select
-              aria-label="新闻来源"
-              value={source}
-              onChange={(event) => setSource(event.target.value)}
-            >
-              <option value="">全部来源</option>
-              {sources.map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className={styles.sourceFilter}>
+            <label title="新闻来源" className={styles.sourceSelectLabel}>
+              <Filter size={13} />
+              <select
+                aria-label="新闻来源"
+                value={source}
+                onChange={(event) => setSource(event.target.value)}
+              >
+                <option value="">全部来源</option>
+                {sources.map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {source ? (
+              <button
+                type="button"
+                className={[
+                  styles.sourceSoundQuickButton,
+                  selectedSourceSoundOn ? styles.channelSoundButtonActive : "",
+                ].join(" ")}
+                aria-pressed={selectedSourceSoundOn}
+                aria-label={`${selectedSourceLabel} 提示音`}
+                title={
+                  selectedSourceSoundOn
+                    ? `关闭「${selectedSourceLabel}」提示音`
+                    : `开启「${selectedSourceLabel}」提示音`
+                }
+                onClick={() => toggleNewsSoundSourceSetting(source)}
+              >
+                {selectedSourceSoundOn ? <Bell size={12} /> : <BellOff size={12} />}
+              </button>
+            ) : null}
+          </div>
           <button
-            className={styles.iconButton}
-            title={sound ? "关闭提示音" : "开启提示音"}
-            aria-label={sound ? "关闭提示音" : "开启提示音"}
+            type="button"
+            className={[
+              styles.iconButton,
+              styles.soundToolbarButton,
+              soundActive ? styles.soundToolbarButtonActive : "",
+            ].join(" ")}
+            title={
+              soundActive
+                ? `新闻提示音已开启（${soundSelectedCount} 项）`
+                : !soundPrefs.enabled && soundSelectedCount > 0
+                  ? `新闻提示音已静音（已选 ${soundSelectedCount} 项）`
+                  : "新闻提示音设置（默认关闭）"
+            }
+            aria-label="新闻提示音设置"
+            aria-expanded={showSoundSettings}
             onClick={() => {
-              const next = !sound;
-              setSound(next);
-              soundEnabled.current = next;
-              if (next) {
-                audioRef.current ??= new AudioContext();
-                void audioRef.current.resume();
-              }
+              setShowSoundSettings((value) => !value);
+              setShowSettings(false);
             }}
           >
-            {sound ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            {soundActive ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            {soundSelectedCount > 0 ? (
+              <span className={styles.soundCountBadge}>{soundSelectedCount}</span>
+            ) : null}
           </button>
           <button
             className={styles.iconButton}
             title="显示与交易设置"
             aria-label="显示与交易设置"
             aria-expanded={showSettings}
-            onClick={() => setShowSettings((value) => !value)}
+            onClick={() => {
+              setShowSettings((value) => !value);
+              setShowSoundSettings(false);
+            }}
           >
             <Settings2 size={15} />
           </button>
@@ -933,6 +1003,13 @@ export function NewsTerminal({
           </button>
         </div>
       </div>
+      {showSoundSettings ? (
+        <NewsSoundSettings
+          variant="terminal"
+          sources={sourceList}
+          onClose={() => setShowSoundSettings(false)}
+        />
+      ) : null}
       {showSettings ? (
         <div className={styles.preferences}>
           {[
@@ -966,12 +1043,7 @@ export function NewsTerminal({
             }}
           >
             <option value="">更多频道</option>
-            {[
-              ["major", "主流币"],
-              ["tier2", "二线币"],
-              ["tier3", "小币"],
-              ["earn", "理财"],
-            ].map(([key, label]) => (
+            {NEWS_SOUND_MORE_CHANNELS.map(({ key, label }) => (
               <option key={key} value={key}>
                 {label}
               </option>
@@ -986,23 +1058,51 @@ export function NewsTerminal({
               </span>
             </header>
             <div className={styles.sourceGrid}>
-              {sourceList.map((item) => (
-                <label
-                  key={item.source}
-                  className={item.blocked ? styles.sourceBlocked : undefined}
-                  title={item.lastAt ? `最近 ${new Date(item.lastAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}` : "暂无近期消息"}
-                >
-                  <input
-                    type="checkbox"
-                    checked={!item.blocked}
-                    disabled={sourceSaving}
-                    aria-label={`${item.blocked ? "接入" : "屏蔽"} ${item.name}`}
-                    onChange={() => void toggleSource(item)}
-                  />
-                  <span>{item.name}</span>
-                  <small title="24 小时 / 30 天消息数">{item.count24h}/{item.count}</small>
-                </label>
-              ))}
+              {sourceList.map((item) => {
+                const itemSoundOn = isNewsSoundSourceEnabled(soundPrefs, item.source);
+                return (
+                  <div
+                    key={item.source}
+                    className={[
+                      styles.sourceRow,
+                      item.blocked ? styles.sourceBlocked : "",
+                    ].join(" ")}
+                  >
+                    <label
+                      title={item.lastAt ? `最近 ${new Date(item.lastAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}` : "暂无近期消息"}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!item.blocked}
+                        disabled={sourceSaving}
+                        aria-label={`${item.blocked ? "接入" : "屏蔽"} ${item.name}`}
+                        onChange={() => void toggleSource(item)}
+                      />
+                      <span>{item.name}</span>
+                      <small title="24 小时 / 30 天消息数">{item.count24h}/{item.count}</small>
+                    </label>
+                    {!item.blocked ? (
+                      <button
+                        type="button"
+                        className={[
+                          styles.sourceRowSoundButton,
+                          itemSoundOn ? styles.channelSoundButtonActive : "",
+                        ].join(" ")}
+                        aria-pressed={itemSoundOn}
+                        aria-label={`${item.name} 提示音`}
+                        title={
+                          itemSoundOn
+                            ? `关闭「${item.name}」提示音`
+                            : `开启「${item.name}」提示音`
+                        }
+                        onClick={() => toggleNewsSoundSourceSetting(item.source)}
+                      >
+                        {itemSoundOn ? <Bell size={11} /> : <BellOff size={11} />}
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
               {!sourceList.length ? <span className={styles.sourceEmpty}>暂无来源</span> : null}
             </div>
           </section>

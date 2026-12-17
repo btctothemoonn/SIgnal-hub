@@ -17,6 +17,7 @@ import { AppShell } from "@/components/app-shell";
 import { SystemHealthPanel } from "@/components/system-health-panel";
 import { AiUsagePanel } from "@/components/ai-usage-panel";
 import { ImportantPushSettings } from "@/components/important-push-settings";
+import { NewsSoundSettings } from "@/components/news-sound-settings";
 
 type WatchItem = { ref: string; tags: string[] };
 
@@ -248,6 +249,7 @@ export default function SettingsPage() {
               </div>
             ) : activeKind === "notifications" ? (
               <div className="space-y-4">
+                <NewsSoundSettings variant="card" />
                 <ImportantPushSettings />
                 <AiUsagePanel />
               </div>

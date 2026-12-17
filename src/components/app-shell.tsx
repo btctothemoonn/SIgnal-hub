@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { DeploymentUpdateNotice } from "@/components/deployment-update-notice";
+import { NewsSoundMonitor } from "@/components/news-sound-monitor";
 import { SignalLogo, SignalWordmark } from "@/components/signal-logo";
 import {
   primaryMobileNavItems,
@@ -346,6 +347,7 @@ export function AppShell({
       </header>
 
       <main className={`relative z-10 ${mainClassName}`}>{children}</main>
+      <NewsSoundMonitor />
 
       {moreOpen ? (
         <div

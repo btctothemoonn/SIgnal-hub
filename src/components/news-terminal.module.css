@@ -51,28 +51,91 @@
 }
 .channelTabs {
   display: flex;
-  gap: 3px;
+  gap: 4px;
   overflow-x: auto;
   min-width: 0;
   max-width: 100%;
   scrollbar-width: none;
+  align-items: center;
 }
-.channelTabs button {
+.channelTabs > button {
   flex: none;
   padding: 6px 10px;
   border-radius: 12px;
   color: var(--muted);
   transition: background 0.15s, color 0.15s, box-shadow 0.15s;
 }
-.channelTabs button:hover {
+.channelTabs > button:hover {
   color: var(--foreground);
   background: var(--workspace-surface-raised);
 }
-.channelTabs button[aria-selected="true"] {
+.channelTabs > button[aria-selected="true"] {
   color: var(--foreground);
   font-weight: 600;
   background: var(--accent-soft);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.channelTabGroup {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 12px;
+  padding: 2px;
+  gap: 1px;
+  transition: background 0.15s, box-shadow 0.15s;
+}
+.channelTabGroup:hover {
+  background: var(--workspace-surface-raised);
+}
+.channelTabGroupActive {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.channelTabGroupActive:hover {
+  background: var(--accent-soft);
+}
+.channelTabGroup > button[role="tab"] {
+  padding: 4px 6px 4px 8px;
+  border-radius: 10px;
+  color: var(--muted);
+  transition: color 0.15s;
+}
+.channelTabGroup:hover > button[role="tab"],
+.channelTabGroupActive > button[role="tab"] {
+  color: var(--foreground);
+}
+.channelTabGroupActive > button[role="tab"] {
+  font-weight: 600;
+}
+.channelSoundButton,
+.sourceSoundQuickButton,
+.sourceRowSoundButton {
+  display: inline-flex;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  color: var(--muted);
+  opacity: 0.6;
+  transition: background 0.15s, color 0.15s, opacity 0.15s;
+}
+.channelSoundButton:hover,
+.sourceSoundQuickButton:hover,
+.sourceRowSoundButton:hover {
+  opacity: 1;
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--workspace-surface) 75%, transparent);
+}
+.channelSoundButtonActive {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.channelSoundButtonActive:hover {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 .searchTools {
   display: flex;
@@ -116,6 +179,11 @@
   gap: 3px;
   color: var(--muted);
 }
+.sourceSelectLabel {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
 .sourceFilter select {
   width: 94px;
   border: 0;
@@ -133,6 +201,29 @@
 .iconButton:hover {
   background: var(--workspace-surface-raised);
   color: var(--foreground);
+}
+.soundToolbarButton {
+  position: relative;
+}
+.soundToolbarButtonActive {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.soundCountBadge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 .preferences {
   display: flex;
@@ -172,20 +263,29 @@
 }
 .sourceGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
   gap: 4px 12px;
   max-height: 220px;
   overflow-y: auto;
 }
-.preferences .sourceGrid label {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+.sourceRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   min-height: 28px;
-  padding: 0 6px;
+  padding: 0 4px 0 6px;
   border-radius: 8px;
 }
-.sourceGrid label:hover {
+.sourceRow:hover {
   background: var(--workspace-surface-raised);
+}
+.preferences .sourceGrid .sourceRow label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
 }
 .sourceGrid label span {
   overflow: hidden;

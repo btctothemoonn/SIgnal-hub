@@ -1,0 +1,418 @@
+import { expect, test, type Page } from "@playwright/test";
+import { join } from "node:path";
+import { normalizeApeWireMessage } from "../src/lib/apewire-news";
+import { normalizeEqnNews } from "../src/lib/eqn-news-core";
+import { openEqnNewsStore } from "../src/lib/eqn-news-store";
+import { NEWS_SOUND_PLAYED_KEY, NEWS_SOUND_PREFS_KEY } from "../src/lib/news-sound-config";
+
+type AudioTelemetry = {
+  resumes: number;
+  plays: number;
+  frequencies: number[];
+};
+
+async function installAudioMock(page: Page) {
+  await page.addInitScript(() => {
+    const telemetry = { resumes: 0, plays: 0, frequencies: [] as number[] };
+    (window as unknown as { __newsSoundTelemetry?: typeof telemetry }).__newsSoundTelemetry = telemetry;
+
+    class MockAudioContext {
+      state = "suspended";
+      currentTime = 0;
+      destination = {};
+      private listeners = new Set<() => void>();
+
+      createOscillator() {
+        const osc = {
+          type: "sine",
+          frequency: {
+            value: 0,
+            setValueAtTime(v: number) {
+              this.value = v;
+              telemetry.frequencies.push(v);
+            },
+          },
+          connect() {},
+          start() {
+            if (telemetry.frequencies.length % 2 === 1) {
+              telemetry.plays += 1;
+            }
+          },
+          stop() {},
+        };
+        return osc;
+      }
+
+      createGain() {
+        return {
+          gain: {
+            value: 0,
+            setValueAtTime() {},
+            linearRampToValueAtTime() {},
+            exponentialRampToValueAtTime() {},
+          },
+          connect() {},
+        };
+      }
+
+      async resume() {
+        telemetry.resumes += 1;
+        this.state = "running";
+        for (const fn of this.listeners) fn();
+      }
+
+      async close() {
+        this.state = "closed";
+      }
+
+      addEventListener(_type: string, fn: () => void) {
+        this.listeners.add(fn);
+      }
+
+      removeEventListener(_type: string, fn: () => void) {
+        this.listeners.delete(fn);
+      }
+    }
+
+    Object.defineProperty(window, "AudioContext", {
+      configurable: true,
+      writable: true,
+      value: MockAudioContext,
+    });
+  });
+}
+
+async function readTelemetry(page: Page): Promise<AudioTelemetry> {
+  return page.evaluate(
+    () =>
+      (window as unknown as { __newsSoundTelemetry?: AudioTelemetry }).__newsSoundTelemetry ?? {
+        resumes: 0,
+        plays: 0,
+        frequencies: [],
+      },
+  );
+}
+
+async function login(page: Page, next = "/news") {
+  await page.goto(`/login?next=${encodeURIComponent(next)}`);
+  await page.locator('input[name="password"]').fill(process.env.SIGNAL_E2E_PASSWORD!);
+  await page.locator('button[type="submit"]').click();
+  await expect(page).toHaveURL(new RegExp(next.replace(/[?]/g, "\\?").replace(/[.*+^${}()|[\]]/g, "\\$&")));
+}
+
+function openTestNewsStore() {
+  const runtimeDir = process.env.SIGNAL_E2E_RUNTIME_DIR!;
+  return openEqnNewsStore(join(runtimeDir, "eqn-news", "news.sqlite"));
+}
+
+test("default sound switches are all off, per-channel/source switches persist across /news and /settings", async ({ page }, testInfo) => {
+  await installAudioMock(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const now = Date.now();
+  const store = openTestNewsStore();
+  try {
+    store.upsert(
+      normalizeApeWireMessage(
+        {
+          channelId: "2123456789",
+          username: "apewirenewsCN",
+          messageId: 9001,
+          text: "ApeWire 测试快讯：BTC 突破关键阻力\n\n$BTC\n\n@apewirenews",
+          date: now - 30_000,
+        },
+        now,
+      )!,
+    );
+    store.upsert(
+      normalizeEqnNews(
+        {
+          no: 90001,
+          time: now - 25_000,
+          source: "EquationNews",
+          channels: ["main", "binance"],
+          zh: "EquationNews 测试新闻：币安新公告",
+          en: "EquationNews test story",
+        },
+        "mcp",
+        now,
+      )!,
+    );
+    store.upsert(
+      normalizeEqnNews(
+        {
+          no: 90002,
+          time: now - 20_000,
+          source: "Tradfin",
+          channels: ["tradfi"],
+          zh: "Tradfin 测试：NVDA 盘后异动",
+          en: "Tradfin test: NVDA moves after hours",
+        },
+        "mcp",
+        now,
+      )!,
+    );
+  } finally {
+    store.close();
+  }
+
+  await page.routeWebSocket(/wss:\/\//, () => {});
+  await login(page, "/news");
+
+  // Default state: all switches off, no unlock prompt rendered.
+  await expect(page.locator("[data-news-sound-unlock]")).toHaveCount(0);
+  const binanceBell = page.getByRole("button", { name: "币安提示音", exact: true });
+  await expect(binanceBell).toHaveAttribute("aria-pressed", "false");
+
+  // Enable channel bell directly in channel filter bar.
+  await binanceBell.click();
+  await expect(binanceBell).toHaveAttribute("aria-pressed", "true");
+
+  // Filter source to ApeWire and toggle its quick sound bell.
+  await page.getByRole("combobox", { name: "新闻来源" }).selectOption("apewire");
+  const apeQuickBell = page.getByRole("button", { name: "ApeWire 提示音", exact: true });
+  await expect(apeQuickBell).toHaveAttribute("aria-pressed", "false");
+  await apeQuickBell.click();
+  await expect(apeQuickBell).toHaveAttribute("aria-pressed", "true");
+
+  // Open sound settings drawer from toolbar and verify both rules + screenshot.
+  await page.getByRole("button", { name: "新闻提示音设置", exact: true }).click();
+  const soundDrawer = page.locator('[data-news-sound-settings="terminal"]');
+  await expect(soundDrawer).toBeVisible();
+  await expect(soundDrawer.getByRole("button", { name: "频道 币安 提示音", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(soundDrawer.getByRole("button", { name: "来源 ApeWire 提示音", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(soundDrawer.getByRole("checkbox", { name: "新闻提示音总开关" })).toBeChecked();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("news-sound-switches.png") });
+
+  // Reload /news and verify persistence.
+  await page.reload();
+  await expect(page.getByRole("button", { name: "币安提示音", exact: true })).toHaveAttribute("aria-pressed", "true");
+
+  // Navigate to /settings -> 重要通知 and verify sync + master switch toggle.
+  await page.goto("/settings");
+  await page.getByRole("button", { name: "重要通知", exact: true }).click();
+  const settingsCard = page.locator('[data-news-sound-settings="card"]');
+  await expect(settingsCard).toBeVisible();
+  await expect(settingsCard.getByRole("button", { name: "频道 币安 提示音", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(settingsCard.getByRole("button", { name: "来源 ApeWire 提示音", exact: true })).toHaveAttribute("aria-pressed", "true");
+
+  const masterToggle = settingsCard.getByRole("checkbox", { name: "新闻提示音总开关" });
+  await masterToggle.uncheck();
+  await expect(masterToggle).not.toBeChecked();
+  await page.screenshot({ path: testInfo.outputPath("settings-news-sound.png") });
+
+  await page.reload();
+  await page.getByRole("button", { name: "重要通知", exact: true }).click();
+  await expect(page.locator('[data-news-sound-settings="card"]').getByRole("checkbox", { name: "新闻提示音总开关" })).not.toBeChecked();
+});
+
+test("non-news page shows unlock prompt, unlocks on click, plays chime on live matching SSE news, and suppresses backfill/duplicates", async ({ page }, testInfo) => {
+  await installAudioMock(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const baseNow = Date.now();
+  const store = openTestNewsStore();
+  try {
+    // Baseline item existing before page opens must NOT ring.
+    store.upsert(
+      normalizeApeWireMessage(
+        {
+          channelId: "2123456789",
+          username: "apewirenewsCN",
+          messageId: 9101,
+          text: "基线已存在的 ApeWire 快讯\n\n@apewirenews",
+          date: baseNow - 20_000,
+        },
+        baseNow,
+      )!,
+    );
+  } finally {
+    store.close();
+  }
+
+  await login(page, "/alerts");
+  await page.evaluate(
+    ({ prefsKey, playedKey }) => {
+      localStorage.setItem(
+        prefsKey,
+        JSON.stringify({ enabled: true, channels: ["tradfi"], sources: ["apewire"] }),
+      );
+      localStorage.removeItem(playedKey);
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY },
+  );
+
+  // Fresh navigation to non-news page /alerts without user gesture yet.
+  await page.goto("/alerts");
+  const unlockPrompt = page.locator("[data-news-sound-unlock]");
+  await expect(unlockPrompt).toBeVisible();
+  await expect(unlockPrompt).toContainText("点一下开启新闻提示音");
+  await page.screenshot({ path: testInfo.outputPath("news-sound-unlock-prompt.png") });
+
+  // Wait briefly to confirm baseline load produced 0 chimes.
+  await page.waitForTimeout(800);
+  expect((await readTelemetry(page)).plays).toBe(0);
+
+  // Click unlock prompt -> resumes AudioContext and prompt disappears.
+  await unlockPrompt.getByRole("button").click();
+  await expect(unlockPrompt).toHaveCount(0);
+  expect((await readTelemetry(page)).resumes).toBeGreaterThanOrEqual(1);
+
+  // 1) Unmatched live item & 2) old backfilled matching item must NOT ring.
+  const store2 = openTestNewsStore();
+  try {
+    const t1 = Date.now();
+    store2.upsert(
+      normalizeEqnNews(
+        {
+          no: 91002,
+          time: t1,
+          source: "Price Monitor",
+          channels: ["pricechange"],
+          zh: "未开启提示音的普通波动",
+        },
+        "mcp",
+        t1,
+      )!,
+    );
+    store2.upsert(
+      normalizeApeWireMessage(
+        {
+          channelId: "2123456789",
+          username: "apewirenewsCN",
+          messageId: 9102,
+          text: "15 分钟前补抓的旧 ApeWire 消息\n\n@apewirenews",
+          date: t1 - 15 * 60_000,
+        },
+        t1,
+      )!,
+    );
+  } finally {
+    store2.close();
+  }
+  await page.waitForTimeout(2_000);
+  expect((await readTelemetry(page)).plays).toBe(0);
+
+  // 3) Live matching ApeWire item -> triggers two-tone ding-dong chime on /alerts!
+  const store3 = openTestNewsStore();
+  try {
+    const t2 = Date.now();
+    store3.upsert(
+      normalizeApeWireMessage(
+        {
+          channelId: "2123456789",
+          username: "apewirenewsCN",
+          messageId: 9103,
+          text: "实时新到的 ApeWire 重要快讯\n\n$ETH\n\n@apewirenews",
+          date: t2,
+        },
+        t2,
+      )!,
+    );
+  } finally {
+    store3.close();
+  }
+
+  await expect.poll(async () => (await readTelemetry(page)).plays, { timeout: 10_000 }).toBe(1);
+  const afterFirst = await readTelemetry(page);
+  expect(afterFirst.frequencies.slice(0, 2)).toEqual([880, 1174.66]);
+
+  // 4) Live matching TradFi channel item after coalesce gap -> plays second chime.
+  await page.waitForTimeout(1_700);
+  const store4 = openTestNewsStore();
+  try {
+    const t3 = Date.now();
+    store4.upsert(
+      normalizeEqnNews(
+        {
+          no: 91004,
+          time: t3,
+          source: "Tradfin",
+          channels: ["tradfi"],
+          zh: "TradFi 频道实时重要消息 #NVDA",
+        },
+        "mcp",
+        t3,
+      )!,
+    );
+  } finally {
+    store4.close();
+  }
+  await expect.poll(async () => (await readTelemetry(page)).plays, { timeout: 10_000 }).toBe(2);
+
+  // Verify played IDs persisted in localStorage.
+  const persisted = await page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "[]"), NEWS_SOUND_PLAYED_KEY);
+  expect(persisted).toContain("id:ape:2123456789:9103");
+  expect(persisted).toContain("id:91004");
+});
+
+test("two open non-news tabs play only once when a matching live news item arrives", async ({ context }) => {
+  const page1 = await context.newPage();
+  const page2 = await context.newPage();
+  await installAudioMock(page1);
+  await installAudioMock(page2);
+  await page1.setViewportSize({ width: 1280, height: 800 });
+  await page2.setViewportSize({ width: 1280, height: 800 });
+
+  await login(page1, "/alerts");
+  await page1.evaluate(
+    ({ prefsKey, playedKey }) => {
+      localStorage.setItem(
+        prefsKey,
+        JSON.stringify({ enabled: true, channels: [], sources: ["apewire"] }),
+      );
+      localStorage.removeItem(playedKey);
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY },
+  );
+
+  await page1.goto("/alerts");
+  await page2.goto("/holding");
+
+  await expect(page1.locator("[data-news-sound-unlock]")).toBeVisible();
+  await expect(page2.locator("[data-news-sound-unlock]")).toBeVisible();
+
+  // Unlock both tabs so either could play if coordination failed.
+  await page1.locator("[data-news-sound-unlock] button").click();
+  await page2.locator("[data-news-sound-unlock] button").click();
+  await expect(page1.locator("[data-news-sound-unlock]")).toHaveCount(0);
+  await expect(page2.locator("[data-news-sound-unlock]")).toHaveCount(0);
+
+  // Give baseline fetches a moment to finish before injecting the live story.
+  await page1.waitForTimeout(1_000);
+
+  const store = openTestNewsStore();
+  try {
+    const now = Date.now();
+    store.upsert(
+      normalizeApeWireMessage(
+        {
+          channelId: "2123456789",
+          username: "apewirenewsCN",
+          messageId: 9201,
+          text: "双标签去重测试：只应响一次\n\n$SOL\n\n@apewirenews",
+          date: now,
+        },
+        now,
+      )!,
+    );
+  } finally {
+    store.close();
+  }
+
+  await expect
+    .poll(
+      async () => (await readTelemetry(page1)).plays + (await readTelemetry(page2)).plays,
+      { timeout: 10_000 },
+    )
+    .toBe(1);
+
+  // Wait an extra 2s to confirm the follower tab does not fire a second chime.
+  await page1.waitForTimeout(2_000);
+  const total = (await readTelemetry(page1)).plays + (await readTelemetry(page2)).plays;
+  expect(total).toBe(1);
+
+  await page1.close();
+  await page2.close();
+});
