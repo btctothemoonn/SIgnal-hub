@@ -101,6 +101,7 @@ def setup_history(db):
         CREATE TABLE IF NOT EXISTS _completion(
             name TEXT, started_ms INTEGER, completed_ms INTEGER, PRIMARY KEY(name,started_ms));
         CREATE INDEX IF NOT EXISTS _pending ON _completion(completed_ms) WHERE completed_ms IS NULL;
+        CREATE TABLE IF NOT EXISTS _trigger_audit(path TEXT PRIMARY KEY, report TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS _source(
             path TEXT PRIMARY KEY, generation TEXT, seq INTEGER, polled_ms INTEGER, tables_json TEXT);
         CREATE TABLE IF NOT EXISTS _pages(
@@ -143,7 +144,7 @@ def fix_scan(db, row, started, batch=SCAN):
 
 
 def receive_versions(db, stream, path, prior, started):
-    generation, end, sources = read_header(stream, "versions")
+    generation, end, sources, audit = read_header(stream, "versions")
     if not generation and not prior:
         return  # Compatible with the old VPS until the release is authorised.
     if not generation:
@@ -182,6 +183,7 @@ def receive_versions(db, stream, path, prior, started):
             db.execute("INSERT INTO _pages VALUES(?,?,?,?,?,?)",
                        (path, generation, rows[0][0], cursor, now, packed))
             total += len(rows)
+        db.execute("INSERT OR REPLACE INTO _trigger_audit VALUES(?,?)", (path, json.dumps(audit)))
         db.execute("INSERT OR REPLACE INTO _source VALUES(?,?,?,?,?)",
                    (path, generation, cursor, now, json.dumps(sources)))
         db.execute("INSERT INTO _completion VALUES(?,?,NULL)", (path, now))
@@ -304,21 +306,26 @@ def sync(db, command, short=False, tables=TABLES):
                 proc.kill()
 
 
+def export_command():
+    return [
+        "ssh", "-T", "-F", str(HOME / ".ssh/signal-hub-orca/ssh_config"),
+        "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=15",
+        "-oServerAliveInterval=15", "-oServerAliveCountMax=3", "signal-hub-vps",
+        "nice -n 19 ionice -c 3 python3 -c " + shlex.quote(EXPORT.read_text()),
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--short", action="store_true", help="sub-day windows and hourly samples")
     args = parser.parse_args()
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    command = ["ssh", "-T", "-F", str(HOME / ".ssh/signal-hub-orca/ssh_config"),
-               "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=15",
-               "-oServerAliveInterval=15", "-oServerAliveCountMax=3", "signal-hub-vps",
-               "nice -n 19 ionice -c 3 python3 -c " + shlex.quote(EXPORT.read_text())]
     with (ROOT / "pull.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         db = sqlite3.connect(ROOT / "history.sqlite", timeout=30)
         try:
-            sync(db, command, args.short)
+            sync(db, export_command(), args.short)
         finally:
             db.close()
 

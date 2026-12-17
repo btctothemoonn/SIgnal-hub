@@ -6,9 +6,11 @@ import os
 import sys
 import time
 import sqlite3
+import subprocess
 from contextlib import closing
 
-from archive import ROOT, SHORT, TABLES
+from archive import ROOT, SHORT, TABLES, export_command
+from export import VERSION_TABLES
 
 
 def verify(db):
@@ -58,10 +60,51 @@ RETENTION = {
 WINDOW = {name: minutes for minutes, names in RETENTION.items() for name in names.split()}
 
 
-def health(db, now, results, tables=TABLES):
+def probe_triggers():
+    # Independent of the pull schedule: a dropped trigger must not wait an hour.
+    command = export_command()
+    command[-1] += " --triggers"
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("trigger inspection timed out") from None
+    if result.returncode:
+        raise RuntimeError(f"trigger inspection failed, SSH exit {result.returncode}")
+    reports = json.loads(result.stdout)
+    if set(reports) != set(VERSION_TABLES):
+        raise RuntimeError("incomplete trigger inspection")
+    return reports
+
+
+def trigger_audit(db, reports, monitored, warnings):
+    if reports is None:
+        # ExecStopPost reuses metadata captured with each successful pull.
+        reports = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='_trigger_audit'").fetchone():
+            reports = {path: json.loads(data) for path, data in db.execute("SELECT * FROM _trigger_audit")}
+    active = sum(bool(item["source"]) for item in reports.values())
+    if not monitored and not active:
+        return dict(state="not_deployed", verified=0, sources=0)
+    issues = {}
+    verified = 0
+    for path in VERSION_TABLES:
+        report = reports.get(path)
+        if not report or not report["source"]:
+            issues[path] = {"missing": ["archive_source"]}
+            continue
+        verified += report["verified"]
+        if report["missing"] or report["mismatched"]:
+            issues[path] = {kind: report[kind] for kind in ("missing", "mismatched") if report[kind]}
+    if issues:
+        warnings["archive_triggers"] = issues
+    return dict(state="degraded" if issues else "verified", verified=verified, sources=active)
+
+
+def health(db, now, results, tables=TABLES, *, reports=None, monitored=False):
     warnings, progress = {}, {}
     failures = {key: value for key, value in results.items() if value != "success"}
     sources = db.execute("SELECT path,polled_ms,tables_json FROM _source").fetchall()
+    audit = trigger_audit(db, reports, monitored or bool(sources), warnings)
     polls = {table: stamp for _, stamp, names in sources for table in json.loads(names)}
     for entries in tables.values():
         for name in entries:
@@ -95,10 +138,10 @@ def health(db, now, results, tables=TABLES):
     if gaps and now - gaps[0]["detected_ms"] < 86400000:
         warnings["version_gaps"] = gaps
     return dict(ok=not (failures or warnings), failures=failures, warnings=warnings,
-                version_sources=len(sources), history_gaps=gaps, tables=progress)
+                version_sources=len(sources), trigger_audit=audit, history_gaps=gaps, tables=progress)
 
 
-def publish(root, service=None, result=None):
+def publish(root, service=None, result=None, *, probe=None):
     """Serialize ExecStopPost and timer reports; never log source payloads."""
     now = time.time_ns() // 1_000_000
     target = root / "status.json"
@@ -112,11 +155,16 @@ def publish(root, service=None, result=None):
             if result != "success":
                 last_failure = dict(at_ms=now, service=service, result=result)
                 print(f"ERROR archive job {service} failed: {result}", file=sys.stderr)
+        monitored = previous.get("trigger_monitoring", False) or bool(previous.get("version_sources"))
         try:
+            reports = probe() if probe else None
+            if reports and any(report["source"] for report in reports.values()):
+                monitored = True
             with closing(sqlite3.connect((root / "history.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-                status = health(db, now, results)
+                status = health(db, now, results, reports=reports, monitored=monitored)
         except Exception as exc:
             status = dict(ok=False, failures={"check": str(exc)}, warnings={})
+        status["trigger_monitoring"] = monitored or bool(status.get("version_sources"))
         status.update(checked_ms=now, results=results, last_failure=last_failure)
         pending = target.with_suffix(".tmp")
         pending.write_text(json.dumps(status, indent=2) + "\n")
@@ -135,7 +183,8 @@ if __name__ == "__main__":
     parser.add_argument("--service", choices=["daily", "short"])
     parser.add_argument("--status", action="store_true")
     args = parser.parse_args()
-    ok = publish(ROOT, args.service, os.getenv("SERVICE_RESULT", "unknown"))
+    ok = publish(ROOT, args.service, os.getenv("SERVICE_RESULT", "unknown"),
+                 probe=None if args.service else probe_triggers)
     if not args.status and not args.service:
         with closing(sqlite3.connect((ROOT / "history.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             verify(db)

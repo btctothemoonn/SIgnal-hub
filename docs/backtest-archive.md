@@ -117,6 +117,10 @@ eqn_news_fts 及其 shadow 表由触发器同步搜索索引，可从 eqn_news.s
 
 `~/signal-hub-archive/status.json` 是本机私有的状态文件。检查结果不会发给 Signal Hub 用户。每次拉取退出时，systemd ExecStopPost 传入 SERVICE_RESULT，明确记录 daily 或 short 的失败（含超时、OOM），恢复后保留 last_failure。另有 `signal-hub-archive-health.timer` 每 15 分钟检查一次，拉取任务未启动也会检查。状态通过同目录临时文件原子替换，失败和过期风险以 ERROR 写入 journal。检查文件自身的 checked_ms 也应在最近约 15 分钟内。
 
+**触发器检查（分支修订，待安装）**。每次手动检查和每 15 分钟的检查另用一次只读 SSH 调用核对香港 9 库 26 表。按固定清单检查 51 个业务触发器（25 对 INSERT / UPDATE，加扫描表的 UPDATE）和 9 个 archive_trim。比较 SQLite 已保存的完整定义，按实际列顺序生成预期 SQL，忽略空白差异。拉取时也会随版本源保存核对结果，供任务退出时检查。首次发现任一版本源前，零来源标记为 `trigger_audit.state=not_deployed`，不会触发缺失告警。发现版本源后，通过 `status.json` 的 `trigger_monitoring` 和已归档的 `_source` 记录持续检查全部 9 库。部分上线或后续全部撤掉都会报警。
+
+齐全时 `trigger_audit.verified=60`。缺失或定义不符时 `ok=false`，`warnings.archive_triggers` 和 journal 按库列出 missing 或 mismatched 名单，未向用户推送。SSH 失败也会报告检查失败。检查只能发现核对时仍存在的问题，无法还原停用期间未记录的中间值。
+
 每表以最近已提交批次开始时间作为可能仍未取回的写入区间起点，估算 expiry_risk_ms。该值用于断网时保守预警，无法在断网时实测最旧未归档行。距离常规保留期不足一个调度周期加 15 分钟时告警，另对超过常规调度 30 分钟仍未成功的表告警。迟到 K 线按 80 分钟没有拉取提前告警，香港版本流 90 分钟未拉取即告警。版本源消失或序号倒退令任务失败。版本序号跳跃或来源代次改变写入 `_gaps` 并继续保存现存数据，最近 24 小时标红，状态文件保留最近 20 个缺口。超过 3 小时未拉取可能丢失中间版本，源表仍存的值按普通快照补齐。恢复网络后先跑 short 抢救短窗口和全部版本，再跑 daily。
 
 ```sh
@@ -146,7 +150,8 @@ journalctl --user -u 'signal-hub-archive*' -n 60 --no-pager
 # 手动补拉及只读审计
 systemctl --user start signal-hub-archive@daily.service
 python3 -B ops/backtest-archive/check.py
-python3 -B ops/backtest-archive/test_archive.py
+# 仅开发测试需 Node 22.6+ 加载 TypeScript 触发器生成器
+python3 -B -m unittest discover -s ops/backtest-archive
 ```
 
 ### 回测读取

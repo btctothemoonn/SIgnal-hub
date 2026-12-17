@@ -22,6 +22,78 @@ BUCKETS = {
 }
 
 
+# Fixed contract with src/lib/backtest-archive.ts and its nine writer databases.
+# Never infer required coverage from the surviving triggers.
+VERSION_TABLES = {
+    "market-alerts/alerts.sqlite": [
+        "market_alert_tickers", "market_volatility_state", "market_squeeze_delivery_guard",
+        "market_alert_events", "market_liquidation_minutes", SCAN,
+    ],
+    "market-alerts/altcoin-probe.sqlite": ["probe_headers", "onchain_scan_events", "onchain_scan_status"],
+    "daily-investment-brief.sqlite": ["daily_brief_cache", "daily_brief_intraday_candidate"],
+    "market-alerts/signals.sqlite": [
+        "market_positioning_hourly", "market_equity_hourly", "market_alert_outcomes",
+    ],
+    "market-alerts/watch-coin.sqlite": ["wc_points", "wc_reserves", "wc_transfers", "wc_flow_hourly"],
+    "holding-monitor.sqlite": ["holding_monitor_cooldowns"],
+    "x-pipeline.sqlite": ["x_985_post_rechecks"],
+    "market-alerts/rpc-local-usage.sqlite": ["rpc_local_usage"],
+    "eqn-news/news.sqlite": ["eqn_news", "eqn_news_alias", "eqn_news_coins", "eqn_news_channels", "eqn_news_state"],
+}
+
+
+def expected_sql(db, path):
+    # sqlite_schema omits IF NOT EXISTS and the final semicolon. Match the writer's
+    # actual column order (including columns appended by incremental migrations).
+    yield "archive_trim", """CREATE TRIGGER archive_trim AFTER INSERT ON archive_changes
+        WHEN NEW.seq % 128 = 0 BEGIN
+          DELETE FROM archive_changes WHERE seq IN (
+            SELECT seq FROM (SELECT seq,at_ms FROM archive_changes ORDER BY seq LIMIT 512)
+            WHERE at_ms < NEW.at_ms - 10800000
+          );
+        END"""
+    for table in VERSION_TABLES[path]:
+        columns = [row[1] for row in db.execute(f"PRAGMA table_info({table})")]
+        payload = ",".join(f"'{c}',NEW.\"{c}\"" for c in columns)
+        changes = " OR ".join(f'OLD."{c}" IS NOT NEW."{c}"' for c in columns)
+        for op in (["UPDATE"] if table == SCAN else ["INSERT", "UPDATE"]):
+            name = f"archive_{table}_{op}"
+            when = "WHEN " + changes if op == "UPDATE" else ""
+            yield name, f"""CREATE TRIGGER {name} AFTER {op} ON {table}
+                {when}
+                BEGIN
+                  INSERT INTO archive_changes(at_ms,source_table,payload)
+                  VALUES(CAST(unixepoch('subsec') * 1000 AS INTEGER),'{table}',json_object({payload}));
+                END"""
+
+
+def inspect_db(db, path):
+    source = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_source'").fetchone()
+                  and db.execute("SELECT generation FROM archive_source LIMIT 1").fetchone())
+    actual = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'archive_*'"))
+    report = dict(source=source, verified=0, missing=[], mismatched=[])
+    for name, sql in expected_sql(db, path):
+        if name not in actual:
+            report["missing"].append(name)
+        elif (actual[name] or "").split() != sql.split():
+            report["mismatched"].append(name)
+        else:
+            report["verified"] += 1
+    return report
+
+
+def inspect_sources(root):
+    reports = {}
+    for path in VERSION_TABLES:
+        db = sqlite3.connect((root / path).as_uri() + "?mode=ro", uri=True, timeout=4)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            reports[path] = inspect_db(db, path)
+        finally:
+            db.close()
+    return reports
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
@@ -104,17 +176,17 @@ def export_table(db, table, old):
     emit(["end", total, state])
 
 
-def export_versions(db, prior):
+def export_versions(db, prior, path):
     """Fetch bounded seq ranges after snapshots, including on hourly runs."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_source'").fetchone():
-        emit(["versions", None, 0, []])
+        emit(["versions", None, 0, [], None])
         return
     generation = db.execute("SELECT generation FROM archive_source").fetchone()[0]
     cursor = prior[1] if prior and prior[0] == generation else 0
     end = db.execute("SELECT coalesce(max(seq),0) FROM archive_changes").fetchone()[0]
     sources = [r[0] for r in db.execute(
         "SELECT DISTINCT tbl_name FROM sqlite_master WHERE type='trigger' AND name GLOB 'archive_*_UPDATE'")]
-    emit(["versions", generation, end, sources])
+    emit(["versions", generation, end, sources, inspect_db(db, path)])
     while cursor < end:
         start, cpu = time.monotonic(), time.process_time()
         rows = db.execute("SELECT seq,at_ms,source_table,payload FROM archive_changes "
@@ -135,11 +207,14 @@ def main():
             prior = entries.pop("_prior")
             for table, old in entries.items():
                 export_table(db, table, old)
-            export_versions(db, prior)
+            export_versions(db, prior, path)
         finally:
             db.close()
     emit(["done"])
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--triggers"]:
+        emit(inspect_sources(ROOT))
+    else:
+        main()
