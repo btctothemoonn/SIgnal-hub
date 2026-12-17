@@ -37,7 +37,7 @@ def validate_task(task):
     names = set()
     for account in accounts:
         if not isinstance(account, dict) or not USERNAME.fullmatch(account.get('username', '')): raise ValueError('invalid_account')
-        if 'purpose' in account and account['purpose'] not in ('audit','failover'): raise ValueError('invalid_account_purpose')
+        if 'purpose' in account and account['purpose'] not in ('audit','failover','retry'): raise ValueError('invalid_account_purpose')
         name = account['username'].lower()
         if name in names: raise ValueError('duplicate_account')
         names.add(name)
@@ -94,6 +94,27 @@ def conversation_module_shape(username,content,metadata,values):
         'allTweetIdCount':len(identifiers) if isinstance(identifiers,list) else None,
         'itemCount':len(items),'itemTypes':item_types,
         'metadataKeys':sorted(str(key)[:40] for key in metadata.keys())[:10] if isinstance(metadata,dict) else []}
+
+def unavailable_reason(body):
+    """Only the requested user can establish unavailability, never a quoted user or tombstone."""
+    user=nested(body,'data','user','result')
+    errors=body.get('errors') if isinstance(body,dict) else None
+    if errors:
+        # Only a single, user-specific error with no conflicting payload is local.
+        if user is None and isinstance(errors,list) and len(errors)==1:
+            code=nested(errors[0],'code')
+            if type(code) is int: return {50:'not_found',63:'suspended'}.get(code)
+        return None
+    if nested(user,'privacy','protected') is True or nested(user,'legacy','protected') is True:
+        return 'protected'
+    typename=nested(user,'__typename')
+    if typename=='UserNotFound': return 'not_found'
+    if typename=='UserSuspended': return 'suspended'
+    if typename!='UserUnavailable': return None
+    reason=user.get('reason')
+    key=reason.lower().replace('_','') if isinstance(reason,str) else ''
+    return {'protected':'protected','suspended':'suspended','notfound':'not_found',
+            'usernotfound':'not_found','deactivated':'deactivated'}.get(key,'unknown')
 
 def timeline_instructions(body):
     # Deliberately follow known timeline paths; never recurse into quoted tweets.
@@ -233,6 +254,9 @@ def tweet_feed(result, parents=None, depth=0):
 
 def parse_timeline_page(body, username, user_id, from_at, through_at):
     output = {'tweets':[],'quarantined':0,'complete':False,'cursor':None,'reason':None,'boundary':False,'terminated':False,'resolutions':[],'subscriberExcludedTweetIds':[]}
+    unavailable=unavailable_reason(body)
+    if unavailable:
+        return {**output,'reason':'account_unavailable','unavailableReason':unavailable}
     instructions = timeline_instructions(body)
     if instructions is None:
         output['reason']='timeline_structure_unrecognized'; return output
@@ -317,7 +341,10 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
             try: feed=tweet_feed(result,parents)
             except ValueError as error:
                 output['quarantined']+=1
-                output['reason']='protected_account' if str(error)=='protected_account' else 'unparsed_entry'
+                author=tweet_author(result)
+                if str(error)=='protected_account' and author and author['userId']==str(user_id) and author['username'].lower()==username.lower():
+                    output['reason']=output['reason'] or 'protected_account'
+                else: output['reason']='unparsed_entry'
                 continue
             if feed['userId']!=str(user_id) or feed['username'].lower()!=username.lower():
                 output['quarantined']+=1; output['reason']='author_mismatch'; continue
@@ -488,6 +515,16 @@ async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_det
             stopped.account_result=output; output['reason']=stopped.reason; output['checkedAt']=iso_now(); raise
         output['pages']+=1
         page=parse_timeline_page(body,account['username'],account['userId'],account['fromAt'],account['throughAt'])
+        unavailable=page.get('unavailableReason')
+        if page['reason']=='protected_account' and account.get('purpose')!='audit':
+            unavailable='protected'
+        if unavailable and not incomplete_reason and not ids and not page['tweets']:
+            output.update(reason='account_unavailable',unavailableReason=unavailable)
+            break
+        if page.get('unavailableReason'):
+            # Conflicting pages cannot erase already observed posts or an earlier parse failure.
+            output['reason']=incomplete_reason or 'unparsed_entry'
+            break
         consume(page['tweets'])
         if fetch_detail and page['resolutions']:
             try: page=await resolve_timeline_page(page,account,fetch_detail,detail_cache)
@@ -520,7 +557,7 @@ async def scan_coverage(fetch_page,account,max_pages=5,on_tweet=None,fetch_detai
     main=await scan_account(posts,account,max_pages,emit,fetch_detail,detail_cache)
     main.update({'coverageKind':'posts-and-quotes','replyCoverageComplete':False,'replyReason':'reply_page_budget_unavailable','replyQuarantined':0})
     remaining=max_pages-main['pages']
-    if remaining:
+    if remaining and main['reason']!='account_unavailable':
         async def replies(cursor): return await fetch_page('replies',cursor)
         try: reply=await scan_account(replies,account,remaining,emit,fetch_detail,detail_cache)
         except ReaderStop as stopped:
@@ -542,6 +579,9 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
         if key not in seen:
             seen.add(key)
             if on_tweet: on_tweet(event)
+    def skipped(account):
+        return {**account,'complete':False,'pages':0,'accepted':0,'quarantined':0,
+                'reason':account['_skip_reason'],'checkedAt':iso_now(),'tweets':[]}
     def shape(result):
         result.setdefault('coverageKind','posts-and-quotes')
         result.setdefault('replyCoverageComplete',False)
@@ -550,7 +590,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
         record_subscriber_exclusions(result,[])
         return result
     try:
-        owned=[account for account in accounts if account.get('purpose') not in ('audit','failover')]
+        owned=[account for account in accounts if account.get('purpose') not in ('audit','failover','retry')]
         audits=[account for account in accounts if account.get('purpose')=='audit']
         for requested in [*owned[:1],*audits,*owned[1:]]:
             account=dict(requested)
@@ -561,7 +601,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
                 with audit_scope() if requested.get('purpose')=='audit' else nullcontext():
                     account=await resolve_account(account)
                     if account.get('_skip_reason'):
-                        result={**account,'complete':False,'pages':0,'accepted':0,'quarantined':0,'reason':account['_skip_reason'],'checkedAt':iso_now(),'tweets':[]}
+                        result=skipped(account)
                     else:
                         result=await scan_account(posts,account,max_pages,emit,detail if fetch_detail else None,cache)
             except ReaderStop as stopped:
@@ -574,7 +614,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
         for context in contexts:
             account,result,cache=context['account'],context['result'],context['cache']
             remaining=max_pages-result['pages']
-            if not remaining or account.get('_skip_reason') or account.get('purpose')=='audit': continue
+            if not remaining or result['reason']=='account_unavailable' or account.get('_skip_reason') or account.get('purpose')=='audit': continue
             async def detail(identifier): return await fetch_detail(account,identifier)
             async def replies(cursor): return await fetch_timeline(account,'replies',cursor)
             try: reply=await scan_account(replies,account,remaining,emit,detail if fetch_detail else None,cache)
@@ -605,7 +645,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
             try:
                 account=await resolve_account(account)
                 if account.get('_skip_reason'):
-                    result={**account,'complete':False,'pages':0,'accepted':0,'quarantined':0,'reason':account['_skip_reason'],'checkedAt':iso_now(),'tweets':[]}
+                    result=skipped(account)
                 else:
                     result=await scan_account(posts,account,min(max_pages,2),emit,detail if fetch_detail else None,{})
             except ReaderStop as stopped:
@@ -613,6 +653,21 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
                 if stopped.reason=='failover_request_budget_reached': break
                 raise
             if on_complete: on_complete(shape(result))
+    # Optional rechecks cannot displace normal posts, replies or failover.
+    for requested in (a for a in accounts if a.get('purpose')=='retry'):
+        account=await resolve_account(dict(requested))
+        if account.get('_skip_reason'):
+            result=skipped(account)
+        else:
+            async def retry_page(kind,cursor): return await fetch_timeline(account,kind,cursor)
+            async def retry_detail(identifier): return await fetch_detail(account,identifier)
+            try:
+                result=await scan_coverage(retry_page,account,max_pages,emit,retry_detail if fetch_detail else None)
+            except ReaderStop as stopped:
+                if stopped.account_result and stopped.account_result.get('pages') and on_complete:
+                    on_complete(shape(stopped.account_result))
+                raise
+        if on_complete: on_complete(shape(result))
     return [context['result'] for context in contexts]
 
 class ReaderStop(BaseException):
@@ -748,6 +803,8 @@ class RequestGate:
                     graphql_detail={'status':status,'operation':operation,'codes':codes[:10],'hasData':isinstance(body.get('data'),dict)}
                     if 88 in codes: self.stop('rate_limited',max(reset,time.time()+60),detail={'check':'graphql_rate_limit',**graphql_detail})
                     if any(code in (32,326) for code in codes): self.stop('login_or_access_challenge',detail={'check':'graphql_auth',**graphql_detail})
+                    if codes and operation in ('UserByScreenName','UserTweets','UserTweetsAndReplies') and unavailable_reason(body):
+                        return response
                     if codes or not isinstance(body.get('data'),dict): self.stop('unexpected_api_response',time.time()+300,detail={'check':'graphql_errors' if codes else 'graphql_no_data',**graphql_detail})
                 return response
             self.stop('redirect_limit_reached',time.time()+300)

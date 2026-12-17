@@ -104,7 +104,7 @@ async def run(task,emit):
     gate=core.RequestGate(task['cooldownFilePath'],max_requests=task['maxRequests'],deadline_ms=task['deadlineMs'],min_interval_ms=task['minIntervalMs'])
     core.DIAGNOSTIC_SINK=gate.record_structure
     completed=0; completed_owned=0
-    required_owned={account['username'].lower() for account in task['accounts'] if account.get('purpose') not in ('audit','failover')}
+    required_owned={account['username'].lower() for account in task['accounts'] if account.get('purpose') not in ('audit','failover','retry')}
     session_context=ExitStack()
     try:
         session_context.enter_context(reader_session_lock(task['sessionDbPath']))
@@ -128,12 +128,15 @@ async def run(task,emit):
                         response=await api.user_by_login_raw(account['username'])
                         body=response.json() if response else {}
                         profile=core.nested(body,'data','user','result')
+                        unavailable=core.unavailable_reason(body)
+                        if unavailable:
+                            # No trusted ID yet. Resolve the configured handle again on retry.
+                            return {**account,'_skip_reason':'account_unavailable','unavailableReason':unavailable}
                         if not isinstance(profile,dict): gate.stop('unexpected_api_response',time.time()+300,detail={'check':'user_profile_missing'})
                         user_id=str(profile.get('rest_id',''))
                         username=core.nested(profile,'core','screen_name') or core.nested(profile,'legacy','screen_name')
                         if not core.IDENTIFIER.fullmatch(user_id) or not isinstance(username,str) or username.lower()!=account['username'].lower(): gate.stop('unexpected_api_response',time.time()+300,detail={'check':'user_profile_mismatch'})
                         account['userId']=user_id
-                        if core.nested(profile,'privacy','protected') is True or core.nested(profile,'legacy','protected') is True: account['_skip_reason']='protected_account'
                     return account
                 async def fetch(account,kind,cursor):
                     variables={'userId':str(account['userId']),'count':40,'includePromotedContent':False,'withVoice':True,'withV2Timeline':True}
@@ -151,7 +154,7 @@ async def run(task,emit):
                     nonlocal completed,completed_owned
                     emit('account_complete',**{key:value for key,value in result.items() if key not in ('tweets','fromAt','deletedTweetIds') and not key.startswith('_')})
                     completed+=int(result['complete'])
-                    completed_owned+=int(result['complete'] and result['username'].lower() in required_owned)
+                    completed_owned+=int((result['complete'] or result['reason']=='account_unavailable') and result['username'].lower() in required_owned)
                 await core.scan_cycle(task['accounts'],resolve,fetch,task['maxPages'],lambda event:emit('tweet',**event),finish,detail,
                     lambda:gate.limit_requests(6),lambda:gate.limit_requests(12,'failover_request_budget_reached'))
     except core.ReaderStop as stopped:

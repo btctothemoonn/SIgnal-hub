@@ -82,6 +82,9 @@ def tombstone_item(identifier, text='This Post was deleted by the Post author. L
 def tombstone_detail(identifier, text='This Post was deleted by the Post author. Learn more', style='timeline'):
     return {'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':'TimelineAddEntries','entries':[tombstone_item(identifier,text,style)]}]}}}
 
+# Sanitized production UserTweets response. No protected/suspended reason was supplied.
+UNAVAILABLE = {"data":{"user":{"result":{"__typename":"UserUnavailable"}}}}
+
 class Parsing(unittest.TestCase):
     def setUp(self): self.c = load_core()
     def parse(self, body): return self.c.parse_timeline_page(body, 'Alice', '7', '2026-10-03T00:00:00Z', '2026-10-04T01:00:00Z')
@@ -232,6 +235,53 @@ class Parsing(unittest.TestCase):
 
 class Scanning(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self): self.c = load_core()
+    async def test_unavailable_author_never_looks_like_a_success_or_a_structural_failure(self):
+        account={'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        for profile,reason in [(UNAVAILABLE['data']['user']['result'],'unknown'),
+                               ({'__typename':'UserUnavailable','reason':'Suspended'},'suspended'),
+                               ({'__typename':'UserUnavailable','reason':'NotFound'},'not_found'),
+                               ({'__typename':'UserUnavailable','reason':'secret string'},'unknown'),
+                               ({'__typename':'User','privacy':{'protected':True}},'protected')]:
+            with self.subTest(reason=reason):
+                calls=[]
+                async def resolve(a): return a
+                async def fetch(a,kind,cursor):
+                    calls.append(kind)
+                    return {'data':{'user':{'result':profile}}}
+                result=(await self.c.scan_cycle([account],resolve,fetch))[0]
+                self.assertEqual(result['reason'],'account_unavailable')
+                self.assertEqual(result['unavailableReason'],reason)
+                self.assertFalse(result['complete'])
+                self.assertEqual(calls,['posts'])
+                self.assertEqual(result['quarantined'],0)
+        for invalid in ({'data':{}},{'data':{'user':{'result':{'__typename':'User','reason':'Suspended'}}}}):
+            parsed=self.c.parse_timeline_page(invalid,'Alice','7',account['fromAt'],account['throughAt'])
+            self.assertEqual(parsed['reason'],'timeline_structure_unrecognized')
+
+    async def test_only_protected_roots_of_the_requested_author_can_defer_an_account(self):
+        account={'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        roots=[tweet('111'),tweet('112'),tweet('113',username='Other',user_id='9')]
+        for root in roots: root['core']['user_results']['result']['privacy']={'protected':True}
+        for entries,reason in [([item(roots[0]),item(roots[1])],'account_unavailable'),
+                               ([item(roots[2])],'unparsed_entry'),
+                               ([{'entryId':'new-module'},item(roots[0])],'unparsed_entry')]:
+            with self.subTest(reason=reason):
+                async def fetch(cur): return page([*entries,cursor('')])
+                result=await self.c.scan_account(fetch,account)
+                self.assertEqual(result['reason'],reason)
+                self.assertFalse(result['complete'])
+
+    async def test_retries_use_only_spare_budget_after_normal_replies(self):
+        account={'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        calls=[]; completed=[]
+        async def resolve(a): return a
+        async def fetch(a,kind,cursor):
+            calls.append((a['username'],kind))
+            return UNAVAILABLE if a['username']=='Bob' else page([],terminate=True)
+        await self.c.scan_cycle([{**account,'username':'Bob','purpose':'retry'},account],resolve,fetch,on_complete=completed.append)
+        self.assertEqual(calls,[('Alice','posts'),('Alice','replies'),('Bob','posts')])
+        self.assertEqual(completed[-1]['reason'],'account_unavailable')
+
     async def test_five_pages_without_boundary_cannot_claim_coverage(self):
         seen = []
         async def fetch(cur):
@@ -740,6 +790,17 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         await self.client.aclose(); self.server.close(); await self.server.wait_closed(); self.temp.cleanup()
     def gate(self, **kw): return self.c.RequestGate(self.path, allowed_origins={('http','127.0.0.1',self.port)}, **kw)
     async def get(self, gate, url=None, **kw): return await gate.request(self.client.request,'GET',url or self.url,**kw)
+    async def test_explicit_user_errors_are_local_but_other_graphql_errors_still_pause(self):
+        for code, reason in [(50,'not_found'),(63,'suspended')]:
+            body={'data':{'user':None},'errors':[{'code':code}]}
+            self.replies=[(200,{},json.dumps(body).encode())]
+            response=await self.get(self.gate(),self.url+'/UserTweets')
+            self.assertEqual(self.c.unavailable_reason(response.json()),reason)
+            self.assertFalse(self.path.exists())
+        self.replies=[(200,{},b'{"data":{},"errors":[{"code":50},{"code":144}]}')]
+        with self.assertRaises(self.c.ReaderStop) as stopped: await self.get(self.gate(),self.url+'/UserTweets')
+        self.assertEqual(stopped.exception.reason,'unexpected_api_response')
+
     async def test_real_wire_budget_counts_redirects_and_spaces_starts(self):
         self.replies=[(302,{'location':'/graphql/next'},b''),(200,{},b'{"data":{"ok":true}}')]
         gate=self.gate(max_requests=2); await self.get(gate)
@@ -921,6 +982,39 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         with patch.object(bridge,'session_status',lambda _: {'sessionAvailable':True,'until':None}),patch.object(bridge,'sdk_version',lambda:'0.20.1'),patch.object(twscrape,'API',FixtureAPI):
             await bridge.run(task,emit)
         return operations,events
+    async def test_initial_unavailable_profile_needs_no_id_and_does_not_pause_other_authors(self):
+        try: import twscrape
+        except ImportError: self.skipTest('requires pinned twscrape Linux venv')
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        bridge=load_bridge(); events=[]; calls=[]
+        window={'fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        task={'sessionDbPath':str(Path(self.temp.name)/'unused.db'),'cooldownFilePath':str(self.path),
+              'maxRequests':80,'deadlineMs':180000,'minIntervalMs':2000,'maxPages':5,
+              'accounts':[{**window,'username':'Alice'},{**window,'username':'Bob','userId':'8'}]}
+        class FixtureAPI:
+            def __init__(self,*args,**kwargs): pass
+            async def user_by_login_raw(self,handle):
+                calls.append(handle)
+                return SimpleNamespace(json=lambda:UNAVAILABLE)
+            async def _gql_item(self,operation,variables):
+                calls.append(variables['userId'])
+                if operation.endswith('/UserTweetsAndReplies'):
+                    raise bridge.core.ReaderStop('request_budget_reached')
+                return SimpleNamespace(json=lambda:page([cursor('')]))
+        def emit(kind,**fields): events.append({'type':kind,**fields})
+        with patch.object(bridge,'session_status',lambda _: {'sessionAvailable':True,'until':None}),patch.object(bridge,'sdk_version',lambda:'0.20.1'),patch.object(twscrape,'API',FixtureAPI):
+            await bridge.run(task,emit)
+        self.assertEqual(calls,['Alice','8','8'])
+        self.assertEqual([e['type'] for e in events],['account_complete','account_complete','cycle_complete'])
+        self.assertEqual(events[0]['reason'],'account_unavailable')
+        self.assertEqual(events[0]['unavailableReason'],'unknown')
+        self.assertNotIn('userId',events[0])
+        self.assertFalse(events[0]['complete'])
+        self.assertTrue(events[1]['complete'])
+        self.assertEqual(events[2]['completedAccounts'],1)
+        self.assertFalse(self.path.exists())
+
     async def test_bridge_optional_reply_budget_finishes_without_global_pause(self):
         operations,events=await self.bridge_main_first_fixture()
         self.assertEqual(operations[:7],[('posts',index) for index in range(7)])

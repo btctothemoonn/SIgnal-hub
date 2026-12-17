@@ -39,6 +39,14 @@ function isStructural(account) {
     || STRUCTURAL_REASONS.has(account?.lastIncompleteReason);
 }
 
+function isUnavailable(account) {
+  return account?.reason === "account_unavailable";
+}
+
+function eligibleForSample(account) {
+  return !isStructural(account) && !isUnavailable(account);
+}
+
 function blocking(account) {
   return ["paused", "error", "failed"].includes(account?.status);
 }
@@ -63,14 +71,14 @@ function fatalReason(assigned) {
     if (CONFIG_REASONS.has(account.reason)) return "configuration_missing";
     if (SESSION_REASONS.has(account.reason)) return "session_unavailable";
   }
-  const live = assigned.filter(account => !isStructural(account));
+  const live = assigned.filter(eligibleForSample);
   const pool = live.length ? live : assigned;
   const processDown = pool.every(account => blocking(account) && (PROCESS_REASONS.has(account.reason) || (["error", "failed"].includes(account.status) && !account.reason)));
   return processDown ? "process_down" : null;
 }
 
 function globalCooldown(assigned) {
-  const live = assigned.filter(account => !isStructural(account));
+  const live = assigned.filter(eligibleForSample);
   if (!live.length) return false;
   return live.every(account => account.status === "paused"
     && !CONFIG_REASONS.has(account.reason)
@@ -95,20 +103,23 @@ export function evaluateOwnedReaderReadiness(snapshot, startedAt) {
   const fatal = fatalReason(assigned);
   if (fatal) return outcome(false, true, fatal, structuralWarnings(assigned));
 
-  const structural = structuralWarnings(assigned);
+  const warnings = [
+    ...structuralWarnings(assigned),
+    ...assigned.filter(isUnavailable).map(account => `unavailable:${normalizeUsername(account.username)}`),
+  ];
   if (globalCooldown(assigned)) {
-    const reason = assigned.find(account => !isStructural(account))?.reason || "rate_limited";
-    return outcome(true, false, "rate_limited_cooldown", [...structural, `cooldown:${reason}`]);
+    const reason = assigned.find(eligibleForSample)?.reason || "rate_limited";
+    return outcome(true, false, "rate_limited_cooldown", [...warnings, `cooldown:${reason}`]);
   }
 
-  const eligible = assigned.filter(account => !isStructural(account));
+  const eligible = assigned.filter(eligibleForSample);
   if (!eligible.length) {
     const paused = assigned.find(account => account.status === "paused");
-    const warnings = paused ? [...structural, `cooldown:${paused.reason || "paused"}`] : structural;
-    return outcome(true, false, "structural_isolated", warnings);
+    if (paused) warnings.push(`cooldown:${paused.reason || "paused"}`);
+    return outcome(true, false, assigned.every(isUnavailable) ? "account_unavailable" : "structural_isolated", warnings);
   }
 
   const sample = samplePassed(eligible, Date.parse(startedAt));
-  if (sample.met) return outcome(true, false, "authors_checked", structural);
-  return outcome(false, false, "waiting_for_first_checks", [...structural, `sample:${sample.passed}/${sample.eligible}`]);
+  if (sample.met) return outcome(true, false, "authors_checked", warnings);
+  return outcome(false, false, "waiting_for_first_checks", [...warnings, `sample:${sample.passed}/${sample.eligible}`]);
 }

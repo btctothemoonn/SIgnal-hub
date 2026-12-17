@@ -7,6 +7,12 @@ import { xOwnedReaderCheckRounds, xOwnedReaderStaleAfterForRounds } from "./x-ow
 import { get985FailoverStatus } from './x-985-failover.ts';
 
 type Row = Record<string, unknown>;
+const unavailableReasons = ["unknown", "protected", "suspended", "not_found", "deactivated"] as const;
+type UnavailableReason = typeof unavailableReasons[number];
+export function isUnavailableReason(value: unknown): value is UnavailableReason {
+  return unavailableReasons.some(reason => reason === value);
+}
+
 export type XOwnedReaderAccountState = {
   username: string;
   bootstrapFromAt: string | null;
@@ -14,6 +20,8 @@ export type XOwnedReaderAccountState = {
   coveredThroughAt: string | null;
   historyGapFromAt: string | null;
   historyGapThroughAt: string | null;
+  unavailableReason: UnavailableReason | null;
+  unavailableSinceAt: string | null;
   lastAttemptAt: string | null;
   lastSuccessfulCheckAt: string | null;
   lastIngestedAt: string | null;
@@ -32,7 +40,7 @@ export type XOwnedReaderAccountState = {
 
 export const X_OWNED_SAFE_REASONS = new Set([
   "timeline_structure_unrecognized", "unknown_conversation_module", "unparsed_entry", "cursor_stalled", "page_limit_reached", "request_budget_reached", "cycle_deadline_reached", "rate_limited", "login_or_access_challenge", "unexpected_api_response", "network_error_paused", "unexpected_redirect", "unexpected_cross_origin_redirect", "unexpected_request_destination", "redirect_limit_reached", "session_unavailable", "session_cooldown", "sdk_unavailable", "protocol_invalid", "bridge_timeout", "bridge_failed", "bridge_output_limit", "bridge_line_limit", "bridge_missing_completion", "account_missing_completion", "feed_write_failed", "disabled", "never_checked", "invalid_check_timestamp", "backlog_limit_repeated", "in_progress", "configuration_missing", "network_error", "entry_quarantined", "reply_focal_unverified", "reply_page_budget_unavailable",
-  "protected_account", "author_mismatch", "invalid_cooldown", "library_or_network_error", "cooldown_write_failed", "rate_budget_soft_cooldown", "structural_isolated", "audit_request_budget_reached",
+  "account_unavailable", "protected_account", "author_mismatch", "invalid_cooldown", "library_or_network_error", "cooldown_write_failed", "rate_budget_soft_cooldown", "structural_isolated", "audit_request_budget_reached",
   "failover_request_budget_reached",
 ]);
 export const X_OWNED_STRUCTURAL_REASONS = new Set(["unknown_conversation_module", "timeline_structure_unrecognized"]);
@@ -64,7 +72,7 @@ export function initXOwnedReaderStateDb(db: DatabaseSync = getXPipelineDb()) {
     create table if not exists x_owned_reader_state (
       username_key text primary key, username text not null, user_id text,
       bootstrap_from_at text, pending_through_at text, covered_through_at text,
-      history_gap_from_at text, history_gap_through_at text,
+      history_gap_from_at text, history_gap_through_at text, unavailable_since_at text, unavailable_reason text,
       last_attempt_at text, last_successful_check_at text, last_ingested_at text,
       status text not null default 'starting', reason text, next_retry_at text,
       incomplete_count integer not null default 0, last_incomplete_reason text, coverage_kind text, reply_coverage_complete integer,
@@ -81,7 +89,7 @@ export function initXOwnedReaderStateDb(db: DatabaseSync = getXPipelineDb()) {
     );
   `);
   const columns = new Set(db.prepare("pragma table_info(x_owned_reader_state)").all().map(row => String(row.name)));
-  for (const [name, type] of [["coverage_kind","text"],["reply_coverage_complete","integer"],["reply_reason","text"],["last_incomplete_reason","text"],["subscriber_content_excluded","integer not null default 0"],["subscriber_excluded_tweet_ids_json","text not null default '[]'"],["history_gap_from_at","text"],["history_gap_through_at","text"]]) {
+  for (const [name, type] of [["coverage_kind","text"],["reply_coverage_complete","integer"],["reply_reason","text"],["last_incomplete_reason","text"],["subscriber_content_excluded","integer not null default 0"],["subscriber_excluded_tweet_ids_json","text not null default '[]'"],["history_gap_from_at","text"],["history_gap_through_at","text"],["unavailable_since_at","text"],["unavailable_reason","text"]]) {
     if (!columns.has(name)) db.exec(`alter table x_owned_reader_state add column ${name} ${type}`);
   }
 }
@@ -93,7 +101,10 @@ export function getXOwnedReaderAccountState(username: string, db: DatabaseSync =
   const subscriberExcludedTweetIds=excludedTweetIds(row.subscriber_excluded_tweet_ids_json);
   const subscriberContentExcluded=Number(row.subscriber_content_excluded || 0);
   const validExclusions=Number.isSafeInteger(subscriberContentExcluded) && subscriberContentExcluded===subscriberExcludedTweetIds.length;
-  return { username: String(row.username), userId: text(row.user_id), bootstrapFromAt: text(row.bootstrap_from_at), pendingThroughAt: text(row.pending_through_at), coveredThroughAt: text(row.covered_through_at), historyGapFromAt: text(row.history_gap_from_at), historyGapThroughAt: text(row.history_gap_through_at), lastAttemptAt: text(row.last_attempt_at), lastSuccessfulCheckAt: text(row.last_successful_check_at), lastIngestedAt: text(row.last_ingested_at), status: String(row.status), reason: row.reason ? safeXOwnedReason(row.reason) : null, nextRetryAt: text(row.next_retry_at), incompleteCount: Number(row.incomplete_count || 0), lastIncompleteReason: row.last_incomplete_reason ? safeXOwnedReason(row.last_incomplete_reason) : null, coverageKind: row.coverage_kind === "posts-and-quotes" ? "posts-and-quotes" : null, replyCoverageComplete: row.reply_coverage_complete === 1 ? true : row.reply_coverage_complete === 0 ? false : null, replyReason: row.reply_reason ? safeXOwnedReason(row.reply_reason) : null,subscriberContentExcluded:validExclusions ? subscriberContentExcluded : 0,subscriberExcludedTweetIds:validExclusions ? subscriberExcludedTweetIds : [] };
+  return {
+    unavailableSinceAt: text(row.unavailable_since_at),
+    unavailableReason: isUnavailableReason(row.unavailable_reason) ? row.unavailable_reason : null,
+    username: String(row.username), userId: text(row.user_id), bootstrapFromAt: text(row.bootstrap_from_at), pendingThroughAt: text(row.pending_through_at), coveredThroughAt: text(row.covered_through_at), historyGapFromAt: text(row.history_gap_from_at), historyGapThroughAt: text(row.history_gap_through_at), lastAttemptAt: text(row.last_attempt_at), lastSuccessfulCheckAt: text(row.last_successful_check_at), lastIngestedAt: text(row.last_ingested_at), status: String(row.status), reason: row.reason ? safeXOwnedReason(row.reason) : null, nextRetryAt: text(row.next_retry_at), incompleteCount: Number(row.incomplete_count || 0), lastIncompleteReason: row.last_incomplete_reason ? safeXOwnedReason(row.last_incomplete_reason) : null, coverageKind: row.coverage_kind === "posts-and-quotes" ? "posts-and-quotes" : null, replyCoverageComplete: row.reply_coverage_complete === 1 ? true : row.reply_coverage_complete === 0 ? false : null, replyReason: row.reply_reason ? safeXOwnedReason(row.reply_reason) : null,subscriberContentExcluded:validExclusions ? subscriberContentExcluded : 0,subscriberExcludedTweetIds:validExclusions ? subscriberExcludedTweetIds : [] };
 }
 
 export function getXOwnedReaderPause(db: DatabaseSync = getXPipelineDb()) {
@@ -177,12 +188,23 @@ export function prepareXOwnedReaderAccounts(usernames: readonly string[], config
   return selectXOwnedReaderAccounts(usernames, config).flatMap((username) => {
     const key = normalizeXOwnedUsername(username);
     const existing = getXOwnedReaderAccountState(key, db);
+    const retry = existing?.reason === "account_unavailable";
+    if (retry && Date.parse(existing.nextRetryAt || "") > nowMs) return [];
     const checkedThrough = existing?.coveredThroughAt || existing?.bootstrapFromAt || horizonAt;
     const throughAt = existing?.pendingThroughAt || nowAt;
     const gapEndMs = existing?.historyGapThroughAt ? Date.parse(existing.historyGapThroughAt) : -Infinity;
     const checkedThroughMs = Date.parse(checkedThrough);
     const expiredWindow = Date.parse(throughAt) <= horizon ||
       Boolean(existing?.coveredThroughAt && checkedThroughMs < horizon && checkedThroughMs >= gapEndMs);
+    if (retry) {
+      // Recovery must include the time since the failed check, not just its frozen window.
+      // A recheck may never run if the round uses up its budget. Do not stamp an attempt yet.
+      const fromMs = Math.max(horizon, gapEndMs, checkedThroughMs - (existing.coveredThroughAt ? 15 * 60_000 : 0));
+      return [withDeletedEvidence({
+        username:key, ...(existing.userId ? {userId:existing.userId} : {}),
+        fromAt:new Date(fromMs).toISOString(), throughAt:nowAt, purpose:"retry" as const,
+      }, db)];
+    }
     if (existing && !expiredWindow && shouldIsolateOwnedReaderAccount(existing, config, nowMs)) {
       const parsedRetry = existing.nextRetryAt ? Date.parse(existing.nextRetryAt) : Number.NaN;
       const nextRetryAt = Number.isFinite(parsedRetry) && parsedRetry > nowMs ? existing.nextRetryAt : new Date(nowMs + retryMs).toISOString();
@@ -248,16 +270,19 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
     const freshnessAgeMs=Math.max(checkAgeMs ?? Infinity,coverageAgeMs ?? 0);
     const checkRounds=route === "owned-reader" && config.activityTiers ? xOwnedReaderCheckRounds(key,db,nowMs) : 1;
     const staleAfterMs=xOwnedReaderStaleAfterForRounds(config.staleAfterMs,config.intervalMs,checkRounds);
-    const baseStale=route === "owned-reader" && freshnessAgeMs>staleAfterMs;
+    const unavailable=state?.reason === "account_unavailable";
+    const baseStale=route === "owned-reader" && !unavailable && freshnessAgeMs>staleAfterMs;
     const rateLimitPause=Boolean(pauseActive && pause && X_OWNED_RATE_LIMIT_LIKE_REASONS.has(pause.reason));
-    const cooling=route === "owned-reader" && rateLimitPause && checkAgeMs !== null;
+    const cooling=route === "owned-reader" && !unavailable && rateLimitPause && checkAgeMs !== null;
     const stale=baseStale && (!cooling || freshnessAgeMs>staleAfterMs+config.intervalMs);
     const structuralIncomplete=route === "owned-reader" && isStructuralOwnedFailure(state);
     const structuralIsolated=Boolean(structuralIncomplete && shouldIsolateOwnedReaderAccount(state, config, nowMs));
-    const paused=route === "owned-reader" && (!config.enabled || pauseActive);
+    const paused=route === "owned-reader" && (!config.enabled || (pauseActive && !(unavailable && rateLimitPause)));
     let lastIngestedAt=state?.lastIngestedAt || null;
     if (!lastIngestedAt && tableExists(db,"x_feed")) lastIngestedAt=text((db.prepare("select max(inserted_at) as inserted_at from x_feed where account_username_key=?").get(key) as Row)?.inserted_at);
-    return [{username,route,temporaryCollector:route==='monitor985' && failover.active ? 'owned-reader' : null,routeReason:routeReason(key,route==='owned-reader',db),audit:get985AuditSnapshot(key,db),...evidence,checkRounds,bootstrapFromAt:state?.bootstrapFromAt || null,pendingThroughAt:state?.pendingThroughAt || null,coveredThroughAt:state?.coveredThroughAt || null,historyGapFromAt:state?.historyGapFromAt ?? null,historyGapThroughAt:state?.historyGapThroughAt ?? null,lastAttemptAt:state?.lastAttemptAt || null,lastSuccessfulCheckAt:state?.lastSuccessfulCheckAt || null,lastIngestedAt,checkAgeMs,stale,cooling,structuralIncomplete,structuralIsolated,status:paused ? "paused" : invalidTimestamp ? "error" : state?.status || (route === "owned-reader" ? "starting" : "primary"),reason:paused ? config.enabled ? pause?.reason || "session_cooldown" : "disabled" : invalidTimestamp ? "invalid_check_timestamp" : state?.reason || (route === "owned-reader" ? "never_checked" : null),nextRetryAt:pauseActive ? pause?.nextRetryAt || null : state?.nextRetryAt || null,lastIncompleteReason:state?.lastIncompleteReason ?? null,incompleteCount:state?.incompleteCount || 0,coverageKind:state?.coverageKind || null,replyCoverageComplete:state?.replyCoverageComplete ?? null,replyReason:state?.replyReason || null,subscriberContentExcluded:state?.subscriberContentExcluded || 0,subscriberExcludedTweetIds:state?.subscriberExcludedTweetIds || []}];
+    return [{username,route,unavailable,
+      unavailableReason:state?.unavailableReason ?? null, unavailableSinceAt:state?.unavailableSinceAt ?? null,
+      temporaryCollector:route==='monitor985' && failover.active ? 'owned-reader' : null,routeReason:routeReason(key,route==='owned-reader',db),audit:get985AuditSnapshot(key,db),...evidence,checkRounds,bootstrapFromAt:state?.bootstrapFromAt || null,pendingThroughAt:state?.pendingThroughAt || null,coveredThroughAt:state?.coveredThroughAt || null,historyGapFromAt:state?.historyGapFromAt ?? null,historyGapThroughAt:state?.historyGapThroughAt ?? null,lastAttemptAt:state?.lastAttemptAt || null,lastSuccessfulCheckAt:state?.lastSuccessfulCheckAt || null,lastIngestedAt,checkAgeMs,stale,cooling,structuralIncomplete,structuralIsolated,status:paused ? "paused" : invalidTimestamp ? "error" : state?.status || (route === "owned-reader" ? "starting" : "primary"),reason:paused ? config.enabled ? pause?.reason || "session_cooldown" : "disabled" : invalidTimestamp ? "invalid_check_timestamp" : state?.reason || (route === "owned-reader" ? "never_checked" : null),nextRetryAt:pauseActive && !unavailable ? pause?.nextRetryAt || null : state?.nextRetryAt || null,lastIncompleteReason:state?.lastIncompleteReason ?? null,incompleteCount:state?.incompleteCount || 0,coverageKind:state?.coverageKind || null,replyCoverageComplete:state?.replyCoverageComplete ?? null,replyReason:state?.replyReason || null,subscriberContentExcluded:state?.subscriberContentExcluded || 0,subscriberExcludedTweetIds:state?.subscriberExcludedTweetIds || []}];
   });
-  return {generatedAt:new Date(nowMs).toISOString(),enabled:config.enabled,trial:true,failover,counts:{total:accounts.length,monitor985:accounts.filter(a=>a.route === "monitor985").length,ownedReader:accounts.filter(a=>a.route === "owned-reader").length,covered:accounts.filter(a=>a.evidence === "covered").length,unmonitored:accounts.filter(a=>a.evidence === "unmonitored").length,unverified:accounts.filter(a=>a.evidence === "unverified").length,stale:accounts.filter(a=>a.stale).length,cooling:accounts.filter(a=>a.cooling).length,incomplete:accounts.filter(a=>a.route === "owned-reader" && a.status === "incomplete" && !a.structuralIncomplete).length,structuralIncomplete:accounts.filter(a=>a.structuralIncomplete).length,paused:accounts.filter(a=>a.route === "owned-reader" && a.status === "paused").length,replyIncomplete:accounts.filter(a=>a.route === "owned-reader" && a.replyCoverageComplete===false).length},accounts};
+  return {generatedAt:new Date(nowMs).toISOString(),enabled:config.enabled,trial:true,failover,counts:{total:accounts.length,monitor985:accounts.filter(a=>a.route === "monitor985").length,ownedReader:accounts.filter(a=>a.route === "owned-reader").length,unavailable:accounts.filter(a=>a.route === "owned-reader" && a.unavailable).length,covered:accounts.filter(a=>!a.unavailable && a.evidence === "covered").length,unmonitored:accounts.filter(a=>a.evidence === "unmonitored").length,unverified:accounts.filter(a=>a.evidence === "unverified").length,stale:accounts.filter(a=>a.stale).length,cooling:accounts.filter(a=>a.cooling).length,incomplete:accounts.filter(a=>a.route === "owned-reader" && a.status === "incomplete" && !a.structuralIncomplete).length,structuralIncomplete:accounts.filter(a=>a.structuralIncomplete).length,paused:accounts.filter(a=>a.route === "owned-reader" && a.status === "paused").length,replyIncomplete:accounts.filter(a=>a.route === "owned-reader" && !a.unavailable && a.replyCoverageComplete===false).length},accounts};
 }

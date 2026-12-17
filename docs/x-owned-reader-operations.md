@@ -24,6 +24,7 @@ MONITOR985_ENABLED=true
 X_OWNED_READER_ENABLED=true
 X_OWNED_READER_INTERVAL_MS=960000
 X_OWNED_READER_ACTIVITY_TIERS=true
+X_OWNED_READER_UNAVAILABLE_RETRY_MS=21600000
 X_985_AUDIT_ENABLED=true
 TWITTER_CONNECTOR_ENABLED=false
 X_HYBRID_ENABLED=false
@@ -56,6 +57,14 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 
 `X_OWNED_READER_ACTIVITY_TIERS=true` 时，按本站 `x_feed` 里该作者最近 7 天的帖子数分档：6 小时内发过帖或 7 天不少于 21 条，每轮检查；7 到 20 条，每 2 轮检查一次；少于 7 条，每 3 轮检查一次。间隔 16 分钟时，分别是 16、32、48 分钟。作者一发帖就会在 6 小时内回到每轮检查。从未检查、上一轮不完整、有待补窗口或待重试的作者每轮都查。采集进程重启后的第一轮查全部作者，部署 readiness 的抽样因此不受影响；之后才开始跳过低频作者。低频作者的逾期判定按各自的检查周期放宽，覆盖接口逐作者给出 `checkRounds`，日志 `deferredQuiet` 是本轮跳过的人数。默认关闭；设为 `false` 并重启采集服务即恢复每轮全查。代价是低频作者沉默后的第一条帖子最多晚约 48 分钟入库。
 
+### 作者账号不可用
+
+X 明确返回目标作者 `UserUnavailable`、受保护、停用或不存在时，保留关注并标记 `status=unavailable`、`reason=account_unavailable`。管理员在 `/api/x/coverage` 可查看 `unavailableReason`（`protected`、`suspended`、`deactivated`、`not_found`、`unknown`）、首次确认时间 `unavailableSinceAt`、下次可重试时间 `nextRetryAt` 及 `counts.unavailable`。只收到 `{"data":{"user":{"result":{"__typename":"UserUnavailable"}}}}` 时原因保持 `unknown`。空响应、普通用户缺失时间线、陌生模块和其他作者的私密内容不能据此判定该作者不可用。
+
+`X_OWNED_READER_UNAVAILABLE_RETRY_MS` 默认 21600000（6 小时）。不可用作者不计入逾期、结构隔离或检查成功。普通轮次跳过，重启和窗口过期也不会提前重试。到期后排在正常主帖、回复、对账和临时接管之后，沿用全局 80 请求、180 秒及冷却约束。没有剩余预算时，下一轮继续排队。轮次日志的 `unavailable` 是本轮确认人数，`deferredUnavailable` 是未到重试时间的人数。
+
+系统健康列出不可用的用户名、原因和首次确认时间。其余作者正常时该项为 `ok`，登录失效等全局异常仍会报错。旧版本已隔离的作者等原有隔离到期后再按实际响应分类，不批量改写结构错误。不可用期间不推进 `coveredThroughAt` 和 `lastSuccessfulCheckAt`。恢复后从上次覆盖上界前 15 分钟重新核查至当前轮，最多回补最近 48 小时。只有完整核查成功才推进检查点，窗口外的缺口继续通过 `historyGapFromAt` 和 `historyGapThroughAt` 展示，恢复后健康项仍会提示未核实历史缺口。
+
 ## 失效、暂停和回滚
 
 限流遵循服务端reset并保留冷却；登录失效/挑战暂停，更新私有会话后再恢复，不能轮换账号绕过。网络和结构错误不当作“没有新帖”。关注列表中已取消的博主下轮不再查询。
@@ -66,7 +75,7 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 
 连续 5 次（`X_OWNED_READER_STRUCTURAL_ISOLATE_AFTER`）`unknown_conversation_module` 或 `timeline_structure_unrecognized` 后，该作者跳过本轮，原因记为 `structural_isolated`，默认 6 小时（`X_OWNED_READER_STRUCTURAL_RETRY_MS`）后再试一次。coverage 用 `structuralIncomplete` 单列，不计入普通 incomplete。一次完整成功会解除隔离。手动解除只清该作者的 `next_retry_at` 并降低 `incomplete_count`，不要清共享库或其他表。
 
-发布采用现有原子release流程。启用时必须通过doctor和web认证readiness。readiness 只在进程不可用、会话不可用、配置缺失，或抽样作者首检失败时回滚：抽样为已分配的种子 7 位全部在激活后完成检查，或全部非结构作者至少 80% 完成。`structural_isolated` 与已知结构失败、以及全局 `rate_limited` / 冷却类暂停只告警，不回滚已构建的包。失败仍回滚旧release并停止旧版没有的新服务。会话、冷却、检查点、来源观测和已入库推文保留，数据库只增加兼容表/列。
+发布采用现有原子release流程。启用时必须通过doctor和web认证readiness。readiness 只在进程不可用、会话不可用、配置缺失，或抽样作者首检失败时回滚：抽样排除已确认不可用的作者和已知结构失败作者，仍要求剩余种子作者全部在激活后完成检查，或剩余作者至少 80% 完成。账号不可用单独提示，不算作成功检查。`structural_isolated` 与已知结构失败、以及全局 `rate_limited` / 冷却类暂停只告警，不回滚已构建的包。失败仍回滚旧release并停止旧版没有的新服务。会话、冷却、检查点、来源观测和已入库推文保留，数据库只增加兼容表/列。
 
 第一次采集通过只证明当前轮可用。24小时稳定性、限流和真实新帖延迟需要后续观察，不能由一次空结果或服务active推断。
 
@@ -97,7 +106,7 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 
 ## 暂停诊断（2026-12-01）
 
-`unexpected_api_response` 涵盖多种情况：非 200 状态、非 JSON、GraphQL errors 结构异常、带任意错误码、缺 `data`、SDK 返回空。bridge 的 stderr 不保留，所以每次**持久化的**暂停（写入冷却文件的那种）都会在冷却文件同目录追加一行 `owned-reader-pause-diagnostics.jsonl`（权限 600，超过 256KB 时只保留最近 200 行）。
+`unexpected_api_response` 涵盖多种情况：非 200 状态、非 JSON、GraphQL errors 结构异常、带未归类的错误码、缺 `data`、SDK 返回空。对 `UserByScreenName`、`UserTweets` 和 `UserTweetsAndReplies`，无用户结果且只有一个错误码 50 或 63 时，分别按作者不存在或停用处理；混合错误仍走原有暂停策略。bridge 的 stderr 不保留，所以每次**持久化的**暂停（写入冷却文件的那种）都会在冷却文件同目录追加一行 `owned-reader-pause-diagnostics.jsonl`（权限 600，超过 256KB 时只保留最近 200 行）。
 
 记录字段只有：`at`、`reason`、`until`、`check`（触发的检查项，如 `http_status`、`graphql_errors`、`graphql_no_data`、`detail_response_none`）、`status`、`operation`（GraphQL 操作名）、`codes`（最多 10 个错误码）、`hasData`。不含 URL、查询参数、响应正文、错误消息或凭据。本地预算、截止时间这类不持久化的停止不会写入。worker 不读取这个文件，因此不影响协议和就绪判定。
 

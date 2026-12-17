@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import type { TwitterFeedItem } from "./6551-twitter.ts";
 import { normalizeXOwnedUsername, type XOwnedReaderConfig } from "./x-owned-reader-config.ts";
-import { safeXOwnedReason } from "./x-owned-reader-state.ts";
+import { safeXOwnedReason, isUnavailableReason } from "./x-owned-reader-state.ts";
 
 // deletedTweetIds: this author's tweets our own pipeline recorded as DELETE events near
 // the window. Only that independent evidence lets the bridge treat an empty TweetDetail
 // result as a deletion; an empty result alone is never proof.
-export type XOwnedReaderTaskAccount = {username:string;userId?:string;fromAt:string;throughAt:string;purpose?:"audit"|"failover";deletedTweetIds?:string[]};
+export type XOwnedReaderTaskAccount = {username:string;userId?:string;fromAt:string;throughAt:string;purpose?:"audit"|"failover"|"retry";deletedTweetIds?:string[]};
 export type XOwnedReaderTask = {version:1;runId:string;sessionDbPath:string;cooldownFilePath:string;maxRequests:number;deadlineMs:number;minIntervalMs:number;maxPages:number;accounts:XOwnedReaderTaskAccount[];mode?:"doctor"};
 export type XOwnedReaderEvent = Record<string,unknown> & {version:1;runId:string;type:string;feedItem?:TwitterFeedItem;account?:{username:string;userId:string}};
 const LINE_LIMIT=512*1024;
@@ -39,14 +39,21 @@ export function validateXOwnedReaderEvent(raw:unknown,task:XOwnedReaderTask):XOw
   if(event.type==="account_complete") {
     const username=normalizeXOwnedUsername(event.username);
     const account=task.accounts.find(item=>normalizeXOwnedUsername(item.username)===username);
-    requireValid(account && id(event.userId) && (!account.userId || event.userId===account.userId));
+    const unavailable = event.reason === "account_unavailable";
+    if (unavailable) {
+      requireValid(event.complete === false && event.accepted === 0 && event.quarantined === 0 &&
+        event.replyCoverageComplete === false && isUnavailableReason(event.unavailableReason));
+    }
+    // A failed UserByScreenName can legitimately return no ID. Never relax a cached identity.
+    const unresolved = unavailable && !account?.userId && event.userId == null && event.pages === 0;
+    requireValid(account && (unresolved || (id(event.userId) && (!account.userId || event.userId===account.userId))));
     requireValid(typeof event.complete==="boolean" && iso(event.throughAt) && Date.parse(event.throughAt)===Date.parse(account.throughAt) && iso(event.checkedAt) && Date.parse(event.checkedAt)>=Date.parse(account.throughAt) && Date.parse(event.checkedAt)<=Date.now()+60000 && smallInt(event.pages,task.maxPages) && smallInt(event.accepted) && smallInt(event.quarantined));
     requireValid(!event.complete || (Number(event.pages)>0 && Number(event.quarantined)===0 && event.reason===null));
     requireValid(event.coverageKind==="posts-and-quotes" && typeof event.replyCoverageComplete === "boolean" && (event.replyCoverageComplete ? event.replyReason === null : typeof event.replyReason === "string"));
     const subscriberContentExcluded=event.subscriberContentExcluded===undefined ? 0 : event.subscriberContentExcluded;
     const subscriberExcludedTweetIds=event.subscriberExcludedTweetIds===undefined ? [] : event.subscriberExcludedTweetIds;
     requireValid(smallInt(subscriberContentExcluded,1000) && Array.isArray(subscriberExcludedTweetIds) && subscriberExcludedTweetIds.length===subscriberContentExcluded && subscriberExcludedTweetIds.every(id) && new Set(subscriberExcludedTweetIds).size===subscriberExcludedTweetIds.length);
-    return {...base,username,userId:event.userId,complete:event.complete,throughAt:account.throughAt,checkedAt:event.checkedAt,pages:event.pages,accepted:event.accepted,quarantined:event.quarantined,reason:event.complete ? null : safeXOwnedReason(event.reason,"entry_quarantined"),coverageKind:"posts-and-quotes",replyCoverageComplete:event.replyCoverageComplete,replyReason:event.replyCoverageComplete ? null : safeXOwnedReason(event.replyReason,"reply_focal_unverified"),subscriberContentExcluded,subscriberExcludedTweetIds:[...subscriberExcludedTweetIds]};
+    return {...base,username,userId:event.userId,...(unavailable ? {unavailableReason:event.unavailableReason} : {}),complete:event.complete,throughAt:account.throughAt,checkedAt:event.checkedAt,pages:event.pages,accepted:event.accepted,quarantined:event.quarantined,reason:event.complete ? null : safeXOwnedReason(event.reason,"entry_quarantined"),coverageKind:"posts-and-quotes",replyCoverageComplete:event.replyCoverageComplete,replyReason:event.replyCoverageComplete ? null : safeXOwnedReason(event.replyReason,"reply_focal_unverified"),subscriberContentExcluded,subscriberExcludedTweetIds:[...subscriberExcludedTweetIds]};
   }
   requireValid(event.type==="tweet");
   const eventAccount=record(event.account);

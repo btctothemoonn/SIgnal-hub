@@ -20,6 +20,7 @@ export type XOwnedReaderConfig = {
   softCooldownEnabled: boolean;
   structuralIsolateAfter: number;
   structuralRetryMs: number;
+  unavailableRetryMs: number;
   auditEnabled: boolean;
   activityTiers: boolean;
   failoverEnabled: boolean;
@@ -85,6 +86,7 @@ export function getXOwnedReaderConfig(env: XOwnedReaderEnv = process.env): XOwne
     softCooldownEnabled: enabledFlag(env.X_OWNED_READER_SOFT_COOLDOWN, true),
     structuralIsolateAfter: positive(env.X_OWNED_READER_STRUCTURAL_ISOLATE_AFTER, X_OWNED_STRUCTURAL_ISOLATE_AFTER),
     structuralRetryMs: positive(env.X_OWNED_READER_STRUCTURAL_RETRY_MS, X_OWNED_STRUCTURAL_RETRY_MS),
+    unavailableRetryMs: positive(env.X_OWNED_READER_UNAVAILABLE_RETRY_MS, 6 * 60 * 60_000),
     auditEnabled: ["1", "true", "yes", "on"].includes(env.X_985_AUDIT_ENABLED?.trim().toLowerCase() || ""),
     activityTiers: enabledFlag(env.X_OWNED_READER_ACTIVITY_TIERS, false),
     failoverEnabled: enabledFlag(env.X_985_FAILOVER_ENABLED, true) && enabledFlag(env.MONITOR985_ENABLED, false),

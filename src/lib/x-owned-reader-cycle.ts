@@ -17,7 +17,7 @@ type BridgeRunner=(task:XOwnedReaderTask,config:XOwnedReaderConfig,onEvent:(even
 type CycleOptions={accounts:readonly (string|{username:string})[];config:XOwnedReaderConfig;db?:DatabaseSync;nowMs?:number;clock?:()=>number;bridgeRunner?:BridgeRunner;auditEvidenceProvider?:()=>Promise<X985AuditEvidence>};
 
 export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),nowMs=Date.now(),clock=Date.now,bridgeRunner=runOwnedReaderBridge,auditEvidenceProvider=fetch985AuditEvidence}:CycleOptions) {
-  const result={status:"live",runId:randomUUID(),attempted:0,completed:0,incomplete:0,ingested:0,requests:null as number|null,deferredQuiet:0,failoverActive:false,failoverAttempted:0,failoverCompleted:0,failoverIncomplete:0,auditAttempted:0,auditCompleted:0,auditIncomplete:0,promotedUsernames:[] as string[],reason:null as string|null,nextRetryAt:null as string|null};
+  const result={status:"live",runId:randomUUID(),attempted:0,completed:0,incomplete:0,unavailable:0,deferredUnavailable:0,ingested:0,requests:null as number|null,deferredQuiet:0,failoverActive:false,failoverAttempted:0,failoverCompleted:0,failoverIncomplete:0,auditAttempted:0,auditCompleted:0,auditIncomplete:0,promotedUsernames:[] as string[],reason:null as string|null,nextRetryAt:null as string|null};
   if(inFlight) return {...result,status:"skipped",reason:"in_progress"};
   inFlight=true;
   const pending=new Set<string>();const done=new Set<string>();const identities=new Map<string,string>();let cycleComplete=false;let globalPaused=false;let task:XOwnedReaderTask;
@@ -48,17 +48,24 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     }
     const ordered=[...usernames].sort((a,b)=>String(getXOwnedReaderAccountState(a,db)?.lastSuccessfulCheckAt || '').localeCompare(String(getXOwnedReaderAccountState(b,db)?.lastSuccessfulCheckAt || '')));
     const owned=selectXOwnedReaderAccounts(ordered,config);
+    const available=owned.filter(name => {
+      const state=getXOwnedReaderAccountState(name,db);
+      return state?.reason!=="account_unavailable" || !(Date.parse(state.nextRetryAt || "")>nowMs);
+    });
+    result.deferredUnavailable=owned.length-available.length;
     const rounds=new Map(owned.map(name=>{const key=normalizeXOwnedUsername(name);return [key,config.activityTiers ? xOwnedReaderCheckRounds(key,db,nowMs) : 1] as const;}));
-    const dueFlags=owned.map(name=>{const key=normalizeXOwnedUsername(name);const state=getXOwnedReaderAccountState(key,db);return {name,key,rounds:rounds.get(key) ?? 1,due:isXOwnedReaderCheckDue(state,rounds.get(key) ?? 1,config.intervalMs,nowMs),checkedMs:Date.parse(state?.lastSuccessfulCheckAt || "")};});
+    const dueFlags=available.map(name=>{const key=normalizeXOwnedUsername(name);const state=getXOwnedReaderAccountState(key,db);return {name,key,rounds:rounds.get(key) ?? 1,due:isXOwnedReaderCheckDue(state,rounds.get(key) ?? 1,config.intervalMs,nowMs),checkedMs:Date.parse(state?.lastSuccessfulCheckAt || "")};});
     const early=fullRoundCompleted ? xOwnedReaderSpreadQuietChecks(dueFlags,config.intervalMs,nowMs) : new Set<string>();
-    const due=fullRoundCompleted ? dueFlags.filter(item=>item.due || early.has(item.key)).map(item=>item.name) : owned;
-    result.deferredQuiet=owned.length-due.length;
-    const queryAccounts=prepareXOwnedReaderAccounts(due,config,db,nowMs);
+    const due=fullRoundCompleted ? dueFlags.filter(item=>item.due || early.has(item.key)).map(item=>item.name) : available;
+    result.deferredQuiet=available.length-due.length;
+    const prepared=prepareXOwnedReaderAccounts(due,config,db,nowMs);
+    const queryAccounts=prepared.filter(account=>!("purpose" in account));
+    const retries=prepared.filter(account=>"purpose" in account);
     result.attempted=queryAccounts.length;
     queryAccounts.forEach(account=>pending.add(account.username));
-    if(!queryAccounts.length && !result.failoverActive) {
+    if(!prepared.length && !result.failoverActive) {
       if(!due.length && owned.length) {
-        result.reason="quiet_authors_not_due";
+        result.reason=result.deferredUnavailable ? "account_unavailable" : "quiet_authors_not_due";
         setXPipelineHealth({scope:"owned-reader",status:"live",detail:`no checks due; ${result.deferredQuiet} quiet authors deferred`},db);return result;
       }
       const isolated=selectXOwnedReaderAccounts(ordered,config).length>0;
@@ -85,8 +92,8 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
       .map(account=>({...account,purpose:'failover' as const}));
     result.failoverAttempted=fallbackAccounts.length;
     fallbackAccounts.forEach(account=>{failoverNames.add(account.username);failoverPending.add(account.username);});
-    if(!queryAccounts.length && !auditAccounts.length && !fallbackAccounts.length) {result.reason='quiet_authors_not_due';return result;}
-    task={version:1,runId:result.runId,sessionDbPath:config.sessionDbPath,cooldownFilePath:config.cooldownFilePath,maxRequests:config.maxRequests,deadlineMs:config.deadlineMs,minIntervalMs:config.minIntervalMs,maxPages:config.maxPages,accounts:[...queryAccounts,...auditAccounts,...fallbackAccounts]};
+    if(!prepared.length && !auditAccounts.length && !fallbackAccounts.length) {result.reason='quiet_authors_not_due';return result;}
+    task={version:1,runId:result.runId,sessionDbPath:config.sessionDbPath,cooldownFilePath:config.cooldownFilePath,maxRequests:config.maxRequests,deadlineMs:config.deadlineMs,minIntervalMs:config.minIntervalMs,maxPages:config.maxPages,accounts:[...queryAccounts,...auditAccounts,...fallbackAccounts,...retries]};
     setXPipelineHealth({scope:"owned-reader",status:"connecting",detail:`checking ${queryAccounts.length} trial accounts`},db);
     await bridgeRunner(task,config,async(raw)=>{
       const event=validateXOwnedReaderEvent(raw,task);
@@ -146,12 +153,36 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
         return;
       }
       const state=getXOwnedReaderAccountState(username,db)!;
+      const unavailable=event.reason==="account_unavailable";
+      if(state.reason==="account_unavailable") {
+        // Only a recheck that actually ran can move the pending window or record a gap.
+        const retry=task.accounts.find(account=>account.username===username)!;
+        const previous=state.coveredThroughAt || state.bootstrapFromAt!;
+        const expired=Date.parse(previous)<Date.parse(retry.fromAt);
+        db.prepare(`update x_owned_reader_state set last_attempt_at=?,pending_through_at=?,
+          history_gap_from_at=case when ? then coalesce(history_gap_from_at,?) else history_gap_from_at end,
+          history_gap_through_at=case when ? then ? else history_gap_through_at end where username_key=?`)
+          .run(new Date(nowMs).toISOString(),retry.throughAt,Number(expired),previous,Number(expired),retry.fromAt,username);
+        if(!failoverNames.has(username)) result.attempted++;
+      }
+      if(unavailable) {
+        const retryAt=new Date(Date.parse(String(event.checkedAt))+config.unavailableRetryMs).toISOString();
+        db.prepare(`update x_owned_reader_state set user_id=coalesce(?,user_id),status='unavailable',reason='account_unavailable',
+          unavailable_since_at=coalesce(unavailable_since_at,?),unavailable_reason=?,next_retry_at=?,
+          incomplete_count=0,last_incomplete_reason=null,reply_coverage_complete=null,reply_reason=null,updated_at=?
+          where username_key=?`).run(typeof event.userId==="string" ? event.userId : null, String(event.checkedAt),
+            String(event.unavailableReason),retryAt,new Date(nowMs).toISOString(),username);
+        done.add(username);
+        if(failoverNames.has(username)) {failoverPending.delete(username);result.failoverIncomplete++;}
+        else {pending.delete(username);result.unavailable++;}
+        return;
+      }
       const incompleteCount=event.complete ? 0 : state.lastIncompleteReason===event.reason ? state.incompleteCount+1 : 1;
       const eventReason=safeXOwnedReason(event.reason);
       const isolate=!event.complete && X_OWNED_STRUCTURAL_REASONS.has(eventReason) && incompleteCount>=(config.structuralIsolateAfter || X_OWNED_STRUCTURAL_ISOLATE_AFTER);
       const reason=event.complete ? null : isolate ? "structural_isolated" : incompleteCount>=3 && ["page_limit_reached","request_budget_reached","cycle_deadline_reached"].includes(String(event.reason)) ? "backlog_limit_repeated" : eventReason;
       const nextRetryAt=isolate ? new Date(nowMs+(config.structuralRetryMs || X_OWNED_STRUCTURAL_RETRY_MS)).toISOString() : null;
-      db.prepare(`update x_owned_reader_state set user_id=?,status=?,reason=?,next_retry_at=?,incomplete_count=?,last_incomplete_reason=?,coverage_kind=?,reply_coverage_complete=?,reply_reason=?,subscriber_content_excluded=?,subscriber_excluded_tweet_ids_json=?,covered_through_at=case when ?=1 then ? else covered_through_at end,last_successful_check_at=case when ?=1 then ? else last_successful_check_at end,pending_through_at=case when ?=1 then null else pending_through_at end,updated_at=? where username_key=?`).run(String(event.userId),event.complete ? "complete" : "incomplete",reason,nextRetryAt,incompleteCount,event.complete ? null : eventReason,"posts-and-quotes",event.replyCoverageComplete ? 1 : 0,event.replyReason as string|null,Number(event.subscriberContentExcluded),JSON.stringify(event.subscriberExcludedTweetIds),event.complete ? 1 : 0,String(event.throughAt),event.complete ? 1 : 0,String(event.checkedAt),event.complete ? 1 : 0,new Date(nowMs).toISOString(),username);
+      db.prepare(`update x_owned_reader_state set user_id=?,unavailable_since_at=null,unavailable_reason=null,status=?,reason=?,next_retry_at=?,incomplete_count=?,last_incomplete_reason=?,coverage_kind=?,reply_coverage_complete=?,reply_reason=?,subscriber_content_excluded=?,subscriber_excluded_tweet_ids_json=?,covered_through_at=case when ?=1 then ? else covered_through_at end,last_successful_check_at=case when ?=1 then ? else last_successful_check_at end,pending_through_at=case when ?=1 then null else pending_through_at end,updated_at=? where username_key=?`).run(String(event.userId),event.complete ? "complete" : "incomplete",reason,nextRetryAt,incompleteCount,event.complete ? null : eventReason,"posts-and-quotes",event.replyCoverageComplete ? 1 : 0,event.replyReason as string|null,Number(event.subscriberContentExcluded),JSON.stringify(event.subscriberExcludedTweetIds),event.complete ? 1 : 0,String(event.throughAt),event.complete ? 1 : 0,String(event.checkedAt),event.complete ? 1 : 0,new Date(nowMs).toISOString(),username);
       done.add(username);
       if(failoverNames.has(username)) {
         failoverPending.delete(username);if(event.complete)result.failoverCompleted++;else result.failoverIncomplete++;
@@ -160,7 +191,7 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     if(!cycleComplete) throw new Error("bridge_missing_completion");
     if(pending.size && !globalPaused) {result.incomplete+=pending.size;if(result.status!=="error")result.status="incomplete";result.reason ||= "account_missing_completion";}
     if(result.incomplete && result.status==="live")result.status="incomplete";
-    if(result.status==="live" && !result.deferredQuiet && result.attempted>0 && result.completed===result.attempted)fullRoundCompleted=true;
+    if(result.status==="live" && !result.deferredQuiet && result.attempted>0 && result.completed+result.unavailable===result.attempted)fullRoundCompleted=true;
     const softMs=xOwnedReaderSoftCooldownMs(config);
     if(softMs && !globalPaused && (result.status==="live" || result.status==="incomplete") && typeof result.requests==="number" && result.requests>=config.maxRequests*X_OWNED_SOFT_COOLDOWN_REQUEST_RATIO) {
       const endMs=Math.max(nowMs,clock());

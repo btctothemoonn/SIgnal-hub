@@ -278,6 +278,8 @@ type XOwnedCoverageHealthInput = {
     stale?: boolean;
     reason?: string | null;
     structuralIsolated?: boolean;
+    unavailableSinceAt?: string | null;
+    unavailableReason?: string | null;
     historyGapThroughAt?: string | null;
     replyCoverageComplete?: boolean | null;
     subscriberContentExcluded?: number;
@@ -309,7 +311,16 @@ export function summarizeXOwnedReaderCoverage({
   staleAfterMs?: number;
 }): SystemHealthItem | null {
   if (!snapshot.enabled) return null;
-  const assigned = snapshot.accounts.filter(account => account.route === "owned-reader");
+  const owned = snapshot.accounts.filter(account => account.route === "owned-reader");
+  const unavailable = owned.filter(account => account.reason === "account_unavailable");
+  const assigned = owned.filter(account => account.reason !== "account_unavailable");
+  const labels: Record<string, string> = { protected: "受保护", suspended: "已停用", not_found: "未找到", deactivated: "已注销" };
+  const unavailableNote = unavailable.length ? " · 账号不可用 " + unavailable.map(account => {
+    const ms = Date.parse(account.unavailableSinceAt || "");
+    const since = Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC 起" : "";
+    const reason = labels[account.unavailableReason || ""] || "原因未提供";
+    return `@${account.username}（${reason}${since ? "，" + since : ""}）`;
+  }).join("、") : "";
   const staleCount = assigned.filter(account => ownedCoverageAccountStale(account, now, staleAfterMs)).length;
   // A rate-limit cooldown whose last checks are still within the freshness window is waiting, not failing.
   const cooling = assigned.filter(account => account.cooling === true && account.status === "paused" && !ownedCoverageAccountStale(account, now, staleAfterMs));
@@ -323,7 +334,8 @@ export function summarizeXOwnedReaderCoverage({
   const successfulTimes = assigned.map(account => account.lastSuccessfulCheckAt).filter((value): value is string => Boolean(value));
   const oldest = successfulTimes.sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
   const detail = failedCount ? `自有补采异常或暂停：${failedCount}/${assigned.length} 位`
-    : !assigned.length ? "自有补采已启用，尚未分配博主"
+    : !owned.length ? "自有补采已启用，尚未分配博主"
+    : !assigned.length ? "自有补采等待账号恢复"
     : staleCount ? `自有补采检查逾期或尚未完成：${staleCount}/${assigned.length} 位`
     : incompleteCount ? `自有补采检查不完整：${incompleteCount}/${assigned.length} 位`
     : structuralCount ? `自有补采结构隔离 ${structuralCount} 位`
@@ -333,11 +345,11 @@ export function summarizeXOwnedReaderCoverage({
   const coolingNote = cooling.length ? ` · X 限流冷却中，主帖检查仍在时效内${resumeAt ? `，约 ${resumeAt} 恢复` : ""}` : "";
   return {
     id: "x-owned-reader", label: "X VPS 采集",
-    status: failedCount ? "error" : staleCount || incompleteCount || structuralCount || historyGapCount || subscriberContentExcluded || !assigned.length ? "warning" : "ok",
-    detail: detail + structuralNote + coolingNote + (failedCount && staleCount ? ` · ${staleCount} 位检查逾期` : "") + (historyGapCount ? ` · ${historyGapCount} 位有未核实历史缺口` : "") + (replyIncomplete ? ` · ${replyIncomplete} 位回复覆盖待确认` : "") + (subscriberContentExcluded ? ` · ${subscriberContentExcluded} 条付费订阅正文未覆盖` : ""),
+    status: failedCount ? "error" : staleCount || incompleteCount || structuralCount || historyGapCount || subscriberContentExcluded || !owned.length ? "warning" : "ok",
+    detail: detail + structuralNote + coolingNote + unavailableNote + (failedCount && staleCount ? ` · ${staleCount} 位检查逾期` : "") + (historyGapCount ? ` · ${historyGapCount} 位有未核实历史缺口` : "") + (replyIncomplete ? ` · ${replyIncomplete} 位回复覆盖待确认` : "") + (subscriberContentExcluded ? ` · ${subscriberContentExcluded} 条付费订阅正文未覆盖` : ""),
     updatedAt: successfulTimes.length === assigned.length ? oldest : null,
     stale: staleCount > 0,
-    meta: { trial: true, accountCount: assigned.length, staleCount, failedCount, coolingCount: cooling.length, incompleteCount, structuralIncomplete: structuralCount, historyGapCount, replyIncomplete, subscriberContentExcluded },
+    meta: { trial: true, accountCount: owned.length, unavailableCount: unavailable.length, staleCount, failedCount, coolingCount: cooling.length, incompleteCount, structuralIncomplete: structuralCount, historyGapCount, replyIncomplete, subscriberContentExcluded },
   };
 }
 
