@@ -59,11 +59,11 @@ doctor只检查协议、Python/SDK版本和会话可用性，不发X请求，不
 
 ### 作者账号不可用
 
-X 明确返回目标作者 `UserUnavailable`、受保护、停用或不存在时，保留关注并标记 `status=unavailable`、`reason=account_unavailable`。管理员在 `/api/x/coverage` 可查看 `unavailableReason`（`protected`、`suspended`、`deactivated`、`not_found`、`unknown`）、首次确认时间 `unavailableSinceAt`、下次可重试时间 `nextRetryAt` 及 `counts.unavailable`。只收到 `{"data":{"user":{"result":{"__typename":"UserUnavailable"}}}}` 时原因保持 `unknown`。空响应、普通用户缺失时间线、陌生模块和其他作者的私密内容不能据此判定该作者不可用。
+X 明确返回目标作者 `UserUnavailable`、受保护、停用或不存在时，保留关注并标记 `status=unavailable`、`reason=account_unavailable`。管理员在 `/api/x/coverage` 可查看 `unavailableReason`（`protected`、`suspended`、`deactivated`、`not_found`、`unknown`）、首次确认时间 `unavailableSinceAt`、下次可重试时间 `nextRetryAt` 及 `counts.unavailable`。只收到 `{"data":{"user":{"result":{"__typename":"UserUnavailable"}}}}` 时原因保持 `unknown`。解析器核对响应中的用户名和已知用户 ID，身份冲突时首次资料查询按响应异常暂停，时间线标记 `author_mismatch`。空响应、普通用户缺失时间线、陌生模块和其他作者的私密内容不能据此判定该作者不可用。
 
 `X_OWNED_READER_UNAVAILABLE_RETRY_MS` 默认 21600000（6 小时）。不可用作者不计入逾期、结构隔离或检查成功。普通轮次跳过，重启和窗口过期也不会提前重试。到期后排在正常主帖、回复、对账和临时接管之后，沿用全局 80 请求、180 秒及冷却约束。没有剩余预算时，下一轮继续排队。轮次日志的 `unavailable` 是本轮确认人数，`deferredUnavailable` 是未到重试时间的人数。
 
-系统健康列出不可用的用户名、原因和首次确认时间。其余作者正常时该项为 `ok`，登录失效等全局异常仍会报错。旧版本已隔离的作者等原有隔离到期后再按实际响应分类，不批量改写结构错误。不可用期间不推进 `coveredThroughAt` 和 `lastSuccessfulCheckAt`。恢复后从上次覆盖上界前 15 分钟重新核查至当前轮，最多回补最近 48 小时。只有完整核查成功才推进检查点，窗口外的缺口继续通过 `historyGapFromAt` 和 `historyGapThroughAt` 展示，恢复后健康项仍会提示未核实历史缺口。
+系统健康列出不可用的用户名、原因和首次确认时间。其余作者正常时该项为 `ok`，登录失效等全局异常仍会报错。旧版本已结构隔离的作者在原隔离到期或旧窗口过期后按新响应分类。只有结构隔离允许窗口过期时提前重试，已确认不可用的作者仍须等到 `nextRetryAt`。不可用期间不推进 `coveredThroughAt` 和 `lastSuccessfulCheckAt`。恢复后从上次覆盖上界前 15 分钟重新核查至当前轮，最多回补最近 48 小时。只有完整核查成功才推进检查点，窗口外的缺口继续通过 `historyGapFromAt` 和 `historyGapThroughAt` 展示，恢复后健康项仍会提示未核实历史缺口。
 
 ## 失效、暂停和回滚
 
@@ -106,7 +106,7 @@ X 明确返回目标作者 `UserUnavailable`、受保护、停用或不存在时
 
 ## 暂停诊断（2026-12-01）
 
-`unexpected_api_response` 涵盖多种情况：非 200 状态、非 JSON、GraphQL errors 结构异常、带未归类的错误码、缺 `data`、SDK 返回空。对 `UserByScreenName`、`UserTweets` 和 `UserTweetsAndReplies`，无用户结果且只有一个错误码 50 或 63 时，分别按作者不存在或停用处理；混合错误仍走原有暂停策略。bridge 的 stderr 不保留，所以每次**持久化的**暂停（写入冷却文件的那种）都会在冷却文件同目录追加一行 `owned-reader-pause-diagnostics.jsonl`（权限 600，超过 256KB 时只保留最近 200 行）。
+`unexpected_api_response` 涵盖多种情况：非 200 状态、非 JSON、GraphQL errors 结构异常、带未归类的错误码、缺 `data`、SDK 返回空。对 `UserByScreenName`、`UserTweets` 和 `UserTweetsAndReplies`，仅有一个错误码 50 或 63 且路径精确为 `["user","result"]` 时，可在无冲突用户资料的前提下分别判定作者不存在或停用。缺少路径时，顶层 `UserUnavailable` 必须提供可核实且与目标作者一致的身份。引用作者、嵌套字段、畸形路径或混合错误仍走原有暂停策略。发布检查遇到 `unexpected_api_response` 暂停时等待有效首检，不能按限流放行。bridge 的 stderr 不保留，所以每次**持久化的**暂停（写入冷却文件的那种）都会在冷却文件同目录追加一行 `owned-reader-pause-diagnostics.jsonl`（权限 600，超过 256KB 时只保留最近 200 行）。
 
 记录字段只有：`at`、`reason`、`until`、`check`（触发的检查项，如 `http_status`、`graphql_errors`、`graphql_no_data`、`detail_response_none`）、`status`、`operation`（GraphQL 操作名）、`codes`（最多 10 个错误码）、`hasData`。不含 URL、查询参数、响应正文、错误消息或凭据。本地预算、截止时间这类不持久化的停止不会写入。worker 不读取这个文件，因此不影响协议和就绪判定。
 

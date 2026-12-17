@@ -241,7 +241,7 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
                                ({'__typename':'UserUnavailable','reason':'Suspended'},'suspended'),
                                ({'__typename':'UserUnavailable','reason':'NotFound'},'not_found'),
                                ({'__typename':'UserUnavailable','reason':'secret string'},'unknown'),
-                               ({'__typename':'User','privacy':{'protected':True}},'protected')]:
+                               ({'__typename':'User','rest_id':'7','core':{'screen_name':'ALICE'},'privacy':{'protected':True}},'protected')]:
             with self.subTest(reason=reason):
                 calls=[]
                 async def resolve(a): return a
@@ -258,11 +258,48 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
             parsed=self.c.parse_timeline_page(invalid,'Alice','7',account['fromAt'],account['throughAt'])
             self.assertEqual(parsed['reason'],'timeline_structure_unrecognized')
 
+    async def test_cached_id_rejects_foreign_or_unverified_profiles_before_unavailability(self):
+        account={'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        protected={'__typename':'User','privacy':{'protected':True}}
+        for profile in (
+            {**protected,'rest_id':'9','core':{'screen_name':'Bob'}},
+            {**protected,'rest_id':'9','core':{'screen_name':'Alice'}},
+            {**protected,'rest_id':'7','legacy':{'screen_name':'Bob'}},
+            {**protected,'rest_id':'7','core':{'screen_name':'Alice'},'legacy':{'screen_name':'Bob'}},
+            {**protected,'rest_id':'7','screen_name':'Bob'},
+            protected,
+            {'__typename':'UserUnavailable','rest_id':'9'},
+            {'__typename':'UserUnavailable','core':{'screen_name':'Bob'}},
+            {'__typename':'UserSuspended','rest_id':None},
+        ):
+            with self.subTest(profile=profile):
+                async def fetch(cur): return {'data':{'user':{'result':profile}}}
+                result=await self.c.scan_account(fetch,account)
+                self.assertEqual(result['reason'],'author_mismatch')
+                self.assertNotIn('unavailableReason',result)
+                self.assertFalse(result['complete'])
+
+    async def test_explicit_unavailable_with_user_error_still_requires_matching_identity(self):
+        for code in (50,63):
+            for path in ({},{'path':['user','result']}):
+                with self.subTest(code=code,path=path):
+                    user={'__typename':'UserUnavailable','rest_id':'9','core':{'screen_name':'Bob'}}
+                    body={'data':{'user':{'result':user}},'errors':[{'message':'Unavailable','code':code,**path}]}
+                    result=self.c.parse_timeline_page(body,'Alice','7','2026-10-03T00:00:00Z','2026-10-04T01:00:00Z')
+                    self.assertEqual(result['reason'],'author_mismatch')
+                    self.assertNotIn('unavailableReason',result)
+
     async def test_only_protected_roots_of_the_requested_author_can_defer_an_account(self):
         account={'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
         roots=[tweet('111'),tweet('112'),tweet('113',username='Other',user_id='9')]
         for root in roots: root['core']['user_results']['result']['privacy']={'protected':True}
+        wrong_name=deepcopy(roots[0])
+        wrong_name['core']['user_results']['result']['legacy']={'screen_name':'Bob'}
+        wrong_id=deepcopy(roots[0])
+        wrong_id['legacy']['user_id_str']='9'
         for entries,reason in [([item(roots[0]),item(roots[1])],'account_unavailable'),
+                               ([item(wrong_name)],'unparsed_entry'),
+                               ([item(wrong_id)],'unparsed_entry'),
                                ([item(roots[2])],'unparsed_entry'),
                                ([{'entryId':'new-module'},item(roots[0])],'unparsed_entry')]:
             with self.subTest(reason=reason):
@@ -790,14 +827,37 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         await self.client.aclose(); self.server.close(); await self.server.wait_closed(); self.temp.cleanup()
     def gate(self, **kw): return self.c.RequestGate(self.path, allowed_origins={('http','127.0.0.1',self.port)}, **kw)
     async def get(self, gate, url=None, **kw): return await gate.request(self.client.request,'GET',url or self.url,**kw)
-    async def test_explicit_user_errors_are_local_but_other_graphql_errors_still_pause(self):
+    async def test_only_target_user_result_errors_pass_gate_and_sdk(self):
+        try:
+            from twscrape.queue_client import QueueClient
+            from twscrape.http import Response
+        except ImportError: self.skipTest('requires pinned twscrape Linux venv')
+        client=QueueClient(None,'UserTweets')
         for code, reason in [(50,'not_found'),(63,'suspended')]:
-            body={'data':{'user':None},'errors':[{'code':code}]}
-            self.replies=[(200,{},json.dumps(body).encode())]
-            response=await self.get(self.gate(),self.url+'/UserTweets')
-            self.assertEqual(self.c.unavailable_reason(response.json()),reason)
-            self.assertFalse(self.path.exists())
-        self.replies=[(200,{},b'{"data":{},"errors":[{"code":50},{"code":144}]}')]
+            for user,path in [(None,{'path':['user','result']}),
+                              ({'result':{'__typename':'UserUnavailable','rest_id':'7'}},{})]:
+                with self.subTest(code=code,user=user):
+                    body={'data':{'user':user},'errors':[{'code':code,'message':'User unavailable',**path}]}
+                    self.replies=[(200,{},json.dumps(body).encode())]
+                    response=Response(await self.get(self.gate(),self.url+'/UserTweets'))
+                    await client._check_rep(response)
+                    parsed=self.c.parse_timeline_page(response.json(),'Alice','7','2026-10-03T00:00:00Z','2026-10-04T01:00:00Z')
+                    self.assertEqual(parsed['reason'],'account_unavailable')
+                    self.assertEqual(parsed['unavailableReason'],reason)
+                    self.assertFalse(self.path.exists())
+
+    async def test_nested_and_ambiguous_user_errors_do_not_defer_the_target(self):
+        quoted=['user','result','timeline_v2','timeline','instructions',0,'entries',0,'quoted_status_result','user']
+        for code in (50,63):
+            for fields in ({'path':quoted},{},{'path':None},{'path':'user.result'},{'path':['user','result','core']},
+                           {'path':['other','result']},{'path':[]},{'path':['user','result'],'message':None}):
+                with self.subTest(code=code,fields=fields):
+                    body={'data':{'user':None},'errors':[{'code':code,'message':'User unavailable',**fields}]}
+                    self.replies=[(200,{},json.dumps(body).encode())]
+                    with self.assertRaises(self.c.ReaderStop) as stopped: await self.get(self.gate(),self.url+'/UserTweets')
+                    self.assertEqual(stopped.exception.reason,'unexpected_api_response')
+                    self.path.unlink(missing_ok=True)
+        self.replies=[(200,{},b'{"data":{},"errors":[{"code":50,"message":"Not found","path":["user","result"]},{"code":144}]}')]
         with self.assertRaises(self.c.ReaderStop) as stopped: await self.get(self.gate(),self.url+'/UserTweets')
         self.assertEqual(stopped.exception.reason,'unexpected_api_response')
 
@@ -982,7 +1042,7 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         with patch.object(bridge,'session_status',lambda _: {'sessionAvailable':True,'until':None}),patch.object(bridge,'sdk_version',lambda:'0.20.1'),patch.object(twscrape,'API',FixtureAPI):
             await bridge.run(task,emit)
         return operations,events
-    async def test_initial_unavailable_profile_needs_no_id_and_does_not_pause_other_authors(self):
+    async def run_initial_profile(self,body):
         try: import twscrape
         except ImportError: self.skipTest('requires pinned twscrape Linux venv')
         from unittest.mock import patch
@@ -996,7 +1056,7 @@ class Transport(unittest.IsolatedAsyncioTestCase):
             def __init__(self,*args,**kwargs): pass
             async def user_by_login_raw(self,handle):
                 calls.append(handle)
-                return SimpleNamespace(json=lambda:UNAVAILABLE)
+                return SimpleNamespace(json=lambda:body)
             async def _gql_item(self,operation,variables):
                 calls.append(variables['userId'])
                 if operation.endswith('/UserTweetsAndReplies'):
@@ -1005,6 +1065,32 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         def emit(kind,**fields): events.append({'type':kind,**fields})
         with patch.object(bridge,'session_status',lambda _: {'sessionAvailable':True,'until':None}),patch.object(bridge,'sdk_version',lambda:'0.20.1'),patch.object(twscrape,'API',FixtureAPI):
             await bridge.run(task,emit)
+        return calls,events
+
+    async def test_initial_profile_verifies_handle_before_protected_or_unavailable(self):
+        for profile in [
+            {'__typename':'User','rest_id':'9','core':{'screen_name':'Bob'},'privacy':{'protected':True}},
+            {'__typename':'User','rest_id':'9','legacy':{'screen_name':'Bob','protected':True}},
+            {'__typename':'UserUnavailable','core':{'screen_name':'Bob'}},
+            {'__typename':'UserUnavailable','rest_id':'9'},
+            {'__typename':'User','privacy':{'protected':True}},
+        ]:
+            with self.subTest(profile=profile):
+                calls,events=await self.run_initial_profile({'data':{'user':{'result':profile}}})
+                self.assertEqual(calls,['Alice'])
+                self.assertEqual(events[0]['type'],'paused')
+                self.assertEqual(events[0]['reason'],'unexpected_api_response')
+                self.assertFalse(any(e.get('reason')=='account_unavailable' for e in events))
+                self.path.unlink(missing_ok=True)
+
+    async def test_verified_protected_lookup_does_not_read_timeline(self):
+        profile={'__typename':'User','rest_id':'7','core':{'screen_name':'ALICE'},'privacy':{'protected':True}}
+        calls,events=await self.run_initial_profile({'data':{'user':{'result':profile}}})
+        self.assertEqual(calls,['Alice','8','8'])
+        self.assertEqual(events[0]['unavailableReason'],'protected')
+
+    async def test_initial_unavailable_profile_needs_no_id_and_does_not_pause_other_authors(self):
+        calls,events=await self.run_initial_profile(UNAVAILABLE)
         self.assertEqual(calls,['Alice','8','8'])
         self.assertEqual([e['type'] for e in events],['account_complete','account_complete','cycle_complete'])
         self.assertEqual(events[0]['reason'],'account_unavailable')

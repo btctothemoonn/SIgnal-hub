@@ -128,7 +128,9 @@ async def run(task,emit):
                         response=await api.user_by_login_raw(account['username'])
                         body=response.json() if response else {}
                         profile=core.nested(body,'data','user','result')
-                        unavailable=core.unavailable_reason(body)
+                        unavailable=core.target_user_status(body,account['username'])
+                        if unavailable=='author_mismatch':
+                            gate.stop('unexpected_api_response',time.time()+300,detail={'check':'user_profile_mismatch'})
                         if unavailable:
                             # No trusted ID yet. Resolve the configured handle again on retry.
                             return {**account,'_skip_reason':'account_unavailable','unavailableReason':unavailable}

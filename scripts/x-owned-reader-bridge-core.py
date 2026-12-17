@@ -95,19 +95,52 @@ def conversation_module_shape(username,content,metadata,values):
         'itemCount':len(items),'itemTypes':item_types,
         'metadataKeys':sorted(str(key)[:40] for key in metadata.keys())[:10] if isinstance(metadata,dict) else []}
 
-def unavailable_reason(body):
-    """Only the requested user can establish unavailability, never a quoted user or tombstone."""
+def profile_handles(user):
+    # Validate every supplied handle, including conflicting legacy and core fields.
+    return [part['screen_name'] for part in (user,user.get('core'),user.get('legacy'))
+            if isinstance(part,dict) and 'screen_name' in part]
+
+def target_user_error(body):
+    """Permit only a single user-level error through the transport gate.
+    Attribution still requires checking the profile against the requested identity.
+    """
+    errors=body.get('errors')
+    if not isinstance(errors,list) or len(errors)!=1: return None
+    error=errors[0]
+    if type(nested(error,'code')) is not int or not isinstance(error.get('message'),str): return None
     user=nested(body,'data','user','result')
-    errors=body.get('errors') if isinstance(body,dict) else None
-    if errors:
-        # Only a single, user-specific error with no conflicting payload is local.
-        if user is None and isinstance(errors,list) and len(errors)==1:
-            code=nested(errors[0],'code')
-            if type(code) is int: return {50:'not_found',63:'suspended'}.get(code)
+    if user is not None and nested(user,'__typename')!='UserUnavailable': return None
+    if 'path' in error:
+        if error['path']!=['user','result']: return None
+    elif not user or ('rest_id' not in user and not profile_handles(user)):
         return None
-    if nested(user,'privacy','protected') is True or nested(user,'legacy','protected') is True:
-        return 'protected'
-    typename=nested(user,'__typename')
+    return {50:'not_found',63:'suspended'}.get(error['code'])
+
+def matches_profile(user,username,user_id,*,require_identity):
+    """Reject any conflicting identifier, even when another field matches."""
+    handles=profile_handles(user)
+    if any(not isinstance(name,str) or name.lower()!=username.lower() for name in handles):
+        return False
+    if 'rest_id' in user:
+        identifier=user['rest_id']
+        if not isinstance(identifier,str) or not IDENTIFIER.fullmatch(identifier): return False
+        if user_id is not None: return identifier==str(user_id)
+        # A first handle lookup has no cached ID to compare with a lone rest_id.
+        return bool(handles)
+    return bool(handles) or not require_identity
+
+def target_user_status(body,username,user_id=None):
+    """Return a local failure only for the requested profile, never a nested user."""
+    user=nested(body,'data','user','result')
+    if not isinstance(user,dict):
+        return target_user_error(body) if isinstance(body,dict) else None
+    protected=nested(user,'privacy','protected') is True or nested(user,'legacy','protected') is True
+    if not matches_profile(user,username,user_id,require_identity=protected):
+        return 'author_mismatch'
+    if body.get('errors'): return target_user_error(body)
+    if protected: return 'protected'
+    # X can return a bare UserUnavailable with no ID, handle or more specific reason.
+    typename=user.get('__typename')
     if typename=='UserNotFound': return 'not_found'
     if typename=='UserSuspended': return 'suspended'
     if typename!='UserUnavailable': return None
@@ -254,7 +287,9 @@ def tweet_feed(result, parents=None, depth=0):
 
 def parse_timeline_page(body, username, user_id, from_at, through_at):
     output = {'tweets':[],'quarantined':0,'complete':False,'cursor':None,'reason':None,'boundary':False,'terminated':False,'resolutions':[],'subscriberExcludedTweetIds':[]}
-    unavailable=unavailable_reason(body)
+    unavailable=target_user_status(body,username,user_id)
+    if unavailable=='author_mismatch':
+        return {**output,'reason':'author_mismatch','quarantined':1}
     if unavailable:
         return {**output,'reason':'account_unavailable','unavailableReason':unavailable}
     instructions = timeline_instructions(body)
@@ -341,8 +376,10 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
             try: feed=tweet_feed(result,parents)
             except ValueError as error:
                 output['quarantined']+=1
-                author=tweet_author(result)
-                if str(error)=='protected_account' and author and author['userId']==str(user_id) and author['username'].lower()==username.lower():
+                profile=nested(result,'core','user_results','result')
+                if (str(error)=='protected_account' and tweet_author(result)
+                        and matches_profile(profile,username,user_id,require_identity=True)
+                        and legacy.get('user_id_str',str(user_id))==str(user_id)):
                     output['reason']=output['reason'] or 'protected_account'
                 else: output['reason']='unparsed_entry'
                 continue
@@ -803,7 +840,7 @@ class RequestGate:
                     graphql_detail={'status':status,'operation':operation,'codes':codes[:10],'hasData':isinstance(body.get('data'),dict)}
                     if 88 in codes: self.stop('rate_limited',max(reset,time.time()+60),detail={'check':'graphql_rate_limit',**graphql_detail})
                     if any(code in (32,326) for code in codes): self.stop('login_or_access_challenge',detail={'check':'graphql_auth',**graphql_detail})
-                    if codes and operation in ('UserByScreenName','UserTweets','UserTweetsAndReplies') and unavailable_reason(body):
+                    if codes and operation in ('UserByScreenName','UserTweets','UserTweetsAndReplies') and target_user_error(body):
                         return response
                     if codes or not isinstance(body.get('data'),dict): self.stop('unexpected_api_response',time.time()+300,detail={'check':'graphql_errors' if codes else 'graphql_no_data',**graphql_detail})
                 return response

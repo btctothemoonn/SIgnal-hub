@@ -107,6 +107,11 @@ export function evaluateOwnedReaderReadiness(snapshot, startedAt) {
     ...structuralWarnings(assigned),
     ...assigned.filter(isUnavailable).map(account => `unavailable:${normalizeUsername(account.username)}`),
   ];
+  // An ambiguous user lookup or partial GraphQL error pauses the bridge for
+  // five minutes. That pause is not evidence of a rate limit or a checked author.
+  if (assigned.some(account => account.status === "paused" && account.reason === "unexpected_api_response")) {
+    return outcome(false, false, "unexpected_api_response", warnings);
+  }
   if (globalCooldown(assigned)) {
     const reason = assigned.find(eligibleForSample)?.reason || "rate_limited";
     return outcome(true, false, "rate_limited_cooldown", [...warnings, `cooldown:${reason}`]);

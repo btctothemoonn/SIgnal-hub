@@ -139,3 +139,22 @@ test("unavailable and normal authors remain separate during cooldown and after a
   assert.equal(a.coveredThroughAt, null);
   assert.equal(summarizeXOwnedReaderCoverage({ snapshot: coverage(6) }).status, "warning");
 });
+
+test("a foreign author or a paused GraphQL response cannot pass as an unavailable target", async t => {
+  const { run, coverage, db } = fixture(t);
+  await run(0, null);
+  await run(1, "author_mismatch");
+  const mismatch = coverage(1);
+  assert.equal(mismatch.counts.unavailable, 0);
+  assert.equal(mismatch.accounts[0].nextRetryAt, null);
+  assert.equal(mismatch.accounts[0].coveredThroughAt, iso(0));
+  assert.equal(mismatch.accounts[0].structuralIncomplete, false);
+  assert.equal(summarizeXOwnedReaderCoverage({ snapshot: mismatch }).status, "warning");
+  assert.equal(evaluateOwnedReaderReadiness(mismatch, iso(1)).ready, false);
+
+  pauseXOwnedReader("unexpected_api_response", iso(2), db, start + hour);
+  const paused = coverage(1);
+  assert.equal(paused.accounts[0].reason, "unexpected_api_response");
+  assert.equal(summarizeXOwnedReaderCoverage({ snapshot: paused }).status, "error");
+  assert.equal(evaluateOwnedReaderReadiness(paused, iso(1)).ready, false);
+});
