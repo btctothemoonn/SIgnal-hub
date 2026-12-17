@@ -59,10 +59,17 @@ import {
 import { classifyXFeedSource } from "@/lib/x-feed-source";
 import {
   readSignalFeedLocateRequest,
-  signalFeedRowsForSources,
+  resolveSignalFeedLocateTarget,
   SIGNAL_FEED_LOCATE_EVENT,
   SIGNAL_FEED_REVEAL_EVENT,
+  type SignalFeedLocatePlace,
 } from "@/lib/signal-feed-locate";
+import {
+  onReaderScrollIntent,
+  startSignalFeedLocateTask,
+  type LocateBox,
+  type LocateTask,
+} from "@/lib/signal-feed-scroll";
 import {
   aggregateSignalFeed,
   compareSignalFeedTime,
@@ -652,10 +659,30 @@ type FeedTab = SignalFeedTab;
 
 type PendingFeedNavigation =
   | { type: "oldest" }
-  | { type: "saved"; anchor: SignalFeedReadingAnchor }
-  | { type: "locate"; itemId: string };
+  | { type: "saved"; anchor: SignalFeedReadingAnchor };
+
+// A located place shows its highlight only after it settled on screen.
+type LocatedPlace = SignalFeedLocatePlace & { highlighted: boolean };
 
 const LOCATED_HIGHLIGHT_MS = 2600;
+const LOCATED_HIGHLIGHT_CLASS = "border-accent/70 bg-accent-soft ring-2 ring-accent/70 duration-300";
+
+function locatedHere(place: LocatedPlace | null, rowId: string, kind: SignalFeedLocatePlace["kind"], memberId?: string) {
+  return Boolean(place?.highlighted && place.rowId === rowId && place.kind === kind && (memberId === undefined || place.memberId === memberId));
+}
+
+// The part of the window the reader sees: below the sticky top bar and above
+// the phone's fixed bottom navigation.
+function readerViewport(): LocateBox {
+  const width = document.documentElement.clientWidth || window.innerWidth;
+  let top = 0;
+  let bottom = window.innerHeight;
+  const bar = document.querySelector<HTMLElement>("[data-workspace-topbar]")?.getBoundingClientRect();
+  if (bar && bar.height > 0 && bar.top <= 1 && bar.bottom > 0) top = Math.max(top, bar.bottom);
+  const nav = document.querySelector<HTMLElement>('nav[aria-label="Mobile primary navigation"]')?.getBoundingClientRect();
+  if (nav && nav.height > 0 && nav.top < bottom) bottom = Math.min(bottom, nav.top);
+  return { top, bottom, left: 0, right: width };
+}
 
 const SOURCE_ICON: Record<string, { letter: string; tone: string }> = {
   telegram: { letter: "T", tone: "bg-info text-background" },
@@ -760,10 +787,9 @@ export function UnifiedNewsPanel({
   const [stagedRenderTargetId, setStagedRenderTargetId] = useState<
     string | null
   >(null);
-  const [locatedRowIds, setLocatedRowIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
+  const [locatedPlace, setLocatedPlace] = useState<LocatedPlace | null>(null);
   const locatedHighlightTimerRef = useRef<number | null>(null);
+  const locateTaskRef = useRef<LocateTask | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<TelegramMediaPreview | null>(null);
   const portalRoot = useSyncExternalStore(
     subscribeDocumentBody,
@@ -1410,9 +1436,7 @@ export function UnifiedNewsPanel({
         ? timelineRef.current
             ?.querySelectorAll<HTMLElement>("[data-signal-feed-item-id]")
             .item(deferredFeed.length - 1)
-        : findTimelineItem(
-            pending.type === "locate" ? pending.itemId : pending.anchor.itemId,
-          );
+        : findTimelineItem(pending.anchor.itemId);
     if (!target) return;
     pendingFeedNavigationRef.current = null;
     const navigationEpoch = feedNavigationEpochRef.current;
@@ -1428,57 +1452,149 @@ export function UnifiedNewsPanel({
     });
   }, [deferredFeed, findTimelineItem]);
 
-  // The AI summary asks for the original messages behind an opinion. Only
-  // answer when this feed (with its current filters) holds one of them, so the
-  // summary can fall back to the original post link otherwise.
+  const clearLocatedHighlightTimer = useCallback(() => {
+    if (locatedHighlightTimerRef.current !== null) {
+      window.clearTimeout(locatedHighlightTimerRef.current);
+      locatedHighlightTimerRef.current = null;
+    }
+  }, []);
+
+  // The element that shows a located place: the card, a member inside the
+  // card's folded list (opened on the way), or a quote/reply block.
+  const locatedElement = useCallback((place: SignalFeedLocatePlace) => {
+    const article = findTimelineItem(place.rowId);
+    if (!article || article.dataset.signalFeedItemId !== place.rowId) return null;
+    if (place.kind === "row") return article;
+    if (!place.folded) {
+      return article.querySelector<HTMLElement>("[data-signal-feed-quote-of]") ?? article;
+    }
+    const member = [...article.querySelectorAll<HTMLElement>("[data-signal-feed-group-member]")]
+      .find((element) => element.dataset.signalFeedGroupMember === place.memberId);
+    if (!member) return null;
+    const details = member.closest("details");
+    if (details && !details.open) details.open = true;
+    if (place.kind === "member") return member;
+    return member.querySelector<HTMLElement>("[data-signal-feed-member-quote]") ?? member;
+  }, [findTimelineItem]);
+
+  // The AI summary asks for the original post behind an opinion. Only answer
+  // when this feed (with its current filters) holds it, so the summary can
+  // fall back to the original post link otherwise.
   useEffect(() => {
     const handleLocate = (event: Event) => {
       const request = readSignalFeedLocateRequest(event);
       if (!request || request.handled) return;
       const rows = filteredFeedRef.current;
-      const rowIds = signalFeedRowsForSources(rows, request.ids);
-      const firstRowId = rowIds[0];
-      if (!firstRowId) return;
+      let place: SignalFeedLocatePlace | null = null;
+      for (const target of request.targets) {
+        place = resolveSignalFeedLocateTarget(rows, target);
+        if (place) break;
+      }
+      if (!place) return;
       request.handled = true;
+      const located = place;
 
+      // A newer click replaces the previous task and highlight.
+      locateTaskRef.current?.cancel();
+      clearLocatedHighlightTimer();
       persistVisibleReadingAnchor();
       feedNavigationEpochRef.current += 1;
+      pendingFeedNavigationRef.current = null;
       const navigationEpoch = feedNavigationEpochRef.current;
-      setLocatedRowIds(new Set(rowIds));
-      if (locatedHighlightTimerRef.current !== null) {
-        window.clearTimeout(locatedHighlightTimerRef.current);
-      }
-      locatedHighlightTimerRef.current = window.setTimeout(() => {
-        locatedHighlightTimerRef.current = null;
-        setLocatedRowIds(new Set());
-      }, LOCATED_HIGHLIGHT_MS);
+      setLocatedPlace({ ...located, highlighted: false });
       window.dispatchEvent(new CustomEvent(SIGNAL_FEED_REVEAL_EVENT));
 
-      const rendered = findTimelineItem(firstRowId);
-      if (rendered) {
-        pendingFeedNavigationRef.current = null;
-        window.requestAnimationFrame(() => {
-          if (feedNavigationEpochRef.current !== navigationEpoch) return;
-          rendered.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (!findTimelineItem(located.rowId)) {
+        setFeedRenderWindow({
+          key: feedRenderWindowKeyRef.current,
+          count: signalFeedRenderCountForTarget(
+            rows,
+            located.rowId,
+            timelineRef.current?.querySelectorAll("[data-signal-feed-item-id]")
+              .length ?? 0,
+          ),
         });
-        return;
       }
-      pendingFeedNavigationRef.current = { type: "locate", itemId: firstRowId };
-      setFeedRenderWindow({
-        key: feedRenderWindowKeyRef.current,
-        count: signalFeedRenderCountForTarget(
-          rows,
-          firstRowId,
-          timelineRef.current?.querySelectorAll("[data-signal-feed-item-id]")
-            .length ?? 0,
-        ),
+
+      const internalScroll = () => timelineUsesInternalScroll();
+      let stopListening = () => {};
+      const task = startSignalFeedLocateTask<HTMLElement>({
+        alive: () => feedNavigationEpochRef.current === navigationEpoch,
+        resolve: () => locatedElement(located),
+        measure: (element) => {
+          let region = readerViewport();
+          const timeline = timelineRef.current;
+          if (timeline && internalScroll()) {
+            const box = timeline.getBoundingClientRect();
+            region = {
+              top: Math.max(region.top, box.top),
+              bottom: Math.min(region.bottom, box.bottom),
+              left: Math.max(region.left, box.left),
+              right: Math.min(region.right, box.right),
+            };
+          }
+          return { target: element.getBoundingClientRect(), region };
+        },
+        scrollBy: (_element, delta) => {
+          const timeline = timelineRef.current;
+          if (timeline && internalScroll()) {
+            // Bring the scrolling feed itself on screen first when it is
+            // mostly outside the window.
+            const viewport = readerViewport();
+            const box = timeline.getBoundingClientRect();
+            const visible = Math.min(viewport.bottom, box.bottom) - Math.max(viewport.top, box.top);
+            if (visible < Math.min(240, box.height)) {
+              window.scrollBy({ top: box.top - viewport.top, behavior: "instant" });
+              return;
+            }
+            timeline.scrollBy({ top: delta, behavior: "instant" });
+            return;
+          }
+          window.scrollBy({ top: delta, behavior: "instant" });
+        },
+        onSettled: (_element, outcome) => {
+          setLocatedPlace((current) =>
+            current && current.rowId === located.rowId && current.kind === located.kind && current.memberId === located.memberId
+              ? { ...current, highlighted: true }
+              : current,
+          );
+          timelineRef.current?.setAttribute("data-signal-feed-locate-outcome", outcome);
+          clearLocatedHighlightTimer();
+          locatedHighlightTimerRef.current = window.setTimeout(() => {
+            locatedHighlightTimerRef.current = null;
+            setLocatedPlace(null);
+          }, LOCATED_HIGHLIGHT_MS);
+        },
+        onMissing: () => setLocatedPlace(null),
+        onDone: () => {
+          stopListening();
+          if (locateTaskRef.current === task) locateTaskRef.current = null;
+          // Superseded before it settled (e.g. "back to latest"): no stale highlight.
+          setLocatedPlace((current) => (current && !current.highlighted && current.rowId === located.rowId ? null : current));
+        },
+        holdMs: LOCATED_HIGHLIGHT_MS,
       });
+      locateTaskRef.current = task;
+      // The reader scrolling the feed takes over. Gestures in the summary
+      // pane (on desktop it scrolls on its own) do not move the feed.
+      stopListening = onReaderScrollIntent(() => {
+        const stillPending = !task.done;
+        task.cancel();
+        if (stillPending) {
+          setLocatedPlace((current) => (current && !current.highlighted ? null : current));
+        }
+      }, {
+        extraTargets: timelineRef.current ? [timelineRef.current] : [],
+        ignore: (target) => Boolean(target.closest("[data-signal-summary-pane]")),
+      });
+      if (task.done) stopListening();
     };
     window.addEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
     return () => window.removeEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
-  }, [findTimelineItem, persistVisibleReadingAnchor]);
+  }, [clearLocatedHighlightTimer, findTimelineItem, locatedElement, persistVisibleReadingAnchor, timelineUsesInternalScroll]);
 
   useEffect(() => () => {
+    locateTaskRef.current?.cancel();
     if (locatedHighlightTimerRef.current !== null) {
       window.clearTimeout(locatedHighlightTimerRef.current);
     }
@@ -2319,11 +2435,13 @@ export function UnifiedNewsPanel({
                 key={item.id}
                 data-signal-feed-item-id={item.id}
                 data-signal-feed-member-ids={JSON.stringify(item.aliases)}
-                data-signal-feed-located={locatedRowIds.has(item.id) || undefined}
+                data-signal-feed-located={locatedHere(locatedPlace, item.id, "row") || undefined}
                 data-signal-feed-unread-count={unreadMemberCount}
                 style={{
                   contentVisibility: "auto",
-                  containIntrinsicSize: "0 420px",
+                  // `auto` keeps a card's last rendered height once it scrolls
+                  // away, so estimates only apply to cards never shown yet.
+                  containIntrinsicSize: "auto 0px auto 420px",
                 }}
                 role="button"
                 tabIndex={0}
@@ -2349,8 +2467,8 @@ export function UnifiedNewsPanel({
                   }
                 }}
                 className={`group relative grid scroll-mt-24 cursor-pointer grid-cols-[2rem_minmax(0,1fr)] gap-2 rounded-md border border-workspace-line-strong border-l-2 border-l-accent/50 bg-workspace-surface-raised px-2.5 py-2.5 transition-colors duration-75 active:scale-[0.995] hover:border-accent/45 hover:bg-workspace-surface focus:outline-none focus:ring-2 focus:ring-accent ${
-                  locatedRowIds.has(item.id)
-                    ? "border-accent/70 bg-accent-soft ring-2 ring-accent/70 duration-300"
+                  locatedHere(locatedPlace, item.id, "row")
+                    ? LOCATED_HIGHLIGHT_CLASS
                     : ""
                 }`}
               >
@@ -2437,7 +2555,13 @@ export function UnifiedNewsPanel({
 
                   {/* Quoted tweet */}
                   {item.quotedTweet ? (
-                    <div className="mt-2.5 rounded-md border border-accent/25 bg-accent/5 px-2.5 py-2">
+                    <div
+                      data-signal-feed-quote-of={item.representativeId}
+                      data-signal-feed-located={locatedHere(locatedPlace, item.id, "quote", item.representativeId) || undefined}
+                      className={`mt-2.5 scroll-mt-24 rounded-md border border-accent/25 bg-accent/5 px-2.5 py-2 transition-colors ${
+                        locatedHere(locatedPlace, item.id, "quote", item.representativeId) ? LOCATED_HIGHLIGHT_CLASS : ""
+                      }`}
+                    >
                       <div className="flex min-w-0 items-center gap-1.5 text-[12px] leading-5">
                         <div className="relative h-7 w-7 shrink-0 overflow-hidden rounded-md bg-panel-strong ring-1 ring-accent/25">
                           {item.quotedTweet.avatar ? (
@@ -2554,7 +2678,10 @@ export function UnifiedNewsPanel({
                           <section
                             key={member.id}
                             data-signal-feed-group-member={member.id}
-                            className="min-w-0 rounded border border-workspace-line-strong bg-workspace-surface px-2.5 py-2"
+                            data-signal-feed-located={locatedHere(locatedPlace, item.id, "member", member.id) || undefined}
+                            className={`min-w-0 scroll-mt-24 rounded border border-workspace-line-strong bg-workspace-surface px-2.5 py-2 transition-colors ${
+                              locatedHere(locatedPlace, item.id, "member", member.id) ? LOCATED_HIGHLIGHT_CLASS : ""
+                            }`}
                           >
                             <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] leading-5 text-muted">
                               <span className="font-medium">{member.sourceLabel}</span>
@@ -2579,7 +2706,13 @@ export function UnifiedNewsPanel({
                               </div>
                             ) : null}
                             {member.quotedTweet ? (
-                              <div className="mt-1.5 rounded border border-accent/25 bg-accent/5 px-2 py-1.5">
+                              <div
+                                data-signal-feed-member-quote
+                                data-signal-feed-located={locatedHere(locatedPlace, item.id, "quote", member.id) && member.id !== item.representativeId ? true : undefined}
+                                className={`mt-1.5 rounded border border-accent/25 bg-accent/5 px-2 py-1.5 transition-colors ${
+                                  locatedHere(locatedPlace, item.id, "quote", member.id) && member.id !== item.representativeId ? LOCATED_HIGHLIGHT_CLASS : ""
+                                }`}
+                              >
                                 <p className="text-[11px] text-muted">
                                   {member.quotedTweet.relation === "reply" ? "回复上文" : "引用"} · <a href={member.quotedTweet.link} target="_blank" rel="noreferrer" className="text-accent hover:underline">{member.quotedTweet.title}</a>
                                 </p>

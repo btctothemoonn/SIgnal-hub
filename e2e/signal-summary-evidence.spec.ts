@@ -1,4 +1,5 @@
-import { expect, test } from "@playwright/test";
+import { deflateSync, crc32 } from "node:zlib";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 const presentSource = { id: "telegram:alpha:11", link: "https://t.me/alpha/11" };
 const missingSource = { id: "telegram:outside:77", link: "https://t.me/outside/77" };
@@ -57,6 +58,8 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     const warning = page.getByRole("alertdialog");
     if (await warning.isVisible()) await warning.getByRole("button", { name: "知道了", exact: true }).click();
     const feed = page.locator("section[data-signal-feed-pane][data-mobile-command-feed]");
+    // Phones keep the range buttons behind the filter toggle (d1646ef).
+    if (viewport.width < 640) await feed.getByRole("button", { name: "筛选 ▾", exact: true }).click();
     await feed.getByRole("button", { name: "12h", exact: true }).click();
     const sourceCard = feed.locator("article[data-signal-feed-item-id]").filter({ hasText: telegramFeed.feed[0].text });
     await expect(sourceCard).toBeVisible();
@@ -117,5 +120,322 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
       await expect(page.getByRole("tab", { name: "最新推送", exact: true })).toHaveAttribute("aria-selected", "true");
     }
     await expect(sourceCard).toBeInViewport();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// PM #71: clicking an author lands on the right post, on screen, every time.
+// 130 mixed-height rows (short/long text, late-loading media whose real size
+// differs from the reserved one), with the shapes found in the live cache:
+// 川沐 NVDA in its own row far down the feed, Wayne Liang inside KawzInvests'
+// reply, Arcus Eddie inside 丰密's quote, 狂人说趋势 with two BTC posts, a
+// Telegram relay folded into a group, and Jayden Wei whose carrier is not loaded.
+
+function png(width: number, height: number) {
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body) >>> 0);
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8; header[9] = 2;
+  const row = Buffer.alloc(1 + width * 3, 0x88);
+  row[0] = 0;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+const LATE_IMAGE = png(800, 200);
+const BASE_TIME = Date.parse("2026-12-17T03:00:00.000Z");
+const at = (row: number) => new Date(BASE_TIME - row * 3 * 60_000).toISOString();
+const xStatus = (user: string, id: string) => `https://x.com/${user}/status/${id}`;
+
+const ids = {
+  chuanmu: "2133234095446761880",
+  kawz: "2133291626474967276",
+  wayne: "2133235830596714987",
+  fengmi: "2133142030545228105",
+  eddie: "2132921309135007854",
+  btcNew: "2133256972657107160",
+  btcOld: "2133243406457737388",
+  kobeissiX: "2133000000000000001",
+  jayden: "2132707380207177877",
+  benmo: "2132727502393299081",
+};
+
+function filler(row: number) {
+  const sizes = [1, 14, 4, 26, 2];
+  return `Feed row ${row}. ${"Market note with enough words to wrap across the card width. ".repeat(sizes[row % sizes.length])}`;
+}
+
+function tweet(row: number, id: string, username: string, displayName: string, text: string, quotedTweet: unknown = null) {
+  return {
+    id, username, displayName, profileUrl: `https://x.com/${username}`, userAvatar: "", tweetUrl: xStatus(username, id), text,
+    createdAt: at(row), hashtags: [], likes: 0, retweets: 0, replies: 0, quotes: 0, views: 0,
+    media: row % 7 === 3 ? [{ kind: "image", mimeType: "image/png", previewUrl: `https://media.fixture/x-${row}.png`, label: "图片", width: null, height: null }] : [],
+    quotedTweet, origin: "watch", queryLabel: "fixture", translation: null,
+  };
+}
+
+function quoted(id: string, username: string, displayName: string, text: string, relation: "quote" | "reply") {
+  return {
+    id, text, createdAt: at(200), username, displayName, profileUrl: `https://x.com/${username}`, userAvatar: "",
+    tweetUrl: xStatus(username, id), media: [], translation: null, relation,
+  };
+}
+
+function telegram(row: number, channelId: string, messageId: number, title: string, text: string) {
+  return {
+    id: `${channelId}:${messageId}`, channelRef: title, channelTitle: title, channelUsername: title.toLowerCase().replace(/\W+/g, ""), channelId,
+    channelLink: `https://t.me/c${channelId}`, channelAvatar: null, messageUrl: `https://t.me/c${channelId}/${messageId}`,
+    text, createdAt: at(row), views: 0, forwards: 0, origin: "history",
+    media: row % 7 === 0 ? { kind: "image", mimeType: "image/png", previewUrl: `https://media.fixture/tg-${row}.png`, label: "图片", width: null, height: null } : null,
+    translation: null, quotedMessage: null,
+  };
+}
+
+const special: Record<number, () => { kind: "x" | "tg"; item: unknown }> = {
+  6: () => ({ kind: "x", item: tweet(6, ids.btcNew, "kuangren", "狂人说趋势", "BTC: Strategy 卖币的消息要警惕，短线先看回踩。") }),
+  40: () => ({ kind: "tg", item: telegram(40, "1858640084", 9268, "The Kobeissi Letter", `Relay: big move ahead https://x.com/kobeissiletter/status/${ids.kobeissiX}`) }),
+  58: () => ({ kind: "x", item: tweet(58, ids.kobeissiX, "kobeissiletter", "The Kobeissi Letter", "Original X post on the dollar and rates.") }),
+  70: () => ({ kind: "x", item: tweet(70, ids.kawz, "KawzInvests", "KawzInvests", "Same here.", quoted(ids.wayne, "wayneliang", "Wayne Liang", "NVDA 收盘买，盘前卖出，吃隔夜跳空。", "reply")) }),
+  84: () => ({ kind: "x", item: tweet(84, ids.fengmi, "fengmi", "丰密", "值得一看", quoted(ids.eddie, "arcuseddie", "Arcus Eddie (Epic)", "NVDA 占组合 25% 的配置不变。", "quote")) }),
+  96: () => ({ kind: "x", item: tweet(96, ids.chuanmu, "chuanmu", "川沐", `NVDA：英伟达与大厂自研芯片的关系，${"长期看算力需求仍在扩张。".repeat(6)}`) }),
+  112: () => ({ kind: "x", item: tweet(112, ids.btcOld, "kuangren", "狂人说趋势", "BTC 先见 3 万再说，别急着抄底。") }),
+};
+
+const locateTelegram: unknown[] = [];
+const locateX: unknown[] = [];
+for (let row = 0; row < 130; row += 1) {
+  const fixed = special[row]?.();
+  if (fixed) (fixed.kind === "x" ? locateX : locateTelegram).push(fixed.item);
+  else if (row % 3 === 0) locateTelegram.push(telegram(row, "500", 1000 + row, `Channel ${row % 4}`, filler(row)));
+  else locateX.push(tweet(row, String(3_000_000_000 + row), `author${row % 9}`, `Author ${row % 9}`, filler(row)));
+}
+
+const v4 = (id: string, user: string, author: string, extra: Record<string, unknown> = {}) => ({ id: `x:${id}`, link: xStatus(user, id), author, ...extra });
+const locateSummary = {
+  ...snapshot,
+  success: true, status: "cached", error: null,
+  period: { ...snapshot.period, scope: "12h", label: "最近 12 小时", signalContentVersion: 4 },
+  summary: {
+    ...snapshot.summary,
+    headline: "定位回归夹具。",
+    stocks: [
+      { target: "NVDA", opinions: [
+        { author: "川沐", view: "自研芯片不改变算力需求。", sources: [v4(ids.chuanmu, "chuanmu", "川沐")] },
+        { author: "Wayne Liang", view: "收盘买、盘前卖。", sources: [v4(ids.wayne, "wayneliang", "Wayne Liang", { layer: "reply", container: { id: `x:${ids.kawz}`, link: xStatus("KawzInvests", ids.kawz) } })] },
+        { author: "Arcus Eddie (Epic)", view: "25% 配置不变。", sources: [v4(ids.eddie, "arcuseddie", "Arcus Eddie (Epic)", { layer: "quote", container: { id: `x:${ids.fengmi}`, link: xStatus("fengmi", ids.fengmi) } })] },
+      ] },
+      { target: "TSLA", opinions: [
+        { author: "Jayden Wei", view: "Robotaxi 体验顺畅。", sources: [v4(ids.jayden, "jaydenwei", "Jayden Wei", { layer: "quote", container: { id: `x:${ids.benmo}`, link: xStatus("benmo", ids.benmo) } })] },
+      ] },
+    ],
+    crypto: [
+      { target: "BTC", opinions: [
+        { author: "狂人说趋势", view: "警惕 Strategy 卖币，先见 3 万。", sources: [v4(ids.btcNew, "kuangren", "狂人说趋势"), v4(ids.btcOld, "kuangren", "狂人说趋势")] },
+        { author: "The Kobeissi Letter", view: "美元与利率有大波动。", sources: [{ id: "telegram:1858640084:9268", link: "https://t.me/c1858640084/9268", author: "The Kobeissi Letter" }] },
+      ] },
+    ],
+  },
+};
+
+async function openLocateFixture(page: Page, viewport: { width: number; height: number }) {
+  await page.setViewportSize(viewport);
+  await page.addInitScript(() => {
+    // Record, at the moment each highlight appears, whether the element is
+    // actually visible to the reader (not under the top bar, bottom nav,
+    // outside the feed's scroll box, or off to the side on phones).
+    const log: { key: string; visible: boolean; detail: string }[] = [];
+    Object.defineProperty(window, "__locateLog", { value: log });
+    const keyOf = (element: Element) => {
+      const html = element as HTMLElement;
+      return html.dataset.signalFeedItemId ? `row:${html.dataset.signalFeedMemberIds}`
+        : html.dataset.signalFeedGroupMember ? `member:${html.dataset.signalFeedGroupMember}`
+        : html.dataset.signalFeedQuoteOf ? `quote:${html.dataset.signalFeedQuoteOf}`
+        : html.hasAttribute("data-signal-feed-member-quote") ? `member-quote:${html.closest<HTMLElement>("[data-signal-feed-group-member]")?.dataset.signalFeedGroupMember}`
+        : "unknown";
+    };
+    const visible = (element: Element) => {
+      const box = element.getBoundingClientRect();
+      const width = document.documentElement.clientWidth;
+      let top = 0;
+      let bottom = window.innerHeight;
+      const bar = document.querySelector("[data-workspace-topbar]")?.getBoundingClientRect();
+      if (bar && bar.height > 0 && bar.top <= 1) top = bar.bottom;
+      const nav = document.querySelector('nav[aria-label="Mobile primary navigation"]')?.getBoundingClientRect();
+      if (nav && nav.height > 0) bottom = Math.min(bottom, nav.top);
+      const timeline = document.querySelector("[data-signal-feed-timeline]");
+      if (timeline && getComputedStyle(timeline).overflowY === "auto" && timeline.scrollHeight > timeline.clientHeight + 1) {
+        const scrollBox = timeline.getBoundingClientRect();
+        top = Math.max(top, scrollBox.top);
+        bottom = Math.min(bottom, scrollBox.bottom);
+      }
+      // A point inside the element's first visible line must hit the element.
+      const y = Math.max(box.top, top) + 6;
+      const x = Math.min(Math.max(box.left + 24, 1), width - 1);
+      const hit = y < bottom ? document.elementFromPoint(x, y) : null;
+      const ok = box.top >= top - 2 && box.top < bottom - 24 && box.left >= -2 && box.right <= width + 2 && Boolean(hit && element.contains(hit));
+      return { ok, detail: `top=${Math.round(box.top)} bottom=${Math.round(box.bottom)} left=${Math.round(box.left)} region=${Math.round(top)}..${Math.round(bottom)}` };
+    };
+    const record = (element: Element) => {
+      const state = visible(element);
+      log.push({ key: keyOf(element), visible: state.ok, detail: state.detail });
+    };
+    new MutationObserver((records) => {
+      for (const mutation of records) {
+        const element = mutation.target as Element;
+        if (mutation.type === "attributes" && element.getAttribute("data-signal-feed-located") === "true") record(element);
+        // A highlight may also arrive with a freshly rendered card.
+        for (const node of mutation.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          for (const located of [node, ...node.querySelectorAll('[data-signal-feed-located="true"]')]) {
+            if (located.getAttribute("data-signal-feed-located") === "true") record(located);
+          }
+        }
+      }
+    }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-signal-feed-located"] });
+    Object.defineProperty(window, "__locateVisible", { value: (element: Element) => visible(element) });
+    class FixtureEventSource {
+      static CLOSED = 2;
+      readyState = 1;
+      constructor(public url: string) {}
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    }
+    window.EventSource = FixtureEventSource as unknown as typeof EventSource;
+  });
+  const telegramSnapshot = { ...telegramFeed, feed: locateTelegram };
+  const xSnapshot = { provider: "6551", baseUrl: "", isConfigured: true, isConnected: true, status: "live", watchAccounts: [], trackedKeywords: [], feed: locateX, note: "", errors: [] };
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/login") return route.continue();
+    if (path === "/api/telegram") return route.fulfill({ json: telegramSnapshot });
+    if (path === "/api/x") return route.fulfill({ json: xSnapshot });
+    if (path === "/api/signal-summary" || path === "/api/alpha-summary") return route.fulfill({ json: locateSummary });
+    if (path === "/api/deployment-version") return route.fulfill({ json: { version: null } });
+    return route.fulfill({ json: { success: false, status: "empty", points: [], records: [], daily: [], errors: [], error: null } });
+  });
+  // Media arrives late and at a different size than reserved: the card heights
+  // change around the target while the jump is in progress.
+  await page.route("https://media.fixture/**", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    await route.fulfill({ contentType: "image/png", body: LATE_IMAGE });
+  });
+  await page.context().route(xStatus("jaydenwei", ids.jayden), (route) => route.fulfill({ contentType: "text/html", body: "<title>Jayden original</title>" }));
+  await page.goto("/login?next=%2F");
+  await page.locator('input[name="password"]').fill(process.env.SIGNAL_E2E_PASSWORD!);
+  await page.locator('button[type="submit"]').click();
+  await expect(page).toHaveURL(/\/$/);
+  const warning = page.getByRole("alertdialog");
+  if (await warning.isVisible()) await warning.getByRole("button", { name: "知道了", exact: true }).click();
+  const feed = page.locator("section[data-signal-feed-pane][data-mobile-command-feed]");
+  await expect(feed.locator("article[data-signal-feed-item-id]").first()).toBeVisible();
+  await expect(feed.locator(`article[data-signal-feed-member-ids*='"x:${ids.chuanmu}"']`)).toHaveCount(0);
+  return feed;
+}
+
+async function summaryPane(page: Page, mobile: boolean) {
+  if (mobile) await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
+  const pane = page.locator("[data-signal-summary-pane]");
+  await expect(pane.getByRole("heading", { name: "定位回归夹具。", exact: true })).toBeVisible();
+  return pane;
+}
+
+async function expectLocated(page: Page, target: Locator, key: string) {
+  await expect(target).toHaveAttribute("data-signal-feed-located", "true", { timeout: 8000 });
+  const log = await page.evaluate(() => Reflect.get(window, "__locateLog") as { key: string; visible: boolean; detail: string }[]);
+  const [kind, id] = [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)];
+  const entry = log.filter((item) => kind === "row" ? item.key.startsWith("row:") && item.key.includes(`"${id}"`) : item.key === key).at(-1);
+  expect(entry, `highlight logged for ${key}`).toBeTruthy();
+  expect(entry!.visible, `on screen when the highlight began: ${entry!.detail}`).toBe(true);
+  // Still on screen after late media settled around it.
+  await page.waitForTimeout(1200);
+  const later = await target.evaluate((element) => (Reflect.get(window, "__locateVisible") as (element: Element) => { ok: boolean; detail: string })(element));
+  expect(later.ok, `still on screen: ${later.detail}`).toBe(true);
+}
+
+for (const viewport of [{ width: 1440, height: 880 }, { width: 390, height: 844 }]) {
+  const mobile = viewport.width < 1024;
+  test(`Summary authors land on the exact post across 130 mixed rows at ${viewport.width}px`, async ({ page, context }) => {
+    test.setTimeout(120_000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const feed = await openLocateFixture(page, viewport);
+    // X rows are grouped by their canonical status URL; find them by member id.
+    const row = (id: string) => feed.locator(`article[data-signal-feed-member-ids*='"${id}"']`);
+
+    // 1. A far own row (川沐 NVDA, row 96): long jump through estimated heights.
+    let pane = await summaryPane(page, mobile);
+    await pane.getByRole("link", { name: "川沐", exact: true }).click();
+    if (mobile) await expect(page.getByRole("tab", { name: "最新推送", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expectLocated(page, row(`x:${ids.chuanmu}`), `row:x:${ids.chuanmu}`);
+    await page.screenshot({ path: `test-results/feed-locate-row-${viewport.width}.png` });
+
+    // 2. Wayne Liang wrote the replied-to post inside KawzInvests' reply.
+    pane = await summaryPane(page, mobile);
+    await pane.getByRole("link", { name: "Wayne Liang", exact: true }).click();
+    const replyBlock = row(`x:${ids.kawz}`).locator("[data-signal-feed-quote-of]");
+    await expectLocated(page, replyBlock, `quote:x:${ids.kawz}`);
+    await expect(replyBlock).toContainText("收盘买");
+    await expect(row(`x:${ids.kawz}`)).not.toHaveAttribute("data-signal-feed-located", "true");
+    await page.screenshot({ path: `test-results/feed-locate-quote-${viewport.width}.png` });
+
+    // 3. Several sources: the author goes to the first, numbered links to each.
+    pane = await summaryPane(page, mobile);
+    const btc = pane.getByRole("region", { name: "币圈", exact: true });
+    await expect(btc.getByRole("link", { name: "狂人说趋势 来源 1", exact: true })).toBeVisible();
+    await btc.getByRole("link", { name: "狂人说趋势 来源 2", exact: true }).click();
+    await expectLocated(page, row(`x:${ids.btcOld}`), `row:x:${ids.btcOld}`);
+    await expect(row(`x:${ids.btcNew}`)).not.toHaveAttribute("data-signal-feed-located", "true");
+
+    // 4. A folded group member opens its group and is highlighted itself.
+    pane = await summaryPane(page, mobile);
+    await pane.getByRole("link", { name: "The Kobeissi Letter", exact: true }).click();
+    const member = feed.locator('[data-signal-feed-group-member="telegram:1858640084:9268"]');
+    await expectLocated(page, member, "member:telegram:1858640084:9268");
+    await expect(member.locator("xpath=ancestor::details")).toHaveAttribute("open", "");
+    await page.screenshot({ path: `test-results/feed-locate-member-${viewport.width}.png` });
+
+    // 5. Rapid clicks: the newest request wins and only it is highlighted.
+    pane = await summaryPane(page, mobile);
+    await pane.getByRole("link", { name: "狂人说趋势", exact: true }).click();
+    if (mobile) await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
+    await pane.getByRole("link", { name: "Arcus Eddie (Epic)", exact: true }).click();
+    const quoteBlock = row(`x:${ids.fengmi}`).locator("[data-signal-feed-quote-of]");
+    await expectLocated(page, quoteBlock, `quote:x:${ids.fengmi}`);
+    await expect(feed.locator('[data-signal-feed-located="true"]')).toHaveCount(1);
+
+    // 6. The reader scrolling right after a click cancels the jump.
+    pane = await summaryPane(page, mobile);
+    const before = (await page.evaluate(() => (Reflect.get(window, "__locateLog") as unknown[]).length));
+    await pane.getByRole("link", { name: "川沐", exact: true }).evaluate((link) => {
+      (link as HTMLElement).click();
+      document.querySelector("[data-signal-feed-timeline]")!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 120 }));
+    });
+    await page.waitForTimeout(1500);
+    expect(await page.evaluate(() => (Reflect.get(window, "__locateLog") as unknown[]).length)).toBe(before);
+    await expect(feed.locator('[data-signal-feed-located="true"]')).toHaveCount(0);
+
+    // 7. A post whose carrier is not loaded opens the real original post.
+    pane = await summaryPane(page, mobile);
+    const opened = context.waitForEvent("page");
+    await pane.getByRole("link", { name: "Jayden Wei", exact: true }).click();
+    const original = await opened;
+    await expect(original).toHaveURL(xStatus("jaydenwei", ids.jayden));
+    await original.close();
+
+    const log = await page.evaluate(() => Reflect.get(window, "__locateLog") as { key: string; visible: boolean; detail: string }[]);
+    expect(log.filter((entry) => !entry.visible)).toEqual([]);
+    expect(errors).toEqual([]);
   });
 }

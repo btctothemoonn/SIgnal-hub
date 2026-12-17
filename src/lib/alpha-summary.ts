@@ -46,15 +46,32 @@ export type AlphaSummaryPeriod = {
   timeZone: string;
 };
 
+/** The post an input message quotes or replies to, kept apart from the outer text. */
+export type AlphaSummarySourceContext = {
+  relation: "quote" | "reply";
+  /** Exact source id of the referenced post, when its stored reference names one. */
+  id?: string;
+  author: string;
+  authorUsername?: string;
+  createdAt?: string;
+  text: string;
+  /** The referenced post's own original link (server-side only, never prompted). */
+  link?: string;
+};
+
 export type AlphaSummarySourceItem = {
   id: string;
   source: "Telegram" | "X" | "Stocks";
   author: string;
   authorUsername?: string;
   createdAt: string;
+  /** Outer text plus any quoted/replied context, used for selection and evidence checks. */
   text: string;
   translation: string | null;
   link: string;
+  /** Outer author's own words only; present whenever `context` is. */
+  body?: string;
+  context?: AlphaSummarySourceContext;
 };
 
 export type AlphaSummaryAuthor = {
@@ -78,8 +95,16 @@ export type AlphaSummaryContent = {
 };
 
 export type AlphaSummaryOpinionSource = {
+  /** The post that carries the attributed words (the quoted/replied post for inner layers). */
   id: string;
+  /** That post's own original link. */
   link: string;
+  /** Author of that post, as supplied in the input (absent in content version 3 caches). */
+  author?: string;
+  /** Set when the words come from a quoted or replied-to post inside `container`. */
+  layer?: "quote" | "reply";
+  /** The outer message that shows `id` as its quote/reply block in the feed. */
+  container?: { id: string; link: string };
 };
 
 export type AlphaSummaryOpinion = {
@@ -132,7 +157,9 @@ const DEFAULT_AI_SUMMARY_TIMEOUT_MS = 240_000;
 const DEFAULT_REFRESH_INTERVAL_MS = 140 * 60 * 1000;
 const AI_SUMMARY_INPUT_BUDGET_VERSION = 4;
 // 3: opinions carry the original messages they came from (author links).
-const SIGNAL_SUMMARY_CONTENT_VERSION = 3;
+// 4: input separates outer text from quoted/replied posts; opinion sources bind
+//    the exact layer (inner post + outer container) and are checked by author.
+const SIGNAL_SUMMARY_CONTENT_VERSION = 4;
 const MAX_OPINION_SOURCES = 4;
 const DEFAULT_REFRESH_INTERVALS_MS: Record<AlphaSummaryScope, number> = {
   "12h": DEFAULT_REFRESH_INTERVAL_MS,
@@ -320,7 +347,20 @@ function parseCachedOpinionSources(value: unknown): AlphaSummaryOpinionSource[] 
     const record = entry as Record<string, unknown>;
     const id = parseSummarySourceId(record.id);
     const link = parseSummaryOriginalLink(record.link);
-    if (id && link && !sources.some((source) => source.id === id)) sources.push({ id, link });
+    if (!id || !link || sources.some((source) => source.id === id)) continue;
+    // Content version 3 stored only { id, link }; later fields are optional.
+    const author = stringValue(record.author).trim().slice(0, 120);
+    const layer = record.layer === "quote" || record.layer === "reply" ? record.layer : undefined;
+    const container = record.container && typeof record.container === "object" && !Array.isArray(record.container)
+      ? record.container as Record<string, unknown> : null;
+    const containerId = parseSummarySourceId(container?.id);
+    const containerLink = parseSummaryOriginalLink(container?.link);
+    sources.push({
+      id,
+      link,
+      ...(author ? { author } : {}),
+      ...(layer && containerId && containerLink && containerId !== id ? { layer, container: { id: containerId, link: containerLink } } : {}),
+    });
     if (sources.length >= MAX_OPINION_SOURCES) break;
   }
   return sources;
@@ -373,29 +413,94 @@ function parseAlphaSummaryTargets(value: unknown, cached = false): AlphaSummaryT
   return [...targets.values()];
 }
 
-// Keeps only ids that name a supplied message with an original link, so a
-// model cannot invent a link or point at a message outside this window.
+type OpinionSourceLayer = AlphaSummaryOpinionSource & { authorUsername?: string };
+
+function summaryAuthorKey(value: string | undefined) {
+  return (value ?? "").normalize("NFKC").trim().replace(/^@+/, "").replace(/\s+/g, " ").toLowerCase();
+}
+
+function layerHasAuthor(layer: OpinionSourceLayer, author: string) {
+  const key = summaryAuthorKey(author);
+  return Boolean(key) && [layer.author, layer.authorUsername].some((name) => summaryAuthorKey(name) === key);
+}
+
+type BindableSourceItem = Pick<AlphaSummarySourceItem, "id" | "link"> &
+  Partial<Pick<AlphaSummarySourceItem, "author" | "authorUsername" | "context">>;
+
+// Only ids from the supplied input can become links: outer messages bind to
+// themselves, referenced (quoted / replied-to) posts bind to their own link
+// plus the outer message that shows them. When the model cites one layer but
+// the opinion's author wrote the other one, the author decides (PM #71).
 export function bindAlphaSummaryOpinionSources(
   summary: AlphaSummaryContent,
-  items: readonly Pick<AlphaSummarySourceItem, "id" | "link">[],
+  items: readonly BindableSourceItem[],
 ): AlphaSummaryContent {
-  const links = new Map<string, string>();
+  const outer = new Map<string, OpinionSourceLayer & { inner: OpinionSourceLayer | null }>();
+  const inner = new Map<string, OpinionSourceLayer[]>();
   for (const item of items) {
     const id = parseSummarySourceId(item.id);
     const link = parseSummaryOriginalLink(item.link);
-    if (id && link && !links.has(id)) links.set(id, link);
+    if (!id || !link || outer.has(id)) continue;
+    const context = item.context;
+    const innerId = parseSummarySourceId(context?.id);
+    const innerLink = parseSummaryOriginalLink(context?.link);
+    const innerLayer: OpinionSourceLayer | null = context && innerId && innerLink && innerId !== id ? {
+      id: innerId,
+      link: innerLink,
+      ...(context.author ? { author: context.author } : {}),
+      ...(context.authorUsername ? { authorUsername: context.authorUsername } : {}),
+      layer: context.relation,
+      container: { id, link },
+    } : null;
+    outer.set(id, {
+      id,
+      link,
+      ...(item.author ? { author: item.author } : {}),
+      ...(item.authorUsername ? { authorUsername: item.authorUsername } : {}),
+      inner: innerLayer,
+    });
+    if (innerLayer) inner.set(innerId!, [...inner.get(innerId!) ?? [], innerLayer]);
   }
+  const choose = (author: string, id: string): OpinionSourceLayer | null => {
+    const message = outer.get(id);
+    if (message) {
+      const { inner: quoted, ...own } = message;
+      if (layerHasAuthor(own, author) || !quoted || !layerHasAuthor(quoted, author)) return own;
+      return quoted;
+    }
+    const containers = inner.get(id);
+    if (!containers?.length) return null;
+    // Input is oldest-first; the newest container is nearest the feed's top.
+    const latest = containers.at(-1)!;
+    if (layerHasAuthor(latest, author)) return latest;
+    const writer = containers.map((layer) => outer.get(layer.container!.id)!).find((message) => layerHasAuthor(message, author));
+    if (writer) {
+      const { inner: _quoted, ...own } = writer;
+      void _quoted;
+      return own;
+    }
+    return latest;
+  };
+  const publicLayer = ({ authorUsername: _username, ...layer }: OpinionSourceLayer): AlphaSummaryOpinionSource => {
+    void _username;
+    return layer;
+  };
   const bind = (targets: AlphaSummaryTarget[]) =>
     targets.map((group) => ({
       ...group,
       opinions: group.opinions.map(({ sourceIds, sources: _modelSources, ...opinion }) => {
         void _modelSources;
-        const sources = (sourceIds ?? [])
-          .flatMap((id) => {
-            const link = links.get(id);
-            return link ? [{ id, link }] : [];
-          })
-          .slice(0, MAX_OPINION_SOURCES);
+        const bound: OpinionSourceLayer[] = [];
+        for (const id of sourceIds ?? []) {
+          const layer = choose(opinion.author, id);
+          if (layer && !bound.some((entry) => entry.id === layer.id)) bound.push(layer);
+        }
+        // The default click goes to the first source: the author's own words first.
+        const ordered = [
+          ...bound.filter((layer) => layerHasAuthor(layer, opinion.author)),
+          ...bound.filter((layer) => !layerHasAuthor(layer, opinion.author)),
+        ];
+        const sources = ordered.slice(0, MAX_OPINION_SOURCES).map(publicLayer);
         return sources.length ? { ...opinion, sources } : opinion;
       }),
     }));
@@ -404,6 +509,31 @@ export function bindAlphaSummaryOpinionSources(
     ...(summary.stocks ? { stocks: bind(summary.stocks) } : {}),
     ...(summary.crypto ? { crypto: bind(summary.crypto) } : {}),
   };
+}
+
+// Events are internal evidence for outer messages only; a referenced post id
+// the model put there stands for the message that carries it.
+export function mapReferencedEventSourceIds(events: unknown, items: readonly BindableSourceItem[]): unknown {
+  if (!Array.isArray(events)) return events;
+  const outerIds = new Set(items.map((item) => item.id));
+  const containers = new Map<string, string>();
+  for (const item of items) {
+    const id = item.context?.id;
+    if (id && !outerIds.has(id)) containers.set(id, item.id);
+  }
+  if (!containers.size) return events;
+  const mapId = (value: unknown) => typeof value === "string" ? containers.get(value.trim()) ?? value : value;
+  return events.map((event) => {
+    if (!event || typeof event !== "object" || Array.isArray(event)) return event;
+    const record = event as Record<string, unknown>;
+    const proof = record.progressProof && typeof record.progressProof === "object" && !Array.isArray(record.progressProof)
+      ? record.progressProof as Record<string, unknown> : null;
+    return {
+      ...record,
+      ...(Array.isArray(record.sourceIds) ? { sourceIds: [...new Set(record.sourceIds.map(mapId))] } : {}),
+      ...(proof ? { progressProof: { ...proof, sourceId: mapId(proof.sourceId) } } : {}),
+    };
+  });
 }
 
 function positiveInt(raw: string | undefined, fallback: number) {
@@ -1245,7 +1375,7 @@ async function getOrCreateAlphaSummaryInternal({
         env,
         ...(isSignals ? { validateSummary: (result: AlphaSummaryContent) => {
           if (!Array.isArray(result.events)) throw new Error("Signal summary must return event tracking cards");
-          const events = bindSignalSummaryEvidence(result.events, items);
+          const events = bindSignalSummaryEvidence(mapReferencedEventSourceIds(result.events, items) as SignalSummaryEvent[], items);
           if (result.events.length > 0 && events.length === 0) {
             throw new Error("Signal summary events do not cite supplied original messages");
           }

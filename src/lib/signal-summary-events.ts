@@ -276,14 +276,25 @@ export function buildSignalSummaryPrompt({ period, items, previousEvents = [], p
       endAt: period.endAt,
       timeZone: period.timeZone,
     },
-    messages: items.map(({ id, source, author, authorUsername, createdAt, text, translation, link }) => ({
-      id, source, author, ...(authorUsername ? { authorUsername } : {}), createdAt, text, translation, link,
+    messages: items.map(({ id, source, author, authorUsername, createdAt, text, translation, link, body, context }) => ({
+      id, source, author, ...(authorUsername ? { authorUsername } : {}), createdAt,
+      // With a referenced post, text holds only the outer author's own words.
+      text: context ? body ?? "" : text,
+      translation, link,
+      ...(context ? { referenced: {
+        relation: context.relation,
+        ...(context.id ? { id: context.id } : {}),
+        author: context.author,
+        ...(context.authorUsername ? { authorUsername: context.authorUsername } : {}),
+        ...(context.createdAt ? { createdAt: context.createdAt } : {}),
+        text: context.text,
+      } } : {}),
     })),
   };
   const outputShape = {
     headline: "一段简短中文总结本周期主要股票、币圈观点与具体变化",
-    stocks: [{ target: "股票名称或代码", opinions: [{ author: "实际发表意见的推特显示名称或频道名", view: "该来源对这个标的的看法", sourceIds: ["支持这条看法的原消息精确 id"] }] }],
-    crypto: [{ target: "币种或项目名称", opinions: [{ author: "实际发表意见的推特显示名称或频道名", view: "该来源对这个标的的看法", sourceIds: ["支持这条看法的原消息精确 id"] }] }],
+    stocks: [{ target: "股票名称或代码", opinions: [{ author: "实际写下这段话的推特显示名称或频道名", view: "该来源对这个标的的看法", sourceIds: ["写下这段话的那一层的精确 id：外层正文用 messages[].id，被引用或回复的原帖用 messages[].referenced.id"] }] }],
+    crypto: [{ target: "币种或项目名称", opinions: [{ author: "实际写下这段话的推特显示名称或频道名", view: "该来源对这个标的的看法", sourceIds: ["写下这段话的那一层的精确 id：外层正文用 messages[].id，被引用或回复的原帖用 messages[].referenced.id"] }] }],
     events: [{
       title: "事件或主题名称",
       change: "发生了什么变化，并注明是谁报道、表达观点或作出推断",
@@ -306,9 +317,11 @@ export function buildSignalSummaryPrompt({ period, items, previousEvents = [], p
 
 要求：
 - stocks 为股票观点，crypto 为币圈观点；分别按标的名称或代码分组，同一标的只出现一次。每个标的包含 target 和 opinions，每条 opinions 只包含 author、view 和 sourceIds。
-- author 必须是实际发表该看法的博主或来源；X 使用消息 author 或引用语境提供的推特显示名称，不使用账号 ID 或链接中的 @username，Telegram 使用频道名。view 只写该来源对本标的的看法。sourceIds 逐字使用 messages 中支持这条看法的原消息 id，最新的放最前，1–4 条；不要创造 id，也不要把 id 写进 view 或 headline。同一博主对同一标的的多条消息合并，一个博主涉及多个标的时分别归类，保留不同博主的分歧。
+- 每条消息分层提供：text 只是外层作者（author）本人写的正文，可能为空；referenced 是外层引用（relation=quote）或回复（relation=reply）的另一条原帖，其作者是 referenced.author，正文是 referenced.text。translation 只翻译外层 text。
+- author 必须是实际写下该看法的博主或来源：看法出自外层 text 时用外层 author；出自 referenced.text 时用 referenced.author（即使与外层作者是同一人）。X 使用显示名称，不使用账号 ID 或链接中的 @username，Telegram 使用频道名。view 只写该来源对本标的的看法。
+- sourceIds 必须指向写下这段看法的那一层：外层正文用该消息的 id，referenced 原帖用 referenced.id（没有 referenced.id 时才用外层 id）；逐字复制，不要创造 id，也不要把 id 写进 view 或 headline。最新的放最前，1–4 条，第一条必须是最能代表这条看法的原文。同一博主对同一标的的多条消息合并，一个博主涉及多个标的时分别归类，保留不同博主的分歧。
 - 依据 authorUsername 或来源链接判断是否同一博主；显示名称相同的不同账号分别保留观点。
-- 保留被引用观点的真实发言者和引用语境，不把转发、引用、新闻播报自动当成发布者认可的观点；原文没有可归属的标的看法时不要编造博主意见。无相关标的观点的分类返回 []；仅宏观或行业看法而无具体标的时放入 headline，不要强行归属。
+- 不把转发、引用、回复、新闻播报自动当成外层作者认可的观点；外层只有表情、链接或简短附和时，不要把 referenced 的内容归给外层作者。原文没有可归属的标的看法时不要编造博主意见。无相关标的观点的分类返回 []；仅宏观或行业看法而无具体标的时放入 headline，不要强行归属。
 - events 只用于内部来源证据和连续性跟踪，不是额外的展示模块；标的观点与事件分别据原文提炼，不能为了填写事件而删掉已有的标的观点。
 - 按事件或主题合并相关消息，优先选取 3–5 项有具体变化且值得跟踪的内容，最多 5 项。不足 3 项时按实际数量输出；没有有意义且可追溯的信号时 events 为 []。
 - ${temporalInstruction}
@@ -319,7 +332,7 @@ export function buildSignalSummaryPrompt({ period, items, previousEvents = [], p
 - 参考下方 PREVIOUS_EVENTS_JSON 延续同一事件；仅公司或币种相同不表示同一事件。可用 previousEventId 引用同一旧事件，无法确定则省略。历史卡片仅供比较，不能用它的旧 sourceIds 代替本轮 messages 中的来源。
 - 只有原文说明具体新进展，才提供 progressProof（kind=progress）；只有新原文明示与旧 invalidate 条件对应的更正、否认、撤回或取消，才提供 kind=invalidation。quote 必须逐字来自本轮原文或翻译，sourceId 必须是本项 sourceIds 中时间晚于旧证据的新消息。缺少本轮消息、错过预期时间或重复报道都不能证明失效；没有可核验的新进展时省略 progressProof。
 - 不输出 tracking、eventHistory 或自行指定事件状态；状态和稳定身份由服务端核验。
-- 每项 sourceIds 必须逐字使用下方 messages 中支持该项陈述的精确 id，至少引用 1 条具有有效 HTTP(S) 原文链接的消息。不要创造 id、拼接链接、输出 sources 或自行提供证据 URL。
+- events 的每项 sourceIds 只使用 messages[].id（外层消息 id），逐字使用支持该项陈述的精确 id，至少引用 1 条具有有效 HTTP(S) 原文链接的消息。不要创造 id、拼接链接、输出 sources 或自行提供证据 URL。
 - 不给买卖指令，不编造输入中没有的目标价；如原文包含目标价，须归属于作者观点并引用对应原消息。潜在影响须表述为条件或推断，不承诺收益。
 - title 最多 120 字符，change 与 whyTrack 各最多 600 字符；watch、invalidate 各须至少 1 项非空具体条件，最多 4 项，每项最多 240 字符；sourceIds 去重后最多 16 项。
 - headline 用一段简短中文概括本周期主要观点和具体变化，最多 600 字符。events 为 [] 时仍可概括有依据的标的、宏观或行业观点；内容或证据不足时如实说明实际原因，不要填充通用行情评论。

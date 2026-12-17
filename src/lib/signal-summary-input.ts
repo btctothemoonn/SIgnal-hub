@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import type { AlphaSummaryPeriod, AlphaSummarySourceItem } from "./alpha-summary.ts";
+import type { AlphaSummaryPeriod, AlphaSummarySourceContext, AlphaSummarySourceItem } from "./alpha-summary.ts";
+import { parseSummaryOriginalLink } from "./signal-summary-events.ts";
 import { getTelegramPipelineConfig } from "./telegram-pipeline-config.ts";
 import { getXPipelineConfig } from "./x-pipeline-config.ts";
 import { getTelegramXSourceChannelKeys, isTelegramXSourceChannel } from "./telegram-x-source-channels.ts";
@@ -34,6 +35,7 @@ export function collectSignalSummaryInput(period: AlphaSummaryPeriod, env: EnvLi
     ...item,
     text: packContextText(item.text, budget.maxTextChars),
     translation: item.translation ? clampText(item.translation, budget.maxTextChars) : null,
+    ...packLayers(item, budget.maxTextChars),
   }));
   return {
     items,
@@ -74,6 +76,52 @@ function jsonObject(value: unknown): DbRow | null {
 
 function clampText(text: string, maxChars: number): string {
   return text.length > maxChars ? `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…` : text;
+}
+
+// The post a message quotes or replies to, kept as its own layer so the
+// summary can attribute words to whoever actually wrote them (PM #71).
+function sourceContext(quoteValue: unknown, source: "Telegram" | "X"): AlphaSummarySourceContext | undefined {
+  const quoted = jsonObject(quoteValue);
+  if (!quoted) return undefined;
+  const text = normalizedText(stringValue(quoted.text));
+  const rawLink = source === "X" ? stringValue(quoted.tweetUrl) : stringValue(quoted.messageUrl);
+  const rawId = stringValue(quoted.id).trim();
+  if ((!rawId && !rawLink) || !usableText(text)) return undefined;
+  const link = parseSummaryOriginalLink(rawLink) ?? undefined;
+  let id: string | undefined;
+  if (source === "X") {
+    const tweetId = /^\d+$/.test(rawId) ? rawId : rawLink.match(/\/status(?:es)?\/(\d+)/)?.[1];
+    if (tweetId) id = `x:${tweetId}`;
+  } else {
+    const messageId = rawId.replace(/^telegram:/, "");
+    if (/^[^\s:]+:\d+$/.test(messageId)) id = `telegram:${messageId}`;
+  }
+  const username = source === "X" ? stringValue(quoted.username).replace(/^@+/, "").trim() : stringValue(quoted.channelUsername).trim();
+  const author = source === "X"
+    ? (username ? xSummaryAuthorName(username, quoted.displayName) : stringValue(quoted.displayName).trim())
+    : stringValue(quoted.channelTitle).trim() || username;
+  const createdAt = stringValue(quoted.createdAt);
+  return {
+    relation: quoted.relation === "reply" || source === "Telegram" ? "reply" : "quote",
+    ...(id && link ? { id, link } : {}),
+    author,
+    ...(source === "X" && username ? { authorUsername: username } : {}),
+    ...(Number.isFinite(Date.parse(createdAt)) ? { createdAt: new Date(Date.parse(createdAt)).toISOString() } : {}),
+    text,
+  };
+}
+
+// Mirrors packContextText's split: the outer words keep at most 65% of the budget.
+function packLayers(item: AlphaSummarySourceItem, maxChars: number): Pick<AlphaSummarySourceItem, "body" | "context"> {
+  if (!item.context) return {};
+  const body = item.body ?? "";
+  if (body.length + item.context.text.length + 1 <= maxChars) return { body, context: item.context };
+  const ownBudget = Math.min(body.length, Math.floor(maxChars * 0.65));
+  const packedBody = clampText(body, ownBudget);
+  return {
+    body: packedBody,
+    context: { ...item.context, text: clampText(item.context.text, Math.max(0, maxChars - packedBody.length - 1)) },
+  };
 }
 
 function sourceText(textValue: unknown, quoteValue: unknown, source: "Telegram" | "X"): string {
@@ -155,7 +203,8 @@ function readSourceItems(source: "Telegram" | "X", period: AlphaSummaryPeriod, e
     const rows = db.prepare(`
       with eligible as materialized (
         select f.id, f.translation_json, ${metadataColumns}, signal_timestamp(f.created_at) as signal_at,
-          signal_content(f.text, ${quote}) as signal_text, ${author} as signal_author
+          signal_content(f.text, ${quote}) as signal_text, ${author} as signal_author,
+          f.text as signal_body, ${quote} as signal_quote
         from ${table} f ${join}
         where a.enabled = 1 ${relayFilter}
           and signal_timestamp(f.created_at) >= ? and signal_timestamp(f.created_at) < ?
@@ -190,6 +239,8 @@ function readSourceItems(source: "Telegram" | "X", period: AlphaSummaryPeriod, e
 function sourceItemFromRow(row: DbRow, source: "Telegram" | "X"): AlphaSummarySourceItem {
   const telegram = source === "Telegram";
   const translation = stringValue(jsonObject(row.translation_json)?.text);
+  const context = sourceContext(row.signal_quote, source);
+  const body = normalizedText(stringValue(row.signal_body ?? row.text));
   return {
     id: telegram ? `telegram:${stringValue(row.channel_id)}:${String(row.message_id ?? "")}` : `x:${stringValue(row.id)}`,
     source,
@@ -199,6 +250,7 @@ function sourceItemFromRow(row: DbRow, source: "Telegram" | "X"): AlphaSummarySo
     text: stringValue(row.signal_text),
     translation: translation ? normalizedText(cleanTranslationText(translation)) || null : null,
     link: stringValue(telegram ? row.message_url : row.tweet_url),
+    ...(context ? { body: usableText(body) ? body : "", context } : {}),
   };
 }
 

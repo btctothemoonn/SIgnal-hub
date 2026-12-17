@@ -308,8 +308,15 @@ test("opinion authors with bound sources link to the original post; others stay 
   assert.match(link, /href="https:\/\/x\.com\/alice\/status\/1001"/);
   assert.match(link, /target="_blank"/);
   assert.match(link, /rel="noopener noreferrer"/);
-  assert.match(link, /title="定位到 2 条原帖"/);
+  assert.match(link, /title="定位到第 1\/2 条原帖"/);
+  // Each source has its own numbered link.
+  const numbered = [...html.matchAll(/<a[^>]*data-summary-opinion-source-index="(\d)"[^>]*>/g)];
+  assert.deepEqual(numbered.map((match) => match[1]), ["1", "2"]);
+  assert.match(numbered[1][0], /href="https:\/\/x\.com\/alice\/status\/1002"/);
+  assert.match(numbered[1][0], /aria-label="@alice 来源 2"/);
   assert.doesNotMatch(html, /<a[^>]*>@bob<\/a>/, "an author without sources stays plain text");
+  value.summary.stocks[0].opinions[0].sources.pop();
+  assert.doesNotMatch(markup(value), /data-summary-opinion-source-index/, "a single source gets no numbered links");
   assert.match(html, /@bob[\s\S]*估值仍需观察/);
 });
 
@@ -321,7 +328,10 @@ test("clicking an author asks the feed to locate the posts and only opens the li
   value.summary.stocks[0].opinions[0] = {
     author: "@alice",
     view: "看好算力需求。",
-    sources: [{ id: "x:1001", link: "https://x.com/alice/status/1001" }, { id: "x:1002", link: "https://x.com/alice/status/1002" }],
+    sources: [
+      { id: "x:1001", link: "https://x.com/alice/status/1001" },
+      { id: "x:1002", link: "https://x.com/wayne/status/1002", author: "Wayne", layer: "reply", container: { id: "x:1003", link: "https://x.com/kawz/status/1003" } },
+    ],
   };
   let renderer;
   try {
@@ -329,22 +339,30 @@ test("clicking an author asks the feed to locate the posts and only opens the li
       renderer = TestRenderer.create(React.createElement(AlphaSummaryScopeResult, { audience: "signals", compact: true, scope: "12h", snapshot: value, manualMessage: null }));
     });
     const [anchor] = renderer.root.findAll((node) => node.type === "a" && node.props["data-summary-opinion-source"]);
-    const click = (overrides = {}) => {
+    const second = renderer.root.find((node) => node.type === "a" && node.props["data-summary-opinion-source-index"] === 2);
+    const click = (overrides = {}, target = anchor) => {
       let prevented = false;
-      anchor.props.onClick({ button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, preventDefault() { prevented = true; }, ...overrides });
+      target.props.onClick({ button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, preventDefault() { prevented = true; }, ...overrides });
       return prevented;
     };
 
     assert.equal(click(), false, "no feed on the page: the browser opens the original post");
 
     const requests = [];
+    let held = new Set(["x:1001"]);
     const locate = (event) => {
-      requests.push([...event.detail.ids]);
-      if (event.detail.ids.includes("x:1002")) event.detail.handled = true;
+      requests.push(event.detail.targets.map((target) => ({ ...target })));
+      if (event.detail.targets.some((target) => held.has(target.id) || held.has(target.containerId))) event.detail.handled = true;
     };
     events.addEventListener("signal-hub:feed-locate", locate);
     assert.equal(click(), true, "the feed holds a post: stay on the page and scroll to it");
-    assert.deepEqual(requests.at(-1), ["x:1001", "x:1002"]);
+    assert.deepEqual(requests.at(-1), [{ id: "x:1001" }], "the author goes to the first source only");
+    held = new Set(["x:1003"]);
+    assert.equal(click({}, second), true, "the numbered link reaches the replied-to post through its container");
+    assert.deepEqual(requests.at(-1), [{ id: "x:1002", containerId: "x:1003", layer: "reply" }]);
+    assert.equal(second.props.href, "https://x.com/wayne/status/1002", "fallback opens the real original, not the container");
+    held = new Set();
+    assert.equal(click({}, second), false, "not in the feed: open the original post");
 
     const before = requests.length;
     assert.equal(click({ metaKey: true }), false, "modified clicks keep the browser's new-tab behaviour");

@@ -61,6 +61,8 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     const warning = page.getByRole("alertdialog");
     if (await warning.isVisible()) await warning.getByRole("button", { name: "知道了", exact: true }).click();
     const pane = page.locator("section[data-signal-feed-pane][data-mobile-command-feed]");
+    // Phones keep the range buttons behind the filter toggle (d1646ef).
+    if (viewport.width < 640) await pane.getByRole("button", { name: "筛选 ▾", exact: true }).click();
     await pane.getByRole("button", { name: "12h", exact: true }).click();
     const rows = pane.locator("article[data-signal-feed-item-id]");
     await expect(rows).toHaveCount(1);
@@ -116,6 +118,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)).toBe(false);
     // Read marks survive a full reload (the fixtures reload without the later Telegram copy).
     await page.reload();
+    if (viewport.width < 640) await pane.getByRole("button", { name: "筛选 ▾", exact: true }).click();
     await pane.getByRole("button", { name: "12h", exact: true }).click();
     await expect(rows).toHaveCount(1);
     await expect(row).toHaveAttribute("data-signal-feed-unread-count", "0");

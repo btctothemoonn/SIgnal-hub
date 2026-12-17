@@ -1,14 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import { formatSignalSummaryTime, SignalSummaryFreshness } from "./signal-summary-events";
 import type {
   AlphaSummaryAudience,
   AlphaSummaryOpinion,
+  AlphaSummaryOpinionSource,
   AlphaSummaryScope,
   AlphaSummarySnapshot,
 } from "@/lib/alpha-summary";
-import { requestSignalFeedLocate } from "@/lib/signal-feed-locate";
+import { requestSignalFeedLocate, type SignalFeedLocateTarget } from "@/lib/signal-feed-locate";
 
 const POLL_INTERVAL_MS = 10 * 60 * 1000;
 const MIN_MANUAL_BUSY_MS = 700;
@@ -112,37 +113,70 @@ function manualResultMessage(snapshot: AlphaSummarySnapshot, label: string) {
   return `已刷新：${formatTime(snapshot.generatedAt)}`;
 }
 
-// The author links to the original post. A plain click first asks the signal
-// feed on this page to scroll to it; when the feed does not hold the post (other
-// filters, older than the loaded feed, or the STOCKS page) the link opens the
-// original in a new tab.
+function locateTarget(source: AlphaSummaryOpinionSource): SignalFeedLocateTarget {
+  return source.container
+    ? { id: source.id, containerId: source.container.id, ...(source.layer ? { layer: source.layer } : {}) }
+    : { id: source.id };
+}
+
+function sourceTitle(source: AlphaSummaryOpinionSource, index: number, total: number) {
+  const where = source.layer === "reply" ? "（回复上文）" : source.layer === "quote" ? "（被引用原帖）" : "";
+  const who = source.author ? ` · ${source.author}` : "";
+  return total > 1 ? `定位到第 ${index + 1}/${total} 条原帖${who}${where}` : `定位到原帖${who}${where}`;
+}
+
+// A plain click asks the signal feed on this page to show exactly this post
+// (its own row, the group member, or the quote block inside the card that
+// carries it). When the feed does not hold it (other filters, older than the
+// loaded feed) the link opens the real original post in a new tab.
+function locateOnClick(source: AlphaSummaryOpinionSource) {
+  return (event: MouseEvent<HTMLAnchorElement>) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (requestSignalFeedLocate([locateTarget(source)])) event.preventDefault();
+  };
+}
+
+// The author name goes to the first (most representative) source; with more
+// than one source, numbered links reach each of them.
 function OpinionAuthor({ opinion }: { opinion: AlphaSummaryOpinion }) {
   const sources = opinion.sources ?? [];
   const first = sources[0];
   if (!first) return <span className="font-medium">{opinion.author}</span>;
   return (
-    <a
-      href={first.link}
-      target="_blank"
-      rel="noopener noreferrer"
-      data-summary-opinion-source
-      title={sources.length > 1 ? `定位到 ${sources.length} 条原帖` : "定位到原帖"}
-      onClick={(event) => {
-        if (
-          event.button !== 0 ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.shiftKey ||
-          event.altKey
-        ) return;
-        if (requestSignalFeedLocate(sources.map((source) => source.id))) {
-          event.preventDefault();
-        }
-      }}
-      className="font-medium text-foreground underline decoration-accent/60 decoration-dotted underline-offset-4 transition-colors hover:text-accent hover:decoration-solid"
-    >
-      {opinion.author}
-    </a>
+    <>
+      <a
+        href={first.link}
+        target="_blank"
+        rel="noopener noreferrer"
+        data-summary-opinion-source
+        data-summary-source-id={first.id}
+        title={sourceTitle(first, 0, sources.length)}
+        onClick={locateOnClick(first)}
+        className="font-medium text-foreground underline decoration-accent/60 decoration-dotted underline-offset-4 transition-colors hover:text-accent hover:decoration-solid"
+      >
+        {opinion.author}
+      </a>
+      {sources.length > 1 ? (
+        <span className="ml-1 inline-flex gap-0.5 align-baseline" data-summary-opinion-source-list>
+          {sources.map((source, index) => (
+            <a
+              key={source.id}
+              href={source.link}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-summary-opinion-source-index={index + 1}
+              data-summary-source-id={source.id}
+              aria-label={`${opinion.author} 来源 ${index + 1}`}
+              title={sourceTitle(source, index, sources.length)}
+              onClick={locateOnClick(source)}
+              className="inline-flex h-4 min-w-4 items-center justify-center rounded border border-accent/40 px-1 text-[10px] font-semibold leading-none text-accent no-underline transition-colors hover:bg-accent-soft"
+            >
+              {index + 1}
+            </a>
+          ))}
+        </span>
+      ) : null}
+    </>
   );
 }
 

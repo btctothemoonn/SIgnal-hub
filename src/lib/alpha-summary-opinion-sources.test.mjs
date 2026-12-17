@@ -100,11 +100,11 @@ try {
 
   const first = await getOrCreateAlphaSummary({ now, env, force: true });
   assert.equal(first.status, "generated");
-  assert.match(lastPrompt, /sourceIds 逐字使用 messages 中支持这条看法的原消息 id/);
+  assert.match(lastPrompt, /sourceIds 必须指向写下这段看法的那一层/);
   assert.deepEqual(first.summary.crypto, [{ target: "Protocol", opinions: [{
     author: "Research",
     view: "测试里程碑值得跟踪。",
-    sources: [{ id: "telegram:100:1", link: "https://t.me/research/1" }],
+    sources: [{ id: "telegram:100:1", link: "https://t.me/research/1", author: "Research" }],
   }] }]);
   const cached = await getOrCreateAlphaSummary({ now, env });
   assert.equal(calls, 1, "the cached summary is reused");

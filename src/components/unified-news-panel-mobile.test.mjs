@@ -37,7 +37,7 @@ assert.match(source, /data-signal-feed-pane/);
 assert.match(source, /shouldRefreshSignalSnapshotsOnEffect/);
 assert.match(source, /signalRefreshRangeRef/);
 assert.match(source, /contentVisibility:\s*"auto"/);
-assert.match(source, /containIntrinsicSize:\s*"0 420px"/);
+assert.match(source, /containIntrinsicSize:\s*"auto 0px auto 420px"/);
 assert.match(source, /rounded-md/);
 assert.doesNotMatch(source, /rounded-2xl|rounded-3xl/);
 assert.match(
