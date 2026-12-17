@@ -7,6 +7,7 @@ import { MARKET_BRIEF_INTERVAL_MS } from "../src/lib/market-alert-brief-types.ts
 import { runMarketSignalsCycle } from "../src/lib/market-signals-worker.ts";
 import { runWatchCoinCycles } from "../src/lib/watch-coin-worker.ts";
 import { runAltcoinProbeCycle } from "../src/lib/altcoin-probe-worker.ts";
+import { redactRpcError } from "../src/lib/rpc-error.ts";
 import { startRpcLocalMeter, stopRpcLocalMeter } from "../src/lib/rpc-local-meter.ts";
 import {
   installWorkerShutdown,
@@ -23,7 +24,7 @@ const once = process.argv.includes("--once");
 const config = getMarketAlertsConfig(process.env);
 
 function safeError(error) {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 500);
+  return redactRpcError(error).slice(0, 500);
 }
 
 if (!config.enabled) {
@@ -42,7 +43,7 @@ const briefTask = isMarketLegacyAiEnabled() ? (async () => {
     try {
       const result = await runMarketBriefCheck({ signal: controller.signal });
       nextCheckAt = result.nextCheckAt ?? nextCheckAt;
-      logWorker("market.brief.done", result);
+      logWorker("market.brief.done", result.error ? { ...result, error: safeError(result.error) } : result);
     } catch (error) {
       logWorker("market.brief.error", { error: safeError(error) });
     }
@@ -60,7 +61,7 @@ const signalsTask = (async () => {
       logWorker("market.signals.done", {
         durationMs: Date.now() - startedAt,
         ...result,
-        errors: result.errors.slice(0, 5),
+        errors: result.errors.slice(0, 5).map(safeError),
         errorCount: result.errors.length,
       });
     } catch (error) {
@@ -79,7 +80,7 @@ const watchCoinTask = (async () => {
     try {
       // One line per coin (WATCH_COINS), each failing on its own inside the cycle.
       for (const result of await runWatchCoinCycles()) {
-        logWorker("watch.coin.done", { ...result, errors: result.errors.slice(0, 5) });
+        logWorker("watch.coin.done", { ...result, errors: result.errors.slice(0, 5).map(safeError) });
       }
     } catch (error) {
       logWorker("watch.coin.error", { error: safeError(error) });
@@ -95,7 +96,7 @@ const altcoinProbeTask = (async () => {
     const startedAt = Date.now();
     try {
       const result = await runAltcoinProbeCycle();
-      logWorker("altcoin.probe.done", { ...result, durationMs: Date.now() - startedAt, errors: result.errors.slice(0, 5) });
+      logWorker("altcoin.probe.done", { ...result, durationMs: Date.now() - startedAt, errors: result.errors.slice(0, 5).map(safeError) });
     } catch (error) {
       logWorker("altcoin.probe.error", { error: safeError(error) });
     }

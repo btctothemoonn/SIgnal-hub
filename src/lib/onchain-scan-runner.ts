@@ -30,7 +30,7 @@ const PROFILES_PER_CONTRACT = 25;
 
 /** Error text safe for logs, the local DB and the push (URLs cut to the host, keys and secrets masked). */
 export function safeMessage(error: unknown, env?: EnvLike) {
-  return redact(error, env ? knownSecrets(env) : []);
+  return redact(error, env ? knownSecrets(env) : undefined);
 }
 
 export async function refreshPrices(store: ScanStore, fetchImpl: FetchLike, nowMs: number) {
@@ -54,7 +54,7 @@ export function readerFor(chain: ProbeChain, env: EnvLike, fetchImpl: FetchLike,
   const rpc = scanRpc(chain, env);
   const attempts = Number(env.ONCHAIN_SCAN_RPC_ATTEMPTS ?? 1) || 1;
   const backoff = Number(env.ONCHAIN_SCAN_RPC_BACKOFF_MS);
-  return { rpc, reader: new ScanRpc(chain, rpc.url, fetchImpl, meter, { attempts, ...(Number.isFinite(backoff) && backoff >= 0 && env.ONCHAIN_SCAN_RPC_BACKOFF_MS?.trim() ? { backoffMs: backoff } : {}) }) };
+  return { rpc, reader: new ScanRpc(chain, rpc.url, fetchImpl, meter, { env, attempts, ...(Number.isFinite(backoff) && backoff >= 0 && env.ONCHAIN_SCAN_RPC_BACKOFF_MS?.trim() ? { backoffMs: backoff } : {}) }) };
 }
 
 export type ChainTick = {
@@ -226,7 +226,7 @@ export function buildPushPayload(store: ScanStore, meter: RpcMeter, env: EnvLike
     const cursor = store.cursor(chain);
     return {
       chain, mode: rpc.mode, host: redactUrl(rpc.url), intervalMin: chainIntervalMs(chain, env) / 60_000, cursor: cursor?.block ?? null,
-      head: last?.head ?? null, lagBlocks: last?.head && cursor ? Math.max(0, last.head - cursor.block) : null, lastScanMs: last?.atMs ?? null, lastError: last?.error ?? null,
+      head: last?.head ?? null, lagBlocks: last?.head && cursor ? Math.max(0, last.head - cursor.block) : null, lastScanMs: last?.atMs ?? null, lastError: last?.error ? safeMessage(last.error, env) : null,
     };
   });
   const usage = meter.status();
@@ -278,7 +278,8 @@ export async function sendPush(payload: OnchainPushPayload, env: EnvLike, fetchI
     headers: { "content-type": "application/json", [TIMESTAMP_HEADER]: String(ts), [SIGNATURE_HEADER]: signPush(secret, ts, body) },
   });
   const text = await res.text().catch(() => "");
-  return { sent: res.ok, status: res.status, reason: res.ok ? null : safeMessage(text.slice(0, 200), env), response: res.ok ? safeMessage(text.slice(0, 200), env) : null };
+  const message = safeMessage(text, env).slice(0, 200);
+  return { sent: res.ok, status: res.status, reason: res.ok ? null : message, response: res.ok ? message : null };
 }
 
 export type TickSummary = { chains: ChainTick[]; prices: { refreshed: number; error: string | null }; subwallets: Record<string, unknown> | null; push: Record<string, unknown> | null; usage: ReturnType<RpcMeter["status"]> };

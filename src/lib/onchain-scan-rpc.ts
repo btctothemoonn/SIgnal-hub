@@ -4,6 +4,8 @@
 // too large, no state for that block, call reverted: these are normal results and do not trip the breaker).
 // Phase 2's own client: nothing here depends on the phase-1 ChainReader.
 import type { ProbeChain } from "./altcoin-probe-types.ts";
+import type { EnvLike } from "./important-push-types.ts";
+import { rpcSecrets } from "./rpc-error.ts";
 import { safeMessage } from "./onchain-scan-config.ts";
 import type { RpcMeter } from "./onchain-scan-meter.ts";
 
@@ -36,6 +38,17 @@ export function classifyRpcError(code: number | null, message: string): RpcError
   return "rpc";
 }
 
+// Read the code first so a failing message getter cannot erase a 429 or revert.
+function rpcErrorFields(error: { code?: unknown; message?: unknown }, httpError = false) {
+  let code: number | null = null;
+  try {
+    const rawCode = error.code;
+    if (typeof rawCode === "number") code = rawCode;
+    const message = error.message;
+    return { code, message: httpError ? String(message ?? "") : typeof message === "string" ? message : "" };
+  } catch { return { code, message: "[redaction failed]" }; }
+}
+
 export type RpcReader = {
   readonly chain: ProbeChain;
   rpc<T>(method: string, params: unknown[], valid?: (result: unknown) => boolean): Promise<T>;
@@ -43,6 +56,7 @@ export type RpcReader = {
 };
 
 export type ScanRpcOptions = {
+  env?: EnvLike;
   /** Attempts per request for transient failures (production 1: the next tick retries; replays use more). Each is metered. */
   attempts?: number;
   timeoutMs?: number;
@@ -57,7 +71,7 @@ export class ScanRpc implements RpcReader {
   private opts: Required<ScanRpcOptions>;
   constructor(chain: ProbeChain, url: string, fetchImpl: FetchLike, meter: RpcMeter, opts: ScanRpcOptions = {}) {
     this.chain = chain; this.url = url; this.fetchImpl = fetchImpl; this.meter = meter;
-    this.opts = { attempts: Math.max(1, opts.attempts ?? 1), timeoutMs: opts.timeoutMs ?? 20_000, backoffMs: opts.backoffMs ?? 1_500 };
+    this.opts = { env: opts.env ?? process.env, attempts: Math.max(1, opts.attempts ?? 1), timeoutMs: opts.timeoutMs ?? 20_000, backoffMs: opts.backoffMs ?? 1_500 };
   }
 
   async latest() {
@@ -89,10 +103,9 @@ export class ScanRpc implements RpcReader {
   }
 
   private answer(method: string, error: { code?: unknown; message?: unknown }): RpcError {
-    const code = typeof error.code === "number" ? error.code : null;
-    const message = typeof error.message === "string" ? error.message : "";
+    const { code, message } = rpcErrorFields(error);
     const kind = classifyRpcError(code, message);
-    const detail = safeMessage(message).slice(0, 120);
+    const detail = safeMessage(message, rpcSecrets(this.opts.env, [this.url])).slice(0, 120);
     if (kind === "rate_limit" || kind === "rpc") return this.fail(method, kind, `rpc ${code ?? "error"}`, code, detail);
     this.meter.success();
     return new RpcError(kind, `${this.chain} ${method} ${kind}: ${detail}`, code);
@@ -112,7 +125,8 @@ export class ScanRpc implements RpcReader {
     if (!res.ok) {
       // Some nodes answer a range refusal with HTTP 400 and a JSON-RPC error body: that is an answer, not an outage.
       if (json?.error && res.status !== 429) {
-        const kind = classifyRpcError(typeof json.error.code === "number" ? json.error.code : null, String(json.error.message ?? ""));
+        const { code, message } = rpcErrorFields(json.error, true);
+        const kind = classifyRpcError(code, message);
         if (kind === "range" || kind === "history" || kind === "revert") throw this.answer(method, json.error);
       }
       throw this.fail(method, res.status === 429 ? "rate_limit" : "http", `HTTP ${res.status}`, res.status);

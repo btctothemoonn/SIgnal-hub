@@ -1,4 +1,5 @@
 import json, sys, time, urllib.request
+from urllib.parse import urlsplit
 S = sys.argv[1]
 cands = json.load(open(f'{S}/candidates.json'))
 RPC = {'ethereum': 'https://ethereum-rpc.publicnode.com', 'bsc': 'https://bsc-rpc.publicnode.com', 'base': 'https://base-rpc.publicnode.com'}
@@ -9,7 +10,9 @@ def call(url, payload):
             req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={'content-type': 'application/json'})
             return json.load(urllib.request.urlopen(req, timeout=60))
         except Exception as e:
-            print('retry', url, e, file=sys.stderr); time.sleep(3 * (attempt + 1))
+            node = urlsplit(url)
+            print('retry', f'{node.scheme}://{node.hostname}', type(e).__name__, getattr(e, 'code', ''), file=sys.stderr)
+            time.sleep(3 * (attempt + 1))
     raise SystemExit('rpc failed')
 blocks = {}
 for chain, url in RPC.items():

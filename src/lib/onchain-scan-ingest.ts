@@ -14,6 +14,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 import { eventProblem, payloadProblem, profileProblem, PUSH_LIMITS, type OnchainEvent, type OnchainProfile, type OnchainPushPayload, type OnchainSnapshot, type OnchainStatus } from "./onchain-scan-types.ts";
 
@@ -100,6 +101,22 @@ export function ensureOnchainTables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS onchain_scan_status (k TEXT PRIMARY KEY, json TEXT NOT NULL, updated_ms INTEGER NOT NULL);`);
 }
 
+/** A previous scanner version may have sent URL-bearing errors, also repeated in coverage. */
+function safeStatus(status: OnchainStatus) {
+  const secrets = rpcSecrets();
+  const clean = (text: string) => redactRpcError(text, secrets);
+  for (const chain of status.chains) {
+    if (chain?.lastError) chain.lastError = clean(chain.lastError);
+    if (chain?.host && /[/@?#]/.test(chain.host)) {
+      const url = chain.host.includes("://") ? chain.host : "https://" + chain.host;
+      chain.host = URL.parse(url)?.host || "invalid-url";
+    }
+  }
+  if (status.usage.breaker?.reason) status.usage.breaker.reason = clean(status.usage.breaker.reason);
+  status.coverage = status.coverage.map(clean);
+  return status;
+}
+
 export type IngestOutcome = { status: 200 | 400; body: { ok: boolean; batchId?: string; duplicate?: boolean; stale?: boolean; error?: string; rejectedEvents?: number; rejectedProfiles?: number } };
 
 /**
@@ -161,7 +178,7 @@ export function applyOnchainIngest(db: DatabaseSync, body: string, nowMs: number
         const profile = db.prepare(`INSERT INTO onchain_scan_profiles (chain, contract, address, symbol, json, generated_ms) VALUES (?,?,?,?,?,?)
           ON CONFLICT (chain, contract, address) DO UPDATE SET symbol=excluded.symbol, json=excluded.json, generated_ms=excluded.generated_ms WHERE onchain_scan_profiles.json <> excluded.json`);
         for (const p of profiles) profile.run(p.chain, p.contract, p.address, p.symbol, JSON.stringify(p), payload.generatedAtMs);
-        db.prepare("INSERT OR REPLACE INTO onchain_scan_status (k, json, updated_ms) VALUES ('status', ?, ?)").run(JSON.stringify(payload.status), payload.generatedAtMs);
+        db.prepare("INSERT OR REPLACE INTO onchain_scan_status (k, json, updated_ms) VALUES ('status', ?, ?)").run(JSON.stringify(safeStatus(payload.status)), payload.generatedAtMs);
         db.prepare("INSERT OR REPLACE INTO onchain_scan_status (k, json, updated_ms) VALUES ('current', ?, ?)").run(JSON.stringify(events.map((e) => e.id)), payload.generatedAtMs);
         db.prepare("INSERT OR REPLACE INTO onchain_scan_status (k, json, updated_ms) VALUES ('received', ?, ?)").run(JSON.stringify({ batchId: payload.batchId, ...rejected }), nowMs);
         db.prepare("DELETE FROM onchain_scan_events WHERE updated_ms < ?").run(nowMs - EVENT_RETENTION_MS);
@@ -195,5 +212,5 @@ export function readOnchainSnapshot(db: DatabaseSync, nowMs: number): OnchainSna
     .map((r) => JSON.parse(r.json) as OnchainEvent);
   const archived = Number((db.prepare("SELECT COUNT(*) AS n FROM onchain_scan_events").get() as { n: number }).n);
   const profiles = (db.prepare("SELECT json FROM onchain_scan_profiles").all() as { json: string }[]).map((r) => JSON.parse(r.json) as OnchainProfile);
-  return { receivedAtMs: Number(received?.updated_ms ?? status.updated_ms), stale, archived, status: JSON.parse(status.json) as OnchainStatus, events, profiles };
+  return { receivedAtMs: Number(received?.updated_ms ?? status.updated_ms), stale, archived, status: safeStatus(JSON.parse(status.json)), events, profiles };
 }

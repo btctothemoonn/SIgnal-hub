@@ -4,6 +4,7 @@ import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { ProbeTransfer } from "./altcoin-probe-trace.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { probeMarketData } from "./altcoin-probe-market-data.ts";
+import { redactedRpcException } from "./rpc-error.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
 
 export type FetchLike = typeof fetch;
@@ -41,8 +42,10 @@ export class ChainReader {
   private urls: string[];
   private fetchImpl: FetchLike;
   private budget: number;
+  private env: EnvLike;
   // Plain fields, not parameter properties: the worker runs this file with Node's strip-only TypeScript.
-  constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200, headers?: VerifiedHeaderCache) {
+  constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200, headers?: VerifiedHeaderCache, env: EnvLike = process.env) {
+    this.env = env;
     this.headers = headers;
     // Usage meter (rpc-local-meter.ts) around every RPC attempt, Safe probes included; results pass through unchanged.
     this.chain = chain; this.urls = urls; this.fetchImpl = meterRpcFetch(fetchImpl, { consumer: "altcoin-probe", chain }); this.budget = budget;
@@ -62,7 +65,7 @@ export class ChainReader {
         return parse(await response.json());
       } catch (error) { last = error; }
     }
-    throw last instanceof Error ? last : new Error("RPC unavailable");
+    throw redactedRpcException(last instanceof Error ? last : "RPC unavailable", this.env, this.urls);
   }
 
   async rpc<T>(method: string, params: unknown[]): Promise<T> {
