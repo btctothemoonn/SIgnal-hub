@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { normalizeApeWireMessage } from "./apewire-news.ts";
 import { normalizeEqnNews } from "./eqn-news-core.ts";
 import { openEqnNewsStore } from "./eqn-news-store.ts";
 import {
+  activeNewsSoundRuleKeys,
   countSelectedNewsSoundRules,
   createSoundCoalescer,
   DEFAULT_NEWS_SOUND_PREFS,
@@ -15,7 +18,9 @@ import {
   newsSoundDedupKeys,
   newsStreamReconnectDelay,
   parseNewsSoundPrefs,
+  parseNewsSoundWatermarkState,
   parsePlayedKeys,
+  pruneWatermarkStateForPrefs,
   selectAlertableNewsItems,
   setNewsSoundMasterEnabled,
   shouldPlayNewsSound,
@@ -24,11 +29,12 @@ import {
 } from "./news-sound-config.ts";
 
 function makeItem(overrides = {}) {
+  const publishedAt = overrides.publishedAt ?? 1_700_000_000_000;
   return {
     id: "1001",
     no: 1001,
-    publishedAt: 1_700_000_000_000,
-    receivedAt: 1_700_000_001_000,
+    publishedAt,
+    receivedAt: overrides.receivedAt ?? publishedAt,
     channels: ["main"],
     kind: "news",
     source: "EquationNews",
@@ -399,6 +405,7 @@ test("regression #3: 90-second backfilled news before monitor start or during re
     no: 201,
     channels: ["main"],
     publishedAt: now - 90_000,
+    receivedAt: now,
     title: "Backfilled news from before monitor",
   });
   const passA = selectAlertableNewsItems({
@@ -410,20 +417,187 @@ test("regression #3: 90-second backfilled news before monitor start or during re
   });
   assert.deepEqual(passA.alertable, [], "90s-old item published before monitor start must not ring");
 
-  // Case B: backfilled 90s old item arriving after monitor has been open for 5 minutes.
-  const backfilledAfterLongSession = makeItem({
+  // Case B: ancient 10-minute gap-fill backfill arriving after a long open session.
+  const ancientBackfill = makeItem({
     id: "202",
     no: 202,
     channels: ["main"],
-    publishedAt: now - 90_000,
-    title: "Backfilled news after reconnect",
+    publishedAt: now - 10 * 60_000,
+    receivedAt: now,
+    title: "Ancient backfilled news after reconnect",
   });
   const passB = selectAlertableNewsItems({
-    items: [backfilledAfterLongSession],
+    items: [ancientBackfill],
     prefs,
     playedKeys,
-    monitorStartedAt: now - 5 * 60_000,
+    monitorStartedAt: now - 30 * 60_000,
     now,
   });
-  assert.deepEqual(passB.alertable, [], "90s-old backfilled item after reconnect must not ring");
+  assert.deepEqual(passB.alertable, [], "10m-old backfilled item after reconnect must not ring");
+});
+
+test("R2 #1: slow tier2 polling (77s and 125s ingest lag) and 65s-delayed ApeWire ring once while pre-open 90s backfill stays silent", () => {
+  const armedAt = 1_700_001_000_000;
+  const prefs = parseNewsSoundPrefs({ enabled: true, channels: ["tier2"], sources: ["apewire"] });
+  const ruleStarts = { "ch:tier2": armedAt, "src:apewire": armedAt };
+  const playedKeys = new Set();
+
+  // Tier2 item published at +44s, first ingested by 120s poll at +121s (77s lag).
+  const tier2Slow77 = makeItem({
+    id: "303",
+    no: 303,
+    channels: ["tier2"],
+    publishedAt: armedAt + 44_000,
+    receivedAt: armedAt + 121_000,
+    title: "Tier2 news 303",
+  });
+  // Tier2 item published at +5s, first ingested at +130s (125s lag > 120s).
+  const tier2Slow125 = makeItem({
+    id: "303b",
+    no: 3030,
+    channels: ["tier2"],
+    publishedAt: armedAt + 5_000,
+    receivedAt: armedAt + 130_000,
+    title: "Tier2 news 125s lag",
+  });
+  // ApeWire item published at +16s, ingested at +81s (65s lag).
+  const ape65 = normalizeApeWireMessage(
+    {
+      channelId: "2100000000",
+      username: "apewirenewsCN",
+      messageId: 402,
+      text: "ApeWire probe 402",
+      date: armedAt + 16_000,
+    },
+    armedAt + 81_000,
+  );
+  assert.ok(ape65);
+
+  // Pre-open 90s backfill ingested after arming must remain silent.
+  const preOpenBackfill = makeItem({
+    id: "201",
+    no: 201,
+    channels: ["tier2"],
+    publishedAt: armedAt - 90_000,
+    receivedAt: armedAt + 10_000,
+    title: "Pre-open 90s backfill",
+  });
+
+  const result = selectAlertableNewsItems({
+    items: [tier2Slow77, tier2Slow125, ape65, preOpenBackfill],
+    prefs,
+    ruleStarts,
+    playedKeys,
+    now: armedAt + 131_000,
+  });
+  assert.deepEqual(
+    result.alertable.map((item) => item.id),
+    ["303", "303b", ape65.id],
+  );
+});
+
+test("R2 #2: adding an unrelated rule preserves existing rule watermarks so WS->official tier2 enrichment still rings once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "news-sound-r2-rule-"));
+  const store = openEqnNewsStore(join(dir, "news.sqlite"));
+  try {
+    const t0 = 1_700_002_000_000;
+    let prefs = parseNewsSoundPrefs({ enabled: true, channels: ["tier2"], sources: [] });
+    let watermark = parseNewsSoundWatermarkState({
+      ruleStarts: { "ch:tier2": t0 },
+      ruleBaselines: { "ch:tier2": ["id:100"] },
+      lastActiveAt: t0,
+    });
+    const playedKeys = new Set();
+
+    // 1) Live WS 301 arrives as main-only (does not match tier2 yet).
+    const t1 = t0 + 5_000;
+    const ws301 = normalizeEqnNews(
+      { news_title: "Listing 301", source_name: "BWENEWS", timestamp: Math.floor(t1 / 1000), url: "https://example.com/301" },
+      "ws",
+      t1,
+    );
+    assert.ok(ws301);
+    store.upsert(ws301);
+
+    // 2) User adds unrelated rule `binance` at t0+7s -> ONLY ch:binance gets a new start & baseline including ws301.
+    prefs = toggleNewsSoundChannel(prefs, "binance");
+    const tBinance = t0 + 7_000;
+    const currentKeys = store.feed().items.flatMap((item) => newsSoundDedupKeys(item));
+    watermark = {
+      ruleStarts: { ...watermark.ruleStarts, "ch:binance": tBinance },
+      ruleBaselines: { ...watermark.ruleBaselines, "ch:binance": currentKeys },
+      lastActiveAt: tBinance,
+    };
+
+    // 3) Official 301 merges and adds tier2 channel -> ch:tier2 still has original start t0 & baseline [id:100].
+    const official301 = normalizeEqnNews(
+      {
+        no: 301,
+        time: t1,
+        source: "BWENEWS",
+        channels: ["main", "tier2"],
+        zh: "Listing 301",
+        en: "Original 301",
+        source_url: "https://example.com/301",
+      },
+      "mcp",
+      t0 + 10_000,
+    );
+    assert.ok(official301);
+    store.upsert(official301);
+
+    const check = selectAlertableNewsItems({
+      items: store.feed().items,
+      prefs,
+      ruleStarts: watermark.ruleStarts,
+      ruleBaselines: watermark.ruleBaselines,
+      playedKeys,
+      now: t0 + 10_500,
+    });
+    assert.deepEqual(check.alertable.map((item) => item.id), ["301"]);
+
+    // Pruning when disabling binance leaves ch:tier2 intact.
+    const pruned = pruneWatermarkStateForPrefs(watermark, toggleNewsSoundChannel(prefs, "binance"));
+    assert.deepEqual(Object.keys(pruned.ruleStarts), ["ch:tier2"]);
+    assert.equal(pruned.ruleStarts["ch:tier2"], t0);
+    assert.deepEqual(activeNewsSoundRuleKeys(prefs).sort(), ["ch:binance", "ch:tier2"]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R2 #3: eqn_news_alias covering index is auto-created on legacy DBs and eliminates full table scan", () => {
+  const dir = mkdtempSync(join(tmpdir(), "news-sound-r2-idx-"));
+  const dbPath = join(dir, "legacy.sqlite");
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE eqn_news(id TEXT PRIMARY KEY, no INTEGER UNIQUE, published INTEGER NOT NULL, received INTEGER NOT NULL, identity TEXT NOT NULL, source TEXT NOT NULL, search TEXT NOT NULL, json TEXT NOT NULL);
+    CREATE TABLE eqn_news_alias(alias TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES eqn_news(id) ON DELETE CASCADE);
+  `);
+  legacyDb.close();
+
+  const store = openEqnNewsStore(dbPath);
+  const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const plan = verifyDb
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT n.json, (SELECT json_group_array(a.alias) FROM eqn_news_alias a WHERE a.id=n.id) AS aliases FROM eqn_news n ORDER BY n.published DESC, n.id DESC LIMIT 50`,
+      )
+      .all()
+      .map((row) => String(row.detail));
+    assert.ok(
+      plan.some((line) => line.includes("USING COVERING INDEX eqn_news_alias_id_alias")),
+      `expected covering index in plan, got: ${plan.join(" | ")}`,
+    );
+    assert.equal(
+      plan.some((line) => line === "SCAN a"),
+      false,
+      `expected no full scan of eqn_news_alias, got: ${plan.join(" | ")}`,
+    );
+  } finally {
+    verifyDb.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

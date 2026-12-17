@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { normalizeApeWireMessage } from "../src/lib/apewire-news";
 import { normalizeEqnNews } from "../src/lib/eqn-news-core";
 import { openEqnNewsStore } from "../src/lib/eqn-news-store";
-import { NEWS_SOUND_PLAYED_KEY, NEWS_SOUND_PREFS_KEY } from "../src/lib/news-sound-config";
+import { NEWS_SOUND_PLAYED_KEY, NEWS_SOUND_PREFS_KEY, NEWS_SOUND_STATE_KEY } from "../src/lib/news-sound-config";
 
 type AudioTelemetry = {
   resumes: number;
@@ -233,14 +233,15 @@ test("non-news page shows unlock prompt, unlocks on click, plays chime on live m
 
   await login(page, "/alerts");
   await page.evaluate(
-    ({ prefsKey, playedKey }) => {
+    ({ prefsKey, playedKey, stateKey }) => {
       localStorage.setItem(
         prefsKey,
         JSON.stringify({ enabled: true, channels: ["tradfi"], sources: ["apewire"] }),
       );
       localStorage.removeItem(playedKey);
+      localStorage.removeItem(stateKey);
     },
-    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
   );
 
   // Fresh navigation to non-news page /alerts without user gesture yet.
@@ -370,14 +371,15 @@ test("two open non-news tabs play only once when a matching live news item arriv
 
   await login(page1, "/alerts");
   await page1.evaluate(
-    ({ prefsKey, playedKey }) => {
+    ({ prefsKey, playedKey, stateKey }) => {
       localStorage.setItem(
         prefsKey,
         JSON.stringify({ enabled: true, channels: [], sources: ["apewire"] }),
       );
       localStorage.removeItem(playedKey);
+      localStorage.removeItem(stateKey);
     },
-    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
   );
 
   await page1.goto("/alerts");
@@ -457,14 +459,15 @@ test("WS-to-official upgrade does not double-chime, delayed binance channel enri
 
   await login(alertsPage, "/alerts");
   await alertsPage.evaluate(
-    ({ prefsKey, playedKey }) => {
+    ({ prefsKey, playedKey, stateKey }) => {
       localStorage.setItem(
         prefsKey,
         JSON.stringify({ enabled: true, channels: ["main"], sources: [] }),
       );
       localStorage.removeItem(playedKey);
+      localStorage.removeItem(stateKey);
     },
-    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
   );
 
   // Leader is non-news /alerts (unlocked).
@@ -608,3 +611,258 @@ test("early Hyperliquid venue selection on /news is never reverted even with act
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("signal-hub:news-terminal:v1") || "{}"));
   expect(saved.venue).toBe("hyperliquid");
 });
+
+test("R2 #1 & #2: delayed tier2/ApeWire arrivals ring once, unrelated rule addition preserves WS->tier2 enrichment, and handover preserves WS->tier2 enrichment", async ({ context }) => {
+  const pageA = await context.newPage();
+  const pageB = await context.newPage();
+  await installAudioMock(pageA);
+  await installAudioMock(pageB);
+  await pageA.routeWebSocket(/wss:\/\//, () => {});
+  await pageA.setViewportSize({ width: 1440, height: 900 });
+  await pageB.setViewportSize({ width: 1280, height: 800 });
+
+  await login(pageA, "/alerts");
+  // Simulate an active session where tier2 was armed 130s ago and apewire 90s ago.
+  await pageA.evaluate(
+    ({ prefsKey, playedKey, stateKey }) => {
+      const nowMs = Date.now();
+      localStorage.setItem(
+        prefsKey,
+        JSON.stringify({ enabled: true, channels: ["tier2"], sources: ["apewire"] }),
+      );
+      localStorage.removeItem(playedKey);
+      localStorage.setItem(
+        stateKey,
+        JSON.stringify({
+          ruleStarts: { "ch:tier2": nowMs - 130_000, "src:apewire": nowMs - 90_000 },
+          ruleBaselines: { "ch:tier2": [], "src:apewire": [] },
+          lastActiveAt: nowMs,
+        }),
+      );
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
+  );
+
+  await pageA.goto("/news");
+  await expect(pageA.locator("[data-news-sound-unlock]")).toBeVisible();
+  await pageA.locator("[data-news-sound-unlock] button").click();
+  await expect(pageA.locator("[data-news-sound-unlock]")).toHaveCount(0);
+  await pageA.waitForTimeout(800);
+
+  // 1) Pre-open 90s backfill (published 90s BEFORE tier2 was armed) must NOT ring.
+  const sPre = openTestNewsStore();
+  try {
+    const now = Date.now();
+    sPre.upsert(
+      normalizeEqnNews(
+        { no: 93201, time: now - 220_000, source: "BWENEWS", channels: ["tier2"], zh: "开页前90秒补抓" },
+        "mcp",
+        now,
+      )!,
+    );
+  } finally {
+    sPre.close();
+  }
+  await pageA.waitForTimeout(1_800);
+  expect((await readTelemetry(pageA)).plays).toBe(0);
+
+  // 2) Slow tier2 poll: published 77s ago (after arming), ingested now -> MUST ring once.
+  const sSlow77 = openTestNewsStore();
+  try {
+    const now = Date.now();
+    sSlow77.upsert(
+      normalizeEqnNews(
+        { no: 93303, time: now - 77_000, source: "BWENEWS", channels: ["tier2"], zh: "Tier2 slow 77s" },
+        "mcp",
+        now,
+      )!,
+    );
+  } finally {
+    sSlow77.close();
+  }
+  await expect.poll(async () => (await readTelemetry(pageA)).plays, { timeout: 10_000 }).toBe(1);
+
+  // 3) Slow tier2 poll >120s (125s lag) -> MUST ring once.
+  await pageA.waitForTimeout(1_700);
+  const sSlow125 = openTestNewsStore();
+  try {
+    const now = Date.now();
+    sSlow125.upsert(
+      normalizeEqnNews(
+        { no: 93304, time: now - 125_000, source: "BWENEWS", channels: ["tier2"], zh: "Tier2 slow 125s" },
+        "mcp",
+        now,
+      )!,
+    );
+  } finally {
+    sSlow125.close();
+  }
+  await expect.poll(async () => (await readTelemetry(pageA)).plays, { timeout: 10_000 }).toBe(2);
+
+  // 4) Delayed ApeWire (65s after publish, after arming) -> MUST ring once.
+  await pageA.waitForTimeout(1_700);
+  const sApe65 = openTestNewsStore();
+  try {
+    const now = Date.now();
+    sApe65.upsert(
+      normalizeApeWireMessage(
+        { channelId: "2100000000", username: "apewirenewsCN", messageId: 93402, text: "ApeWire delayed 65s", date: now - 65_000 },
+        now,
+      )!,
+    );
+  } finally {
+    sApe65.close();
+  }
+  await expect.poll(async () => (await readTelemetry(pageA)).plays, { timeout: 10_000 }).toBe(3);
+
+  // 5) WS 301 arrives main-only, then user adds unrelated `binance` rule, then 301 upgrades with `tier2` -> MUST ring once.
+  await pageA.waitForTimeout(1_700);
+  const t301 = Math.floor(Date.now() / 1000);
+  const sWs301 = openTestNewsStore();
+  try {
+    sWs301.upsert(
+      normalizeEqnNews(
+        { news_title: "Listing 93301", source_name: "BWENEWS", timestamp: t301, url: "https://example.com/93301" },
+        "ws",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    sWs301.close();
+  }
+  await expect(pageA.getByRole("button", { name: "Listing 93301", exact: true })).toBeVisible({ timeout: 10_000 });
+  await pageA.getByRole("button", { name: "币安提示音", exact: true }).click();
+  await pageA.waitForTimeout(1_200);
+  const sOff301 = openTestNewsStore();
+  try {
+    sOff301.upsert(
+      normalizeEqnNews(
+        { no: 93301, time: t301 * 1000 + 100, source: "BWENEWS", channels: ["main", "tier2"], zh: "Listing 93301", en: "Original 93301", source_url: "https://example.com/93301" },
+        "mcp",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    sOff301.close();
+  }
+  await expect.poll(async () => (await readTelemetry(pageA)).plays, { timeout: 10_000 }).toBe(4);
+
+  // 6) WS 305 arrives main-only, leader Tab A closes, Tab B takes over, then 305 upgrades with `tier2` -> Tab B MUST ring once.
+  await pageB.goto("/alerts");
+  await expect(pageB.locator("[data-news-sound-unlock]")).toBeVisible();
+  await pageB.locator("[data-news-sound-unlock] button").click();
+  await expect(pageB.locator("[data-news-sound-unlock]")).toHaveCount(0);
+
+  const t305 = Math.floor(Date.now() / 1000);
+  const sWs305 = openTestNewsStore();
+  try {
+    sWs305.upsert(
+      normalizeEqnNews(
+        { news_title: "Listing 93305", source_name: "BWENEWS", timestamp: t305, url: "https://example.com/93305" },
+        "ws",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    sWs305.close();
+  }
+  await pageA.waitForTimeout(1_200);
+  await pageA.close();
+  await pageB.waitForTimeout(1_200);
+  const sOff305 = openTestNewsStore();
+  try {
+    sOff305.upsert(
+      normalizeEqnNews(
+        { no: 93305, time: t305 * 1000 + 100, source: "BWENEWS", channels: ["main", "tier2"], zh: "Listing 93305", en: "Original 93305", source_url: "https://example.com/93305" },
+        "mcp",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    sOff305.close();
+  }
+  await expect.poll(async () => (await readTelemetry(pageB)).plays, { timeout: 10_000 }).toBe(1);
+
+  await pageB.close();
+});
+
+for (const mode of ["broadcast-channel", "localstorage-only"] as const) {
+  test(`R2 #2 (${mode}): closing leader right after news upsert still plays that item once on takeover tab`, async ({ context }) => {
+    const pageA = await context.newPage();
+    const pageB = await context.newPage();
+    await installAudioMock(pageA);
+    await installAudioMock(pageB);
+    if (mode === "localstorage-only") {
+      const disableBC = () => {
+        Object.defineProperty(window, "BroadcastChannel", { value: undefined, configurable: true });
+      };
+      await pageA.addInitScript(disableBC);
+      await pageB.addInitScript(disableBC);
+    }
+    await pageA.routeWebSocket(/wss:\/\//, () => {});
+    await pageB.routeWebSocket(/wss:\/\//, () => {});
+    await pageA.setViewportSize({ width: 1280, height: 800 });
+    await pageB.setViewportSize({ width: 1280, height: 800 });
+
+    const baseId = mode === "broadcast-channel" ? 94500 : 95500;
+    await login(pageA, "/news");
+    await pageA.evaluate(
+      ({ prefsKey, playedKey, stateKey }) => {
+        localStorage.removeItem(prefsKey);
+        localStorage.removeItem(playedKey);
+        localStorage.removeItem(stateKey);
+      },
+      { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
+    );
+    await pageA.goto("/news");
+    await pageB.goto("/news");
+
+    // Arm `main` on pageA and unlock pageB.
+    await pageA.getByRole("button", { name: "主站提示音", exact: true }).click();
+    await expect(pageB.locator("[data-news-sound-unlock]")).toBeVisible({ timeout: 5_000 });
+    await pageB.locator("[data-news-sound-unlock] button").click();
+    await expect(pageB.locator("[data-news-sound-unlock]")).toHaveCount(0);
+    await pageA.waitForTimeout(1_000);
+
+    // 502 arrives and rings once on leader (pageA).
+    const s502 = openTestNewsStore();
+    try {
+      const now = Date.now();
+      s502.upsert(normalizeEqnNews({ no: baseId + 2, time: now, source: "BWENEWS", channels: ["main"], zh: `Before close ${baseId + 2}` }, "mcp", now)!);
+    } finally {
+      s502.close();
+    }
+    await expect.poll(async () => (await readTelemetry(pageA)).plays + (await readTelemetry(pageB)).plays, { timeout: 10_000 }).toBe(1);
+    const leaderIsA = (await readTelemetry(pageA)).plays === 1;
+    const leader = leaderIsA ? pageA : pageB;
+    const follower = leaderIsA ? pageB : pageA;
+
+    // Wait past coalesce gap, insert 503, and close leader immediately (~45ms) before SSE ticks.
+    await follower.waitForTimeout(1_700);
+    const s503 = openTestNewsStore();
+    try {
+      const now = Date.now();
+      s503.upsert(normalizeEqnNews({ no: baseId + 3, time: now, source: "BWENEWS", channels: ["main"], zh: `Live handover ${baseId + 3}` }, "mcp", now)!);
+    } finally {
+      s503.close();
+    }
+    await leader.close();
+
+    // Follower takes over, shows 503, and chimes ONCE for 503 (never replaying 502).
+    await expect(follower.getByRole("button", { name: `Live handover ${baseId + 3}`, exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect.poll(async () => (await readTelemetry(follower)).plays, { timeout: 10_000 }).toBe(1);
+
+    // 504 arrives after handover -> follower chimes a second time (total 2).
+    await follower.waitForTimeout(1_700);
+    const s504 = openTestNewsStore();
+    try {
+      const now = Date.now();
+      s504.upsert(normalizeEqnNews({ no: baseId + 4, time: now, source: "BWENEWS", channels: ["main"], zh: `After close ${baseId + 4}` }, "mcp", now)!);
+    } finally {
+      s504.close();
+    }
+    await expect.poll(async () => (await readTelemetry(follower)).plays, { timeout: 10_000 }).toBe(2);
+
+    await follower.close();
+  });
+}

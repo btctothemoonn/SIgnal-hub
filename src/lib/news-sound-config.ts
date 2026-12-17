@@ -2,13 +2,21 @@ import type { NewsItem } from "./news-terminal-types.ts";
 
 export const NEWS_SOUND_PREFS_KEY = "signal-hub:news-sound:prefs:v1";
 export const NEWS_SOUND_PLAYED_KEY = "signal-hub:news-sound:played:v1";
+export const NEWS_SOUND_STATE_KEY = "signal-hub:news-sound:state:v1";
 export const NEWS_SOUND_LEADER_KEY = "signal-hub:news-sound:leader:v1";
 export const NEWS_SOUND_STREAM_PING_KEY = "signal-hub:news-sound:stream-ping:v1";
 export const NEWS_SOUND_BROADCAST_CHANNEL = "signal-hub:news-sound:v1";
 
 export const NEWS_SOUND_MAX_PLAYED_ENTRIES = 500;
-export const NEWS_SOUND_MAX_ALERT_AGE_MS = 60_000;
+export const NEWS_SOUND_MAX_RULE_BASELINE_ENTRIES = 200;
+/** Max publish-to-first-ingest lag accepted as live polling (covers 120s tier2/tier3 polls + ApeWire delays, rejects ancient backfills). */
+export const NEWS_SOUND_MAX_INGEST_LAG_MS = 5 * 60_000;
+/** Max age since server first-ingest before a sleeping tab ignores stale notifications. */
+export const NEWS_SOUND_MAX_DELIVERY_AGE_MS = 5 * 60_000;
+/** Small grace for whole-second WS publishedAt truncation at the exact moment a rule is armed. */
 export const NEWS_SOUND_BASELINE_GRACE_MS = 2_000;
+/** Window within which a new leader tab inherits persisted per-rule watermarks from the previous leader. */
+export const NEWS_SOUND_HANDOVER_GRACE_MS = 20_000;
 export const NEWS_SOUND_MIN_PLAY_GAP_MS = 1_500;
 
 export type NewsSoundChannelOption = {
@@ -127,20 +135,116 @@ export function setNewsSoundMasterEnabled(prefs: NewsSoundPrefs, enabled: boolea
   return prefs.enabled === enabled ? prefs : { ...prefs, enabled };
 }
 
+export function channelRuleKey(channel: string): string {
+  const key = normalizeNewsSoundChannelKey(channel);
+  return key ? `ch:${key}` : "";
+}
+
+export function sourceRuleKey(source: string): string {
+  const key = normalizeNewsSoundSourceKey(source);
+  return key ? `src:${key}` : "";
+}
+
+export function activeNewsSoundRuleKeys(prefs: NewsSoundPrefs): string[] {
+  if (!prefs.enabled) return [];
+  const keys: string[] = [];
+  for (const ch of prefs.channels) {
+    const key = channelRuleKey(ch);
+    if (key) keys.push(key);
+  }
+  for (const src of prefs.sources) {
+    const key = sourceRuleKey(src);
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
+export function matchingNewsSoundRuleKeys(
+  item: Pick<NewsItem, "channels" | "source">,
+  prefs: NewsSoundPrefs,
+): string[] {
+  if (!hasActiveNewsSoundRules(prefs)) return [];
+  const matched: string[] = [];
+  const srcKey = normalizeNewsSoundSourceKey(item.source);
+  if (srcKey && prefs.sources.includes(srcKey)) {
+    matched.push(`src:${srcKey}`);
+  }
+  if (prefs.channels.length > 0 && Array.isArray(item.channels)) {
+    for (const channel of item.channels) {
+      const chKey = normalizeNewsSoundChannelKey(channel);
+      if (chKey && prefs.channels.includes(chKey)) {
+        const rule = `ch:${chKey}`;
+        if (!matched.includes(rule)) matched.push(rule);
+      }
+    }
+  }
+  return matched;
+}
+
 export function shouldPlayNewsSound(
   item: Pick<NewsItem, "channels" | "source">,
   prefs: NewsSoundPrefs,
 ): boolean {
-  if (!hasActiveNewsSoundRules(prefs)) return false;
-  const sourceKey = normalizeNewsSoundSourceKey(item.source);
-  if (sourceKey && prefs.sources.includes(sourceKey)) return true;
-  if (prefs.channels.length > 0 && Array.isArray(item.channels)) {
-    for (const channel of item.channels) {
-      const channelKey = normalizeNewsSoundChannelKey(channel);
-      if (channelKey && prefs.channels.includes(channelKey)) return true;
+  return matchingNewsSoundRuleKeys(item, prefs).length > 0;
+}
+
+export type NewsSoundWatermarkState = {
+  /** Per-rule subscription start timestamp in server UTC ms (key: "ch:<ch>" | "src:<src>"). */
+  ruleStarts: Record<string, number>;
+  /** Per-rule dedup keys already present in the feed when that rule was first armed. */
+  ruleBaselines: Record<string, string[]>;
+  /** Browser UTC ms of the last active leader heartbeat/fetch/unload (for live handover detection). */
+  lastActiveAt: number;
+};
+
+export function emptyNewsSoundWatermarkState(): NewsSoundWatermarkState {
+  return { ruleStarts: {}, ruleBaselines: {}, lastActiveAt: 0 };
+}
+
+export function parseNewsSoundWatermarkState(raw: unknown): NewsSoundWatermarkState {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return emptyNewsSoundWatermarkState();
+  }
+  const input = raw as Record<string, unknown>;
+  const ruleStarts: Record<string, number> = {};
+  if (input.ruleStarts && typeof input.ruleStarts === "object" && !Array.isArray(input.ruleStarts)) {
+    for (const [key, value] of Object.entries(input.ruleStarts as Record<string, unknown>)) {
+      if ((key.startsWith("ch:") || key.startsWith("src:")) && typeof value === "number" && Number.isFinite(value) && value > 0) {
+        ruleStarts[key] = value;
+      }
     }
   }
-  return false;
+  const ruleBaselines: Record<string, string[]> = {};
+  if (input.ruleBaselines && typeof input.ruleBaselines === "object" && !Array.isArray(input.ruleBaselines)) {
+    for (const [key, value] of Object.entries(input.ruleBaselines as Record<string, unknown>)) {
+      if (key in ruleStarts) {
+        ruleBaselines[key] = parsePlayedKeys(value, NEWS_SOUND_MAX_RULE_BASELINE_ENTRIES);
+      }
+    }
+  }
+  const lastActiveAt =
+    typeof input.lastActiveAt === "number" && Number.isFinite(input.lastActiveAt) && input.lastActiveAt > 0
+      ? input.lastActiveAt
+      : 0;
+  return { ruleStarts, ruleBaselines, lastActiveAt };
+}
+
+export function pruneWatermarkStateForPrefs(
+  state: NewsSoundWatermarkState,
+  prefs: NewsSoundPrefs,
+): NewsSoundWatermarkState {
+  const active = new Set(activeNewsSoundRuleKeys(prefs));
+  const ruleStarts: Record<string, number> = {};
+  const ruleBaselines: Record<string, string[]> = {};
+  for (const key of active) {
+    if (key in state.ruleStarts) {
+      ruleStarts[key] = state.ruleStarts[key];
+      if (state.ruleBaselines[key]?.length) {
+        ruleBaselines[key] = state.ruleBaselines[key];
+      }
+    }
+  }
+  return { ruleStarts, ruleBaselines, lastActiveAt: state.lastActiveAt };
 }
 
 /**
@@ -212,20 +316,26 @@ export function mergePlayedKeys(
 export function selectAlertableNewsItems({
   items,
   prefs,
+  ruleStarts,
+  ruleBaselines,
   baselineKeys,
   playedKeys,
   monitorStartedAt,
   now = Date.now(),
-  maxAlertAgeMs = NEWS_SOUND_MAX_ALERT_AGE_MS,
+  maxIngestLagMs = NEWS_SOUND_MAX_INGEST_LAG_MS,
+  maxDeliveryAgeMs = NEWS_SOUND_MAX_DELIVERY_AGE_MS,
   baselineGraceMs = NEWS_SOUND_BASELINE_GRACE_MS,
 }: {
   items: readonly NewsItem[];
   prefs: NewsSoundPrefs;
+  ruleStarts?: Readonly<Record<string, number>>;
+  ruleBaselines?: Readonly<Record<string, ReadonlySet<string> | readonly string[]>>;
   baselineKeys?: ReadonlySet<string>;
   playedKeys: ReadonlySet<string>;
-  monitorStartedAt: number;
+  monitorStartedAt?: number;
   now?: number;
-  maxAlertAgeMs?: number;
+  maxIngestLagMs?: number;
+  maxDeliveryAgeMs?: number;
   baselineGraceMs?: number;
 }): {
   alertable: NewsItem[];
@@ -234,21 +344,44 @@ export function selectAlertableNewsItems({
   const alertable: NewsItem[] = [];
   const alertableKeys: string[] = [];
   const batchAlerted = new Set<string>();
-  const minPublishedAt = Math.max(now - maxAlertAgeMs, monitorStartedAt - baselineGraceMs);
+
+  const isInRuleBaseline = (ruleKey: string, keys: readonly string[]): boolean => {
+    if (baselineKeys && keys.some((key) => baselineKeys.has(key))) return true;
+    const entry = ruleBaselines?.[ruleKey];
+    if (!entry) return false;
+    if (entry instanceof Set) return keys.some((key) => entry.has(key));
+    return keys.some((key) => (entry as readonly string[]).includes(key));
+  };
 
   for (const item of items) {
     const keys = newsSoundDedupKeys(item);
     if (!keys.length) continue;
-    if (keys.some((key) => playedKeys.has(key) || baselineKeys?.has(key) || batchAlerted.has(key))) {
-      continue;
-    }
+    if (keys.some((key) => playedKeys.has(key) || batchAlerted.has(key))) continue;
 
-    if (!Number.isFinite(item.publishedAt)) continue;
-    // Reject historical or backfilled items older than the subscription start or max live age.
-    if (item.publishedAt < minPublishedAt) continue;
-    // Only record keys for items that actually match and trigger an alert so live items whose
-    // channels are enriched seconds later (e.g. WS main -> MCP main+binance) can still ring once.
-    if (!shouldPlayNewsSound(item, prefs)) continue;
+    if (!Number.isFinite(item.publishedAt) || !Number.isFinite(item.receivedAt)) continue;
+    // Reject ancient gap-fill backfills and stale sleeping-tab wakeups while allowing normal
+    // slow polling intervals (e.g. 120s tier2/tier3) and delayed ApeWire arrivals (e.g. 65s).
+    if (item.receivedAt - item.publishedAt > maxIngestLagMs) continue;
+    if (now - item.receivedAt > maxDeliveryAgeMs) continue;
+
+    // Only record keys for items that match an armed rule so live items whose channels are
+    // enriched seconds later (e.g. WS main -> MCP main+tier2) can still ring once.
+    const matchedRules = matchingNewsSoundRuleKeys(item, prefs);
+    if (!matchedRules.length) continue;
+
+    let qualified = false;
+    for (const ruleKey of matchedRules) {
+      const ruleStartAt = ruleStarts ? ruleStarts[ruleKey] : monitorStartedAt;
+      if (typeof ruleStartAt !== "number" || !Number.isFinite(ruleStartAt)) continue;
+      if (isInRuleBaseline(ruleKey, keys)) continue;
+      // Server first-ingest must occur at or after this rule was armed, and publish time must
+      // not predate the rule's start (rejecting pre-open historical backfills like 90s old items).
+      if (item.receivedAt < ruleStartAt) continue;
+      if (item.publishedAt < ruleStartAt - baselineGraceMs) continue;
+      qualified = true;
+      break;
+    }
+    if (!qualified) continue;
 
     for (const key of keys) batchAlerted.add(key);
     alertable.push(item);

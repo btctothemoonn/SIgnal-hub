@@ -55,7 +55,8 @@ export function reconcileEqnNewsPush(store: Store, now = Date.now(), path = getD
         const item = store.get(id);
         if (!item || blocked.has(eqnSourceKey(item.source))) continue;
         const event = qualify(item, now);
-        if (event && !seen.get(event.id) && !store.aliasesFor(item.id).some(alias => seen.get(prefix + alias))) outbox.appendEvent(event);
+        const aliases = item.aliases ?? [];
+        if (event && !seen.get(event.id) && !aliases.some(alias => seen.get(prefix + alias))) outbox.appendEvent(event);
       }
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }

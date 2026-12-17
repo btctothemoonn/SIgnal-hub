@@ -24,7 +24,11 @@ const now = Date.now();
 const row = { time: now, title: "Listing 龙虾", source: "binance", coins: ["龙虾"], body: "Listing 龙虾" };
 const save = (value, origin = "mcp") => store.upsert(normalizeEqnNews(value, origin, now));
 const source = createNewsPushSource(env);
-const flush = () => reconcileEqnNewsPush({ ...store, feed() { throw new Error("push must not page through UI feed"); } }, now, briefDb);
+const flush = () => reconcileEqnNewsPush({
+  ...store,
+  feed() { throw new Error("push must not page through UI feed"); },
+  aliasesFor() { throw new Error("push should reuse aliases already loaded by store.get"); },
+}, now, briefDb);
 try {
   save({ ...row, no: 1, title: "ordinary", body: "ordinary" });
   save({ ...row, no: 2, time: now - EQN_PUSH_TTL_MS });

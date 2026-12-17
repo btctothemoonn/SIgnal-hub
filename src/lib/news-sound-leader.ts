@@ -89,6 +89,7 @@ export function createNewsSoundCoordinator({
   setIntervalFn = (fn: () => void, ms: number) => globalThis.setInterval(fn, ms),
   clearIntervalFn = (id: unknown) => globalThis.clearInterval(id as ReturnType<typeof setInterval>),
   onLeaderChange,
+  onLeaseRenew,
   onRemotePlayed,
   onRemotePrefsChange,
   onRemoteStreamUpdate,
@@ -102,6 +103,7 @@ export function createNewsSoundCoordinator({
   setIntervalFn?: (fn: () => void, ms: number) => unknown;
   clearIntervalFn?: (id: unknown) => void;
   onLeaderChange?: (leader: boolean) => void;
+  onLeaseRenew?: () => void;
   onRemotePlayed?: (keys: string[]) => void;
   onRemotePrefsChange?: () => void;
   onRemoteStreamUpdate?: () => void;
@@ -191,6 +193,7 @@ export function createNewsSoundCoordinator({
       const won = !verified || verified.tabId === tabId;
       setLeaderState(won);
       if (won) {
+        onLeaseRenew?.();
         post({ type: "leader-claim", tabId, unlocked, expiresAt: nextLease.expiresAt });
       }
       return won;

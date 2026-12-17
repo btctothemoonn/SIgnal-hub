@@ -7,20 +7,29 @@ import {
   type NewsAudioController,
 } from "./news-sound-audio.ts";
 import {
+  activeNewsSoundRuleKeys,
   createSoundCoalescer,
   DEFAULT_NEWS_SOUND_PREFS,
+  emptyNewsSoundWatermarkState,
   hasActiveNewsSoundRules,
   NEWS_SOUND_BROADCAST_CHANNEL,
+  NEWS_SOUND_HANDOVER_GRACE_MS,
   NEWS_SOUND_MAX_PLAYED_ENTRIES,
+  NEWS_SOUND_MAX_RULE_BASELINE_ENTRIES,
   NEWS_SOUND_PREFS_KEY,
+  NEWS_SOUND_STATE_KEY,
   newsSoundDedupKeys,
   newsStreamReconnectDelay,
   parseNewsSoundPrefs,
+  parseNewsSoundWatermarkState,
+  parsePlayedKeys,
+  pruneWatermarkStateForPrefs,
   selectAlertableNewsItems,
   setNewsSoundMasterEnabled,
   toggleNewsSoundChannel,
   toggleNewsSoundSource,
   type NewsSoundPrefs,
+  type NewsSoundWatermarkState,
   type SoundCoalescer,
 } from "./news-sound-config.ts";
 import {
@@ -87,13 +96,6 @@ function prefsEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
   );
 }
 
-function hasAddedSoundRule(previous: NewsSoundPrefs, next: NewsSoundPrefs): boolean {
-  if (!previous.enabled && next.enabled) return true;
-  if (next.channels.some((channel) => !previous.channels.includes(channel))) return true;
-  if (next.sources.some((source) => !previous.sources.includes(source))) return true;
-  return false;
-}
-
 function loadPrefsFromStorage(storage: StorageLike | null): NewsSoundPrefs {
   if (!storage) return DEFAULT_NEWS_SOUND_PREFS;
   try {
@@ -110,6 +112,26 @@ function savePrefsToStorage(storage: StorageLike | null, prefs: NewsSoundPrefs):
   if (!storage) return;
   try {
     storage.setItem(NEWS_SOUND_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Storage quota or privacy mode errors are non-fatal.
+  }
+}
+
+function loadWatermarkFromStorage(storage: StorageLike | null): NewsSoundWatermarkState {
+  if (!storage) return emptyNewsSoundWatermarkState();
+  try {
+    const raw = storage.getItem(NEWS_SOUND_STATE_KEY);
+    if (!raw) return emptyNewsSoundWatermarkState();
+    return parseNewsSoundWatermarkState(JSON.parse(raw));
+  } catch {
+    return emptyNewsSoundWatermarkState();
+  }
+}
+
+function saveWatermarkToStorage(storage: StorageLike | null, state: NewsSoundWatermarkState): void {
+  if (!storage) return;
+  try {
+    storage.setItem(NEWS_SOUND_STATE_KEY, JSON.stringify(state));
   } catch {
     // Storage quota or privacy mode errors are non-fatal.
   }
@@ -150,13 +172,10 @@ class NewsSoundRuntime {
   private fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
   private fetchController: AbortController | null = null;
   private fetchInFlight = false;
-  private pendingIncrementalFetch = false;
-  private pendingRebaseline = false;
-  private baselineReady = false;
-  private monitorStartedAt = 0;
+  private pendingFetch = false;
 
-  /** Keys observed on the initial baseline fetch (never sound, even if enriched later). */
-  private readonly baselineKeys = new Set<string>();
+  /** Per-rule subscription start timestamps (server UTC ms) and initial baselines, persisted across handovers. */
+  private watermark: NewsSoundWatermarkState = emptyNewsSoundWatermarkState();
   /** Keys already sounded (persisted in localStorage and synced across tabs). */
   private readonly playedKeys = new Set<string>();
   /** Keys matched while audio was locked in this tab (do not replay stale alerts on unlock). */
@@ -204,6 +223,11 @@ class NewsSoundRuntime {
         this.isLeader = leader;
         this.syncStreamAndMonitor();
         this.emitSnapshot();
+      },
+      onLeaseRenew: () => {
+        if (this.monitorRunning && Object.keys(this.watermark.ruleStarts).length > 0) {
+          this.touchWatermarkActivity();
+        }
       },
       onRemotePlayed: (keys) => {
         this.rememberPlayedKeys(keys);
@@ -265,18 +289,20 @@ class NewsSoundRuntime {
     }
   }
 
+  private persistWatermark() {
+    saveWatermarkToStorage(getBrowserStorage(), this.watermark);
+  }
+
+  private touchWatermarkActivity() {
+    this.watermark = { ...this.watermark, lastActiveAt: Date.now() };
+    this.persistWatermark();
+  }
+
   private rememberPlayedKeys(keys: readonly string[]) {
     for (const key of keys) {
       if (key) this.playedKeys.add(key);
     }
     trimKeySet(this.playedKeys);
-  }
-
-  private rememberBaselineKeys(keys: readonly string[]) {
-    for (const key of keys) {
-      if (key) this.baselineKeys.add(key);
-    }
-    trimKeySet(this.baselineKeys);
   }
 
   private rememberLockedSuppressedKeys(keys: readonly string[]) {
@@ -298,13 +324,26 @@ class NewsSoundRuntime {
     this.coordinator?.setUnlocked(this.isMonitorActive() && this.audioState === "unlocked");
   }
 
+  private pruneWatermarkForCurrentPrefs(persist: boolean) {
+    const pruned = pruneWatermarkStateForPrefs(this.watermark, this.prefs);
+    const prevKeys = Object.keys(this.watermark.ruleStarts);
+    const nextKeys = Object.keys(pruned.ruleStarts);
+    if (
+      prevKeys.length !== nextKeys.length ||
+      prevKeys.some((key) => !(key in pruned.ruleStarts))
+    ) {
+      this.watermark = { ...pruned, lastActiveAt: nextKeys.length > 0 ? Date.now() : 0 };
+      if (persist) this.persistWatermark();
+    }
+  }
+
   private reloadPrefsFromStorage() {
     const next = loadPrefsFromStorage(getBrowserStorage());
     if (prefsEqual(next, this.prefs)) return;
-    const previous = this.prefs;
     this.prefs = next;
-    const addedRule = hasAddedSoundRule(previous, next);
-    this.syncCoordinatorState(addedRule);
+    // Prune disabled rules from watermark while preserving existing armed rules' start times.
+    this.pruneWatermarkForCurrentPrefs(this.isLeader);
+    this.syncCoordinatorState();
     this.emitPrefs();
     this.emitSnapshot();
   }
@@ -328,6 +367,9 @@ class NewsSoundRuntime {
   };
 
   private readonly handlePageUnload = () => {
+    if (this.monitorRunning && Object.keys(this.watermark.ruleStarts).length > 0) {
+      this.touchWatermarkActivity();
+    }
     this.coordinator?.setActive(false);
     this.closeEventSourceImmediately();
   };
@@ -341,14 +383,14 @@ class NewsSoundRuntime {
       clearTimeout(this.streamCloseTimer);
       this.streamCloseTimer = null;
     }
-    this.syncCoordinatorState(false);
+    this.syncCoordinatorState();
     return () => {
       this.feedListeners.delete(listener);
       if (!this.isStreamNeeded() && this.streamCloseTimer === null) {
         this.streamCloseTimer = setTimeout(() => {
           this.streamCloseTimer = null;
           if (!this.isStreamNeeded()) {
-            this.syncCoordinatorState(false);
+            this.syncCoordinatorState();
           }
         }, SSE_CLOSE_GRACE_MS);
       }
@@ -365,7 +407,7 @@ class NewsSoundRuntime {
 
     const dispatchUpdate = () => {
       for (const listener of this.feedListeners) listener();
-      if (this.monitorRunning) this.handleMonitorStreamSignal();
+      if (this.monitorRunning) void this.fetchLatest();
       this.coordinator?.broadcastStreamUpdate();
     };
 
@@ -425,7 +467,7 @@ class NewsSoundRuntime {
       clearTimeout(this.monitorTeardownTimer);
       this.monitorTeardownTimer = null;
     }
-    this.syncCoordinatorState(false);
+    this.syncCoordinatorState();
 
     return () => {
       this.monitorRefCount = Math.max(0, this.monitorRefCount - 1);
@@ -433,24 +475,24 @@ class NewsSoundRuntime {
         this.monitorTeardownTimer = setTimeout(() => {
           this.monitorTeardownTimer = null;
           if (this.monitorRefCount === 0) {
-            this.syncCoordinatorState(false);
+            this.syncCoordinatorState();
           }
         }, MONITOR_TEARDOWN_GRACE_MS);
       }
     };
   }
 
-  private syncCoordinatorState(addedRule: boolean) {
+  private syncCoordinatorState() {
     const needed = this.isStreamNeeded();
     if (!this.isMonitorActive()) {
       this.missedWhileLocked = false;
     }
     this.syncCoordinatorPreference();
     this.coordinator?.setActive(needed);
-    this.syncStreamAndMonitor(addedRule);
+    this.syncStreamAndMonitor();
   }
 
-  private syncStreamAndMonitor(addedRule = false) {
+  private syncStreamAndMonitor() {
     const needed = this.isStreamNeeded();
     const monitorActive = this.isMonitorActive();
 
@@ -475,39 +517,42 @@ class NewsSoundRuntime {
 
     if (!this.monitorRunning) {
       this.monitorRunning = true;
-      this.baselineReady = false;
-      this.pendingIncrementalFetch = false;
-      this.pendingRebaseline = false;
-      this.baselineKeys.clear();
+      this.pendingFetch = false;
       this.lockedSuppressedKeys.clear();
-      this.monitorStartedAt = Date.now();
       this.rememberPlayedKeys(this.coordinator?.readPlayedKeys() ?? []);
-      void this.fetchLatest(true);
+
+      // On live handover from a recently active leader tab, inherit per-rule subscription start
+      // timestamps and initial baselines so in-flight or soon-to-be-enriched news is never lost.
+      // On cold start (all tabs were closed), start fresh so historical items stay silent.
+      const saved = loadWatermarkFromStorage(getBrowserStorage());
+      const isLiveHandover =
+        saved.lastActiveAt > 0 && Date.now() - saved.lastActiveAt <= NEWS_SOUND_HANDOVER_GRACE_MS;
+      this.watermark = isLiveHandover
+        ? pruneWatermarkStateForPrefs(saved, this.prefs)
+        : emptyNewsSoundWatermarkState();
+      if (isLiveHandover && Object.keys(this.watermark.ruleStarts).length > 0) {
+        this.touchWatermarkActivity();
+      }
+
+      void this.fetchLatest();
 
       // Background-safe fallback poll only when SSE is disconnected.
       this.fallbackPollTimer = setInterval(() => {
         if (!this.streamConnected) {
-          void this.fetchLatest(!this.baselineReady);
+          void this.fetchLatest();
         }
       }, FALLBACK_POLL_MS);
-    } else if (addedRule) {
-      // Newly armed channel/source baselines current items silently so prior history does not ring.
-      this.baselineReady = false;
-      if (this.fetchInFlight) {
-        this.pendingRebaseline = true;
-      } else {
-        void this.fetchLatest(true);
+    } else {
+      // Already running as leader: prune removed rules and trigger a fetch if any newly added
+      // rule still needs its own independent baseline without touching existing armed rules.
+      this.pruneWatermarkForCurrentPrefs(true);
+      const hasUnarmed = activeNewsSoundRuleKeys(this.prefs).some(
+        (key) => !(key in this.watermark.ruleStarts),
+      );
+      if (hasUnarmed) {
+        void this.fetchLatest();
       }
     }
-  }
-
-  private handleMonitorStreamSignal() {
-    if (!this.monitorRunning) return;
-    if (!this.baselineReady) {
-      if (!this.fetchInFlight) void this.fetchLatest(true);
-      return;
-    }
-    void this.fetchLatest(false);
   }
 
   private stopMonitorFeed() {
@@ -521,16 +566,13 @@ class NewsSoundRuntime {
       this.fetchController = null;
     }
     this.fetchInFlight = false;
-    this.pendingIncrementalFetch = false;
-    this.pendingRebaseline = false;
-    this.baselineReady = false;
+    this.pendingFetch = false;
   }
 
-  private async fetchLatest(isBaseline: boolean): Promise<void> {
+  private async fetchLatest(): Promise<void> {
     if (!this.isLeader || !this.isMonitorActive()) return;
     if (this.fetchInFlight) {
-      if (isBaseline) this.pendingRebaseline = true;
-      else this.pendingIncrementalFetch = true;
+      this.pendingFetch = true;
       return;
     }
     this.fetchInFlight = true;
@@ -545,6 +587,7 @@ class NewsSoundRuntime {
       if (!response.ok || controller.signal.aborted) return;
       const data = (await response.json()) as NewsFeed;
       if (controller.signal.aborted || !Array.isArray(data?.items)) return;
+      if (!this.isLeader || !this.isMonitorActive()) return;
 
       const serverNow =
         typeof data.serverTime === "number" && Number.isFinite(data.serverTime)
@@ -554,45 +597,66 @@ class NewsSoundRuntime {
       const latestPersisted = this.coordinator?.readPlayedKeys() ?? [];
       this.rememberPlayedKeys(latestPersisted);
 
-      if (isBaseline || !this.baselineReady) {
-        for (const item of data.items) {
-          this.rememberBaselineKeys(newsSoundDedupKeys(item));
+      const activeRules = activeNewsSoundRuleKeys(this.prefs);
+      const unarmedRules = activeRules.filter((key) => !(key in this.watermark.ruleStarts));
+      const hasArmedRules = activeRules.length > unarmedRules.length;
+
+      // 1) Evaluate live items against all already-armed rules using each rule's own start time
+      //    and baseline. Newly added unarmed rules are skipped here and baselined in step 2.
+      if (hasArmedRules) {
+        const suppressed =
+          this.lockedSuppressedKeys.size > 0
+            ? new Set<string>([...this.playedKeys, ...this.lockedSuppressedKeys])
+            : this.playedKeys;
+
+        const { alertable, alertableKeys } = selectAlertableNewsItems({
+          items: data.items,
+          prefs: this.prefs,
+          ruleStarts: this.watermark.ruleStarts,
+          ruleBaselines: this.watermark.ruleBaselines,
+          playedKeys: suppressed,
+          now: serverNow,
+        });
+
+        if (alertable.length > 0) {
+          if (this.audio?.getState() === "unlocked") {
+            const claimed = this.coordinator
+              ? this.coordinator.claimPlayedKeys(alertableKeys)
+              : alertableKeys;
+            this.rememberPlayedKeys(alertableKeys);
+            if (claimed.length > 0) {
+              this.coalescer?.trigger();
+            }
+          } else {
+            this.rememberLockedSuppressedKeys(alertableKeys);
+            this.missedWhileLocked = true;
+            this.emitSnapshot();
+          }
         }
-        this.monitorStartedAt = serverNow;
-        this.baselineReady = true;
-        return;
       }
 
-      if (!this.isLeader || !this.isMonitorActive()) return;
-
-      const suppressed =
-        this.lockedSuppressedKeys.size > 0
-          ? new Set<string>([...this.playedKeys, ...this.lockedSuppressedKeys])
-          : this.playedKeys;
-
-      const { alertable, alertableKeys } = selectAlertableNewsItems({
-        items: data.items,
-        prefs: this.prefs,
-        baselineKeys: this.baselineKeys,
-        playedKeys: suppressed,
-        monitorStartedAt: this.monitorStartedAt,
-        now: serverNow,
-      });
-
-      if (!alertable.length) return;
-
-      if (this.audio?.getState() === "unlocked") {
-        const claimed = this.coordinator
-          ? this.coordinator.claimPlayedKeys(alertableKeys)
-          : alertableKeys;
-        this.rememberPlayedKeys(alertableKeys);
-        if (claimed.length > 0) {
-          this.coalescer?.trigger();
+      // 2) Arm any newly enabled rules independently with the current feed as THEIR OWN baseline,
+      //    leaving previously armed rules' start times and baselines completely untouched.
+      if (unarmedRules.length > 0) {
+        const snapshotKeys: string[] = [];
+        for (const item of data.items) {
+          snapshotKeys.push(...newsSoundDedupKeys(item));
         }
-      } else {
-        this.rememberLockedSuppressedKeys(alertableKeys);
-        this.missedWhileLocked = true;
-        this.emitSnapshot();
+        const boundedBaseline = parsePlayedKeys(snapshotKeys, NEWS_SOUND_MAX_RULE_BASELINE_ENTRIES);
+        const nextStarts = { ...this.watermark.ruleStarts };
+        const nextBaselines = { ...this.watermark.ruleBaselines };
+        for (const ruleKey of unarmedRules) {
+          nextStarts[ruleKey] = serverNow;
+          nextBaselines[ruleKey] = boundedBaseline;
+        }
+        this.watermark = {
+          ruleStarts: nextStarts,
+          ruleBaselines: nextBaselines,
+          lastActiveAt: Date.now(),
+        };
+        this.persistWatermark();
+      } else if (hasArmedRules) {
+        this.touchWatermarkActivity();
       }
     } catch {
       // Transient network or abort errors are ignored; next SSE/poll recovers cleanly.
@@ -601,15 +665,9 @@ class NewsSoundRuntime {
         this.fetchController = null;
       }
       this.fetchInFlight = false;
-      if (this.isLeader && this.isMonitorActive()) {
-        if (this.pendingRebaseline) {
-          this.pendingRebaseline = false;
-          this.pendingIncrementalFetch = false;
-          void this.fetchLatest(true);
-        } else if (this.pendingIncrementalFetch) {
-          this.pendingIncrementalFetch = false;
-          void this.fetchLatest(false);
-        }
+      if (this.pendingFetch && this.isLeader && this.isMonitorActive()) {
+        this.pendingFetch = false;
+        void this.fetchLatest();
       }
     }
   }
@@ -645,13 +703,21 @@ class NewsSoundRuntime {
   private commitPrefs(next: NewsSoundPrefs, unlockIfActive = false) {
     this.ensureInitialized();
     const normalized = prefsEqual(next, DEFAULT_NEWS_SOUND_PREFS) ? DEFAULT_NEWS_SOUND_PREFS : next;
-    const previous = this.prefs;
-    const addedRule = hasAddedSoundRule(previous, normalized);
     this.prefs = normalized;
     savePrefsToStorage(getBrowserStorage(), normalized);
+    // Remove disabled rules from persisted watermark so re-enabling them later baselines fresh,
+    // while keeping untouched enabled rules' original start times intact.
+    const storedWatermark = loadWatermarkFromStorage(getBrowserStorage());
+    const pruned = pruneWatermarkStateForPrefs(storedWatermark, normalized);
+    this.watermark = {
+      ...pruned,
+      lastActiveAt: Object.keys(pruned.ruleStarts).length > 0 ? storedWatermark.lastActiveAt : 0,
+    };
+    saveWatermarkToStorage(getBrowserStorage(), this.watermark);
+
     this.coordinator?.broadcastPrefsChanged();
     const nowActive = hasActiveNewsSoundRules(normalized);
-    this.syncCoordinatorState(addedRule);
+    this.syncCoordinatorState();
     this.emitPrefs();
     this.emitSnapshot();
     if (unlockIfActive && nowActive && this.audio?.getState() === "locked") {

@@ -64,6 +64,7 @@ export function openEqnNewsStore(path = eqnNewsDbPath(), options: { busyTimeoutM
     CREATE TABLE IF NOT EXISTS eqn_news_channels(id TEXT NOT NULL REFERENCES eqn_news(id) ON DELETE CASCADE, channel TEXT NOT NULL, PRIMARY KEY(id,channel));
     CREATE INDEX IF NOT EXISTS eqn_news_channels_channel ON eqn_news_channels(channel,id);
     CREATE TABLE IF NOT EXISTS eqn_news_alias(alias TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES eqn_news(id) ON DELETE CASCADE);
+    CREATE INDEX IF NOT EXISTS eqn_news_alias_id_alias ON eqn_news_alias(id, alias);
     CREATE TABLE IF NOT EXISTS eqn_news_state(key TEXT PRIMARY KEY, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS eqn_news_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS eqn_news_status_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0);
