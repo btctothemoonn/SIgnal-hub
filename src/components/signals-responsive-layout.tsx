@@ -10,7 +10,7 @@ import {
 import { AlphaSummaryCard } from "@/components/alpha-summary-card";
 import { StocksHynixPremiumCurve } from "@/components/stocks-hynix-premium-curve";
 import { UnifiedNewsPanel } from "@/components/unified-news-panel";
-import { SIGNAL_FEED_REVEAL_EVENT } from "@/lib/signal-feed-locate";
+import { SIGNAL_FEED_LOCATE_CANCEL_EVENT, SIGNAL_FEED_REVEAL_EVENT } from "@/lib/signal-feed-locate";
 import type { TwitterDashboardSnapshot } from "@/lib/6551-twitter";
 import {
   reduceSignalMobilePanelScroll,
@@ -108,6 +108,8 @@ export function SignalsResponsiveLayout({
     }
 
     if (previousPanel === "summary") return;
+    // Also covers swiping across: the feed's locate task stops here.
+    window.dispatchEvent(new CustomEvent(SIGNAL_FEED_LOCATE_CANCEL_EVENT));
     mobileReturnScrollYRef.current = window.scrollY;
     mobilePagerRef.current?.scrollIntoView({
       behavior: "auto",
@@ -116,6 +118,8 @@ export function SignalsResponsiveLayout({
   }, [activeMobilePanel, isDesktop]);
 
   const showMobilePanel = useCallback((panel: SignalMobilePanel) => {
+    // Leaving the feed: a pending summary jump must not scroll the page again.
+    if (panel !== "feed") window.dispatchEvent(new CustomEvent(SIGNAL_FEED_LOCATE_CANCEL_EVENT));
     const scroller = mobileScrollerRef.current;
     const clientWidth = scroller?.clientWidth ?? 0;
     let nextScrollState = reduceSignalMobilePanelScroll(

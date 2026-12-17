@@ -319,7 +319,7 @@ export function buildSignalSummaryPrompt({ period, items, previousEvents = [], p
 - stocks 为股票观点，crypto 为币圈观点；分别按标的名称或代码分组，同一标的只出现一次。每个标的包含 target 和 opinions，每条 opinions 只包含 author、view 和 sourceIds。
 - 每条消息分层提供：text 只是外层作者（author）本人写的正文，可能为空；referenced 是外层引用（relation=quote）或回复（relation=reply）的另一条原帖，其作者是 referenced.author，正文是 referenced.text。translation 只翻译外层 text。
 - author 必须是实际写下该看法的博主或来源：看法出自外层 text 时用外层 author；出自 referenced.text 时用 referenced.author（即使与外层作者是同一人）。X 使用显示名称，不使用账号 ID 或链接中的 @username，Telegram 使用频道名。view 只写该来源对本标的的看法。
-- sourceIds 必须指向写下这段看法的那一层：外层正文用该消息的 id，referenced 原帖用 referenced.id（没有 referenced.id 时才用外层 id）；逐字复制，不要创造 id，也不要把 id 写进 view 或 headline。最新的放最前，1–4 条，第一条必须是最能代表这条看法的原文。同一博主对同一标的的多条消息合并，一个博主涉及多个标的时分别归类，保留不同博主的分歧。
+- sourceIds 必须指向写下这段看法的那一层：外层正文用该消息的 id，referenced 原帖用 referenced.id（没有 referenced.id 时才用外层 id）；逐字复制，不要创造 id，也不要把 id 写进 view 或 headline。1–4 条：第一条放最能代表这条看法的原文（点署名会跳到它），其余按时间从新到旧。同一博主对同一标的的多条消息合并，一个博主涉及多个标的时分别归类，保留不同博主的分歧。
 - 依据 authorUsername 或来源链接判断是否同一博主；显示名称相同的不同账号分别保留观点。
 - 不把转发、引用、回复、新闻播报自动当成外层作者认可的观点；外层只有表情、链接或简短附和时，不要把 referenced 的内容归给外层作者。原文没有可归属的标的看法时不要编造博主意见。无相关标的观点的分类返回 []；仅宏观或行业看法而无具体标的时放入 headline，不要强行归属。
 - events 只用于内部来源证据和连续性跟踪，不是额外的展示模块；标的观点与事件分别据原文提炼，不能为了填写事件而删掉已有的标的观点。

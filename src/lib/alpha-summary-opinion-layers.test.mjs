@@ -102,17 +102,20 @@ test("several sources keep the model's order, author-matching ones first, ids fr
   const [mixed] = bind([{ author: "Wayne Liang", view: "v", sourceIds: ["x:2133234095446761880", "x:2133235830596714987"] }]);
   assert.deepEqual(mixed.sources.map((source) => source.id), ["x:2133235830596714987", "x:2133234095446761880"], "the default click goes to the author's own words");
   const [unknown] = bind([{ author: "Nobody", view: "v", sourceIds: ["x:2132727502393299081"] }]);
-  assert.equal(unknown.sources[0].id, "x:2132727502393299081", "no author match keeps the cited layer");
+  assert.equal(unknown.sources[0].id, "x:2132727502393299081", "no author match keeps the cited post as evidence");
+  assert.equal(unknown.sources[0].authorMismatch, true, "…flagged, so it never becomes Nobody's own link");
 });
 
-test("event source ids that name a referenced post map to the message carrying it", () => {
+test("event source ids that name a referenced post map to the message carrying it; inner progress proof is dropped", () => {
   const mapped = mapReferencedEventSourceIds([
     { title: "t", sourceIds: ["x:2133235830596714987", "x:2133291626474967276", "x:2133234095446761880"], progressProof: { sourceId: "x:2132921309135007854" } },
+    { title: "u", sourceIds: ["x:2133234095446761880"], progressProof: { sourceId: "x:2133234095446761880", quote: "q" } },
     "not an event",
   ], items);
   assert.deepEqual(mapped[0].sourceIds, ["x:2133291626474967276", "x:2133234095446761880"]);
-  assert.equal(mapped[0].progressProof.sourceId, "x:2133142030545228105");
-  assert.equal(mapped[1], "not an event");
+  assert.equal(mapped[0].progressProof, undefined, "an old quoted post is not re-dated to its container");
+  assert.deepEqual(mapped[1].progressProof, { sourceId: "x:2133234095446761880", quote: "q" }, "outer proofs are kept");
+  assert.equal(mapped[2], "not an event");
 });
 
 function period() {
@@ -252,4 +255,31 @@ test("generation binds inner layers end to end, and a version 3 cache is regener
   assert.ok(calls > callsBefore, "the stale version is regenerated");
   assert.equal(refreshed.status, "generated");
   assert.equal(refreshed.summary.stocks[0].opinions[0].sources[0].layer, "reply");
+});
+
+test("a referenced post whose id and link disagree (or point off-platform) gets no id", (t) => {
+  const data = xFixture(t);
+  data.account("KawzInvests");
+  data.channel("macro", "1858640084");
+  data.tweet("KawzInvests", "KawzInvests", "100", "2026-12-17T01:00:00.000Z", "Agree", {
+    id: "2133235830596714987", text: "收盘买", username: "wayneliang", displayName: "Wayne Liang",
+    tweetUrl: status("wayneliang", "999"), relation: "reply",
+  });
+  data.tweet("KawzInvests", "KawzInvests", "101", "2026-12-17T01:01:00.000Z", "Also", {
+    text: "盘前卖", username: "wayneliang", displayName: "Wayne Liang",
+    tweetUrl: "https://evil.example/wayneliang/status/2133235830596714987", relation: "reply",
+  });
+  data.tweet("KawzInvests", "KawzInvests", "102", "2026-12-17T01:02:00.000Z", "Fine", {
+    text: "吃跳空", username: "wayneliang", displayName: "Wayne Liang", tweetUrl: status("wayneliang", "2133235830596714988"), relation: "reply",
+  });
+  data.message("macro", "1858640084", 9268, "2026-12-17T02:30:00.000Z", "Agree with the call", {
+    id: "1858640084:9001", text: "BTC holds 30k first", channelTitle: "macro", channelUsername: "macro", messageUrl: "https://t.me/macro/9002",
+  });
+  const byId = new Map(collectSignalSummaryInput(period(), data.env).items.map((item) => [item.id, item]));
+  assert.equal(byId.get("x:100").context.id, undefined, "numeric id and status URL disagree");
+  assert.equal(byId.get("x:100").context.link, undefined);
+  assert.equal(byId.get("x:101").context.id, undefined, "a status-looking path on another domain");
+  assert.equal(byId.get("x:102").context.id, "x:2133235830596714988", "a missing id is taken from a real status URL");
+  assert.equal(byId.get("telegram:1858640084:9268").context.id, undefined, "Telegram message number and link disagree");
+  assert.equal(byId.get("x:100").context.text, "收盘买", "the words stay available to the model");
 });

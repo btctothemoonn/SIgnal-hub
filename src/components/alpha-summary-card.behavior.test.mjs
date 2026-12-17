@@ -320,6 +320,22 @@ test("opinion authors with bound sources link to the original post; others stay 
   assert.match(html, /@bob[\s\S]*估值仍需观察/);
 });
 
+test("evidence written by somebody else never becomes the author's link", () => {
+  const value = snapshot();
+  value.summary.stocks[0].opinions[0] = {
+    author: "@carol",
+    view: "引用别人的话。",
+    sources: [{ id: "x:2001", link: "https://x.com/alice/status/2001", author: "Alice", authorMismatch: true }],
+  };
+  const html = markup(value);
+  assert.doesNotMatch(html, /<a[^>]*data-summary-opinion-source=[^>]*>@carol<\/a>/, "the name stays plain text");
+  assert.match(html, /<span class="font-medium">@carol<\/span>/);
+  const chip = html.match(/<a[^>]*data-summary-opinion-source-index="1"[^>]*>/)?.[0];
+  assert.ok(chip, "the evidence stays reachable as a numbered link");
+  assert.match(chip, /data-summary-source-author-mismatch="true"/);
+  assert.match(chip, /title="[^"]*Alice（非署名本人，仅作相关证据）"/);
+});
+
 test("clicking an author asks the feed to locate the posts and only opens the link when the feed cannot", () => {
   const priorWindow = globalThis.window;
   const events = new EventTarget();

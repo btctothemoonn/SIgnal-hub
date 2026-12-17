@@ -44,12 +44,24 @@ export type LocateTaskOptions<T> = {
   /** The mounted target, or null while it is still rendering. */
   resolve: () => T | null;
   measure: (target: T) => LocateMeasure;
-  /** Instant scroll by the given number of pixels. */
-  scrollBy: (target: T, delta: number) => void;
+  /**
+   * Instant scroll by the given number of pixels; returns the pixels actually
+   * moved (a scroller at its end moves less, or not at all).
+   */
+  scrollBy: (target: T, delta: number) => number | void;
+  /**
+   * Brings the scrolling container itself on screen when too little of it is
+   * visible to show the target; returns true when it scrolled.
+   */
+  ensureVisible?: (target: T, measured: LocateMeasure) => boolean;
+  /** Last resort once corrections are exhausted or stuck off screen. */
+  fallback?: (target: T) => void;
   /** First moment the target is stably inside the visible region. */
   onSettled: (target: T, outcome: "settled" | "timeout") => void;
   /** The target never mounted (filters changed, data replaced). */
   onMissing?: () => void;
+  /** The target mounted but could not be brought on screen: no highlight. */
+  onFailed?: () => void;
   /** Watching ended (after settling, cancellation or failure). */
   onDone?: () => void;
   schedule?: (callback: () => void) => number;
@@ -61,7 +73,7 @@ export type LocateTaskOptions<T> = {
   stableFrames?: number;
   /** Give up waiting for the target to mount. */
   mountTimeoutMs?: number;
-  /** Highlight anyway (after a last correction) if it never settles. */
+  /** Stop correcting after this long; highlight only if the target is on screen. */
   settleTimeoutMs?: number;
   /** Keep the settled target in place (late media, rows above) this long. */
   holdMs?: number;
@@ -78,11 +90,14 @@ export function startSignalFeedLocateTask<T>(options: LocateTaskOptions<T>): Loc
   const mountTimeoutMs = options.mountTimeoutMs ?? 6000;
   const settleTimeoutMs = options.settleTimeoutMs ?? 2500;
   const holdMs = options.holdMs ?? 2600;
+  const fallbackWaitMs = 400;
   const startedAt = now();
   let mountedAt: number | null = null;
   let settledAt: number | null = null;
+  let fallbackAt: number | null = null;
   let corrections = 0;
   let stable = 0;
+  let stuck = false;
   let lastTop: number | null = null;
   let handle: number | null = null;
   let done = false;
@@ -95,13 +110,25 @@ export function startSignalFeedLocateTask<T>(options: LocateTaskOptions<T>): Loc
     options.onDone?.();
   };
 
+  // Returns true when the page actually moved.
   const correct = (target: T, delta: number) => {
     if (Math.abs(delta) < 1 || corrections >= maxCorrections) return false;
     corrections += 1;
-    options.scrollBy(target, delta);
+    const result = options.scrollBy(target, delta);
+    const moved = typeof result === "number" ? result : delta;
+    if (Math.abs(moved) < 1) {
+      // Every scroller is at its end: further corrections would only spin.
+      stuck = true;
+      return false;
+    }
     stable = 0;
     lastTop = null;
     return true;
+  };
+
+  const settle = (target: T, at: number, outcome: "settled" | "timeout") => {
+    settledAt = at;
+    options.onSettled(target, outcome);
   };
 
   const step = () => {
@@ -124,7 +151,6 @@ export function startSignalFeedLocateTask<T>(options: LocateTaskOptions<T>): Loc
     }
     if (mountedAt === null) mountedAt = at;
     const measured = options.measure(target);
-    const inView = locateTargetInView(measured);
 
     if (settledAt !== null) {
       // Holding: late media or rows above may push the card away; follow it
@@ -133,32 +159,46 @@ export function startSignalFeedLocateTask<T>(options: LocateTaskOptions<T>): Loc
         finish();
         return;
       }
-      if (!inView) correct(target, locateScrollDelta(measured));
+      if (!locateTargetInView(measured)) correct(target, locateScrollDelta(measured));
       handle = schedule(step);
       return;
     }
 
-    const delta = locateScrollDelta(measured);
-    if (Math.abs(delta) > 2 && correct(target, delta)) {
+    if (corrections < maxCorrections && options.ensureVisible?.(target, measured)) {
+      corrections += 1;
+      stable = 0;
+      lastTop = null;
+      stuck = false;
       handle = schedule(step);
       return;
     }
+    const delta = locateScrollDelta(measured);
+    if (Math.abs(delta) > 2 && !stuck && correct(target, delta)) {
+      handle = schedule(step);
+      return;
+    }
+    const inView = locateTargetInView(measured);
     const top = measured.target.top;
+    // Layout moved on its own (media, rows rendering): scrolling may help again.
+    if (lastTop !== null && Math.abs(top - lastTop) > 1) stuck = false;
     stable = inView && lastTop !== null && Math.abs(top - lastTop) <= 1 ? stable + 1 : 0;
     lastTop = top;
     if (inView && stable >= stableFrames) {
-      settledAt = at;
-      options.onSettled(target, "settled");
-    } else if (at - mountedAt > settleTimeoutMs) {
-      // Corrections exhausted or the page never stopped moving: show the
-      // highlight where the card is now rather than never.
-      const remaining = locateScrollDelta(measured);
-      if (Math.abs(remaining) >= 1) {
-        corrections += 1;
-        options.scrollBy(target, remaining);
+      settle(target, at, "settled");
+    } else if (at - mountedAt > settleTimeoutMs || (stuck && !inView) || fallbackAt !== null) {
+      if (inView) {
+        // The page never fully stopped moving, but the card is on screen.
+        settle(target, at, "timeout");
+      } else if (fallbackAt === null && options.fallback) {
+        fallbackAt = at;
+        stuck = false;
+        options.fallback(target);
+      } else if (fallbackAt === null || at - fallbackAt > fallbackWaitMs) {
+        // Never declare success for a card the reader cannot see.
+        options.onFailed?.();
+        finish();
+        return;
       }
-      settledAt = at;
-      options.onSettled(target, "timeout");
     }
     handle = schedule(step);
   };

@@ -105,6 +105,8 @@ export type AlphaSummaryOpinionSource = {
   layer?: "quote" | "reply";
   /** The outer message that shows `id` as its quote/reply block in the feed. */
   container?: { id: string; link: string };
+  /** Evidence written by someone other than the opinion's author: never the author link. */
+  authorMismatch?: true;
 };
 
 export type AlphaSummaryOpinion = {
@@ -360,6 +362,7 @@ function parseCachedOpinionSources(value: unknown): AlphaSummaryOpinionSource[] 
       link,
       ...(author ? { author } : {}),
       ...(layer && containerId && containerLink && containerId !== id ? { layer, container: { id: containerId, link: containerLink } } : {}),
+      ...(record.authorMismatch === true ? { authorMismatch: true as const } : {}),
     });
     if (sources.length >= MAX_OPINION_SOURCES) break;
   }
@@ -419,9 +422,13 @@ function summaryAuthorKey(value: string | undefined) {
   return (value ?? "").normalize("NFKC").trim().replace(/^@+/, "").replace(/\s+/g, " ").toLowerCase();
 }
 
+// A layer without any author data cannot contradict the opinion's author;
+// only a known, different author counts as a mismatch.
 function layerHasAuthor(layer: OpinionSourceLayer, author: string) {
+  const names = [layer.author, layer.authorUsername].map(summaryAuthorKey).filter(Boolean);
+  if (!names.length) return true;
   const key = summaryAuthorKey(author);
-  return Boolean(key) && [layer.author, layer.authorUsername].some((name) => summaryAuthorKey(name) === key);
+  return Boolean(key) && names.includes(key);
 }
 
 type BindableSourceItem = Pick<AlphaSummarySourceItem, "id" | "link"> &
@@ -461,25 +468,31 @@ export function bindAlphaSummaryOpinionSources(
     });
     if (innerLayer) inner.set(innerId!, [...inner.get(innerId!) ?? [], innerLayer]);
   }
-  const choose = (author: string, id: string): OpinionSourceLayer | null => {
+  const own = ({ inner: _quoted, ...layer }: OpinionSourceLayer & { inner: OpinionSourceLayer | null }): OpinionSourceLayer => {
+    void _quoted;
+    return layer;
+  };
+  // 1. A post with exactly this id written by the opinion's author (keeps an
+  //    explicit choice, e.g. a self-quote's inner post).
+  // 2. Otherwise the one post in the same quote relation the author wrote.
+  // 3. Otherwise (no match, or ambiguous) the cited post, flagged as somebody
+  //    else's words so it never becomes the author's own link.
+  const choose = (author: string, id: string): { layer: OpinionSourceLayer; matched: boolean } | null => {
     const message = outer.get(id);
-    if (message) {
-      const { inner: quoted, ...own } = message;
-      if (layerHasAuthor(own, author) || !quoted || !layerHasAuthor(quoted, author)) return own;
-      return quoted;
-    }
-    const containers = inner.get(id);
-    if (!containers?.length) return null;
+    const quotedBy = inner.get(id) ?? [];
     // Input is oldest-first; the newest container is nearest the feed's top.
-    const latest = containers.at(-1)!;
-    if (layerHasAuthor(latest, author)) return latest;
-    const writer = containers.map((layer) => outer.get(layer.container!.id)!).find((message) => layerHasAuthor(message, author));
-    if (writer) {
-      const { inner: _quoted, ...own } = writer;
-      void _quoted;
-      return own;
+    const exact = [...message ? [own(message)] : [], ...[...quotedBy].reverse()];
+    if (!exact.length) return null;
+    const exactMatch = exact.find((layer) => layerHasAuthor(layer, author));
+    if (exactMatch) return { layer: exactMatch, matched: true };
+    const related = new Map<string, OpinionSourceLayer>();
+    if (message?.inner && layerHasAuthor(message.inner, author)) related.set(message.inner.id, message.inner);
+    for (const layer of quotedBy) {
+      const container = outer.get(layer.container!.id);
+      if (container && layerHasAuthor(container, author)) related.set(container.id, own(container));
     }
-    return latest;
+    if (related.size === 1) return { layer: [...related.values()][0], matched: true };
+    return { layer: exact[0], matched: false };
   };
   const publicLayer = ({ authorUsername: _username, ...layer }: OpinionSourceLayer): AlphaSummaryOpinionSource => {
     void _username;
@@ -490,17 +503,17 @@ export function bindAlphaSummaryOpinionSources(
       ...group,
       opinions: group.opinions.map(({ sourceIds, sources: _modelSources, ...opinion }) => {
         void _modelSources;
-        const bound: OpinionSourceLayer[] = [];
+        const bound: { layer: OpinionSourceLayer; matched: boolean }[] = [];
         for (const id of sourceIds ?? []) {
-          const layer = choose(opinion.author, id);
-          if (layer && !bound.some((entry) => entry.id === layer.id)) bound.push(layer);
+          const choice = choose(opinion.author, id);
+          if (choice && !bound.some((entry) => entry.layer.id === choice.layer.id)) bound.push(choice);
         }
         // The default click goes to the first source: the author's own words first.
-        const ordered = [
-          ...bound.filter((layer) => layerHasAuthor(layer, opinion.author)),
-          ...bound.filter((layer) => !layerHasAuthor(layer, opinion.author)),
-        ];
-        const sources = ordered.slice(0, MAX_OPINION_SOURCES).map(publicLayer);
+        const ordered = [...bound.filter((entry) => entry.matched), ...bound.filter((entry) => !entry.matched)];
+        const sources = ordered.slice(0, MAX_OPINION_SOURCES).map(({ layer, matched }) => ({
+          ...publicLayer(layer),
+          ...(matched ? {} : { authorMismatch: true as const }),
+        }));
         return sources.length ? { ...opinion, sources } : opinion;
       }),
     }));
@@ -512,7 +525,10 @@ export function bindAlphaSummaryOpinionSources(
 }
 
 // Events are internal evidence for outer messages only; a referenced post id
-// the model put there stands for the message that carries it.
+// the model put in sourceIds stands for the message that carries it. Progress
+// proof is different: a quoted post keeps its own, older time, so a proof that
+// names one is dropped instead of being re-dated to its container (the event
+// then simply continues).
 export function mapReferencedEventSourceIds(events: unknown, items: readonly BindableSourceItem[]): unknown {
   if (!Array.isArray(events)) return events;
   const outerIds = new Set(items.map((item) => item.id));
@@ -525,13 +541,14 @@ export function mapReferencedEventSourceIds(events: unknown, items: readonly Bin
   const mapId = (value: unknown) => typeof value === "string" ? containers.get(value.trim()) ?? value : value;
   return events.map((event) => {
     if (!event || typeof event !== "object" || Array.isArray(event)) return event;
-    const record = event as Record<string, unknown>;
-    const proof = record.progressProof && typeof record.progressProof === "object" && !Array.isArray(record.progressProof)
-      ? record.progressProof as Record<string, unknown> : null;
+    const { progressProof, ...record } = event as Record<string, unknown>;
+    const proof = progressProof && typeof progressProof === "object" && !Array.isArray(progressProof)
+      ? progressProof as Record<string, unknown> : null;
+    const innerProof = proof && typeof proof.sourceId === "string" && containers.has(proof.sourceId.trim());
     return {
       ...record,
       ...(Array.isArray(record.sourceIds) ? { sourceIds: [...new Set(record.sourceIds.map(mapId))] } : {}),
-      ...(proof ? { progressProof: { ...proof, sourceId: mapId(proof.sourceId) } } : {}),
+      ...(progressProof !== undefined && !innerProof ? { progressProof } : {}),
     };
   });
 }
@@ -1045,8 +1062,15 @@ async function collectAlphaSummaryItems(
 }
 
 function inputHashForItems(items: AlphaSummarySourceItem[]) {
+  // Everything that changes the bound result: the referenced layer's id, link,
+  // author and time can change without the combined text changing.
   return createHash("sha256")
-    .update(JSON.stringify(items.map((item) => [item.id, item.createdAt, item.text, item.translation])))
+    .update(JSON.stringify(items.map((item) => [
+      item.id, item.createdAt, item.text, item.translation, item.link, item.author, item.authorUsername ?? null,
+      item.body ?? null,
+      item.context ? [item.context.relation, item.context.id ?? null, item.context.link ?? null, item.context.author,
+        item.context.authorUsername ?? null, item.context.createdAt ?? null] : null,
+    ])))
     .digest("hex");
 }
 

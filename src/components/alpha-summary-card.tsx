@@ -121,7 +121,9 @@ function locateTarget(source: AlphaSummaryOpinionSource): SignalFeedLocateTarget
 
 function sourceTitle(source: AlphaSummaryOpinionSource, index: number, total: number) {
   const where = source.layer === "reply" ? "（回复上文）" : source.layer === "quote" ? "（被引用原帖）" : "";
-  const who = source.author ? ` · ${source.author}` : "";
+  const who = source.author
+    ? ` · ${source.author}${source.authorMismatch ? "（非署名本人，仅作相关证据）" : ""}`
+    : source.authorMismatch ? " · 非署名本人，仅作相关证据" : "";
   return total > 1 ? `定位到第 ${index + 1}/${total} 条原帖${who}${where}` : `定位到原帖${who}${where}`;
 }
 
@@ -136,15 +138,16 @@ function locateOnClick(source: AlphaSummaryOpinionSource) {
   };
 }
 
-// The author name goes to the first (most representative) source; with more
-// than one source, numbered links reach each of them.
+// The author name goes to the first (most representative) source the author
+// wrote; numbered links reach each source, including evidence written by
+// somebody else, which never becomes the author's own link.
 function OpinionAuthor({ opinion }: { opinion: AlphaSummaryOpinion }) {
   const sources = opinion.sources ?? [];
-  const first = sources[0];
-  if (!first) return <span className="font-medium">{opinion.author}</span>;
+  const first = sources[0] && !sources[0].authorMismatch ? sources[0] : null;
+  const numbered = sources.length > 1 || (sources.length > 0 && !first);
   return (
     <>
-      <a
+      {first ? <a
         href={first.link}
         target="_blank"
         rel="noopener noreferrer"
@@ -155,8 +158,8 @@ function OpinionAuthor({ opinion }: { opinion: AlphaSummaryOpinion }) {
         className="font-medium text-foreground underline decoration-accent/60 decoration-dotted underline-offset-4 transition-colors hover:text-accent hover:decoration-solid"
       >
         {opinion.author}
-      </a>
-      {sources.length > 1 ? (
+      </a> : <span className="font-medium">{opinion.author}</span>}
+      {numbered ? (
         <span className="ml-1 inline-flex gap-0.5 align-baseline" data-summary-opinion-source-list>
           {sources.map((source, index) => (
             <a
@@ -166,10 +169,13 @@ function OpinionAuthor({ opinion }: { opinion: AlphaSummaryOpinion }) {
               rel="noopener noreferrer"
               data-summary-opinion-source-index={index + 1}
               data-summary-source-id={source.id}
-              aria-label={`${opinion.author} 来源 ${index + 1}`}
+              aria-label={`${opinion.author} 来源 ${index + 1}${source.authorMismatch ? "（非本人）" : ""}`}
+              data-summary-source-author-mismatch={source.authorMismatch || undefined}
               title={sourceTitle(source, index, sources.length)}
               onClick={locateOnClick(source)}
-              className="inline-flex h-4 min-w-4 items-center justify-center rounded border border-accent/40 px-1 text-[10px] font-semibold leading-none text-accent no-underline transition-colors hover:bg-accent-soft"
+              className={`inline-flex h-4 min-w-4 items-center justify-center rounded border px-1 text-[10px] font-semibold leading-none no-underline transition-colors hover:bg-accent-soft ${
+                source.authorMismatch ? "border-dashed border-line text-muted" : "border-accent/40 text-accent"
+              }`}
             >
               {index + 1}
             </a>

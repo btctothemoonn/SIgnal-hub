@@ -170,7 +170,9 @@ const ids = {
   kobeissiX: "2133000000000000001",
   jayden: "2132707380207177877",
   benmo: "2132727502393299081",
+  stale: "2133235830596714999",
 };
+const TAIL_ID = "500:1129"; // row 129, the oldest row of the 130
 
 function filler(row: number) {
   const sizes = [1, 14, 4, 26, 2];
@@ -236,6 +238,10 @@ const locateSummary = {
         { author: "Wayne Liang", view: "收盘买、盘前卖。", sources: [v4(ids.wayne, "wayneliang", "Wayne Liang", { layer: "reply", container: { id: `x:${ids.kawz}`, link: xStatus("KawzInvests", ids.kawz) } })] },
         { author: "Arcus Eddie (Epic)", view: "25% 配置不变。", sources: [v4(ids.eddie, "arcuseddie", "Arcus Eddie (Epic)", { layer: "quote", container: { id: `x:${ids.fengmi}`, link: xStatus("fengmi", ids.fengmi) } })] },
       ] },
+      { target: "AMD", opinions: [
+        // Review #71-2: the cached container now quotes a different post.
+        { author: "错位引用", view: "容器已不再引用该原帖。", sources: [v4(ids.stale, "wayneliang", "Wayne Liang", { layer: "reply", container: { id: `x:${ids.kawz}`, link: xStatus("KawzInvests", ids.kawz) } })] },
+      ] },
       { target: "TSLA", opinions: [
         { author: "Jayden Wei", view: "Robotaxi 体验顺畅。", sources: [v4(ids.jayden, "jaydenwei", "Jayden Wei", { layer: "quote", container: { id: `x:${ids.benmo}`, link: xStatus("benmo", ids.benmo) } })] },
       ] },
@@ -244,6 +250,8 @@ const locateSummary = {
       { target: "BTC", opinions: [
         { author: "狂人说趋势", view: "警惕 Strategy 卖币，先见 3 万。", sources: [v4(ids.btcNew, "kuangren", "狂人说趋势"), v4(ids.btcOld, "kuangren", "狂人说趋势")] },
         { author: "The Kobeissi Letter", view: "美元与利率有大波动。", sources: [{ id: "telegram:1858640084:9268", link: "https://t.me/c1858640084/9268", author: "The Kobeissi Letter" }] },
+        // Review #71-1: the very last row of the feed.
+        { author: "尾行频道", view: "列表最后一条。", sources: [{ id: `telegram:${TAIL_ID}`, link: `https://t.me/c${TAIL_ID.replace(":", "/")}`, author: "Channel 1" }] },
       ] },
     ],
   },
@@ -332,6 +340,7 @@ async function openLocateFixture(page: Page, viewport: { width: number; height: 
     await route.fulfill({ contentType: "image/png", body: LATE_IMAGE });
   });
   await page.context().route(xStatus("jaydenwei", ids.jayden), (route) => route.fulfill({ contentType: "text/html", body: "<title>Jayden original</title>" }));
+  await page.context().route(xStatus("wayneliang", ids.stale), (route) => route.fulfill({ contentType: "text/html", body: "<title>Stale original</title>" }));
   await page.goto("/login?next=%2F");
   await page.locator('input[name="password"]').fill(process.env.SIGNAL_E2E_PASSWORD!);
   await page.locator('button[type="submit"]').click();
@@ -344,10 +353,53 @@ async function openLocateFixture(page: Page, viewport: { width: number; height: 
   return feed;
 }
 
+// Visible to the reader: a point inside the element hits the element itself
+// (not a blank page, the sticky top bar or the bottom navigation).
+async function trulyVisible(target: Locator) {
+  return target.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const x = Math.min(Math.max(box.left + 12, 1), document.documentElement.clientWidth - 1);
+    const y = box.top + Math.min(10, box.height / 2);
+    const hit = y > 0 && y < window.innerHeight ? document.elementFromPoint(x, y) : null;
+    return Boolean(hit && element.contains(hit));
+  });
+}
+
+// Bring a summary link to the middle of the window before tapping it. Left to
+// Playwright, a link under the phone's bottom bar is retried with
+// scrollIntoView({inline: "end"}), which also nudges the sideways panel pager
+// and flips the page to the feed (a test artifact; fingers scroll vertically).
+async function tap(link: Locator) {
+  await link.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    window.scrollBy({ top: box.top + box.height / 2 - window.innerHeight / 2, behavior: "instant" });
+  });
+  await link.click();
+}
+
 async function summaryPane(page: Page, mobile: boolean) {
   if (mobile) await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
   const pane = page.locator("[data-signal-summary-pane]");
-  await expect(pane.getByRole("heading", { name: "定位回归夹具。", exact: true })).toBeVisible();
+  const heading = pane.getByRole("heading", { name: "定位回归夹具。", exact: true });
+  await expect(heading).toBeVisible();
+  if (mobile) {
+    // Let the smooth swipe finish: clicking mid-swipe stops the pager halfway
+    // and the page flips between panels (a test race, not a locate issue).
+    await pane.evaluate((element) => new Promise<void>((resolve) => {
+      let last = Number.NaN;
+      let still = 0;
+      const step = () => {
+        const left = element.getBoundingClientRect().left;
+        still = Math.abs(left - last) < 0.5 && Math.abs(left) < 40 ? still + 1 : 0;
+        last = left;
+        if (still >= 5) resolve();
+        else requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    }));
+    // Review #71-4: an old locate task must not drag the page away afterwards.
+    await expect.poll(() => trulyVisible(heading), { timeout: 4000 }).toBe(true);
+  }
   return pane;
 }
 
@@ -376,14 +428,14 @@ for (const viewport of [{ width: 1440, height: 880 }, { width: 390, height: 844 
 
     // 1. A far own row (川沐 NVDA, row 96): long jump through estimated heights.
     let pane = await summaryPane(page, mobile);
-    await pane.getByRole("link", { name: "川沐", exact: true }).click();
+    await tap(pane.getByRole("link", { name: "川沐", exact: true }));
     if (mobile) await expect(page.getByRole("tab", { name: "最新推送", exact: true })).toHaveAttribute("aria-selected", "true");
     await expectLocated(page, row(`x:${ids.chuanmu}`), `row:x:${ids.chuanmu}`);
     await page.screenshot({ path: `test-results/feed-locate-row-${viewport.width}.png` });
 
     // 2. Wayne Liang wrote the replied-to post inside KawzInvests' reply.
     pane = await summaryPane(page, mobile);
-    await pane.getByRole("link", { name: "Wayne Liang", exact: true }).click();
+    await tap(pane.getByRole("link", { name: "Wayne Liang", exact: true }));
     const replyBlock = row(`x:${ids.kawz}`).locator("[data-signal-feed-quote-of]");
     await expectLocated(page, replyBlock, `quote:x:${ids.kawz}`);
     await expect(replyBlock).toContainText("收盘买");
@@ -394,13 +446,13 @@ for (const viewport of [{ width: 1440, height: 880 }, { width: 390, height: 844 
     pane = await summaryPane(page, mobile);
     const btc = pane.getByRole("region", { name: "币圈", exact: true });
     await expect(btc.getByRole("link", { name: "狂人说趋势 来源 1", exact: true })).toBeVisible();
-    await btc.getByRole("link", { name: "狂人说趋势 来源 2", exact: true }).click();
+    await tap(btc.getByRole("link", { name: "狂人说趋势 来源 2", exact: true }));
     await expectLocated(page, row(`x:${ids.btcOld}`), `row:x:${ids.btcOld}`);
     await expect(row(`x:${ids.btcNew}`)).not.toHaveAttribute("data-signal-feed-located", "true");
 
     // 4. A folded group member opens its group and is highlighted itself.
     pane = await summaryPane(page, mobile);
-    await pane.getByRole("link", { name: "The Kobeissi Letter", exact: true }).click();
+    await tap(pane.getByRole("link", { name: "The Kobeissi Letter", exact: true }));
     const member = feed.locator('[data-signal-feed-group-member="telegram:1858640084:9268"]');
     await expectLocated(page, member, "member:telegram:1858640084:9268");
     await expect(member.locator("xpath=ancestor::details")).toHaveAttribute("open", "");
@@ -408,9 +460,9 @@ for (const viewport of [{ width: 1440, height: 880 }, { width: 390, height: 844 
 
     // 5. Rapid clicks: the newest request wins and only it is highlighted.
     pane = await summaryPane(page, mobile);
-    await pane.getByRole("link", { name: "狂人说趋势", exact: true }).click();
+    await tap(pane.getByRole("link", { name: "狂人说趋势", exact: true }));
     if (mobile) await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
-    await pane.getByRole("link", { name: "Arcus Eddie (Epic)", exact: true }).click();
+    await tap(pane.getByRole("link", { name: "Arcus Eddie (Epic)", exact: true }));
     const quoteBlock = row(`x:${ids.fengmi}`).locator("[data-signal-feed-quote-of]");
     await expectLocated(page, quoteBlock, `quote:x:${ids.fengmi}`);
     await expect(feed.locator('[data-signal-feed-located="true"]')).toHaveCount(1);
@@ -426,14 +478,80 @@ for (const viewport of [{ width: 1440, height: 880 }, { width: 390, height: 844 
     expect(await page.evaluate(() => (Reflect.get(window, "__locateLog") as unknown[]).length)).toBe(before);
     await expect(feed.locator('[data-signal-feed-located="true"]')).toHaveCount(0);
 
+    // 8. Review #71-1: the very last row (feed box at its end, window takes the rest).
+    pane = await summaryPane(page, mobile);
+    await tap(pane.getByRole("link", { name: "尾行频道", exact: true }));
+    await expectLocated(page, row(`telegram:${TAIL_ID}`), `row:telegram:${TAIL_ID}`);
+
+    // 9. Review #71-2: a container that no longer quotes the post opens the original instead.
+    pane = await summaryPane(page, mobile);
+    const staleOpened = context.waitForEvent("page");
+    await tap(pane.getByRole("link", { name: "错位引用", exact: true }));
+    const stale = await staleOpened;
+    await expect(stale).toHaveURL(xStatus("wayneliang", ids.stale));
+    await stale.close();
+    await expect(row(`x:${ids.kawz}`).locator("[data-signal-feed-quote-of]")).not.toHaveAttribute("data-signal-feed-located", "true");
+
+    // 10. Review #71-4: other navigation takes over a running locate task.
+    pane = await summaryPane(page, mobile);
+    const chuanmu = row(`x:${ids.chuanmu}`);
+    if (mobile) {
+      // Back to the summary right after the jump started: the page stays on the summary.
+      await tap(pane.getByRole("link", { name: "川沐", exact: true }));
+      await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
+      await page.waitForTimeout(1500);
+      expect(await trulyVisible(pane.getByRole("heading", { name: "定位回归夹具。", exact: true }))).toBe(true);
+    } else {
+      // "Jump to oldest" right after a located highlight wins over the hold phase.
+      await tap(pane.getByRole("link", { name: "川沐", exact: true }));
+      await expect(chuanmu).toHaveAttribute("data-signal-feed-located", "true", { timeout: 8000 });
+      await page.getByRole("button", { name: "跳到最早消息", exact: true }).click();
+      await page.waitForTimeout(1500);
+      expect(await trulyVisible(row(`telegram:${TAIL_ID}`))).toBe(true);
+      expect(await trulyVisible(chuanmu)).toBe(false);
+      // A click the feed cannot answer (opens a tab) still ends the old task.
+      // Both clicks land in the same task, before the first jump's first frame.
+      const logBefore = await page.evaluate(() => (Reflect.get(window, "__locateLog") as unknown[]).length);
+      const jaydenOpened = context.waitForEvent("page");
+      const wayneLink = await pane.getByRole("link", { name: "Wayne Liang", exact: true }).elementHandle();
+      const jaydenLink = await pane.getByRole("link", { name: "Jayden Wei", exact: true }).elementHandle();
+      await page.evaluate(([first, second]) => { (first as HTMLElement).click(); (second as HTMLElement).click(); }, [wayneLink, jaydenLink]);
+      await (await jaydenOpened).close();
+      await page.waitForTimeout(2000);
+      expect(await page.evaluate(() => (Reflect.get(window, "__locateLog") as unknown[]).length)).toBe(logBefore);
+      await expect(feed.locator('[data-signal-feed-located="true"]')).toHaveCount(0);
+    }
+
     // 7. A post whose carrier is not loaded opens the real original post.
     pane = await summaryPane(page, mobile);
     const opened = context.waitForEvent("page");
-    await pane.getByRole("link", { name: "Jayden Wei", exact: true }).click();
+    await tap(pane.getByRole("link", { name: "Jayden Wei", exact: true }));
     const original = await opened;
     await expect(original).toHaveURL(xStatus("jaydenwei", ids.jayden));
     await original.close();
 
+    const log = await page.evaluate(() => Reflect.get(window, "__locateLog") as { key: string; visible: boolean; detail: string }[]);
+    expect(log.filter((entry) => !entry.visible)).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+// Review #71-1: short and partly covered viewports (desktop layout, the feed
+// box partly or entirely below the window).
+for (const viewport of [{ width: 1366, height: 768 }, { width: 1100, height: 500 }]) {
+  test(`Tail row and long jumps land on screen at ${viewport.width}×${viewport.height}`, async ({ page }) => {
+    test.setTimeout(120_000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const feed = await openLocateFixture(page, viewport);
+    const row = (id: string) => feed.locator(`article[data-signal-feed-member-ids*='"${id}"']`);
+    let pane = await summaryPane(page, false);
+    await tap(pane.getByRole("link", { name: "尾行频道", exact: true }));
+    await expectLocated(page, row(`telegram:${TAIL_ID}`), `row:telegram:${TAIL_ID}`);
+    pane = await summaryPane(page, false);
+    await tap(pane.getByRole("link", { name: "川沐", exact: true }));
+    await expectLocated(page, row(`x:${ids.chuanmu}`), `row:x:${ids.chuanmu}`);
+    await page.screenshot({ path: `test-results/feed-locate-short-${viewport.width}x${viewport.height}.png` });
     const log = await page.evaluate(() => Reflect.get(window, "__locateLog") as { key: string; visible: boolean; detail: string }[]);
     expect(log.filter((entry) => !entry.visible)).toEqual([]);
     expect(errors).toEqual([]);

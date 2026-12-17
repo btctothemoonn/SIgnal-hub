@@ -115,7 +115,10 @@ function validProof(event: SignalSummaryEventCandidate, old: SignalSummaryEvent,
   // covered. New progress stays uncertain until their supplied bodies are known.
   if (old.sourceIds.some((id) => !old.tracking?.evidenceDigestsBySource?.[id]?.length)) return null;
   const item = items.find((entry) => entry.id === proof.sourceId);
-  if (!item || !(item.text.includes(proof.quote) || item.translation?.includes(proof.quote))) return null;
+  // A quoted or replied-to post keeps its own (older) time: only the outer
+  // author's own words are new at this message's time (PM #71 review).
+  const ownWords = item?.context ? item.body ?? "" : item?.text ?? "";
+  if (!item || !(ownWords.includes(proof.quote) || item.translation?.includes(proof.quote))) return null;
   const oldLatest = Math.max(...old.sources.map((entry) => Date.parse(entry.createdAt)));
   if (!Number.isFinite(oldLatest) || !Number.isFinite(Date.parse(item.createdAt)) || Date.parse(item.createdAt) <= oldLatest) return null;
   if (old.sources.some((entry) => entry.link === item.link)) return null;

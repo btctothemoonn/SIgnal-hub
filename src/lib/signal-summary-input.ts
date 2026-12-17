@@ -87,14 +87,18 @@ function sourceContext(quoteValue: unknown, source: "Telegram" | "X"): AlphaSumm
   const rawLink = source === "X" ? stringValue(quoted.tweetUrl) : stringValue(quoted.messageUrl);
   const rawId = stringValue(quoted.id).trim();
   if ((!rawId && !rawLink) || !usableText(text)) return undefined;
+  // The id and the link must name the same post on the same network; when
+  // they disagree, neither is used (the layer stays text-only).
   const link = parseSummaryOriginalLink(rawLink) ?? undefined;
   let id: string | undefined;
   if (source === "X") {
-    const tweetId = /^\d+$/.test(rawId) ? rawId : rawLink.match(/\/status(?:es)?\/(\d+)/)?.[1];
-    if (tweetId) id = `x:${tweetId}`;
+    const linkId = link ? xStatusId(link) : null;
+    const tweetId = /^\d+$/.test(rawId) ? rawId : linkId;
+    if (tweetId && linkId === tweetId) id = `x:${tweetId}`;
   } else {
     const messageId = rawId.replace(/^telegram:/, "");
-    if (/^[^\s:]+:\d+$/.test(messageId)) id = `telegram:${messageId}`;
+    const number = messageId.match(/^[^\s:]+:(\d+)$/)?.[1];
+    if (number && link && telegramMessageNumber(link) === number) id = `telegram:${messageId}`;
   }
   const username = source === "X" ? stringValue(quoted.username).replace(/^@+/, "").trim() : stringValue(quoted.channelUsername).trim();
   const author = source === "X"
@@ -109,6 +113,26 @@ function sourceContext(quoteValue: unknown, source: "Telegram" | "X"): AlphaSumm
     ...(Number.isFinite(Date.parse(createdAt)) ? { createdAt: new Date(Date.parse(createdAt)).toISOString() } : {}),
     text,
   };
+}
+
+function xStatusId(link: string): string | null {
+  try {
+    const url = new URL(link);
+    if (!/^(?:www\.|mobile\.)?(?:x|twitter)\.com$/i.test(url.hostname)) return null;
+    return url.pathname.match(/^\/(?:[A-Za-z0-9_]{1,15}\/status|i\/(?:web\/)?status)\/(\d+)\/?$/)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function telegramMessageNumber(link: string): string | null {
+  try {
+    const url = new URL(link);
+    if (!/^(?:www\.)?(?:t|telegram)\.me$/i.test(url.hostname)) return null;
+    return url.pathname.match(/^\/(?:s\/)?(?:c\/\d+|[A-Za-z][\w]{3,})\/(\d+)\/?$/)?.[1] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // Mirrors packContextText's split: the outer words keep at most 65% of the budget.

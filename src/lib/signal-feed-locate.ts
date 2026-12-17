@@ -6,6 +6,8 @@
 
 export const SIGNAL_FEED_LOCATE_EVENT = "signal-hub:feed-locate";
 export const SIGNAL_FEED_REVEAL_EVENT = "signal-hub:feed-reveal";
+/** Another view took over (e.g. the phone switched back to the summary). */
+export const SIGNAL_FEED_LOCATE_CANCEL_EVENT = "signal-hub:feed-locate-cancel";
 
 /**
  * One original post to show. `containerId` names the outer feed message that
@@ -89,7 +91,9 @@ function memberPlace(row: SignalFeedLocateRow, memberId: string, kind: "row" | "
 
 /**
  * Prefers the post's own row; then the quote block of the container the
- * summary bound; then any loaded card quoting the same post.
+ * summary bound, but only while that container still quotes this very post;
+ * then any loaded card quoting it. Otherwise null, so the caller opens the
+ * original link instead of showing somebody else's words.
  */
 export function resolveSignalFeedLocateTarget(
   rows: readonly SignalFeedLocateRow[],
@@ -101,7 +105,10 @@ export function resolveSignalFeedLocateTarget(
     const container = rows.find((row) => row.id === target.containerId || row.aliases.includes(target.containerId!));
     if (container) {
       const containerMember = container.id === target.containerId ? (container.representativeId ?? target.containerId) : target.containerId;
-      return memberPlace(container, containerMember, "quote");
+      const member = container.members?.find((entry) => entry.id === containerMember);
+      if (member && signalFeedQuoteKey(member.id, member.quotedTweet) === target.id) {
+        return memberPlace(container, containerMember, "quote");
+      }
     }
   }
   for (const row of rows) {

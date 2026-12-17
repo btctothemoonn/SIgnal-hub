@@ -61,6 +61,7 @@ import {
   readSignalFeedLocateRequest,
   resolveSignalFeedLocateTarget,
   SIGNAL_FEED_LOCATE_EVENT,
+  SIGNAL_FEED_LOCATE_CANCEL_EVENT,
   SIGNAL_FEED_REVEAL_EVENT,
   type SignalFeedLocatePlace,
 } from "@/lib/signal-feed-locate";
@@ -790,6 +791,13 @@ export function UnifiedNewsPanel({
   const [locatedPlace, setLocatedPlace] = useState<LocatedPlace | null>(null);
   const locatedHighlightTimerRef = useRef<number | null>(null);
   const locateTaskRef = useRef<LocateTask | null>(null);
+  // Any other navigation (latest/oldest/saved position, leaving the feed
+  // panel, the next summary click even when it misses) takes over: the old
+  // task must not scroll again during its highlight window (PM #71 review).
+  const cancelLocateTask = useCallback(() => {
+    locateTaskRef.current?.cancel();
+    locateTaskRef.current = null;
+  }, []);
   const [lightboxMedia, setLightboxMedia] = useState<TelegramMediaPreview | null>(null);
   const portalRoot = useSyncExternalStore(
     subscribeDocumentBody,
@@ -869,6 +877,7 @@ export function UnifiedNewsPanel({
   }, [readingPositionIsAwayFromLatest]);
 
   const scrollToLatestSignal = useCallback(() => {
+    cancelLocateTask();
     feedNavigationEpochRef.current += 1;
     pendingFeedNavigationRef.current = null;
     stagedReadingPositionRef.current = null;
@@ -880,9 +889,10 @@ export function UnifiedNewsPanel({
 
     first.scrollIntoView({ behavior: "instant", block: "start" });
     setHasScrolledAwayFromLatest(false);
-  }, []);
+  }, [cancelLocateTask]);
 
   const scrollToOldestSignal = useCallback(() => {
+    cancelLocateTask();
     const allItems = filteredFeedRef.current;
     if (allItems.length === 0) return;
     const items = timelineRef.current?.querySelectorAll<HTMLElement>(
@@ -903,7 +913,7 @@ export function UnifiedNewsPanel({
       behavior: "smooth",
       block: "end",
     });
-  }, []);
+  }, [cancelLocateTask]);
 
   const captureVisibleReadingAnchor = useCallback(() => {
     const timeline = timelineRef.current;
@@ -1011,6 +1021,7 @@ export function UnifiedNewsPanel({
   );
 
   const returnToSavedReadingPosition = useCallback(() => {
+    cancelLocateTask();
     let anchor: SignalFeedReadingAnchor | null = null;
     try {
       anchor = parseSignalFeedReadingAnchor(
@@ -1050,9 +1061,10 @@ export function UnifiedNewsPanel({
 
     item.scrollIntoView({ behavior: "smooth", block: "center" });
     setReadingPositionStatus("已返回上次阅读位置");
-  }, [findTimelineItem]);
+  }, [cancelLocateTask, findTimelineItem]);
 
   const enterLatestFeed = useCallback(() => {
+    cancelLocateTask();
     enteringLatestFeedRef.current = true;
     feedNavigationEpochRef.current += 1;
     pendingFeedNavigationRef.current = null;
@@ -1073,7 +1085,7 @@ export function UnifiedNewsPanel({
       feedEntryFrameRef.current = null;
       enteringLatestFeedRef.current = false;
     });
-  }, []);
+  }, [cancelLocateTask]);
 
   useLayoutEffect(() => {
     enterLatestFeed();
@@ -1466,7 +1478,8 @@ export function UnifiedNewsPanel({
     if (!article || article.dataset.signalFeedItemId !== place.rowId) return null;
     if (place.kind === "row") return article;
     if (!place.folded) {
-      return article.querySelector<HTMLElement>("[data-signal-feed-quote-of]") ?? article;
+      // No quote block (yet): wait for it rather than highlighting the card.
+      return article.querySelector<HTMLElement>("[data-signal-feed-quote-of]");
     }
     const member = [...article.querySelectorAll<HTMLElement>("[data-signal-feed-group-member]")]
       .find((element) => element.dataset.signalFeedGroupMember === place.memberId);
@@ -1474,7 +1487,7 @@ export function UnifiedNewsPanel({
     const details = member.closest("details");
     if (details && !details.open) details.open = true;
     if (place.kind === "member") return member;
-    return member.querySelector<HTMLElement>("[data-signal-feed-member-quote]") ?? member;
+    return member.querySelector<HTMLElement>("[data-signal-feed-member-quote]");
   }, [findTimelineItem]);
 
   // The AI summary asks for the original post behind an opinion. Only answer
@@ -1484,6 +1497,8 @@ export function UnifiedNewsPanel({
     const handleLocate = (event: Event) => {
       const request = readSignalFeedLocateRequest(event);
       if (!request || request.handled) return;
+      // Every new click (even one this feed cannot answer) ends the old task.
+      cancelLocateTask();
       const rows = filteredFeedRef.current;
       let place: SignalFeedLocatePlace | null = null;
       for (const target of request.targets) {
@@ -1494,8 +1509,7 @@ export function UnifiedNewsPanel({
       request.handled = true;
       const located = place;
 
-      // A newer click replaces the previous task and highlight.
-      locateTaskRef.current?.cancel();
+      // A newer click replaces the previous highlight.
       clearLocatedHighlightTimer();
       persistVisibleReadingAnchor();
       feedNavigationEpochRef.current += 1;
@@ -1517,40 +1531,63 @@ export function UnifiedNewsPanel({
       }
 
       const internalScroll = () => timelineUsesInternalScroll();
+      // The visible region: the reader's viewport, and on desktop also the
+      // feed's own scroll box.
+      const visibleRegion = () => {
+        const viewport = readerViewport();
+        const timeline = timelineRef.current;
+        if (!timeline || !internalScroll()) return viewport;
+        const box = timeline.getBoundingClientRect();
+        return {
+          top: Math.max(viewport.top, box.top),
+          bottom: Math.min(viewport.bottom, box.bottom),
+          left: Math.max(viewport.left, box.left),
+          right: Math.min(viewport.right, box.right),
+        };
+      };
+      // Scrolls the feed's own box first and hands whatever it could not
+      // consume (it hit its end) to the window. Returns the pixels moved.
+      const scrollChain = (delta: number) => {
+        let rest = delta;
+        const timeline = timelineRef.current;
+        if (timeline && internalScroll()) {
+          const before = timeline.scrollTop;
+          timeline.scrollBy({ top: rest, behavior: "instant" });
+          rest -= timeline.scrollTop - before;
+        }
+        if (Math.abs(rest) >= 1) {
+          const before = window.scrollY;
+          window.scrollBy({ top: rest, behavior: "instant" });
+          rest -= window.scrollY - before;
+        }
+        return delta - rest;
+      };
       let stopListening = () => {};
       const task = startSignalFeedLocateTask<HTMLElement>({
         alive: () => feedNavigationEpochRef.current === navigationEpoch,
         resolve: () => locatedElement(located),
-        measure: (element) => {
-          let region = readerViewport();
+        measure: (element) => ({ target: element.getBoundingClientRect(), region: visibleRegion() }),
+        scrollBy: (_element, delta) => scrollChain(delta),
+        // Desktop feed box below a short window or under the toolbar: show
+        // enough of the box itself before centering inside it.
+        ensureVisible: (element) => {
           const timeline = timelineRef.current;
-          if (timeline && internalScroll()) {
-            const box = timeline.getBoundingClientRect();
-            region = {
-              top: Math.max(region.top, box.top),
-              bottom: Math.min(region.bottom, box.bottom),
-              left: Math.max(region.left, box.left),
-              right: Math.min(region.right, box.right),
-            };
-          }
-          return { target: element.getBoundingClientRect(), region };
-        },
-        scrollBy: (_element, delta) => {
-          const timeline = timelineRef.current;
-          if (timeline && internalScroll()) {
-            // Bring the scrolling feed itself on screen first when it is
-            // mostly outside the window.
-            const viewport = readerViewport();
-            const box = timeline.getBoundingClientRect();
-            const visible = Math.min(viewport.bottom, box.bottom) - Math.max(viewport.top, box.top);
-            if (visible < Math.min(240, box.height)) {
-              window.scrollBy({ top: box.top - viewport.top, behavior: "instant" });
-              return;
-            }
-            timeline.scrollBy({ top: delta, behavior: "instant" });
-            return;
-          }
+          if (!timeline || !internalScroll()) return false;
+          const viewport = readerViewport();
+          const box = timeline.getBoundingClientRect();
+          const visible = Math.min(viewport.bottom, box.bottom) - Math.max(viewport.top, box.top);
+          const room = Math.min(box.height, viewport.bottom - viewport.top);
+          const needed = Math.min(room, element.getBoundingClientRect().height + 48);
+          if (visible >= needed - 1) return false;
+          const delta = box.top > viewport.top ? Math.min(box.top - viewport.top, box.bottom - viewport.bottom) : box.bottom - viewport.bottom;
+          const before = window.scrollY;
           window.scrollBy({ top: delta, behavior: "instant" });
+          return Math.abs(window.scrollY - before) >= 1;
+        },
+        fallback: (element) => element.scrollIntoView({ block: "center", behavior: "instant" }),
+        onFailed: () => {
+          timelineRef.current?.setAttribute("data-signal-feed-locate-outcome", "failed");
+          setLocatedPlace((current) => (current && !current.highlighted ? null : current));
         },
         onSettled: (_element, outcome) => {
           setLocatedPlace((current) =>
@@ -1584,14 +1621,21 @@ export function UnifiedNewsPanel({
           setLocatedPlace((current) => (current && !current.highlighted ? null : current));
         }
       }, {
-        extraTargets: timelineRef.current ? [timelineRef.current] : [],
+        // The whole feed pane, including its floating navigation buttons.
+        extraTargets: [timelineRef.current?.closest("[data-signal-feed-pane]") ?? timelineRef.current].filter((node): node is HTMLElement => Boolean(node)),
         ignore: (target) => Boolean(target.closest("[data-signal-summary-pane]")),
       });
       if (task.done) stopListening();
     };
     window.addEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
     return () => window.removeEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
-  }, [clearLocatedHighlightTimer, findTimelineItem, locatedElement, persistVisibleReadingAnchor, timelineUsesInternalScroll]);
+  }, [cancelLocateTask, clearLocatedHighlightTimer, findTimelineItem, locatedElement, persistVisibleReadingAnchor, timelineUsesInternalScroll]);
+
+  // The phone layout leaves the feed panel (back to the AI summary tab).
+  useEffect(() => {
+    window.addEventListener(SIGNAL_FEED_LOCATE_CANCEL_EVENT, cancelLocateTask);
+    return () => window.removeEventListener(SIGNAL_FEED_LOCATE_CANCEL_EVENT, cancelLocateTask);
+  }, [cancelLocateTask]);
 
   useEffect(() => () => {
     locateTaskRef.current?.cancel();
