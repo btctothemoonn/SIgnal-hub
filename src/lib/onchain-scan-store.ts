@@ -280,7 +280,11 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     /** Lowest detector mark of a chain (every contract, every detector): logs above it are still unprocessed. */
     processedThrough(chain: ProbeChain) {
       let low = Number.MAX_SAFE_INTEGER;
-      for (const c of contractsOn(chain)) for (const kind of MARK_KINDS) low = Math.min(low, Number(meta(`${kind}:${chain}:${c.address}`) ?? -1));
+      for (const c of contractsOn(chain)) {
+        for (const kind of MARK_KINDS) low = Math.min(low, Number(meta(`${kind}:${chain}:${c.address}`) ?? -1));
+        // A later range can still need the first range's legs and inbound counterparties after a restart.
+        low = Math.min(low, Number(meta(`batchReplayFrom:${chain}:${c.address}`) ?? low));
+      }
       // Another chain may trigger cleanup between upgrade and the first detection pass on this chain.
       const pending = db.prepare(`SELECT MIN(b.start_block) AS start FROM batch_rebuild r JOIN batch b ON b.id=r.batch_id
         WHERE b.chain=? AND r.status='pending'`).get(chain) as { start: number | null };

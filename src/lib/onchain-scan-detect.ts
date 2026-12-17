@@ -845,9 +845,11 @@ type BatchInput = { chain: ProbeChain; contract: string; lookup: LabelLookup; no
 function refreshBatches(store: ScanStore, input: BatchInput) {
   const { chain, contract, lookup, nowMs } = input;
   const chainNow = store.chainNow(chain);
-  const target = Math.min(store.cursor(chain)?.block ?? -1, mark(store, "withdrawalMark", chain, contract));
+  const head = store.cursor(chain)?.block ?? -1;
+  const target = Math.min(head, mark(store, "withdrawalMark", chain, contract));
   const key = markKey("batchMark", chain, contract);
   const skipKey = markKey("batchRejected", chain, contract);
+  const replayKey = markKey("batchReplayFrom", chain, contract);
   const rejected = new Map<string, number>(JSON.parse(store.meta(skipKey) ?? "[]"));
   let from = mark(store, "batchMark", chain, contract);
   let opened = 0;
@@ -869,7 +871,11 @@ function refreshBatches(store: ScanStore, input: BatchInput) {
       }
       if (end > from) {
         store.setMeta(key, String(end));
-        if (rejected.size) store.setMeta(skipKey, end === target ? "[]" : JSON.stringify([...rejected]));
+        // A price gap can strand withdrawals partway through the scanned range. Keep both the pool
+        // exclusions and the original pruning boundary until all scanned blocks have been considered.
+        if (rejected.size) store.setMeta(skipKey, end === head ? "[]" : JSON.stringify([...rejected]));
+        if (end === head) store.db.prepare("DELETE FROM meta WHERE k=?").run(replayKey);
+        else store.db.prepare("INSERT OR IGNORE INTO meta (k,v) VALUES (?,?)").run(replayKey, String(from));
       }
       return end;
     });
