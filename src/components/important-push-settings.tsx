@@ -14,7 +14,8 @@ type ApeWirePushSetting = {
   enabled: boolean;
   envEnabled: boolean;
   effective: boolean;
-  reader: { updatedAt: number; joined: boolean | null; readable: boolean; lastMessageAt: number | null; error: string | null } | null;
+  reader: { updatedAt: number; channel: string; joined: boolean | null; lastMessageAt: number | null;
+    read?: { error: string | null }; ingest?: { error: string | null }; push?: { error: string | null } } | null;
 };
 
 /** ApeWire 中文快讯：每条都推送（默认开）。关掉后已入库和以后的快讯都不再推送，也不会补推。 */
@@ -39,15 +40,16 @@ export function ApeWirePushToggle() {
     } catch { setError('保存失败，请重试。'); } finally { setSaving(false); }
   }
   const reader = setting?.reader;
+  const readerProblems = [reader?.read?.error, reader?.ingest?.error, reader?.push?.error, reader?.joined === false ? `未关注 @${reader.channel}：收不到实时更新，只能靠轮询补漏` : null].filter(Boolean);
   return <div className="mt-4 rounded-lg border border-line p-3" data-apewire-push="true">
     <label className="flex items-center justify-between gap-3 text-sm text-foreground">
       <span className="font-semibold">ApeWire 快讯推送</span>
       <input type="checkbox" aria-label="ApeWire 快讯推送" checked={setting?.enabled ?? true} disabled={!setting || saving}
         onChange={(event) => void toggle(event.target.checked)} />
     </label>
-    <p className="mt-1 text-xs leading-5 text-muted">ApeWire 中文频道每条快讯都弹窗，带识别到的币种，点开到新闻页详情。只推几分钟内的新帖；一分钟内超过 3 条时合并成一条。</p>
+    <p className="mt-1 text-xs leading-5 text-muted">ApeWire 中文频道每条快讯都弹窗，带识别到的币种，点开到新闻页详情。只推发布 5 分钟内的新帖；任意 1 分钟内最多弹 3 条，其余合并成一条。</p>
     {setting && !setting.envEnabled ? <p className="mt-1 text-xs text-muted">服务器环境变量 APEWIRE_NEWS_PUSH 已关闭，开关暂不生效。</p> : null}
-    {reader?.error ? <p className="mt-1 text-xs text-muted" role="status">频道读取：{reader.error}</p> : null}
+    {readerProblems.length ? <p className="mt-1 text-xs text-muted" role="status">频道状态：{readerProblems.join('；')}</p> : null}
     {error ? <p className="mt-1 text-xs text-muted" role="status">{error}</p> : null}
   </div>;
 }

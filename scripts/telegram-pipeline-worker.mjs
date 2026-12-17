@@ -40,12 +40,11 @@ import { createChannelUpdatePoller } from "./telegram-channel-updates.mjs";
 import { apewireChannelRef, apewireNewsEnabled } from "../src/lib/apewire-news.ts";
 import { writeApeWireStatus } from "../src/lib/apewire-news-push.ts";
 import { openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
-import { createApeWireReader } from "./apewire-reader.mjs";
-import {
-  TELEGRAM_MEDIA_RETENTION_INTERVAL_MS,
-  getTelegramMediaRetentionDays,
-  pruneTelegramMedia,
-} from "../src/lib/telegram-media-retention.ts";
+import { createApeWireReader, createApewireIdentityResolver, isApewireEntity } from "./apewire-reader.mjs";
+
+// ApeWire never enters the signal pipeline, even when its reader is switched off.
+let apewire = null;
+const resolveApewireIdentity = createApewireIdentityResolver(() => apewire);
 
 function log(event, data = {}) {
   console.log(JSON.stringify({ at: new Date().toISOString(), event, ...data }));
@@ -458,7 +457,8 @@ async function configuredRefs() {
     ...parseList(process.env.TELEGRAM_CHANNELS),
   ];
   // ApeWire goes to the news terminal only, never the signal pipeline or AI summary.
-  const seen = new Set(apewireNewsEnabled() ? [channelKey(apewireChannelRef())] : []);
+  // Plain spellings are dropped here; aliases are dropped by resolved channel ID in syncChannels.
+  const seen = new Set([channelKey(apewireChannelRef())]);
   return refs
     .map((ref) => ref.trim())
     .filter((ref) => {
@@ -472,7 +472,8 @@ async function configuredRefs() {
 
 async function syncChannels(client, config) {
   const targets = await configuredRefs();
-  disableTelegramPipelineChannelsExcept(targets.map((target) => channelKey(target.ref)));
+  const excluded = new Set();
+  const apewireId = await resolveApewireIdentity(client);
   const existing = new Map(
     listTelegramPipelineChannels().map((channel) => [channelKey(channel.ref), channel]),
   );
@@ -480,6 +481,12 @@ async function syncChannels(client, config) {
   for (const target of targets) {
     try {
       const entity = await client.getEntity(target.ref);
+      if (isApewireEntity(entity, apewireId)) {
+        // Checked before the channel is saved, so an alias never reaches the signal store.
+        excluded.add(channelKey(target.ref));
+        log("telegram_channel_apewire_excluded", { ref: target.ref });
+        continue;
+      }
       const previous = existing.get(channelKey(target.ref));
       const base = normalizeChannel(
         entity,
@@ -508,6 +515,7 @@ async function syncChannels(client, config) {
       log("telegram_channel_sync_failed", { ref: target.ref, error: String(error) });
     }
   }
+  disableTelegramPipelineChannelsExcept(targets.map((target) => channelKey(target.ref)).filter((key) => !excluded.has(key)));
   return channels;
 }
 
@@ -565,30 +573,21 @@ async function main() {
   });
 
   const client = await createClient(config);
-  // ApeWire first: the signal-channel backfill below can take minutes (media, translation).
-  const apewire = apewireNewsEnabled() ? createApeWireReader(client, { log }) : null;
-  await apewire?.sync();
-  // Start ApeWire polling now, not after the signal backfill, so a post during start-up is still fresh enough to push.
-  if (apewire && !once) {
-    // Its own poller: the shared one caps at ten channels and must never crowd ApeWire out.
-    const pollApewire = createChannelUpdatePoller({
-      getPts: async ({ entity }) => {
-        const full = await client.invoke(new Api.channels.GetFullChannel({ channel: utils.getInputChannel(entity) }));
-        return full.fullChat.pts;
-      },
-      getDifference: ({ entity }, pts) => client.invoke(new Api.updates.GetChannelDifference({
-        channel: utils.getInputChannel(entity), pts, limit: 30, filter: new Api.ChannelMessagesFilterEmpty(),
-      })),
-      onMessages: (_target, messages) => {
-        for (const message of messages) apewire.ingest(message, "difference");
-      },
-      onError: ({ channel }, error) => {
-        log("apewire_channel_difference_failed", { ref: channel.ref, code: error.errorMessage || error.name, retrySeconds: error.seconds });
-        apewire.fail(`频道更新读取失败：${error.errorMessage || error.name || error}`);
-      },
-    });
-    setInterval(() => { const target = apewire.target(); if (target) void pollApewire([target]); }, 1000);
-    setInterval(() => apewire.flush(), 5000);
+  let apewireOnce = null;
+  // ApeWire runs beside the signal channels on the same client and is never awaited by them:
+  // its own handler, polling, retries and health; any ApeWire failure only affects ApeWire.
+  if (apewireNewsEnabled()) {
+    try {
+      apewire = createApeWireReader(client, { log, syncIntervalMs: config.backfillIntervalMs });
+      client.addEventHandler((event) => {
+        try { apewire.onMessage(event.message); } catch (error) { log("apewire_realtime_failed", { error: String(error) }); }
+      }, new NewMessage({}));
+      // Not awaited even with --once: the signal channels below never wait for ApeWire.
+      if (once) apewireOnce = apewire.sync().catch((error) => log("apewire_sync_failed", { error: String(error) }));
+      else apewire.start();
+    } catch (error) {
+      log("apewire_start_failed", { error: String(error) });
+    }
   }
   let channels = await syncChannels(client, config);
   for (const { channel, entity } of channels) {
@@ -612,7 +611,8 @@ async function main() {
   });
 
   if (once) {
-    apewire?.close();
+    await apewireOnce;
+    try { apewire?.close(); } catch {}
     await client.disconnect();
     return;
   }
@@ -645,7 +645,7 @@ async function main() {
   client.addEventHandler((event) => {
     try {
       const message = event.message;
-      if (apewire?.matches(message)) { apewire.ingest(message, "realtime"); return; }
+      if (apewire?.matches(message)) return;
       const matched = matchChannel(channels, message);
       if (!matched) return;
       ingestLive(message, matched, "push");
@@ -700,7 +700,6 @@ async function main() {
   setInterval(async () => {
     try {
       await armUpdates();
-      await apewire?.sync();
       channels = await syncChannels(client, config);
       for (const { channel, entity } of channels) {
         await backfillChannel(client, config, channel, entity, "incremental");
@@ -729,8 +728,8 @@ async function main() {
 main().catch((error) => {
   if (apewireNewsEnabled()) {
     try {
-      const store = openEqnNewsStore();
-      try { writeApeWireStatus(store, { channel: apewireChannelRef(), readable: false, error: `Telegram 采集器停止：${String(error).slice(0, 300)}` }); }
+      const store = openEqnNewsStore(undefined, { busyTimeoutMs: 250 });
+      try { writeApeWireStatus(store, { channel: apewireChannelRef(), read: `Telegram 采集器停止：${String(error).slice(0, 300)}` }); }
       finally { store.close(); }
     } catch {}
   }

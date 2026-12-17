@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { normalizeEqnNews } from "../src/lib/eqn-news-core";
 import { normalizeApeWireMessage } from "../src/lib/apewire-news";
+import { apewireDigestEvent, apewirePushEvent } from "../src/lib/apewire-news-push";
 import type { NewsFeed, NewsItem, NewsMarket } from "../src/lib/news-terminal-types";
 
 const now = Date.now();
@@ -77,4 +78,40 @@ test("a merged push link opens the feed filtered to ApeWire", async ({ page }) =
   await expect(page.getByRole("combobox", { name: "新闻来源" })).toHaveValue("apewire");
   await expect(page.locator(`[data-news-id="${eqn.id}"]`)).toHaveCount(0);
   expect(feedRequests[0].searchParams.get("source")).toBe("apewire");
+});
+
+// [blocker 1] Real service worker in Chromium: an ApeWire push keeps its in-site target, so a click opens the
+// story (single) or the ApeWire feed (merged) instead of falling back to /settings.
+test("ApeWire notifications keep their story and source targets in the service worker", async ({ page, context, baseURL }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await context.grantPermissions(["notifications"], { origin: baseURL! });
+  const { detailRequests, feedRequests } = await setup(page);
+  await page.evaluate(async () => { await navigator.serviceWorker.register("/sw.js"); await navigator.serviceWorker.ready; });
+  const cdp = await context.newCDPSession(page);
+  const registrations = new Map<string, { registrationId: string; scopeURL: string; isDeleted: boolean }>();
+  const active = new Set<string>();
+  cdp.on("ServiceWorker.workerRegistrationUpdated", data => { for (const row of data.registrations) registrations.set(row.registrationId, row); });
+  cdp.on("ServiceWorker.workerVersionUpdated", data => { for (const version of data.versions) if (version.status === "activated") active.add(version.registrationId); });
+  await cdp.send("ServiceWorker.enable");
+  const live = () => [...registrations.values()].find(row => row.scopeURL === `${baseURL}/` && !row.isDeleted && active.has(row.registrationId))?.registrationId;
+  await expect.poll(live).toBeTruthy();
+  const pushNow = Date.now();
+  const second = { ...ape, id: "ape:2123456789:646", title: "第二条快讯", publishedAt: pushNow - 5_000 };
+  const single = apewirePushEvent({ ...ape, publishedAt: pushNow - 10_000 }, pushNow);
+  const digest = apewireDigestEvent([{ ...ape, publishedAt: pushNow - 10_000 }, second], pushNow);
+  for (const payload of [single, digest]) await cdp.send("ServiceWorker.deliverPushMessage", { origin: baseURL!, registrationId: live()!, data: JSON.stringify(payload) });
+  const notifications = () => page.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).map(n => ({ title: n.title, target: n.data?.target })));
+  await expect.poll(notifications).toEqual(expect.arrayContaining([
+    { title: single.title, target: `${baseURL}/news?story=${encodeURIComponent(ape.id)}` },
+    { title: digest.title, target: `${baseURL}/news?source=apewire` },
+  ]));
+  const targets = Object.fromEntries((await notifications()).map(n => [n.title, n.target as string]));
+  await page.evaluate(async () => { for (const n of await (await navigator.serviceWorker.ready).getNotifications()) n.close(); });
+  await cdp.detach();
+  // Following each target (what the click handler opens) lands on the story and on the ApeWire filter.
+  await page.goto(targets[single.title]);
+  await expect.poll(() => detailRequests.at(-1)).toBe(ape.id);
+  await page.goto(targets[digest.title]);
+  await expect(page.getByRole("combobox", { name: "新闻来源" })).toHaveValue("apewire");
+  expect(feedRequests.at(-1)?.searchParams.get("source")).toBe("apewire");
 });

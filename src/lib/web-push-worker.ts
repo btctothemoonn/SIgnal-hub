@@ -12,7 +12,9 @@ import { getMarketSignalRules, legacyMarketPushAllowed, type MarketSignalsStore 
 import { readDailyBriefPushEvidence, readDailyBriefPushOutboxAfter, getDailyBriefPushBaseline, getDailyBriefDbPath } from './daily-investment-brief.ts';
 import type { openMarketAlertsStore } from './market-alerts-store.ts';
 import type { WebPushSender } from './web-push-sender.ts';
-import type { DeviceBaseline, PushSourceKind, WebPushStore } from './web-push-store.ts';
+import { NEWS_PUSH_PARALLEL, type DeviceBaseline, type PushSourceKind, type WebPushStore } from './web-push-store.ts';
+/** Extra claim rounds per cycle for news, so a short queue empties at once instead of one delivery per 5 s cycle. */
+const NEWS_DRAIN_ROUNDS = 20;
 export type PushSourceAdapter = { readAfter(sequence: number, limit: number): SequencedPushEvent[]; getBaseline(): { lastSequence: number }; revalidate(event: PushEvent, nowMs: number): boolean };
 export function createMarketPushSource(
   store: ReturnType<typeof openMarketAlertsStore>,
@@ -110,10 +112,11 @@ export async function runPushSources(input: PushCycleInput, sources: Partial<Rec
       if (kind === "holding" || events.length < 1000) break;
     }
   }
-  const jobs = input.signal?.aborted ? [] : kinds.filter(kind => sources[kind]).flatMap(kind =>
-    input.pushStore.claimDeliveries({ kind, limit: kind === "market" || kind === "ops" ? 3 : 1,
-      leaseOwner: input.owner, leaseMs: 30000, nowMs: now() }));
-  await Promise.all(jobs.map(async job => {
+  const claim = (kind: PushSourceKind) => input.pushStore.claimDeliveries({ kind,
+    limit: kind === "market" || kind === "ops" ? 3 : kind === "news" ? NEWS_PUSH_PARALLEL : 1,
+    leaseOwner: input.owner, leaseMs: 30000, nowMs: now() });
+  const jobs = input.signal?.aborted ? [] : kinds.filter(kind => sources[kind]).flatMap(claim);
+  const deliver = async (job: (typeof jobs)[number]) => {
     const current = now();
     const kind = job.event.source;
     const adapter = kind === "test" ? undefined : sources[kind];
@@ -143,7 +146,14 @@ export async function runPushSources(input: PushCycleInput, sources: Partial<Rec
       input.pushStore.expireDelivery({ ...job, nowMs: finished, reason: sent.errorCode ?? 'push_rejected' }); result.failed++;
       if (sent.errorCode === 'push_auth_failed' || sent.errorCode === 'push_not_configured') authErrors.add(sent.errorCode);
     }
-  }));
+  };
+  await Promise.all(jobs.map(deliver));
+  // Drain news in this cycle: an ApeWire flash ahead of an EquationNews item no longer pushes it to a later cycle.
+  for (let round = 0; sources.news && round < NEWS_DRAIN_ROUNDS && !input.signal?.aborted; round++) {
+    const more = claim("news");
+    if (!more.length) break;
+    await Promise.all(more.map(deliver));
+  }
   return { result, errorCode: [...authErrors].at(-1) ?? null, finishedAt: now() };
 }
 

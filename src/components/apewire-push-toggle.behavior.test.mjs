@@ -8,7 +8,7 @@ const path = new URL(`./important-push-settings.apewire-${process.pid}.mjs`, imp
 const realFetch = globalThis.fetch;
 let renderer;
 const calls = [];
-let state = { enabled: true, envEnabled: true, effective: true, reader: { updatedAt: 1, joined: false, readable: true, lastMessageAt: null, error: '未关注 @apewirenewsCN：收不到实时更新，只能靠轮询补漏' } };
+let state = { enabled: true, envEnabled: true, effective: true, reader: { updatedAt: 1, channel: 'apewirenewsCN', joined: false, lastMessageAt: null, read: { error: null }, ingest: { error: null }, push: { error: null } } };
 globalThis.fetch = async (url, init = {}) => {
   calls.push({ url, method: init.method ?? 'GET', body: init.body });
   if (init.method === 'PUT') state = { ...state, enabled: JSON.parse(init.body).enabled };

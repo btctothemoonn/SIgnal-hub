@@ -3,67 +3,156 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createApeWireReader } from "./apewire-reader.mjs";
+import { createApeWireReader, createApewireIdentityResolver, isApewireEntity } from "./apewire-reader.mjs";
 import { openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
 import { APEWIRE_STATUS_KEY } from "../src/lib/apewire-news.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "apewire-reader-"));
-const store = openEqnNewsStore(join(dir, "news.sqlite"));
+const dbPath = join(dir, "news.sqlite");
 const pushPath = join(dir, "brief.sqlite");
+const env = { SIGNAL_HUB_RUNTIME_DIR: dir };
 const nowMs = Date.parse("2026-12-17T12:00:00Z");
 let clock = nowMs;
 const sec = (ms) => Math.floor(ms / 1000);
-const message = (id, text, date = clock) => ({ className: "Message", id, message: text, date: sec(date), peerId: { channelId: { toString: () => "2123456789" } } });
-let entity = { className: "Channel", id: { toString: () => "2123456789" }, username: "apewirenewsCN", title: "ApeWire 中文", left: false };
-let history = [message(10, "*旧帖 $BTC", nowMs - 3_600_000), message(11, "*刚发的 $ETH", nowMs - 30_000), { className: "MessageService", id: 12, date: sec(nowMs) }];
-let failEntity = null;
-const joinCalls = [];
-const client = {
-  getEntity: async () => { if (failEntity) throw failEntity; return entity; },
-  getMessages: async () => history,
-  invoke: async (request) => { joinCalls.push(request); throw new Error("reader must not call Telegram methods itself"); },
-};
-const logs = [];
+const CHANNEL = "2123456789";
+const message = (id, text, date = clock) => ({ className: "Message", id, message: text, date: sec(date), peerId: { channelId: { toString: () => CHANNEL } } });
+const baseEntity = { className: "Channel", id: { toString: () => CHANNEL }, username: "apewirenewsCN", title: "ApeWire 中文", left: false };
 const outbox = () => {
-  const db = new DatabaseSync(pushPath);
-  try { return db.prepare("SELECT event_id FROM important_push_outbox ORDER BY sequence").all().map(row => String(row.event_id)); }
-  finally { db.close(); }
+  try {
+    const db = new DatabaseSync(pushPath);
+    try { return db.prepare("SELECT event_id FROM important_push_outbox ORDER BY sequence").all().map(row => String(row.event_id)); }
+    finally { db.close(); }
+  } catch { return []; }
 };
+const store = openEqnNewsStore(dbPath);
+const status = () => store.getState(APEWIRE_STATUS_KEY);
+
+function scenario(overrides = {}) {
+  const calls = [];
+  const state = { entity: baseEntity, history: [], difference: [], failEntity: null, hangEntity: false, ...overrides.state };
+  const client = {
+    getEntity: async () => { calls.push("getEntity"); if (state.hangEntity) return new Promise(() => {}); if (state.failEntity) throw state.failEntity; return state.entity; },
+    getMessages: async () => { calls.push("getMessages"); return state.history; },
+    invoke: async () => { throw new Error("reader must not call Telegram itself in tests"); },
+  };
+  const logs = [];
+  const reader = createApeWireReader(client, {
+    env, pushPath, ref: "apewirenewsCN", now: () => clock, busyTimeoutMs: 100, syncTimeoutMs: 200,
+    log: (event, data) => logs.push({ event, ...data }),
+    openStore: overrides.openStore ?? (() => ({ ...store, close() {} })),
+    getPts: async () => { calls.push("getPts"); return 100; },
+    getDifference: async (_entity, pts) => { calls.push(`difference:${pts}`); const newMessages = state.difference; state.difference = []; return { pts: pts + newMessages.length, final: true, timeout: 1, newMessages }; },
+    timers: { setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {} },
+  });
+  return { reader, calls, state, logs };
+}
+
 try {
-  const reader = createApeWireReader(client, { store, pushPath, env: {}, now: () => clock, log: (event, data) => logs.push({ event, ...data }), ref: "apewirenewsCN" });
-  assert.equal(reader.matches(message(1, "x")), false, "nothing matches before the channel is resolved");
-  await reader.sync();
-  assert.deepEqual(store.feed({ source: "apewire" }).items.map(item => item.id), ["ape:2123456789:11", "ape:2123456789:10"]);
-  assert.deepEqual(outbox(), ["ape:2123456789:11"], "catch-up pushes only the post from the last few minutes");
-  let status = store.getState(APEWIRE_STATUS_KEY);
-  assert.deepEqual([status.readable, status.joined, status.error, status.lastMessageId], [true, true, null, 11]);
+  // [blocker 4] Start-up snapshot never pushes, even a 30 s old post; the checkpoint is taken before the snapshot.
+  {
+    const { reader, calls, state } = scenario({ state: { history: [message(10, "*旧帖 $BTC", nowMs - 3_600_000), message(11, "*刚发的 $ETH", nowMs - 30_000), { className: "MessageService", id: 12, date: sec(nowMs) }] } });
+    assert.equal(reader.matches(message(1, "x")), false, "nothing matches before the channel is resolved");
+    await reader.sync();
+    assert.deepEqual(calls.slice(0, 3), ["getEntity", "getPts", "getMessages"], "update checkpoint before the snapshot");
+    assert.deepEqual(store.feed({ source: "apewire" }).items.map(item => item.id), [`ape:${CHANNEL}:11`, `ape:${CHANNEL}:10`]);
+    assert.deepEqual(outbox(), [], "start-up snapshot pushes nothing");
+    // The same post replayed by the first difference stays silent; a post that is new after the checkpoint pushes.
+    state.difference = [message(11, "*刚发的 $ETH", nowMs - 30_000), message(13, "*检查点之后的新帖 $SOL", clock)];
+    await reader.poll();
+    assert.ok(calls.includes("difference:100"));
+    assert.deepEqual(outbox(), [`ape:${CHANNEL}:13`]);
+    // Realtime: matched by channel ID, pushed at once and only once (difference replay is idempotent).
+    clock += 5_000;
+    const live = message(14, "*实时快讯 $SOL", clock);
+    assert.equal(reader.matches({ ...live, peerId: { channelId: "999" } }), false, "other channels stay with the signal pipeline");
+    reader.onMessage(live);
+    reader.ingest(live, "difference");
+    assert.deepEqual(outbox(), [`ape:${CHANNEL}:13`, `ape:${CHANNEL}:14`]);
+    // Periodic catch-up sees a post the live paths missed: stored, silent.
+    state.history = [message(15, "*补漏才看到的帖", clock)];
+    await reader.sync();
+    assert.ok(store.get(`ape:${CHANNEL}:15`));
+    assert.equal(outbox().length, 2, "catch-up never pushes");
+    assert.deepEqual([status().joined, status().read.ok, status().read.error, status().lastMessageId], [true, true, null, 15]);
+    assert.deepEqual(reader.identity(), { channelId: CHANNEL, username: "apewirenewscn" });
+    reader.close();
+  }
 
-  // Realtime: matched by channel ID, stored and queued for push at once.
-  clock += 5_000;
-  const live = message(13, "*实时快讯 $SOL", clock);
-  assert.equal(reader.matches(live), true);
-  assert.equal(reader.matches({ ...live, peerId: { channelId: "999" } }), false, "other channels stay with the signal pipeline");
-  reader.ingest(live, "realtime");
-  assert.deepEqual(outbox(), ["ape:2123456789:11", "ape:2123456789:13"]);
-  reader.ingest(live, "difference");
-  assert.equal(outbox().length, 2, "realtime and difference polling deliver the same post once");
+  // Not following the channel: visible warning, still read by polling. Unreadable channel: read error.
+  {
+    const { reader, state } = scenario({ state: { entity: { ...baseEntity, left: true } } });
+    await reader.sync();
+    assert.deepEqual([status().read.ok, status().joined], [true, false]);
+    state.failEntity = Object.assign(new Error("CHANNEL_PRIVATE"), { errorMessage: "CHANNEL_PRIVATE" });
+    await reader.sync();
+    assert.match(status().read.error, /读取 @apewirenewsCN 失败：CHANNEL_PRIVATE/);
+    reader.close();
+  }
 
-  // Not following the channel: visible warning, still read by polling.
-  entity = { ...entity, left: true };
-  await reader.sync();
-  status = store.getState(APEWIRE_STATUS_KEY);
-  assert.deepEqual([status.readable, status.joined], [true, false]);
-  assert.match(status.error, /未关注 @apewirenewsCN/);
+  // [blocker 2] A hanging Telegram call times out instead of holding anything up.
+  {
+    const { reader } = scenario({ state: { hangEntity: true } });
+    const started = Date.now();
+    await reader.sync();
+    assert.ok(Date.now() - started < 2000);
+    assert.match(status().read.error, /timed out/);
+    reader.close();
+  }
 
-  // Unreadable channel (private, banned, session problem): error status.
-  failEntity = Object.assign(new Error("CHANNEL_PRIVATE"), { errorMessage: "CHANNEL_PRIVATE" });
-  await reader.sync();
-  status = store.getState(APEWIRE_STATUS_KEY);
-  assert.equal(status.readable, false);
-  assert.match(status.error, /读取 @apewirenewsCN 失败.*CHANNEL_PRIVATE/);
-  assert.deepEqual(joinCalls, [], "the reader never joins channels or messages bots");
-  reader.fail("频道更新读取失败：FLOOD_WAIT");
-  assert.match(store.getState(APEWIRE_STATUS_KEY).error, /FLOOD_WAIT/);
+  // [blocker 2] News store unavailable: the reader never throws, keeps the post and retries once the store is back.
+  {
+    let available = false;
+    const { reader, logs } = scenario({ state: { history: [] }, openStore: () => { if (!available) throw new Error("unable to open database file"); return { ...store, close() {} }; } });
+    await reader.sync();
+    clock += 1000;
+    assert.doesNotThrow(() => reader.onMessage(message(20, "*库不可用时的快讯", clock)));
+    assert.ok(logs.some(row => row.event === "apewire_store_unavailable"));
+    assert.equal(reader.pendingCount(), 1);
+    available = true;
+    reader.tick();
+    assert.equal(reader.pendingCount(), 0);
+    assert.ok(outbox().includes(`ape:${CHANNEL}:20`), "a live post retried within 5 minutes still pushes");
+    reader.close();
+  }
+
+  // Health parts: a failed write stays visible after a later successful read; cleared only when the retry succeeds.
+  {
+    let fail = true;
+    const flaky = { ...store, close() {}, upsert: (item) => { if (fail) throw new Error("database is locked"); return store.upsert(item); } };
+    const { reader } = scenario({ state: { history: [] }, openStore: () => flaky });
+    await reader.sync();
+    clock += 1000;
+    reader.onMessage(message(30, "*写入失败的快讯", clock));
+    assert.match(status().ingest.error, /database is locked/);
+    await reader.sync();
+    assert.match(status().ingest.error, /database is locked/, "sync success does not overwrite the ingest error");
+    fail = false;
+    reader.tick();
+    assert.equal(status().ingest.error, null);
+    reader.close();
+  }
+
+  // [blocker 3] Aliases are matched by resolved channel ID or canonical username, never by the configured string.
+  {
+    const identity = { channelId: CHANNEL, username: "apewirenewscn" };
+    assert.equal(isApewireEntity({ id: { toString: () => CHANNEL }, username: "renamed" }, identity), true, "same channel ID");
+    assert.equal(isApewireEntity({ id: 1, username: "ApeWireNewsCN" }, identity), true, "username ignores case");
+    assert.equal(isApewireEntity({ id: 1, username: "durov" }, identity), false);
+    assert.equal(isApewireEntity({ id: { toString: () => CHANNEL } }, { channelId: null, username: "apewirenewscn" }), false);
+    const lookups = [];
+    const resolve = createApewireIdentityResolver(() => null, () => "apewirenewsCN");
+    const client = { getEntity: async (ref) => { lookups.push(ref); return baseEntity; } };
+    assert.deepEqual(await resolve(client), identity, "resolved even when the ApeWire reader is off");
+    await resolve(client);
+    assert.equal(lookups.length, 1, "cached");
+    const offline = createApewireIdentityResolver(() => null, () => "apewirenewsCN");
+    assert.deepEqual(await offline({ getEntity: async () => { throw new Error("FLOOD_WAIT"); } }), { channelId: null, username: "apewirenewscn" });
+    // [blocker 2] A hanging lookup gives up quickly instead of holding up the signal channels.
+    const slow = createApewireIdentityResolver(() => null, () => "apewirenewsCN", { timeoutMs: 50 });
+    const startedAt = Date.now();
+    assert.deepEqual(await slow({ getEntity: () => new Promise(() => {}) }), { channelId: null, username: "apewirenewscn" });
+    assert.ok(Date.now() - startedAt < 1000);
+  }
 } finally {
   store.close();
   rmSync(dir, { recursive: true, force: true });

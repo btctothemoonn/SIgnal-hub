@@ -38,10 +38,12 @@ function decodeCursor(cursor: string) {
   } catch { throw new Error("Invalid news cursor"); }
 }
 
-export function openEqnNewsStore(path = eqnNewsDbPath()) {
+/** busyTimeoutMs: the Telegram collector opens with a short wait so a locked news DB never stalls its other channels. */
+export function openEqnNewsStore(path = eqnNewsDbPath(), options: { busyTimeoutMs?: number } = {}) {
+  const busy = Math.max(0, Math.floor(options.busyTimeoutMs ?? 5000));
   mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
-  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+  db.exec(`PRAGMA busy_timeout=${busy}; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
     CREATE TABLE IF NOT EXISTS eqn_news(id TEXT PRIMARY KEY, no INTEGER UNIQUE, published INTEGER NOT NULL, received INTEGER NOT NULL, identity TEXT NOT NULL, source TEXT NOT NULL, search TEXT NOT NULL, json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS eqn_news_time ON eqn_news(published DESC, id DESC);
     CREATE INDEX IF NOT EXISTS eqn_news_identity ON eqn_news(identity);
@@ -263,7 +265,7 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
       // Do not wait on live readers; a busy checkpoint can retry on the next prune.
       db.exec("PRAGMA busy_timeout=0");
       try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); }
-      finally { db.exec("PRAGMA busy_timeout=5000"); }
+      finally { db.exec(`PRAGMA busy_timeout=${busy}`); }
     },
     close: () => db.close(),
   };

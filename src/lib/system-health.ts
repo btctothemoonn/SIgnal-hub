@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { APEWIRE_STATUS_KEY, APEWIRE_STATUS_STALE_MS, apewireNewsEnabled, type ApeWireStatus } from "./apewire-news.ts";
+import { APEWIRE_STATUS_KEY, apewireNewsEnabled, apewireStatusStaleMs, type ApeWireStatus } from "./apewire-news.ts";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getMarketAlertsStore } from "./market-alerts-store.ts";
@@ -568,12 +568,17 @@ export function apewireHealthItem(env: EnvLike, now: Date): SystemHealthItem {
       : undefined;
     const status = entry ? JSON.parse(String(entry.json)) as ApeWireStatus : null;
     const updatedAt = Number.isFinite(status?.updatedAt) ? new Date(status!.updatedAt).toISOString() : null;
-    const stale = isStale(updatedAt, now, APEWIRE_STATUS_STALE_MS);
-    const meta = { channel: status?.channel ?? null, joined: status?.joined ?? null, lastMessageAt: status?.lastMessageAt ? new Date(status.lastMessageAt).toISOString() : null };
+    const stale = isStale(updatedAt, now, apewireStatusStaleMs(status?.syncIntervalMs));
+    const meta = { channel: status?.channel ?? null, joined: status?.joined ?? null, lastMessageAt: status?.lastMessageAt ? new Date(status.lastMessageAt).toISOString() : null,
+      readError: status?.read?.error ?? null, ingestError: status?.ingest?.error ?? null, pushError: status?.push?.error ?? null };
     if (!status) return { id, label, status: "warning", detail: "等待 Telegram 采集器首次读取 ApeWire 频道", updatedAt: null, stale: false, meta };
     if (stale) return { id, label, status: "error", detail: "ApeWire 读取心跳已过期：Telegram 采集器停止或会话失效", updatedAt, stale, meta };
-    if (!status.readable) return { id, label, status: "error", detail: status.error || "ApeWire 频道读取失败", updatedAt, stale, meta };
-    if (status.joined === false || status.error) return { id, label, status: "warning", detail: status.error || `未关注 @${status.channel}`, updatedAt, stale, meta };
+    // Read, store and push are reported separately; a later success in one part never hides an error in another.
+    const errors = [["读取", status.read?.error], ["入库", status.ingest?.error], ["推送", status.push?.error]]
+      .filter((entry): entry is [string, string] => Boolean(entry[1])).map(([part, error]) => `${part}：${error}`);
+    if (errors.length) return { id, label, status: "error", detail: errors.join("；"), updatedAt, stale, meta };
+    if (status.joined === false) return { id, label, status: "warning", detail: `未关注 @${status.channel}：收不到实时更新，只能靠轮询补漏`, updatedAt, stale, meta };
+    if (!status.read?.ok) return { id, label, status: "warning", detail: "等待 Telegram 采集器首次读取 ApeWire 频道", updatedAt, stale, meta };
     return { id, label, status: "ok", detail: `已读取 @${status.channel}`, updatedAt, stale, meta };
   } catch (error) {
     return healthErrorItem(id, label, error);

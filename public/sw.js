@@ -7,6 +7,14 @@ function safeTarget(value) {
     if (url.origin === self.location.origin && !url.username && !url.password) {
       if (url.pathname === '/holding') return self.location.origin + '/holding';
       if (['/alerts', '/intel', '/settings', '/stocks'].includes(url.pathname)) return url.href;
+      // ApeWire pushes: one flash (?story=ape:<channel>:<post>) or the ApeWire list for a merged push (?source=apewire).
+      const story = url.searchParams.get('story');
+      if (url.pathname === '/news' && !url.hash && url.searchParams.size === 1 && story && /^ape:\d{1,20}:\d{1,12}$/.test(story)) {
+        return self.location.origin + '/news?story=' + encodeURIComponent(story);
+      }
+      if (url.pathname === '/news' && !url.hash && url.searchParams.size === 1 && url.searchParams.get('source') === 'apewire') {
+        return self.location.origin + '/news?source=apewire';
+      }
       const symbol = url.searchParams.get('symbol');
       if (url.pathname === '/news' && !url.hash && url.searchParams.size === 1 && symbol &&
           /^[A-Z0-9\p{Script=Han}]{1,25}$/u.test(symbol)) {

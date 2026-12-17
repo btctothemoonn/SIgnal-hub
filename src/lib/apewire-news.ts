@@ -9,8 +9,8 @@ export const APEWIRE_SOURCE_NAME = "ApeWire";
 export const APEWIRE_DEFAULT_CHANNEL = "apewirenewsCN";
 export const APEWIRE_ID_PATTERN = /^ape:\d{1,20}:\d{1,12}$/;
 export const APEWIRE_STATUS_KEY = "apewireStatus";
-/** The worker writes a heartbeat on every five-minute catch-up pass. */
-export const APEWIRE_STATUS_STALE_MS = 15 * 60_000;
+/** The reader re-reads the channel every syncIntervalMs; health turns stale after three missed passes (at least 15 minutes). */
+export const apewireStatusStaleMs = (syncIntervalMs: number | null | undefined) => Math.max(15 * 60_000, 3 * (Number(syncIntervalMs) || 5 * 60_000));
 type Env = Record<string, string | undefined>;
 const off = (value: string | undefined) => ["0", "false", "no", "off"].includes(value?.trim().toLowerCase() ?? "");
 
@@ -23,15 +23,21 @@ export const apewireItemId = (channelId: string | number, messageId: number) => 
 export const apewireMessageUrl = (username: string, messageId: number) => `https://t.me/${username}/${messageId}`;
 
 export type ApeWireMessage = { channelId: string; username: string; messageId: number; text: string; date: number };
+/** One part of the ApeWire path. An error stays until that same part succeeds again. */
+export type ApeWireStatusPart = { ok: boolean; at: number | null; error: string | null; errorAt: number | null };
 export type ApeWireStatus = {
+  /** Reader heartbeat: written on every sync attempt, success or not. */
   updatedAt: number;
   channel: string;
+  channelId: string | null;
   /** null when Telegram did not say whether the account follows the channel. */
   joined: boolean | null;
-  readable: boolean;
+  syncIntervalMs: number | null;
   lastMessageId: number | null;
   lastMessageAt: number | null;
-  error: string | null;
+  read: ApeWireStatusPart;
+  ingest: ApeWireStatusPart;
+  push: ApeWireStatusPart;
 };
 
 const FOOTER = /^@apewirenews\w*$/i;
