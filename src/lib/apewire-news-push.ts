@@ -33,6 +33,7 @@ export const apewirePushEnvEnabled = (env: Env = process.env) => !off(env.APEWIR
 /** The settings switch defaults on; only an explicit false turns it off. */
 export const apewirePushSettingEnabled = (store: Pick<Store, "getState">) => store.getState<boolean>(APEWIRE_PUSH_SETTING_KEY) !== false;
 export const apewirePushEnabled = (store: Pick<Store, "getState">, env: Env = process.env) => apewirePushEnvEnabled(env) && apewirePushSettingEnabled(store);
+const pushTimestamp = (item: NewsItem) => Math.min(item.publishedAt, item.receivedAt ?? item.publishedAt);
 const fresh = (item: Pick<NewsItem, "publishedAt">, now: number) => item.publishedAt + APEWIRE_PUSH_FRESH_MS >= now;
 
 type FirstSight = { at: number; enabled: boolean };
@@ -61,7 +62,7 @@ export function apewirePushEvent(item: NewsItem, now = item.publishedAt): PushEv
 }
 export function apewireDigestEvent(items: NewsItem[], now = Math.max(...items.map((item) => item.publishedAt))): PushEvent {
   const coins = coinsOf(items);
-  const oldest = Math.min(now, ...items.map((item) => Math.min(item.publishedAt, item.receivedAt)));
+  const oldest = Math.min(now, ...items.map(pushTimestamp));
   const latest = Math.max(...items.map((item) => item.publishedAt));
   return { id: DIGEST_PREFIX + items[0].id, episodeId: DIGEST_PREFIX + items[0].id, source: "news", stage: "apewire_news", priority: 1,
     title: `${APEWIRE_SOURCE_NAME} · ${items.length} 条快讯${coins.length ? ` · ${coins.join(" ")}` : ""}`,
@@ -169,13 +170,13 @@ export function flushApeWirePush(store: Store, options: PushOptions = {}) {
       const item = store.get(id);
       const reason: ApeWirePushDecision | null = !item || blocked.has(eqnSourceKey(item.source)) ? "missing" : !enabled ? "disabled"
         // A digest must have positive TTL even when its newest member was published just now.
-        : Math.min(item.publishedAt, item.receivedAt) + APEWIRE_PUSH_FRESH_MS <= now ? "expired" : null;
+        : pushTimestamp(item) + APEWIRE_PUSH_FRESH_MS <= now ? "expired" : null;
       if (reason) mark.run(reason, null, id);
       else ready.push(item!);
     }
     if (!ready.length || recentSends(db, now) >= APEWIRE_PUSH_BURST_LIMIT) return null;
     ready.sort((a, b) => a.publishedAt - b.publishedAt || a.id.localeCompare(b.id));
-    const next = ready.length === 1 ? apewirePushEvent(ready[0], Math.min(now, ready[0].receivedAt)) : apewireDigestEvent(ready, now);
+    const next = ready.length === 1 ? apewirePushEvent(ready[0], Math.min(now, pushTimestamp(ready[0]))) : apewireDigestEvent(ready, now);
     createImportantPushOutbox(db).appendEvent(next);
     db.prepare("INSERT OR IGNORE INTO apewire_push_sends VALUES(?,?)").run(next.id, now);
     for (const item of ready) mark.run(ready.length === 1 ? "sent" : "merged", next.id, item.id);
