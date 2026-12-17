@@ -21,6 +21,10 @@ export type NewsItem = {
   coins: NewsCoin[];
   digest: string[];
   score: number;
+  /** Stable store-computed identity hash shared across WS placeholder and canonical MCP merge. */
+  identity?: string;
+  /** Prior IDs merged into this canonical record (for example `ws:...` promoted to official `no`). */
+  aliases?: string[];
 };
 export type NewsWorkerStatus = {
   enabled: boolean;
@@ -33,6 +37,8 @@ export type NewsFeed = {
   items: NewsItem[];
   nextCursor: string | null;
   status: NewsWorkerStatus;
+  /** Server wall-clock timestamp (UTC ms) when this feed snapshot was read. */
+  serverTime?: number;
 };
 export type NewsSourceSummary = {
   source: string;

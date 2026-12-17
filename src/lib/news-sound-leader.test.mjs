@@ -150,3 +150,38 @@ test("cross-tab claimPlayedKeys ensures only the first tab claims and plays a ne
   tabC.dispose();
   tabD.dispose();
 });
+
+test("leader broadcasts stream updates to follower tabs so only one SSE connection is needed", () => {
+  const storage = createMemoryStorage();
+  const bus = createChannelBus();
+  let tabBUpdates = 0;
+
+  const tabA = createNewsSoundCoordinator({
+    tabId: "tab-a",
+    storage,
+    channel: bus.connect(),
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  const tabB = createNewsSoundCoordinator({
+    tabId: "tab-b",
+    storage,
+    channel: bus.connect(),
+    setIntervalFn: () => 2,
+    clearIntervalFn: () => {},
+    onRemoteStreamUpdate: () => {
+      tabBUpdates += 1;
+    },
+  });
+
+  tabA.setActive(true);
+  tabB.setActive(true);
+  assert.equal(tabA.isLeader(), true);
+  assert.equal(tabB.isLeader(), false);
+
+  tabA.broadcastStreamUpdate();
+  assert.equal(tabBUpdates, 1);
+
+  tabA.dispose();
+  tabB.dispose();
+});

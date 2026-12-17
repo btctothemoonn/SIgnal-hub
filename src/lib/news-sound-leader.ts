@@ -3,6 +3,7 @@ import {
   NEWS_SOUND_LEADER_KEY,
   NEWS_SOUND_MAX_PLAYED_ENTRIES,
   NEWS_SOUND_PLAYED_KEY,
+  NEWS_SOUND_STREAM_PING_KEY,
   parsePlayedKeys,
 } from "./news-sound-config.ts";
 
@@ -30,7 +31,8 @@ export type NewsSoundBroadcastMessage =
   | { type: "leader-claim"; tabId: string; unlocked: boolean; expiresAt: number }
   | { type: "leader-release"; tabId: string }
   | { type: "played"; tabId: string; keys: string[] }
-  | { type: "prefs-changed"; tabId: string };
+  | { type: "prefs-changed"; tabId: string }
+  | { type: "stream-update"; tabId: string; at: number };
 
 export const NEWS_SOUND_LEADER_LEASE_MS = 10_000;
 export const NEWS_SOUND_LEADER_RENEW_MS = 4_000;
@@ -66,6 +68,7 @@ export type NewsSoundCoordinator = {
   readPlayedKeys: () => string[];
   claimPlayedKeys: (keys: readonly string[]) => string[];
   broadcastPrefsChanged: () => void;
+  broadcastStreamUpdate: () => void;
   handleStorageEvent: (key: string | null) => void;
   tick: () => boolean;
   dispose: () => void;
@@ -88,6 +91,7 @@ export function createNewsSoundCoordinator({
   onLeaderChange,
   onRemotePlayed,
   onRemotePrefsChange,
+  onRemoteStreamUpdate,
 }: {
   tabId: string;
   storage: StorageLike | null;
@@ -100,6 +104,7 @@ export function createNewsSoundCoordinator({
   onLeaderChange?: (leader: boolean) => void;
   onRemotePlayed?: (keys: string[]) => void;
   onRemotePrefsChange?: () => void;
+  onRemoteStreamUpdate?: () => void;
 }): NewsSoundCoordinator {
   let active = false;
   let unlocked = false;
@@ -253,6 +258,8 @@ export function createNewsSoundCoordinator({
       if (valid.length) onRemotePlayed?.(valid);
     } else if (message.type === "prefs-changed") {
       onRemotePrefsChange?.();
+    } else if (message.type === "stream-update") {
+      onRemoteStreamUpdate?.();
     }
   };
 
@@ -281,12 +288,27 @@ export function createNewsSoundCoordinator({
     broadcastPrefsChanged() {
       post({ type: "prefs-changed", tabId });
     },
+    broadcastStreamUpdate() {
+      if (channel) {
+        post({ type: "stream-update", tabId, at: now() });
+        return;
+      }
+      if (storage) {
+        try {
+          storage.setItem(NEWS_SOUND_STREAM_PING_KEY, `${tabId}:${now()}`);
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+    },
     handleStorageEvent(key: string | null) {
       if (disposed) return;
       if (key === NEWS_SOUND_LEADER_KEY && active) {
         tryElect();
       } else if (key === NEWS_SOUND_PLAYED_KEY) {
         onRemotePlayed?.(readPlayedKeys());
+      } else if (key === NEWS_SOUND_STREAM_PING_KEY) {
+        onRemoteStreamUpdate?.();
       }
     },
     tick: tryElect,

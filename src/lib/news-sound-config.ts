@@ -3,11 +3,12 @@ import type { NewsItem } from "./news-terminal-types.ts";
 export const NEWS_SOUND_PREFS_KEY = "signal-hub:news-sound:prefs:v1";
 export const NEWS_SOUND_PLAYED_KEY = "signal-hub:news-sound:played:v1";
 export const NEWS_SOUND_LEADER_KEY = "signal-hub:news-sound:leader:v1";
+export const NEWS_SOUND_STREAM_PING_KEY = "signal-hub:news-sound:stream-ping:v1";
 export const NEWS_SOUND_BROADCAST_CHANNEL = "signal-hub:news-sound:v1";
 
 export const NEWS_SOUND_MAX_PLAYED_ENTRIES = 500;
-export const NEWS_SOUND_MAX_ALERT_AGE_MS = 5 * 60_000;
-export const NEWS_SOUND_BASELINE_GRACE_MS = 2 * 60_000;
+export const NEWS_SOUND_MAX_ALERT_AGE_MS = 60_000;
+export const NEWS_SOUND_BASELINE_GRACE_MS = 2_000;
 export const NEWS_SOUND_MIN_PLAY_GAP_MS = 1_500;
 
 export type NewsSoundChannelOption = {
@@ -149,17 +150,28 @@ export function shouldPlayNewsSound(
  * `no` ID seconds later, it is not sounded twice.
  */
 export function newsSoundDedupKeys(
-  item: Pick<NewsItem, "id" | "source" | "publishedAt" | "title" | "original">,
+  item: Pick<NewsItem, "id" | "source" | "publishedAt" | "title" | "original" | "identity" | "aliases">,
 ): string[] {
   const keys: string[] = [];
-  if (item.id) keys.push(`id:${item.id}`);
+  const add = (key: string) => {
+    if (key && !keys.includes(key)) keys.push(key);
+  };
+  if (item.id) add(`id:${item.id}`);
+  if (Array.isArray(item.aliases)) {
+    for (const alias of item.aliases) {
+      if (typeof alias === "string" && alias) add(`id:${alias}`);
+    }
+  }
+  if (typeof item.identity === "string" && item.identity) {
+    add(`ident:${item.identity}`);
+  }
   const sourceKey = normalizeNewsSoundSourceKey(item.source);
   const second = Number.isFinite(item.publishedAt) ? Math.floor(item.publishedAt / 1000) : 0;
   if (sourceKey && second > 0) {
     const title = (item.title || "").trim().slice(0, 80);
-    if (title) keys.push(`fp:${sourceKey}|${second}|${title}`);
+    if (title) add(`fp:${sourceKey}|${second}|${title}`);
     const original = (item.original || "").trim().slice(0, 80);
-    if (original && original !== title) keys.push(`fp:${sourceKey}|${second}|${original}`);
+    if (original && original !== title) add(`fp:${sourceKey}|${second}|${original}`);
   }
   return keys;
 }
@@ -200,6 +212,7 @@ export function mergePlayedKeys(
 export function selectAlertableNewsItems({
   items,
   prefs,
+  baselineKeys,
   playedKeys,
   monitorStartedAt,
   now = Date.now(),
@@ -208,6 +221,7 @@ export function selectAlertableNewsItems({
 }: {
   items: readonly NewsItem[];
   prefs: NewsSoundPrefs;
+  baselineKeys?: ReadonlySet<string>;
   playedKeys: ReadonlySet<string>;
   monitorStartedAt: number;
   now?: number;
@@ -216,31 +230,32 @@ export function selectAlertableNewsItems({
 }): {
   alertable: NewsItem[];
   alertableKeys: string[];
-  allSeenKeys: string[];
 } {
-  const allSeenKeys: string[] = [];
   const alertable: NewsItem[] = [];
   const alertableKeys: string[] = [];
-  const batchSeen = new Set<string>(playedKeys);
+  const batchAlerted = new Set<string>();
   const minPublishedAt = Math.max(now - maxAlertAgeMs, monitorStartedAt - baselineGraceMs);
 
   for (const item of items) {
     const keys = newsSoundDedupKeys(item);
-    allSeenKeys.push(...keys);
     if (!keys.length) continue;
-    if (keys.some((key) => batchSeen.has(key))) continue;
-    for (const key of keys) batchSeen.add(key);
+    if (keys.some((key) => playedKeys.has(key) || baselineKeys?.has(key) || batchAlerted.has(key))) {
+      continue;
+    }
 
     if (!Number.isFinite(item.publishedAt)) continue;
-    // Suppress old or backfilled messages.
+    // Reject historical or backfilled items older than the subscription start or max live age.
     if (item.publishedAt < minPublishedAt) continue;
+    // Only record keys for items that actually match and trigger an alert so live items whose
+    // channels are enriched seconds later (e.g. WS main -> MCP main+binance) can still ring once.
     if (!shouldPlayNewsSound(item, prefs)) continue;
 
+    for (const key of keys) batchAlerted.add(key);
     alertable.push(item);
     alertableKeys.push(...keys);
   }
 
-  return { alertable, alertableKeys, allSeenKeys };
+  return { alertable, alertableKeys };
 }
 
 export function newsStreamReconnectDelay(attempt: number, random = Math.random): number {

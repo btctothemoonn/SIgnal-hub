@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { normalizeEqnNews } from "./eqn-news-core.ts";
+import { openEqnNewsStore } from "./eqn-news-store.ts";
 import {
   countSelectedNewsSoundRules,
   createSoundCoalescer,
@@ -252,4 +257,173 @@ test("SSE reconnect backoff grows exponentially and caps at 30 seconds", () => {
   assert.equal(newsStreamReconnectDelay(4, () => 0), 16_000);
   assert.equal(newsStreamReconnectDelay(5, () => 0), 30_000);
   assert.equal(newsStreamReconnectDelay(10, () => 0.99), 30_000);
+});
+
+test("regression #1: WS temporary id upgraded to official no with rewritten title/original does not chime twice", () => {
+  const dir = mkdtempSync(join(tmpdir(), "news-sound-r1-"));
+  const store = openEqnNewsStore(join(dir, "news.sqlite"));
+  try {
+    const baseMs = 1_700_000_500_000;
+    const sec = Math.floor(baseMs / 1000);
+    const prefs = parseNewsSoundPrefs({ enabled: true, channels: ["main"], sources: [] });
+    const playedKeys = new Set();
+
+    const ws = normalizeEqnNews(
+      { news_title: "WS", source_name: "BWENEWS", timestamp: sec, url: "https://example.com/15258" },
+      "ws",
+      baseMs,
+    );
+    assert.ok(ws);
+    store.upsert(ws);
+
+    const firstPass = selectAlertableNewsItems({
+      items: store.feed().items,
+      prefs,
+      playedKeys,
+      monitorStartedAt: baseMs - 1_000,
+      now: baseMs + 500,
+    });
+    assert.deepEqual(firstPass.alertable.map((item) => item.id), [ws.id]);
+    for (const key of firstPass.alertableKeys) playedKeys.add(key);
+
+    // Official MCP record merges by sourceUrl + second with completely different zh & en text.
+    const official = normalizeEqnNews(
+      {
+        no: 15258,
+        time: sec * 1000 + 689,
+        source: "BWENEWS",
+        channels: ["main"],
+        zh: "Story 15258",
+        en: "Original 15258",
+        source_url: "https://example.com/15258",
+      },
+      "mcp",
+      baseMs + 2_000,
+    );
+    assert.ok(official);
+    store.upsert(official);
+
+    const secondPass = selectAlertableNewsItems({
+      items: store.feed().items,
+      prefs,
+      playedKeys,
+      monitorStartedAt: baseMs - 1_000,
+      now: baseMs + 2_500,
+    });
+    assert.deepEqual(secondPass.alertable, [], "official merged story must not ring a second time");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression #2: live WS item initially outside subscribed channel still rings once when official record adds binance", () => {
+  const dir = mkdtempSync(join(tmpdir(), "news-sound-r2-"));
+  const store = openEqnNewsStore(join(dir, "news.sqlite"));
+  try {
+    const baseMs = 1_700_000_600_000;
+    const sec = Math.floor(baseMs / 1000);
+    const prefs = parseNewsSoundPrefs({ enabled: true, channels: ["binance"], sources: [] });
+    const playedKeys = new Set();
+
+    // WS arrives with default channels=["main"] -> does not match binance yet.
+    const ws = normalizeEqnNews(
+      { news_title: "Binance new listing", source_name: "BWENEWS", timestamp: sec, url: "https://example.com/15259" },
+      "ws",
+      baseMs,
+    );
+    assert.ok(ws);
+    store.upsert(ws);
+
+    const firstPass = selectAlertableNewsItems({
+      items: store.feed().items,
+      prefs,
+      playedKeys,
+      monitorStartedAt: baseMs - 1_000,
+      now: baseMs + 500,
+    });
+    assert.deepEqual(firstPass.alertable, []);
+    // Simulate runtime state update: only items that were actually alerted or baseline should suppress later alerts.
+    for (const key of firstPass.alertableKeys) playedKeys.add(key);
+
+    // Official MCP record merges and adds binance channel.
+    const official = normalizeEqnNews(
+      {
+        no: 15259,
+        time: sec * 1000 + 100,
+        source: "BWENEWS",
+        channels: ["main", "binance"],
+        zh: "Binance new listing",
+        en: "Original 15259",
+        source_url: "https://example.com/15259",
+      },
+      "mcp",
+      baseMs + 5_000,
+    );
+    assert.ok(official);
+    store.upsert(official);
+
+    const secondPass = selectAlertableNewsItems({
+      items: store.feed().items,
+      prefs,
+      playedKeys,
+      monitorStartedAt: baseMs - 1_000,
+      now: baseMs + 5_500,
+    });
+    assert.deepEqual(secondPass.alertable.map((item) => item.id), ["15259"]);
+    for (const key of secondPass.alertableKeys) playedKeys.add(key);
+
+    // Re-checking the same story must not ring a second time.
+    const thirdPass = selectAlertableNewsItems({
+      items: store.feed().items,
+      prefs,
+      playedKeys,
+      monitorStartedAt: baseMs - 1_000,
+      now: baseMs + 6_500,
+    });
+    assert.deepEqual(thirdPass.alertable, []);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression #3: 90-second backfilled news before monitor start or during reconnect does not chime", () => {
+  const now = 1_700_000_700_000;
+  const prefs = parseNewsSoundPrefs({ enabled: true, channels: ["main"], sources: [] });
+  const playedKeys = new Set();
+
+  // Case A: backfilled 90s old item published 70s before monitor started.
+  const backfilledBeforeStart = makeItem({
+    id: "201",
+    no: 201,
+    channels: ["main"],
+    publishedAt: now - 90_000,
+    title: "Backfilled news from before monitor",
+  });
+  const passA = selectAlertableNewsItems({
+    items: [backfilledBeforeStart],
+    prefs,
+    playedKeys,
+    monitorStartedAt: now - 20_000,
+    now,
+  });
+  assert.deepEqual(passA.alertable, [], "90s-old item published before monitor start must not ring");
+
+  // Case B: backfilled 90s old item arriving after monitor has been open for 5 minutes.
+  const backfilledAfterLongSession = makeItem({
+    id: "202",
+    no: 202,
+    channels: ["main"],
+    publishedAt: now - 90_000,
+    title: "Backfilled news after reconnect",
+  });
+  const passB = selectAlertableNewsItems({
+    items: [backfilledAfterLongSession],
+    prefs,
+    playedKeys,
+    monitorStartedAt: now - 5 * 60_000,
+    now,
+  });
+  assert.deepEqual(passB.alertable, [], "90s-old backfilled item after reconnect must not ring");
 });

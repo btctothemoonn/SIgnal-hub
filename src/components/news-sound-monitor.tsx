@@ -16,8 +16,8 @@ import {
  * rule is enabled and the browser has not yet unlocked AudioContext in this tab.
  */
 export function NewsSoundMonitor() {
-  const { prefs, audioState, missedWhileLocked, hydrated } = useNewsSoundState();
-  const active = hydrated && hasActiveNewsSoundRules(prefs);
+  const { prefs, audioState, missedWhileLocked } = useNewsSoundState();
+  const active = hasActiveNewsSoundRules(prefs);
   const needsUnlock = active && audioState === "locked";
 
   useEffect(() => acquireNewsSoundMonitor(), []);

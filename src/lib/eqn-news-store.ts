@@ -23,10 +23,22 @@ function sameAiInput(a: NewsItem, b: NewsItem) {
   return a.title === b.title && a.original === b.original &&
     a.coins.map(c => c.symbol).join(",") === b.coins.map(c => c.symbol).join(",");
 }
-const publicItem = (record: EqnRecord): NewsItem => {
-  const { id, no, publishedAt, receivedAt, channels, kind, source, sourceName, title, original, url, images, coins, digest, score } = record;
-  return { id, no, publishedAt, receivedAt, channels, kind, source, sourceName, title, original, url, images, coins, digest, score, ...(record.aiPairs ? { aiPairs: record.aiPairs } : {}) };
+const publicItem = (record: EqnRecord, aliases: readonly string[] = []): NewsItem => {
+  const { id, no, publishedAt, receivedAt, channels, kind, source, sourceName, title, original, url, images, coins, digest, score, identity } = record;
+  return {
+    id, no, publishedAt, receivedAt, channels, kind, source, sourceName, title, original, url, images, coins, digest, score,
+    identity,
+    ...(aliases.length ? { aliases: [...aliases] } : {}),
+    ...(record.aiPairs ? { aiPairs: record.aiPairs } : {}),
+  };
 };
+function parseRowAliases(raw: unknown): string[] {
+  if (typeof raw !== "string" || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string" && entry.length > 0) : [];
+  } catch { return []; }
+}
 const decode = (row: Record<string, unknown> | undefined): EqnRecord | null => row ? JSON.parse(String(row.json)) as EqnRecord : null;
 const cursorFor = (item: NewsItem) => Buffer.from(JSON.stringify([item.publishedAt, item.id])).toString("base64url");
 function decodeCursor(cursor: string) {
@@ -181,9 +193,9 @@ export function openEqnNewsStore(path = eqnNewsDbPath(), options: { busyTimeoutM
         args.push('"' + query.q.replaceAll('"', '""') + '"');
       }
     }
-    const rows = db.prepare(`SELECT n.json FROM eqn_news n ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""} ORDER BY n.published DESC,n.id DESC LIMIT ?`).all(...args, limit + 1);
-    const items = rows.slice(0, limit).map((row) => publicItem(decode(row)!));
-    return { items, nextCursor: rows.length > limit ? cursorFor(items[items.length - 1]) : null, status: status() };
+    const rows = db.prepare(`SELECT n.json, (SELECT json_group_array(a.alias) FROM eqn_news_alias a WHERE a.id=n.id) AS aliases FROM eqn_news n ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""} ORDER BY n.published DESC,n.id DESC LIMIT ?`).all(...args, limit + 1);
+    const items = rows.slice(0, limit).map((row) => publicItem(decode(row)!, parseRowAliases(row.aliases)));
+    return { items, nextCursor: rows.length > limit ? cursorFor(items[items.length - 1]) : null, status: status(), serverTime: Date.now() };
   }
   function augment(value: unknown) {
     const row = eqnObject(value);
@@ -247,7 +259,7 @@ export function openEqnNewsStore(path = eqnNewsDbPath(), options: { busyTimeoutM
         ORDER BY published,id`).all(after, through, minScore, blockedJson()).map(row => String(row.id)),
     aliasesFor: (id: string) => db.prepare("SELECT alias FROM eqn_news_alias WHERE id=?").all(id).map(row => String(row.alias)),
     setBlockedSources: (value: unknown) => { const blocked = normalizeEqnBlockedSources(value); setState("blockedSources", blocked); return blocked; },
-    get: (id: string) => { const item = record(id); return item ? publicItem(item) : null; },
+    get: (id: string) => { const item = record(id); return item ? publicItem(item, db.prepare("SELECT alias FROM eqn_news_alias WHERE id=?").all(item.id).map((row) => String(row.alias))) : null; },
     feedRevision: () => Number(db.prepare("SELECT revision FROM eqn_news_revision WHERE id=1").get()!.revision),
     statusRevision: () => Number(db.prepare("SELECT revision FROM eqn_news_status_revision WHERE id=1").get()!.revision),
     pendingDetails: (limit = 10, now = Date.now()) => db.prepare(`

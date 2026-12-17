@@ -259,7 +259,7 @@ test("non-news page shows unlock prompt, unlocks on click, plays chime on live m
   await expect(unlockPrompt).toHaveCount(0);
   expect((await readTelemetry(page)).resumes).toBeGreaterThanOrEqual(1);
 
-  // 1) Unmatched live item & 2) old backfilled matching item must NOT ring.
+  // 1) Unmatched live item, 2) 15-min old backfill, and 3) 90-second short backfill must NOT ring.
   const store2 = openTestNewsStore();
   try {
     const t1 = Date.now();
@@ -285,6 +285,19 @@ test("non-news page shows unlock prompt, unlocks on click, plays chime on live m
           text: "15 分钟前补抓的旧 ApeWire 消息\n\n@apewirenews",
           date: t1 - 15 * 60_000,
         },
+        t1,
+      )!,
+    );
+    store2.upsert(
+      normalizeEqnNews(
+        {
+          no: 91090,
+          time: t1 - 90_000,
+          source: "Tradfin",
+          channels: ["tradfi"],
+          zh: "90 秒前发布的补抓消息不应响铃",
+        },
+        "mcp",
         t1,
       )!,
     );
@@ -415,4 +428,183 @@ test("two open non-news tabs play only once when a matching live news item arriv
 
   await page1.close();
   await page2.close();
+});
+
+test("WS-to-official upgrade does not double-chime, delayed binance channel enrichment chimes once, and /alerts + /news share one SSE", async ({ context }) => {
+  const trackStreamsScript = () => {
+    const streams: EventSource[] = [];
+    (window as unknown as { __newsStreams?: EventSource[] }).__newsStreams = streams;
+    const NativeEventSource = window.EventSource;
+    window.EventSource = class extends NativeEventSource {
+      constructor(url: string | URL, init?: EventSourceInit) {
+        super(url, init);
+        if (String(url).includes("/api/eqn-news/stream")) streams.push(this);
+      }
+    };
+  };
+  const openStreamCount = (p: Page) =>
+    p.evaluate(() => ((window as unknown as { __newsStreams?: EventSource[] }).__newsStreams ?? []).filter((s) => s.readyState === 1).length);
+
+  const alertsPage = await context.newPage();
+  const newsPage = await context.newPage();
+  await installAudioMock(alertsPage);
+  await installAudioMock(newsPage);
+  await alertsPage.addInitScript(trackStreamsScript);
+  await newsPage.addInitScript(trackStreamsScript);
+  await newsPage.routeWebSocket(/wss:\/\//, () => {});
+  await alertsPage.setViewportSize({ width: 1280, height: 800 });
+  await newsPage.setViewportSize({ width: 1440, height: 900 });
+
+  await login(alertsPage, "/alerts");
+  await alertsPage.evaluate(
+    ({ prefsKey, playedKey }) => {
+      localStorage.setItem(
+        prefsKey,
+        JSON.stringify({ enabled: true, channels: ["main"], sources: [] }),
+      );
+      localStorage.removeItem(playedKey);
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY },
+  );
+
+  // Leader is non-news /alerts (unlocked).
+  await alertsPage.goto("/alerts");
+  await expect(alertsPage.locator("[data-news-sound-unlock]")).toBeVisible();
+  await alertsPage.locator("[data-news-sound-unlock] button").click();
+  await expect(alertsPage.locator("[data-news-sound-unlock]")).toHaveCount(0);
+  await expect.poll(() => openStreamCount(alertsPage), { timeout: 5_000 }).toBe(1);
+
+  // Open /news in a second tab -> must reuse leader's single SSE (0 open SSE on /news).
+  await newsPage.goto("/news");
+  await expect(newsPage.locator("[data-news-terminal]")).toBeVisible();
+  await alertsPage.waitForTimeout(800);
+  expect(await openStreamCount(alertsPage)).toBe(1);
+  expect(await openStreamCount(newsPage)).toBe(0);
+
+  // 1) WS temporary id -> official id 15258 with rewritten title/original must chime ONLY ONCE,
+  //    and follower /news tab still receives the live feed update via BroadcastChannel relay.
+  const stamp1 = Math.floor(Date.now() / 1000);
+  const store1 = openTestNewsStore();
+  try {
+    store1.upsert(
+      normalizeEqnNews(
+        { news_title: "WS", source_name: "BWENEWS", timestamp: stamp1, url: "https://example.com/15258" },
+        "ws",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    store1.close();
+  }
+  await expect.poll(async () => (await readTelemetry(alertsPage)).plays, { timeout: 10_000 }).toBe(1);
+  await expect(newsPage.getByRole("button", { name: "WS", exact: true })).toBeVisible({ timeout: 10_000 });
+
+  await alertsPage.waitForTimeout(1_700);
+  const store2 = openTestNewsStore();
+  try {
+    store2.upsert(
+      normalizeEqnNews(
+        {
+          no: 15258,
+          time: stamp1 * 1000 + 689,
+          source: "BWENEWS",
+          channels: ["main"],
+          zh: "Story 15258",
+          en: "Original 15258",
+          source_url: "https://example.com/15258",
+        },
+        "mcp",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    store2.close();
+  }
+  await expect(newsPage.getByRole("button", { name: "Story 15258", exact: true })).toBeVisible({ timeout: 10_000 });
+  await alertsPage.waitForTimeout(2_000);
+  expect((await readTelemetry(alertsPage)).plays).toBe(1);
+  expect((await readTelemetry(newsPage)).plays).toBe(0);
+
+  // 2) Switch subscription to ONLY binance channel: WS arrives main-only (silent), then official
+  //    15259 adds binance channel -> must chime ONCE (total plays 1 -> 2), never twice.
+  await newsPage.getByRole("button", { name: "主站提示音", exact: true }).click();
+  await newsPage.getByRole("button", { name: "币安提示音", exact: true }).click();
+  await alertsPage.waitForTimeout(1_000);
+
+  const stamp2 = Math.floor(Date.now() / 1000);
+  const store3 = openTestNewsStore();
+  try {
+    store3.upsert(
+      normalizeEqnNews(
+        { news_title: "Binance new listing", source_name: "BWENEWS", timestamp: stamp2, url: "https://example.com/15259" },
+        "ws",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    store3.close();
+  }
+  await expect(newsPage.getByRole("button", { name: "Binance new listing", exact: true })).toBeVisible({ timeout: 10_000 });
+  await alertsPage.waitForTimeout(1_700);
+  const playsAfterMainOnlyWs = (await readTelemetry(alertsPage)).plays + (await readTelemetry(newsPage)).plays;
+  expect(playsAfterMainOnlyWs).toBe(1);
+
+  const store4 = openTestNewsStore();
+  try {
+    store4.upsert(
+      normalizeEqnNews(
+        {
+          no: 15259,
+          time: stamp2 * 1000 + 100,
+          source: "BWENEWS",
+          channels: ["main", "binance"],
+          zh: "Binance new listing",
+          en: "Original 15259",
+          source_url: "https://example.com/15259",
+        },
+        "mcp",
+        Date.now(),
+      )!,
+    );
+  } finally {
+    store4.close();
+  }
+  await expect
+    .poll(
+      async () => (await readTelemetry(alertsPage)).plays + (await readTelemetry(newsPage)).plays,
+      { timeout: 10_000 },
+    )
+    .toBe(2);
+
+  // Still only 1 open SSE across both tabs.
+  expect((await openStreamCount(alertsPage)) + (await openStreamCount(newsPage))).toBe(1);
+
+  await newsPage.close();
+  await alertsPage.close();
+});
+
+test("early Hyperliquid venue selection on /news is never reverted even with active sound prefs", async ({ page }) => {
+  await installAudioMock(page);
+  await page.routeWebSocket(/wss:\/\//, () => {});
+  await page.setViewportSize({ width: 1600, height: 900 });
+
+  await login(page, "/alerts");
+  await page.evaluate(
+    ({ prefsKey }) => {
+      localStorage.setItem(
+        prefsKey,
+        JSON.stringify({ enabled: true, channels: ["binance"], sources: ["apewire"] }),
+      );
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY },
+  );
+
+  // Immediately select hyperliquid right after navigating to /news.
+  await page.goto("/news");
+  const venue = page.getByRole("combobox", { name: "交易账户" });
+  await venue.selectOption("hyperliquid");
+  await page.waitForTimeout(500);
+  await expect(venue).toHaveValue("hyperliquid");
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("signal-hub:news-terminal:v1") || "{}"));
+  expect(saved.venue).toBe("hyperliquid");
 });

@@ -38,7 +38,7 @@ export function NewsSoundSettings({
   sources?: readonly NewsSourceSummary[];
   onClose?: () => void;
 }) {
-  const { prefs, audioState, hydrated } = useNewsSoundState();
+  const { prefs, audioState } = useNewsSoundState();
   const [fetchedSources, setFetchedSources] = useState<NewsSourceSummary[]>([]);
   const [sourceQuery, setSourceQuery] = useState("");
   const [testNotice, setTestNotice] = useState<string | null>(null);
@@ -147,7 +147,7 @@ export function NewsSoundSettings({
                 ? `已开启 ${selectedCount} 项 · 全站生效`
                 : "默认全部关闭"}
           </span>
-          {hydrated && active && audioState === "locked" ? (
+          {active && audioState === "locked" ? (
             <button
               type="button"
               onClick={() => void unlockNewsSoundAudio()}
