@@ -111,13 +111,13 @@ test("2a. a container now quoting somebody else, or nothing, is not the target",
   assert.equal(resolveSignalFeedLocateTarget([kawz("999")], wayne), null, "another author's quote is never highlighted");
   assert.equal(resolveSignalFeedLocateTarget([kawz(null)], wayne), null, "no quote block: open the original instead");
   assert.deepEqual(resolveSignalFeedLocateTarget([kawz("2133235830596714987")], wayne), {
-    rowId: "original:kawz", kind: "quote", memberId: "x:2133291626474967276", folded: false,
+    rowId: "original:kawz", kind: "quote", memberId: "x:2133291626474967276", folded: false, targetId: wayne.id,
   });
 });
 
 test("2b. another card still quoting the post is found when the bound container changed", () => {
   const other = { id: "x:7", aliases: ["x:7"], representativeId: "x:7", members: [{ id: "x:7", quotedTweet: { id: "2133235830596714987" } }] };
-  assert.deepEqual(resolveSignalFeedLocateTarget([kawz("999"), other], wayne), { rowId: "x:7", kind: "quote", memberId: "x:7", folded: false });
+  assert.deepEqual(resolveSignalFeedLocateTarget([kawz("999"), other], wayne), { rowId: "x:7", kind: "quote", memberId: "x:7", folded: false, targetId: wayne.id });
 });
 
 // ---- 3. An id that is both a message and a quoted layer still follows the author.

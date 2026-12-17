@@ -422,13 +422,17 @@ function summaryAuthorKey(value: string | undefined) {
   return (value ?? "").normalize("NFKC").trim().replace(/^@+/, "").replace(/\s+/g, " ").toLowerCase();
 }
 
-// A layer without any author data cannot contradict the opinion's author;
-// only a known, different author counts as a mismatch.
-function layerHasAuthor(layer: OpinionSourceLayer, author: string) {
+// "confirmed": the layer names the opinion's author. "unknown": the layer
+// has no author data, so it cannot contradict the author but ranks after any
+// confirmed layer. "mismatch": a known, different author.
+type AuthorMatch = "confirmed" | "unknown" | "mismatch";
+const AUTHOR_MATCH_RANK: Record<AuthorMatch, number> = { confirmed: 0, unknown: 1, mismatch: 2 };
+
+function layerAuthorMatch(layer: OpinionSourceLayer, author: string): AuthorMatch {
   const names = [layer.author, layer.authorUsername].map(summaryAuthorKey).filter(Boolean);
-  if (!names.length) return true;
+  if (!names.length) return "unknown";
   const key = summaryAuthorKey(author);
-  return Boolean(key) && names.includes(key);
+  return key && names.includes(key) ? "confirmed" : "mismatch";
 }
 
 type BindableSourceItem = Pick<AlphaSummarySourceItem, "id" | "link"> &
@@ -472,27 +476,32 @@ export function bindAlphaSummaryOpinionSources(
     void _quoted;
     return layer;
   };
+  // For each level, confirmed authors before layers without author data:
   // 1. A post with exactly this id written by the opinion's author (keeps an
   //    explicit choice, e.g. a self-quote's inner post).
   // 2. Otherwise the one post in the same quote relation the author wrote.
   // 3. Otherwise (no match, or ambiguous) the cited post, flagged as somebody
   //    else's words so it never becomes the author's own link.
-  const choose = (author: string, id: string): { layer: OpinionSourceLayer; matched: boolean } | null => {
+  const choose = (author: string, id: string): { layer: OpinionSourceLayer; match: AuthorMatch } | null => {
     const message = outer.get(id);
     const quotedBy = inner.get(id) ?? [];
     // Input is oldest-first; the newest container is nearest the feed's top.
     const exact = [...message ? [own(message)] : [], ...[...quotedBy].reverse()];
     if (!exact.length) return null;
-    const exactMatch = exact.find((layer) => layerHasAuthor(layer, author));
-    if (exactMatch) return { layer: exactMatch, matched: true };
-    const related = new Map<string, OpinionSourceLayer>();
-    if (message?.inner && layerHasAuthor(message.inner, author)) related.set(message.inner.id, message.inner);
+    const related: OpinionSourceLayer[] = [];
+    if (message?.inner) related.push(message.inner);
     for (const layer of quotedBy) {
       const container = outer.get(layer.container!.id);
-      if (container && layerHasAuthor(container, author)) related.set(container.id, own(container));
+      if (container && !related.some((entry) => entry.id === container.id)) related.push(own(container));
     }
-    if (related.size === 1) return { layer: [...related.values()][0], matched: true };
-    return { layer: exact[0], matched: false };
+    for (const match of ["confirmed", "unknown"] as const) {
+      const exactMatch = exact.find((layer) => layerAuthorMatch(layer, author) === match);
+      if (exactMatch) return { layer: exactMatch, match };
+      const relatedMatches = related.filter((layer) => layerAuthorMatch(layer, author) === match);
+      if (relatedMatches.length === 1) return { layer: relatedMatches[0], match };
+      if (relatedMatches.length > 1) break;
+    }
+    return { layer: exact[0], match: "mismatch" };
   };
   const publicLayer = ({ authorUsername: _username, ...layer }: OpinionSourceLayer): AlphaSummaryOpinionSource => {
     void _username;
@@ -503,16 +512,20 @@ export function bindAlphaSummaryOpinionSources(
       ...group,
       opinions: group.opinions.map(({ sourceIds, sources: _modelSources, ...opinion }) => {
         void _modelSources;
-        const bound: { layer: OpinionSourceLayer; matched: boolean }[] = [];
+        const bound: { layer: OpinionSourceLayer; match: AuthorMatch }[] = [];
         for (const id of sourceIds ?? []) {
           const choice = choose(opinion.author, id);
           if (choice && !bound.some((entry) => entry.layer.id === choice.layer.id)) bound.push(choice);
         }
-        // The default click goes to the first source: the author's own words first.
-        const ordered = [...bound.filter((entry) => entry.matched), ...bound.filter((entry) => !entry.matched)];
-        const sources = ordered.slice(0, MAX_OPINION_SOURCES).map(({ layer, matched }) => ({
+        // The default click goes to the first source: the author's confirmed
+        // words first, then posts without author data, then somebody else's.
+        const ordered = bound
+          .map((entry, index) => ({ entry, index }))
+          .sort((a, b) => AUTHOR_MATCH_RANK[a.entry.match] - AUTHOR_MATCH_RANK[b.entry.match] || a.index - b.index)
+          .map(({ entry }) => entry);
+        const sources = ordered.slice(0, MAX_OPINION_SOURCES).map(({ layer, match }) => ({
           ...publicLayer(layer),
-          ...(matched ? {} : { authorMismatch: true as const }),
+          ...(match === "mismatch" ? { authorMismatch: true as const } : {}),
         }));
         return sources.length ? { ...opinion, sources } : opinion;
       }),
@@ -1068,8 +1081,10 @@ function inputHashForItems(items: AlphaSummarySourceItem[]) {
     .update(JSON.stringify(items.map((item) => [
       item.id, item.createdAt, item.text, item.translation, item.link, item.author, item.authorUsername ?? null,
       item.body ?? null,
+      // The layered text the model actually reads (it can differ from the
+      // combined `text` after the two are truncated separately).
       item.context ? [item.context.relation, item.context.id ?? null, item.context.link ?? null, item.context.author,
-        item.context.authorUsername ?? null, item.context.createdAt ?? null] : null,
+        item.context.authorUsername ?? null, item.context.createdAt ?? null, item.context.text] : null,
     ])))
     .digest("hex");
 }

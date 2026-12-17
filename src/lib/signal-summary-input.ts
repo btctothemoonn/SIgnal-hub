@@ -93,12 +93,19 @@ function sourceContext(quoteValue: unknown, source: "Telegram" | "X"): AlphaSumm
   let id: string | undefined;
   if (source === "X") {
     const linkId = link ? xStatusId(link) : null;
-    const tweetId = /^\d+$/.test(rawId) ? rawId : linkId;
+    // A missing id is filled from the link; an id that is present but not a
+    // tweet id is a conflict, not a gap.
+    const ownId = rawId.replace(/^x:/, "");
+    const tweetId = !rawId ? linkId : /^\d+$/.test(ownId) ? ownId : null;
     if (tweetId && linkId === tweetId) id = `x:${tweetId}`;
   } else {
     const messageId = rawId.replace(/^telegram:/, "");
-    const number = messageId.match(/^[^\s:]+:(\d+)$/)?.[1];
-    if (number && link && telegramMessageNumber(link) === number) id = `telegram:${messageId}`;
+    const [, channel, number] = messageId.match(/^([^\s:]+):(\d+)$/) ?? [];
+    const linked = link ? telegramMessageRef(link) : null;
+    if (number && linked && linked.number === number &&
+      telegramSameChannel(linked.channel, channel, stringValue(quoted.channelUsername))) {
+      id = `telegram:${messageId}`;
+    }
   }
   const username = source === "X" ? stringValue(quoted.username).replace(/^@+/, "").trim() : stringValue(quoted.channelUsername).trim();
   const author = source === "X"
@@ -125,14 +132,34 @@ function xStatusId(link: string): string | null {
   }
 }
 
-function telegramMessageNumber(link: string): string | null {
+type TelegramLinkChannel = { kind: "id"; value: string } | { kind: "username"; value: string };
+
+function telegramMessageRef(link: string): { channel: TelegramLinkChannel; number: string } | null {
   try {
     const url = new URL(link);
     if (!/^(?:www\.)?(?:t|telegram)\.me$/i.test(url.hostname)) return null;
-    return url.pathname.match(/^\/(?:s\/)?(?:c\/\d+|[A-Za-z][\w]{3,})\/(\d+)\/?$/)?.[1] ?? null;
+    const privateLink = url.pathname.match(/^\/c\/(\d+)\/(\d+)\/?$/);
+    if (privateLink) return { channel: { kind: "id", value: privateLink[1] }, number: privateLink[2] };
+    const publicLink = url.pathname.match(/^\/(?:s\/)?([A-Za-z][\w]{3,})\/(\d+)\/?$/);
+    return publicLink ? { channel: { kind: "username", value: publicLink[1] }, number: publicLink[2] } : null;
   } catch {
     return null;
   }
+}
+
+const telegramChannelNumber = (value: string) => value.replace(/^-100(?=\d)/, "").replace(/^-/, "");
+
+// The link's channel must be the id's channel whenever that can be checked:
+// a /c/<id>/ link against the numeric channel id, a public link against the
+// channel username (or a username-style id). Otherwise only the number counts.
+function telegramSameChannel(linked: TelegramLinkChannel, channel: string, username: string): boolean {
+  if (linked.kind === "id") {
+    return /^-?\d+$/.test(channel) ? telegramChannelNumber(channel) === linked.value : true;
+  }
+  const name = linked.value.toLowerCase();
+  const known = username.replace(/^@+/, "").trim().toLowerCase();
+  if (known) return known === name;
+  return /^-?\d+$/.test(channel) ? true : channel.replace(/^@+/, "").toLowerCase() === name;
 }
 
 // Mirrors packContextText's split: the outer words keep at most 65% of the budget.

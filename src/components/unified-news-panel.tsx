@@ -59,7 +59,10 @@ import {
 import { classifyXFeedSource } from "@/lib/x-feed-source";
 import {
   readSignalFeedLocateRequest,
+  reconcileSignalFeedLocatePlace,
   resolveSignalFeedLocateTarget,
+  signalFeedQuoteKey,
+  signalFeedQuoteShowsPlace,
   SIGNAL_FEED_LOCATE_EVENT,
   SIGNAL_FEED_LOCATE_CANCEL_EVENT,
   SIGNAL_FEED_REVEAL_EVENT,
@@ -668,8 +671,18 @@ type LocatedPlace = SignalFeedLocatePlace & { highlighted: boolean };
 const LOCATED_HIGHLIGHT_MS = 2600;
 const LOCATED_HIGHLIGHT_CLASS = "border-accent/70 bg-accent-soft ring-2 ring-accent/70 duration-300";
 
-function locatedHere(place: LocatedPlace | null, rowId: string, kind: SignalFeedLocatePlace["kind"], memberId?: string) {
-  return Boolean(place?.highlighted && place.rowId === rowId && place.kind === kind && (memberId === undefined || place.memberId === memberId));
+// A quote block is lit only while it still quotes the located post: a live
+// update may swap what the same card quotes during the jump or the highlight.
+function locatedHere(
+  place: LocatedPlace | null,
+  rowId: string,
+  kind: SignalFeedLocatePlace["kind"],
+  memberId?: string,
+  quoted?: { id: string } | null,
+) {
+  if (!place?.highlighted || place.rowId !== rowId || place.kind !== kind) return false;
+  if (memberId !== undefined && place.memberId !== memberId) return false;
+  return kind !== "quote" || (memberId !== undefined && signalFeedQuoteShowsPlace(place, memberId, quoted));
 }
 
 // The part of the window the reader sees: below the sticky top bar and above
@@ -794,6 +807,7 @@ export function UnifiedNewsPanel({
   // Any other navigation (latest/oldest/saved position, leaving the feed
   // panel, the next summary click even when it misses) takes over: the old
   // task must not scroll again during its highlight window (PM #71 review).
+  const beginLocateRef = useRef<((place: SignalFeedLocatePlace, rows: readonly SignalFeedGroup<UnifiedNewsItem>[]) => void) | null>(null);
   const cancelLocateTask = useCallback(() => {
     locateTaskRef.current?.cancel();
     locateTaskRef.current = null;
@@ -1477,9 +1491,12 @@ export function UnifiedNewsPanel({
     const article = findTimelineItem(place.rowId);
     if (!article || article.dataset.signalFeedItemId !== place.rowId) return null;
     if (place.kind === "row") return article;
+    const showsTarget = (block: HTMLElement | null) =>
+      block && block.dataset.signalFeedQuoteKey === place.targetId ? block : null;
     if (!place.folded) {
-      // No quote block (yet): wait for it rather than highlighting the card.
-      return article.querySelector<HTMLElement>("[data-signal-feed-quote-of]");
+      // No quote block (yet), or it quotes another post now: wait rather than
+      // highlighting the card or somebody else's words.
+      return showsTarget(article.querySelector<HTMLElement>("[data-signal-feed-quote-of]"));
     }
     const member = [...article.querySelectorAll<HTMLElement>("[data-signal-feed-group-member]")]
       .find((element) => element.dataset.signalFeedGroupMember === place.memberId);
@@ -1487,7 +1504,7 @@ export function UnifiedNewsPanel({
     const details = member.closest("details");
     if (details && !details.open) details.open = true;
     if (place.kind === "member") return member;
-    return member.querySelector<HTMLElement>("[data-signal-feed-member-quote]");
+    return showsTarget(member.querySelector<HTMLElement>("[data-signal-feed-member-quote]"));
   }, [findTimelineItem]);
 
   // The AI summary asks for the original post behind an opinion. Only answer
@@ -1507,16 +1524,20 @@ export function UnifiedNewsPanel({
       }
       if (!place) return;
       request.handled = true;
-      const located = place;
-
-      // A newer click replaces the previous highlight.
-      clearLocatedHighlightTimer();
       persistVisibleReadingAnchor();
+      beginLocate(place, rows, true);
+    };
+    // Jumps to a resolved place; also used again when a live update moved the
+    // post before the jump finished.
+    const beginLocate = (located: SignalFeedLocatePlace, rows: readonly SignalFeedGroup<UnifiedNewsItem>[], reveal = false) => {
+      // A newer click replaces the previous highlight.
+      cancelLocateTask();
+      clearLocatedHighlightTimer();
       feedNavigationEpochRef.current += 1;
       pendingFeedNavigationRef.current = null;
       const navigationEpoch = feedNavigationEpochRef.current;
       setLocatedPlace({ ...located, highlighted: false });
-      window.dispatchEvent(new CustomEvent(SIGNAL_FEED_REVEAL_EVENT));
+      if (reveal) window.dispatchEvent(new CustomEvent(SIGNAL_FEED_REVEAL_EVENT));
 
       if (!findTimelineItem(located.rowId)) {
         setFeedRenderWindow({
@@ -1591,7 +1612,8 @@ export function UnifiedNewsPanel({
         },
         onSettled: (_element, outcome) => {
           setLocatedPlace((current) =>
-            current && current.rowId === located.rowId && current.kind === located.kind && current.memberId === located.memberId
+            current && current.rowId === located.rowId && current.kind === located.kind &&
+              current.memberId === located.memberId && current.targetId === located.targetId
               ? { ...current, highlighted: true }
               : current,
           );
@@ -1627,9 +1649,30 @@ export function UnifiedNewsPanel({
       });
       if (task.done) stopListening();
     };
+    beginLocateRef.current = beginLocate;
     window.addEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
-    return () => window.removeEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
+    return () => {
+      window.removeEventListener(SIGNAL_FEED_LOCATE_EVENT, handleLocate);
+      if (beginLocateRef.current === beginLocate) beginLocateRef.current = null;
+    };
   }, [cancelLocateTask, clearLocatedHighlightTimer, findTimelineItem, locatedElement, persistVisibleReadingAnchor, timelineUsesInternalScroll]);
+
+  // A live update changed the located card (e.g. the same reply now quotes
+  // another post). A jump still under way goes to wherever the post is now,
+  // or stops when the feed no longer holds it; a highlight already shown just
+  // ends instead of moving the reader again.
+  useEffect(() => {
+    if (!locatedPlace) return;
+    const next = reconcileSignalFeedLocatePlace(groupedFeed, locatedPlace);
+    if (next === locatedPlace) return;
+    if (next && !locatedPlace.highlighted && beginLocateRef.current) {
+      beginLocateRef.current(next, groupedFeed);
+      return;
+    }
+    cancelLocateTask();
+    clearLocatedHighlightTimer();
+    setLocatedPlace(null);
+  }, [cancelLocateTask, clearLocatedHighlightTimer, groupedFeed, locatedPlace]);
 
   // The phone layout leaves the feed panel (back to the AI summary tab).
   useEffect(() => {
@@ -2601,9 +2644,10 @@ export function UnifiedNewsPanel({
                   {item.quotedTweet ? (
                     <div
                       data-signal-feed-quote-of={item.representativeId}
-                      data-signal-feed-located={locatedHere(locatedPlace, item.id, "quote", item.representativeId) || undefined}
+                      data-signal-feed-quote-key={signalFeedQuoteKey(item.representativeId, item.quotedTweet) ?? undefined}
+                      data-signal-feed-located={locatedHere(locatedPlace, item.id, "quote", item.representativeId, item.quotedTweet) || undefined}
                       className={`mt-2.5 scroll-mt-24 rounded-md border border-accent/25 bg-accent/5 px-2.5 py-2 transition-colors ${
-                        locatedHere(locatedPlace, item.id, "quote", item.representativeId) ? LOCATED_HIGHLIGHT_CLASS : ""
+                        locatedHere(locatedPlace, item.id, "quote", item.representativeId, item.quotedTweet) ? LOCATED_HIGHLIGHT_CLASS : ""
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-1.5 text-[12px] leading-5">
@@ -2752,9 +2796,10 @@ export function UnifiedNewsPanel({
                             {member.quotedTweet ? (
                               <div
                                 data-signal-feed-member-quote
-                                data-signal-feed-located={locatedHere(locatedPlace, item.id, "quote", member.id) && member.id !== item.representativeId ? true : undefined}
+                                data-signal-feed-quote-key={signalFeedQuoteKey(member.id, member.quotedTweet) ?? undefined}
+                                data-signal-feed-located={locatedHere(locatedPlace, item.id, "quote", member.id, member.quotedTweet) && member.id !== item.representativeId ? true : undefined}
                                 className={`mt-1.5 rounded border border-accent/25 bg-accent/5 px-2 py-1.5 transition-colors ${
-                                  locatedHere(locatedPlace, item.id, "quote", member.id) && member.id !== item.representativeId ? LOCATED_HIGHLIGHT_CLASS : ""
+                                  locatedHere(locatedPlace, item.id, "quote", member.id, member.quotedTweet) && member.id !== item.representativeId ? LOCATED_HIGHLIGHT_CLASS : ""
                                 }`}
                               >
                                 <p className="text-[11px] text-muted">

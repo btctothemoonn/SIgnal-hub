@@ -263,7 +263,7 @@ async function openLocateFixture(page: Page, viewport: { width: number; height: 
     // Record, at the moment each highlight appears, whether the element is
     // actually visible to the reader (not under the top bar, bottom nav,
     // outside the feed's scroll box, or off to the side on phones).
-    const log: { key: string; visible: boolean; detail: string }[] = [];
+    const log: { key: string; visible: boolean; detail: string; text: string }[] = [];
     Object.defineProperty(window, "__locateLog", { value: log });
     const keyOf = (element: Element) => {
       const html = element as HTMLElement;
@@ -297,7 +297,7 @@ async function openLocateFixture(page: Page, viewport: { width: number; height: 
     };
     const record = (element: Element) => {
       const state = visible(element);
-      log.push({ key: keyOf(element), visible: state.ok, detail: state.detail });
+      log.push({ key: keyOf(element), visible: state.ok, detail: state.detail, text: (element.textContent ?? "").slice(0, 400) });
     };
     new MutationObserver((records) => {
       for (const mutation of records) {
@@ -313,14 +313,24 @@ async function openLocateFixture(page: Page, viewport: { width: number; height: 
       }
     }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-signal-feed-located"] });
     Object.defineProperty(window, "__locateVisible", { value: (element: Element) => visible(element) });
+    // Live updates: tests push server events with window.__emitServerEvent.
+    const listeners: { source: FixtureEventSource; type: string; listener: (event: MessageEvent) => void }[] = [];
     class FixtureEventSource {
       static CLOSED = 2;
       readyState = 1;
       constructor(public url: string) {}
-      addEventListener() {}
+      addEventListener(type: string, listener: (event: MessageEvent) => void) { listeners.push({ source: this, type, listener }); }
+      removeEventListener() {}
       close() { this.readyState = 2; }
     }
     window.EventSource = FixtureEventSource as unknown as typeof EventSource;
+    Object.defineProperty(window, "__emitServerEvent", { value: (url: string, type: string, payload: unknown) => {
+      for (const entry of listeners) {
+        if (entry.source.readyState !== 2 && entry.source.url.includes(url) && entry.type === type) {
+          entry.listener(new MessageEvent(type, { data: JSON.stringify(payload) }));
+        }
+      }
+    } });
   });
   const telegramSnapshot = { ...telegramFeed, feed: locateTelegram };
   const xSnapshot = { provider: "6551", baseUrl: "", isConfigured: true, isConnected: true, status: "live", watchAccounts: [], trackedKeywords: [], feed: locateX, note: "", errors: [] };
@@ -554,6 +564,77 @@ for (const viewport of [{ width: 1366, height: 768 }, { width: 1100, height: 500
     await page.screenshot({ path: `test-results/feed-locate-short-${viewport.width}x${viewport.height}.png` });
     const log = await page.evaluate(() => Reflect.get(window, "__locateLog") as { key: string; visible: boolean; detail: string }[]);
     expect(log.filter((entry) => !entry.visible)).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+// Final review #71 (P2): the same reply card swaps what it quotes while the
+// jump is under way, or right after the highlight appeared. Somebody else's
+// quotation must never carry the highlight.
+const swappedKawz = tweet(70, ids.kawz, "KawzInvests", "KawzInvests", "Same here.",
+  quoted("2133291626999999999", "other", "Test author", "DIFFERENT QUOTATION", "reply"));
+const rehostId = "2133400000000000001";
+const rehost = { ...tweet(0, rehostId, "rehost", "Rehost", "Still the best plan.",
+  quoted(ids.wayne, "wayneliang", "Wayne Liang", "NVDA 收盘买，盘前卖出，吃隔夜跳空。", "reply")), createdAt: new Date(BASE_TIME + 60_000).toISOString() };
+const xEvent = (feed: unknown[]) => ({ provider: "6551", baseUrl: "", isConfigured: true, isConnected: true, status: "live", watchAccounts: [], trackedKeywords: [], feed, note: "", errors: [] });
+
+async function openSwapFixture(page: Page, viewport: { width: number; height: number }) {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const feed = await openLocateFixture(page, viewport);
+  const row = (id: string) => feed.locator(`article[data-signal-feed-member-ids*='"${id}"']`);
+  const emit = (payload: unknown) => page.evaluate((body) =>
+    (Reflect.get(window, "__emitServerEvent") as (url: string, type: string, payload: unknown) => void)("/api/x/events", "x-snapshot", body), payload);
+  const lit = () => page.evaluate(() => Reflect.get(window, "__locateLog") as { key: string; visible: boolean; text: string }[]);
+  const wrongLit = feed.locator('[data-signal-feed-located="true"]', { hasText: /DIFFERENT QUOTATION|UNRELATED/ });
+  return { errors, feed, row, emit, lit, wrongLit };
+}
+
+for (const viewport of [{ width: 1440, height: 880 }, { width: 390, height: 844 }]) {
+  const mobile = viewport.width < 1024;
+  test(`A live quote swap during the jump never lights another post at ${viewport.width}px`, async ({ page }) => {
+    test.setTimeout(120_000);
+    const { errors, row, lit, wrongLit } = await openSwapFixture(page, viewport);
+    // The update arrives with the click, so the jump starts from the old feed
+    // and the swap renders (as a transition) a little later: the card now
+    // quotes somebody else, and another card quotes the same post. Depending
+    // on how soon React renders the transition, the jump moves on to that
+    // card, or the highlight on the old quotation (still Wayne's when it lit)
+    // ends with the swap.
+    const pane = await summaryPane(page, mobile);
+    await page.evaluate(([early]) => {
+      document.addEventListener("click", () => {
+        (Reflect.get(window, "__emitServerEvent") as (url: string, type: string, payload: unknown) => void)("/api/x/events", "x-snapshot", early);
+      }, { capture: true, once: true });
+    }, [xEvent([swappedKawz, rehost])]);
+    await tap(pane.getByRole("link", { name: "Wayne Liang", exact: true }));
+    // The update rendered (the old card may have left the render window).
+    await expect(row(`x:${rehostId}`)).toHaveCount(1);
+    await expect(wrongLit).toHaveCount(0, { timeout: 100 });
+    await page.waitForTimeout(1500);
+    await expect(wrongLit).toHaveCount(0);
+    expect((await lit()).filter((entry) => /DIFFERENT QUOTATION|UNRELATED/.test(entry.text)), "somebody else's quotation never lit").toEqual([]);
+    const moved = (await lit()).filter((entry) => entry.key === `quote:x:${rehostId}`);
+    for (const entry of moved) expect(entry.visible, "the card still quoting the post is on screen when lit").toBe(true);
+    test.info().annotations.push({ type: "path", description: moved.length ? "jump moved to the other card" : "highlight ended with the swap" });
+    expect(errors).toEqual([]);
+  });
+
+  test(`A live quote swap right after the highlight ends it at ${viewport.width}px`, async ({ page }) => {
+    test.setTimeout(120_000);
+    const { errors, feed, row, emit, lit, wrongLit } = await openSwapFixture(page, viewport);
+    const kawzQuote = row(`x:${ids.kawz}`).locator("[data-signal-feed-quote-of]");
+    const pane = await summaryPane(page, mobile);
+    await tap(pane.getByRole("link", { name: "Wayne Liang", exact: true }));
+    await expect(kawzQuote).toHaveAttribute("data-signal-feed-located", "true", { timeout: 8000 });
+    await page.waitForTimeout(23);
+    await emit(xEvent([swappedKawz]));
+    await expect(kawzQuote).toContainText("DIFFERENT QUOTATION");
+    await expect(kawzQuote).not.toHaveAttribute("data-signal-feed-located", "true", { timeout: 100 });
+    await page.waitForTimeout(750);
+    await expect(feed.locator('[data-signal-feed-located="true"]')).toHaveCount(0);
+    await expect(wrongLit).toHaveCount(0);
+    expect((await lit()).filter((entry) => /DIFFERENT QUOTATION|UNRELATED/.test(entry.text))).toEqual([]);
     expect(errors).toEqual([]);
   });
 }

@@ -62,12 +62,15 @@ export type SignalFeedLocateRow = {
  * - `member`: a non-representative member inside a folded group;
  * - `quote`: the quoted/replied-to block inside the card of `memberId`.
  * `folded` means the element sits in the row's collapsed member list.
+ * `targetId` is the original post the place shows; live updates may change
+ * what a card quotes, so it is checked again on every render.
  */
 export type SignalFeedLocatePlace = {
   rowId: string;
   kind: "row" | "member" | "quote";
   memberId: string;
   folded: boolean;
+  targetId: string;
 };
 
 // Feed member ids are `x:<tweet id>` or `telegram:<channel id>:<message id>`;
@@ -80,13 +83,13 @@ export function signalFeedQuoteKey(memberId: string, quote: LocateQuote): string
   return raw.startsWith(`${network}:`) ? raw : `${network}:${raw}`;
 }
 
-function memberPlace(row: SignalFeedLocateRow, memberId: string, kind: "row" | "member" | "quote"): SignalFeedLocatePlace {
+function memberPlace(row: SignalFeedLocateRow, memberId: string, kind: "row" | "member" | "quote", targetId: string): SignalFeedLocatePlace {
   const representative = row.representativeId ?? row.aliases[0] ?? row.id;
   const folded = row.aliases.length > 1 && memberId !== representative && memberId !== row.id;
-  if (kind === "quote") return { rowId: row.id, kind, memberId: folded ? memberId : representative, folded };
+  if (kind === "quote") return { rowId: row.id, kind, memberId: folded ? memberId : representative, folded, targetId };
   return folded
-    ? { rowId: row.id, kind: "member", memberId, folded }
-    : { rowId: row.id, kind: "row", memberId: representative, folded };
+    ? { rowId: row.id, kind: "member", memberId, folded, targetId }
+    : { rowId: row.id, kind: "row", memberId: representative, folded, targetId };
 }
 
 /**
@@ -100,23 +103,50 @@ export function resolveSignalFeedLocateTarget(
   target: SignalFeedLocateTarget,
 ): SignalFeedLocatePlace | null {
   const own = rows.find((row) => row.id === target.id || row.aliases.includes(target.id));
-  if (own) return memberPlace(own, own.id === target.id ? (own.representativeId ?? target.id) : target.id, "row");
+  if (own) return memberPlace(own, own.id === target.id ? (own.representativeId ?? target.id) : target.id, "row", target.id);
   if (target.containerId) {
     const container = rows.find((row) => row.id === target.containerId || row.aliases.includes(target.containerId!));
     if (container) {
       const containerMember = container.id === target.containerId ? (container.representativeId ?? target.containerId) : target.containerId;
       const member = container.members?.find((entry) => entry.id === containerMember);
       if (member && signalFeedQuoteKey(member.id, member.quotedTweet) === target.id) {
-        return memberPlace(container, containerMember, "quote");
+        return memberPlace(container, containerMember, "quote", target.id);
       }
     }
   }
   for (const row of rows) {
     for (const member of row.members ?? []) {
-      if (signalFeedQuoteKey(member.id, member.quotedTweet) === target.id) return memberPlace(row, member.id, "quote");
+      if (signalFeedQuoteKey(member.id, member.quotedTweet) === target.id) return memberPlace(row, member.id, "quote", target.id);
     }
   }
   return null;
+}
+
+/** Whether a quote block (of `memberId`, quoting `quote`) shows the place's post. */
+export function signalFeedQuoteShowsPlace(place: Pick<SignalFeedLocatePlace, "kind" | "targetId">, memberId: string, quote: LocateQuote): boolean {
+  return place.kind === "quote" && signalFeedQuoteKey(memberId, quote) === place.targetId;
+}
+
+/** Whether the feed still shows the place's post where the place says. */
+export function signalFeedPlaceHolds(rows: readonly SignalFeedLocateRow[], place: SignalFeedLocatePlace): boolean {
+  const row = rows.find((entry) => entry.id === place.rowId);
+  if (!row) return false;
+  if (place.kind !== "quote") return row.id === place.targetId || row.aliases.includes(place.targetId);
+  const member = row.members?.find((entry) => entry.id === place.memberId);
+  return Boolean(member && signalFeedQuoteShowsPlace(place, member.id, member.quotedTweet));
+}
+
+/**
+ * After a feed update: the same place while it still shows the post,
+ * otherwise wherever the post is now (its own row or another card quoting
+ * it), or null when the feed no longer holds it.
+ */
+export function reconcileSignalFeedLocatePlace(
+  rows: readonly SignalFeedLocateRow[],
+  place: SignalFeedLocatePlace,
+): SignalFeedLocatePlace | null {
+  if (signalFeedPlaceHolds(rows, place)) return place;
+  return resolveSignalFeedLocateTarget(rows, { id: place.targetId });
 }
 
 // Feed rows group aliases (the same post seen through several channels), so a

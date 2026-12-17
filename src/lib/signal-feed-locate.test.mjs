@@ -64,11 +64,11 @@ const rows = [
 
 test("an original post with its own row resolves to that row", () => {
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "x:2133234095446761880" }), {
-    rowId: "x:2133234095446761880", kind: "row", memberId: "x:2133234095446761880", folded: false,
+    rowId: "x:2133234095446761880", kind: "row", memberId: "x:2133234095446761880", folded: false, targetId: "x:2133234095446761880",
   });
   // The representative of an aggregated row is the card itself.
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "x:2133256972657107160" }), {
-    rowId: rows[2].id, kind: "row", memberId: "x:2133256972657107160", folded: false,
+    rowId: rows[2].id, kind: "row", memberId: "x:2133256972657107160", folded: false, targetId: "x:2133256972657107160",
   });
   // The own row wins over the container the summary bound.
   assert.equal(resolveSignalFeedLocateTarget(rows, { id: "x:2133234095446761880", containerId: "x:2133291626474967276" }).kind, "row");
@@ -76,29 +76,29 @@ test("an original post with its own row resolves to that row", () => {
 
 test("a folded group member resolves to that member, not the group's first card", () => {
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "x:2133243406457737388" }), {
-    rowId: rows[2].id, kind: "member", memberId: "x:2133243406457737388", folded: true,
+    rowId: rows[2].id, kind: "member", memberId: "x:2133243406457737388", folded: true, targetId: "x:2133243406457737388",
   });
 });
 
 test("a quoted or replied-to post without its own row resolves to the quote block of its container", () => {
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "x:2133235830596714987", containerId: "x:2133291626474967276", layer: "reply" }), {
-    rowId: "x:2133291626474967276", kind: "quote", memberId: "x:2133291626474967276", folded: false,
+    rowId: "x:2133291626474967276", kind: "quote", memberId: "x:2133291626474967276", folded: false, targetId: "x:2133235830596714987",
   });
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "x:2132921309135007854", containerId: "x:2133142030545228105", layer: "quote" }), {
-    rowId: "x:2133142030545228105", kind: "quote", memberId: "x:2133142030545228105", folded: false,
+    rowId: "x:2133142030545228105", kind: "quote", memberId: "x:2133142030545228105", folded: false, targetId: "x:2132921309135007854",
   });
   // The container is a folded member: its own quote block inside the group list.
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "x:2132707380207177877", containerId: "x:2133243406457737388", layer: "quote" }), {
-    rowId: rows[2].id, kind: "quote", memberId: "x:2133243406457737388", folded: true,
+    rowId: rows[2].id, kind: "quote", memberId: "x:2133243406457737388", folded: true, targetId: "x:2132707380207177877",
   });
 });
 
 test("without a loaded container, any card quoting the same post is used; otherwise nothing", () => {
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "x:2132707380207177877", containerId: "x:999" }), {
-    rowId: rows[2].id, kind: "quote", memberId: "x:2133243406457737388", folded: true,
+    rowId: rows[2].id, kind: "quote", memberId: "x:2133243406457737388", folded: true, targetId: "x:2132707380207177877",
   });
   assert.deepEqual(resolveSignalFeedLocateTarget(rows, { id: "telegram:1858640084:9001" }), {
-    rowId: rows[2].id, kind: "quote", memberId: "telegram:1858640084:9268", folded: true,
+    rowId: rows[2].id, kind: "quote", memberId: "telegram:1858640084:9268", folded: true, targetId: "telegram:1858640084:9001",
   });
   assert.equal(resolveSignalFeedLocateTarget(rows, { id: "x:2132727502393299081" }), null);
   assert.equal(resolveSignalFeedLocateTarget(rows, { id: "x:404", containerId: "x:405" }), null);
