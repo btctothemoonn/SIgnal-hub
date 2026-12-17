@@ -565,6 +565,31 @@ async function main() {
   });
 
   const client = await createClient(config);
+  // ApeWire first: the signal-channel backfill below can take minutes (media, translation).
+  const apewire = apewireNewsEnabled() ? createApeWireReader(client, { log }) : null;
+  await apewire?.sync();
+  // Start ApeWire polling now, not after the signal backfill, so a post during start-up is still fresh enough to push.
+  if (apewire && !once) {
+    // Its own poller: the shared one caps at ten channels and must never crowd ApeWire out.
+    const pollApewire = createChannelUpdatePoller({
+      getPts: async ({ entity }) => {
+        const full = await client.invoke(new Api.channels.GetFullChannel({ channel: utils.getInputChannel(entity) }));
+        return full.fullChat.pts;
+      },
+      getDifference: ({ entity }, pts) => client.invoke(new Api.updates.GetChannelDifference({
+        channel: utils.getInputChannel(entity), pts, limit: 30, filter: new Api.ChannelMessagesFilterEmpty(),
+      })),
+      onMessages: (_target, messages) => {
+        for (const message of messages) apewire.ingest(message, "difference");
+      },
+      onError: ({ channel }, error) => {
+        log("apewire_channel_difference_failed", { ref: channel.ref, code: error.errorMessage || error.name, retrySeconds: error.seconds });
+        apewire.fail(`频道更新读取失败：${error.errorMessage || error.name || error}`);
+      },
+    });
+    setInterval(() => { const target = apewire.target(); if (target) void pollApewire([target]); }, 1000);
+    setInterval(() => apewire.flush(), 5000);
+  }
   let channels = await syncChannels(client, config);
   for (const { channel, entity } of channels) {
     await backfillChannel(
@@ -575,9 +600,6 @@ async function main() {
         forceFullBackfill ? "full" : channel.lastBackfillAt ? "incremental" : "full",
       );
   }
-
-  const apewire = apewireNewsEnabled() ? createApeWireReader(client, { log }) : null;
-  await apewire?.sync();
 
   setTelegramPipelineHealth({
     scope: "collector",
@@ -663,27 +685,6 @@ async function main() {
   });
   void poll(channels);
   setInterval(() => { void poll(channels); }, 1000);
-  if (apewire) {
-    // Its own poller: the shared one caps at ten channels and must never crowd ApeWire out.
-    const pollApewire = createChannelUpdatePoller({
-      getPts: async ({ entity }) => {
-        const full = await client.invoke(new Api.channels.GetFullChannel({ channel: utils.getInputChannel(entity) }));
-        return full.fullChat.pts;
-      },
-      getDifference: ({ entity }, pts) => client.invoke(new Api.updates.GetChannelDifference({
-        channel: utils.getInputChannel(entity), pts, limit: 30, filter: new Api.ChannelMessagesFilterEmpty(),
-      })),
-      onMessages: (_target, messages) => {
-        for (const message of messages) apewire.ingest(message, "difference");
-      },
-      onError: ({ channel }, error) => {
-        log("apewire_channel_difference_failed", { ref: channel.ref, code: error.errorMessage || error.name, retrySeconds: error.seconds });
-        apewire.fail(`频道更新读取失败：${error.errorMessage || error.name || error}`);
-      },
-    });
-    setInterval(() => { const target = apewire.target(); if (target) void pollApewire([target]); }, 1000);
-    setInterval(() => apewire.flush(), 5000);
-  }
 
   const pruneMedia = async () => {
     try {
@@ -699,11 +700,11 @@ async function main() {
   setInterval(async () => {
     try {
       await armUpdates();
+      await apewire?.sync();
       channels = await syncChannels(client, config);
       for (const { channel, entity } of channels) {
         await backfillChannel(client, config, channel, entity, "incremental");
       }
-      await apewire?.sync();
       void backfillMissingTranslations().catch((error) => {
         log("telegram_translation_backfill_failed", { error: String(error) });
       });
