@@ -54,10 +54,12 @@ export function openEqnNewsStore(path = eqnNewsDbPath(), options: { busyTimeoutM
     CREATE TABLE IF NOT EXISTS eqn_news_alias(alias TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES eqn_news(id) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS eqn_news_state(key TEXT PRIMARY KEY, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS eqn_news_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0);
-    INSERT OR IGNORE INTO eqn_news_revision(id,revision) VALUES(1,0);
     CREATE TABLE IF NOT EXISTS eqn_news_status_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0);
-    INSERT OR IGNORE INTO eqn_news_status_revision(id,revision) VALUES(1,0);
     PRAGMA foreign_keys=ON;`);
+  // Reopening an initialized WAL database should still allow settings reads during a writer's transaction.
+  for (const table of ["eqn_news_revision", "eqn_news_status_revision"]) {
+    if (!db.prepare(`SELECT 1 FROM ${table} WHERE id=1`).get()) db.exec(`INSERT OR IGNORE INTO ${table}(id,revision) VALUES(1,0)`);
+  }
   const transaction = <T>(fn: () => T): T => {
     db.exec("BEGIN IMMEDIATE");
     try { const value = fn(); db.exec("COMMIT"); return value; }

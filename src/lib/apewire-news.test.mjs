@@ -28,7 +28,7 @@ const outbox = () => {
   try { return db.prepare("SELECT event_json FROM important_push_outbox ORDER BY sequence").all().map(row => JSON.parse(String(row.event_json))); }
   finally { db.close(); }
 };
-const ingest = (message, at = now, extra = {}) => ingestApeWireMessage(store, message, { now: at, path: pushPath, env, origin: "realtime", ...extra });
+const ingest = (message, at = now, extra = {}) => ingestApeWireMessage(store, message, { now: at, path: pushPath, env, ...extra });
 const flush = (at) => flushApeWirePush(store, { now: at, path: pushPath, env });
 const apeEvents = () => outbox().filter(event => event.stage === "apewire_news");
 
@@ -85,18 +85,15 @@ try {
   reconcileEqnNewsPush(store, now + 1000, pushPath);
   assert.ok(!outbox().some(event => event.stage === "eqn_news" && event.evidence.some(id => id.startsWith("ape:"))));
 
-  // [blocker 4] Snapshots (start-up, periodic catch-up, re-read after unblocking) never push, even a 30 s old post,
-  // and the silent decision is durable: a later live sighting of the same post (difference replay) stays silent.
-  const h = ingest(post(560, "*启动快照里的新帖 $ETH", now - 30_000), now, { origin: "history" });
-  assert.deepEqual([h.stored, h.decision], [true, "history"]);
-  assert.equal(ingest(post(560, "*启动快照里的新帖 $ETH", now - 30_000), now + 1000).decision, "history", "difference replay after the snapshot");
-  assert.equal(ingest(post(500, "*旧闻", now - APEWIRE_PUSH_FRESH_MS - 1), now).decision, "stale", "live but older than 5 minutes");
-  assert.equal(ingest(post(501, "*刚好 5 分钟", now - APEWIRE_PUSH_FRESH_MS), now).decision, "stale", "strictly within 5 minutes");
+  // First sight is independent of transport. An item blocked before storage still has a durable decision.
+  assert.equal(ingest(post(500, "*旧闻", now - APEWIRE_PUSH_FRESH_MS - 1), now).decision, "stale");
+  assert.equal(ingest(post(501, "*刚好 5 分钟", now - APEWIRE_PUSH_FRESH_MS), now).decision, "sent");
   store.setBlockedSources(["apewire"]);
-  assert.deepEqual(ingest(post(570, "*屏蔽期间的快讯", now), now).decision, null, "a blocked source is not stored or decided");
+  assert.equal(ingest(post(570, "*屏蔽期间的快讯", now), now).decision, "disabled");
+  assert.equal(store.get(`ape:${channelId}:570`), null);
   store.setBlockedSources([]);
-  assert.equal(ingest(post(570, "*屏蔽期间的快讯", now), now + 10_000, { origin: "history" }).decision, "history", "unblocked catch-up stays silent");
-  assert.equal(apeEvents().length, 1);
+  assert.equal(ingest(post(570, "*屏蔽期间的快讯", now), now + 10_000).decision, "disabled");
+  assert.equal(apeEvents().length, 2);
 
   // [blocker 4] The 5-minute limit holds at delivery too: the event expires then and revalidation fails after it.
   const single = apeEvents()[0];
@@ -108,6 +105,7 @@ try {
   const ahead = ingest(post(580, "*时间略超前 $SOL", now + 30_000), now);
   assert.equal(ahead.decision, "sent");
   assert.ok(Date.parse(apeEvents().at(-1).occurredAt) <= now, "occurredAt is clamped to the enqueue time");
+  assert.equal(Date.parse(apeEvents().at(-1).expiresAt), now + APEWIRE_PUSH_FRESH_MS);
   assert.equal(ingest(post(581, "*时间远超前", now + 5 * 60_000), now).decision, "invalid_time");
 
   // Bursts: at most BURST_LIMIT notifications in any rolling minute; the rest wait for a free slot and go out merged.
@@ -149,6 +147,8 @@ try {
   try {
     const started = Date.now();
     assert.equal(flushApeWirePush(store, { now: t2 + 7 * 60_000, path: pushPath, env, busyTimeoutMs: 200 }), null);
+    assert.equal(enqueueApeWirePush(store, item.id, { path: pushPath, busyTimeoutMs: 0 }).decision, "sent",
+      "an existing ledger decision needs no write lock");
     assert.ok(Date.now() - started < 150, "no write lock is taken when nothing is queued");
   } finally { locker.exec("ROLLBACK"); locker.close(); }
 
@@ -167,13 +167,8 @@ try {
   assert.equal(revalidateApeWirePush(store, fresh, t2 + 1000, env), false, "blocked source");
   store.setBlockedSources([]);
 
-  // Web Push reads the news outbox as soon as it moves (not only on its 60 s cadence).
+  // Worker revalidation uses the news store at delivery.
   const source = createNewsPushSource({ ...env, DAILY_BRIEF_DB: pushPath });
-  const db = new DatabaseSync(pushPath);
-  const max = Number(db.prepare("SELECT MAX(sequence) AS s FROM important_push_outbox").get().s);
-  db.close();
-  assert.equal(source.latestSequence(), max);
-  assert.equal(createNewsPushSource({ DAILY_BRIEF_DB: join(dir, "missing.sqlite") }).latestSequence(), 0);
   assert.equal(source.revalidate(fresh, t2 + 1000), true, "stage apewire_news revalidates in the Web Push worker");
 
   // Health: read, store and push are separate; a later success in one part never hides another part's error.

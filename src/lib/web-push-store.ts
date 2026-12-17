@@ -15,9 +15,6 @@ export type WorkerHealth = { status: 'disabled' | 'starting' | 'live' | 'error';
 type LeaseInput = { deliveryId: number; leaseOwner: string; epoch: number; nowMs: number };
 type DeviceRow = { device_id: string; key_hash: string; endpoint: string; subscription_json: string; enabled: number; epoch: number; baseline_json: string; enabled_at: number };
 type DeliveryRow = { id: number; device_id: string; epoch: number; event_json: string; attempts: number; subscription_json: string };
-/** News deliveries in flight at once (each on a different device); market and ops keep 3, the rest 1. */
-export const NEWS_PUSH_PARALLEL = 4;
-const concurrencyFor = (kind: PushSourceKind) => kind === 'market' || kind === 'ops' ? 3 : kind === 'news' ? NEWS_PUSH_PARALLEL : 1;
 const stageRank = (stage: string) => stage === 'squeeze_acceleration' ? 2 : 1;
 const keyHash = (key: string) => createHash('sha256').update(key).digest('hex');
 
@@ -126,22 +123,8 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
         db.prepare("UPDATE push_deliveries SET state='expired',error_code='event_expired',lease_owner=NULL,lease_until=NULL WHERE state IN ('pending','retry','sending') AND expires_at<=?").run(input.nowMs);
         db.prepare("UPDATE push_deliveries SET state='retry',lease_owner=NULL,lease_until=NULL WHERE state='sending' AND lease_until<=?").run(input.nowMs);
         const active = Number((db.prepare("SELECT COUNT(*) AS n FROM push_deliveries WHERE kind=? AND state='sending' AND lease_until>?").get(input.kind, input.nowMs) as { n: number }).n);
-        const available = Math.max(0, Math.min(input.limit, concurrencyFor(input.kind) - active));
-        let rows: DeliveryRow[];
-        if (input.kind === 'news') {
-          // News runs one delivery per device at a time (so each device keeps event order) across up to
-          // NEWS_PARALLEL devices, instead of one delivery for all devices together.
-          const busy = new Set((db.prepare("SELECT DISTINCT device_id FROM push_deliveries WHERE kind='news' AND state='sending' AND lease_until>?").all(input.nowMs) as { device_id: string }[]).map(row => row.device_id));
-          const candidates = db.prepare(`SELECT j.*,d.subscription_json FROM push_deliveries j JOIN push_devices d ON d.device_id=j.device_id AND d.epoch=j.epoch AND d.enabled=1 WHERE j.kind=? AND j.state IN ('pending','retry') AND j.next_attempt_at<=? AND j.expires_at>? ORDER BY j.id LIMIT 200`).all(input.kind, input.nowMs, input.nowMs) as DeliveryRow[];
-          rows = [];
-          for (const row of candidates) {
-            if (rows.length >= available) break;
-            if (busy.has(row.device_id)) continue;
-            busy.add(row.device_id); rows.push(row);
-          }
-        } else {
-          rows = db.prepare(`SELECT j.*,d.subscription_json FROM push_deliveries j JOIN push_devices d ON d.device_id=j.device_id AND d.epoch=j.epoch AND d.enabled=1 WHERE j.kind=? AND j.state IN ('pending','retry') AND j.next_attempt_at<=? AND j.expires_at>? ORDER BY j.id LIMIT ?`).all(input.kind, input.nowMs, input.nowMs, available) as DeliveryRow[];
-        }
+        const available = Math.max(0, Math.min(input.limit, (input.kind === 'market' || input.kind === 'ops' ? 3 : 1) - active));
+        const rows = db.prepare(`SELECT j.*,d.subscription_json FROM push_deliveries j JOIN push_devices d ON d.device_id=j.device_id AND d.epoch=j.epoch AND d.enabled=1 WHERE j.kind=? AND j.state IN ('pending','retry') AND j.next_attempt_at<=? AND j.expires_at>? ORDER BY j.id LIMIT ?`).all(input.kind, input.nowMs, input.nowMs, available) as DeliveryRow[];
         return rows.map(row => {
           db.prepare("UPDATE push_deliveries SET state='sending',attempts=attempts+1,lease_owner=?,lease_until=? WHERE id=?").run(input.leaseOwner, input.nowMs + Math.min(30000, Math.max(1, input.leaseMs)), row.id);
           return { deliveryId: row.id, deviceId: row.device_id, epoch: row.epoch, leaseOwner: input.leaseOwner, subscription: JSON.parse(row.subscription_json), event: JSON.parse(row.event_json), attempts: row.attempts + 1 };

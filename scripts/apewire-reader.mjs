@@ -1,6 +1,6 @@
 import { Api, utils } from "telegram";
-import { apewireChannelRef } from "../src/lib/apewire-news.ts";
-import { enqueueApeWirePush, flushApeWirePush, ingestApeWireMessage, writeApeWireStatus } from "../src/lib/apewire-news-push.ts";
+import { apewireChannelRef, normalizeApeWireMessage } from "../src/lib/apewire-news.ts";
+import { apewireCanPush, apewirePushEnvEnabled, enqueueApeWirePush, flushApeWirePush, writeApeWireStatus } from "../src/lib/apewire-news-push.ts";
 import { openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
 
 const pickString = (value) => typeof value === "string" ? value : "";
@@ -44,13 +44,14 @@ const errorText = (error) => String(error?.errorMessage || error?.message || err
 const MIN_POLL_MS = 1000;
 const POLL_ERROR_MS = 60_000;
 const MAX_PENDING = 200;
+const RETRY_MS = 5000;
 
 /**
  * ApeWire (t.me/apewirenewsCN): its own route from Telegram straight into the news store and push outbox,
  * isolated from the signal channels that share the same GramJS client:
  * - nothing here is awaited by the signal pipeline; every step has its own try/catch and timeout;
  * - SQLite is opened lazily with a short busy wait; a failed write is kept in memory and retried, never blocking;
- * - only posts seen live (NewMessage or channel difference) can push; snapshots are history.
+ * - publication time and the switch at first sight apply identically to all Telegram paths.
  * The account must follow the channel for realtime updates; this reader never joins channels or messages bots.
  */
 export function createApeWireReader(client, {
@@ -59,7 +60,7 @@ export function createApeWireReader(client, {
   env = process.env,
   now = Date.now,
   pushPath,
-  busyTimeoutMs = 250,
+  busyTimeoutMs = 0,
   syncIntervalMs = 5 * 60_000,
   syncTimeoutMs = 45_000,
   openStore = () => openEqnNewsStore(undefined, { busyTimeoutMs }),
@@ -70,6 +71,8 @@ export function createApeWireReader(client, {
   timers = globalThis,
 } = {}) {
   let store = null;
+  let openRetryAt = 0;
+  let deferredStatus = {};
   let target = null;
   let pts = null;
   let pollRetryAt = 0;
@@ -82,15 +85,22 @@ export function createApeWireReader(client, {
 
   function ensureStore() {
     if (store) return store;
+    if (now() < openRetryAt) return null;
     try { store = openStore(); }
-    catch (error) { log("apewire_store_unavailable", { error: errorText(error) }); }
+    catch (error) {
+      openRetryAt = now() + RETRY_MS;
+      log("apewire_store_unavailable", { error: errorText(error) });
+    }
     return store;
   }
   function status(patch) {
+    Object.assign(deferredStatus, patch);
     const current = ensureStore();
     if (!current) return;
-    try { writeApeWireStatus(current, { channel: ref, syncIntervalMs, ...patch }, now()); }
-    catch (error) { log("apewire_status_failed", { error: errorText(error) }); }
+    try {
+      writeApeWireStatus(current, { channel: ref, syncIntervalMs, ...deferredStatus }, now());
+      deferredStatus = {};
+    } catch (error) { log("apewire_status_failed", { error: errorText(error) }); }
   }
   const toMessage = (message) => ({
     channelId: target.channelId,
@@ -100,49 +110,101 @@ export function createApeWireReader(client, {
     date: typeof message?.date === "number" ? message.date * 1000 : 0,
   });
 
-  // Store first, push second; each stage is retried separately and reported as its own health part.
-  function handle(entry) {
-    const current = ensureStore();
-    if (!current) throw Object.assign(new Error("news store unavailable"), { stage: "ingest" });
-    let result;
-    if (!entry.stored) {
-      try { result = ingestApeWireMessage(current, toMessage(entry.message), { ...pushOptions(), push: false }); }
-      catch (error) { throw Object.assign(error, { stage: "ingest" }); }
-      entry.stored = true;
-      entry.id = result.id;
-      if (!result.id) return result;
-    }
-    if (!current.get(entry.id)) return { stored: false, id: entry.id, decision: null };
-    try {
-      const decision = enqueueApeWirePush(current, entry.id, { ...pushOptions(), origin: entry.origin }).decision;
-      return { stored: result?.stored ?? false, id: entry.id, decision };
-    } catch (error) { throw Object.assign(error, { stage: "push" }); }
+  // The two stages have independent backoff. A locked outbox never prevents storing the rest of a snapshot.
+  const retryAt = { ingest: 0, push: 0 };
+  const errors = { ingest: null, push: null, flush: null };
+  function failed(stage, error, id) {
+    const part = stage === "flush" ? "push" : stage;
+    retryAt[part] = now() + RETRY_MS;
+    errors[stage] = errorText(error);
+    log(stage === "flush" ? "apewire_push_flush_failed" : "apewire_ingest_failed", { stage, id, error: errors[stage] });
   }
 
-  function ingest(message, origin) {
-    if (!target || message?.className !== "Message" || !messageNumber(message?.id)) return;
-    const key = messageNumber(message.id);
-    // A live sighting upgrades a pending history entry, never the other way round.
-    const previous = pending.get(key);
-    const entry = { message, origin: previous && previous.origin !== "history" ? previous.origin : origin, stored: false, id: null };
-    try {
-      const result = handle(entry);
-      pending.delete(key);
-      if (result.id && (origin !== "history" || result.stored)) log("apewire_message", { origin, id: result.id, stored: result.stored, push: result.decision });
-      afterSuccess(message);
-    } catch (error) {
-      if (pending.size < MAX_PENDING || pending.has(key)) pending.set(key, entry);
-      log("apewire_ingest_failed", { origin, stage: error.stage, messageId: key, error: errorText(error) });
-      status(error.stage === "push" ? { push: `推送入队失败：${errorText(error)}` } : { ingest: `入库失败：${errorText(error)}` });
-    }
-  }
-  function afterSuccess(message) {
-    const current = store?.getState?.("apewireStatus");
+  function drain(current, flush = false) {
     const patch = {};
-    if (!pending.size && current?.ingest?.error) patch.ingest = null;
-    if (!pending.size && current?.push?.error) patch.push = null;
-    if (messageNumber(message.id) > (current?.lastMessageId ?? 0)) Object.assign(patch, { lastMessageId: messageNumber(message.id), lastMessageAt: messageNumber(message.date) * 1000 });
-    if (Object.keys(patch).length) status(patch);
+    if (now() >= retryAt.ingest) {
+      for (const entry of pending.values()) {
+        if (entry.stored) continue;
+        try {
+          entry.first.enabled ??= apewireCanPush(current, env);
+          entry.changed = current.upsert(entry.item);
+          entry.stored = true;
+          errors.ingest = null;
+          const { messageId } = entry;
+          if (messageId > (patch.lastMessageId ?? 0)) {
+            patch.lastMessageId = messageId;
+            patch.lastMessageAt = entry.item.publishedAt;
+          }
+        } catch (error) {
+          failed("ingest", error, entry.item.id);
+          break;
+        }
+      }
+      if (patch.lastMessageId || errors.ingest) patch.ingest = errors.ingest;
+    }
+    if (now() >= retryAt.push) {
+      for (const [id, entry] of pending) {
+        if (!entry.stored) continue;
+        try {
+          const { decision } = enqueueApeWirePush(current, id, { ...pushOptions(), first: entry.first });
+          pending.delete(id);
+          errors.push = null;
+          if (entry.changed || entry.origin !== "history") log("apewire_message", { origin: entry.origin, id, stored: entry.changed, push: decision });
+        } catch (error) {
+          failed("push", error, id);
+          break;
+        }
+      }
+      if (flush && now() >= retryAt.push) {
+        try {
+          const event = flushApeWirePush(current, pushOptions());
+          if (event) log("apewire_push_merged", { id: event.id, items: event.evidence.length });
+          errors.flush = null;
+        } catch (error) { failed("flush", error); }
+      }
+      if (patch.lastMessageId || errors.push || errors.flush || retryAt.push) {
+        patch.push = errors.push ?? errors.flush;
+        if (!patch.push) retryAt.push = 0;
+      }
+    }
+    if (Object.keys(patch).length || (flush && Object.keys(deferredStatus).length)) status(patch);
+  }
+
+  function ingestBatch(messages, origin) {
+    if (!target || !messages.length) return;
+    const at = now();
+    const current = ensureStore();
+    // Take one settings snapshot before any write, including posts behind the first BUSY.
+    let enabled = apewirePushEnvEnabled(env) ? undefined : false;
+    if (current) {
+      try { enabled = apewireCanPush(current, env); }
+      catch (error) {
+        // If even the switch cannot be read, avoid a possible opt-out replay.
+        enabled = false;
+        failed("ingest", error);
+      }
+    }
+    for (const message of messages) {
+      if (message?.className !== "Message") continue;
+      const item = normalizeApeWireMessage(toMessage(message), at);
+      if (!item) continue;
+      const previous = pending.get(item.id);
+      if (previous) {
+        // Keep first sight and completed writes. A real edit still updates the news text.
+        if (previous.item.original !== item.original) {
+          previous.item = { ...item, receivedAt: previous.first.at, publishedAt: previous.item.publishedAt };
+          previous.stored = false;
+        }
+      } else if (pending.size < MAX_PENDING) {
+        pending.set(item.id, { item, messageId: message.id, origin, first: { at, enabled }, stored: false });
+      } else {
+        log("apewire_pending_full", { id: item.id });
+      }
+    }
+    if (current) drain(current);
+  }
+  function ingest(message, origin) {
+    ingestBatch([message], origin);
   }
 
   async function withTimeout(promise, label) {
@@ -156,14 +218,12 @@ export function createApeWireReader(client, {
     try {
       const entity = await withTimeout(client.getEntity(ref), "getEntity");
       const username = pickString(entity?.username).replace(/^@+/, "") || ref;
-      target = { entity, channelId: normalizeId(entity?.id), username, channel: { ref: username.toLowerCase(), channelId: normalizeId(entity?.id), username, lastMessageAt: null } };
-      // Take the update checkpoint before the snapshot so nothing posted in between is lost.
-      if (pts === null) pts = await withTimeout(getPts(entity), "getPts");
+      target = { entity, channelId: normalizeId(entity?.id), username };
       const joined = typeof entity?.left === "boolean" ? !entity.left : null;
       const messages = Array.from(await withTimeout(client.getMessages(entity, { limit: 20 }), "getMessages"))
         .filter((message) => message?.className === "Message")
         .sort((a, b) => messageNumber(a.id) - messageNumber(b.id));
-      for (const message of messages) ingest(message, "history");
+      ingestBatch(messages, "history");
       status({ channelId: target.channelId, joined, read: null });
       log("apewire_synced", { ref, joined, messages: messages.length });
     } catch (error) {
@@ -177,13 +237,15 @@ export function createApeWireReader(client, {
   }
 
   async function poll() {
-    if (polling || !target || pts === null || now() < pollRetryAt) return;
+    if (polling || !target || now() < pollRetryAt) return;
     polling = true;
     try {
+      // The cursor belongs only to the difference transport. Snapshots can succeed without it.
+      pts ??= await withTimeout(getPts(target.entity), "getPts");
       const difference = await withTimeout(getDifference(target.entity, pts), "getChannelDifference");
       const next = difference?.pts ?? difference?.dialog?.pts;
       if (!Number.isInteger(next) || next < pts) throw new Error("Invalid channel update checkpoint");
-      for (const message of difference.newMessages ?? difference.messages ?? []) ingest(message, "difference");
+      ingestBatch(difference.newMessages ?? difference.messages ?? [], "difference");
       pts = next;
       if (store?.getState?.("apewireStatus")?.read?.error?.startsWith("频道更新读取失败")) status({ read: null });
       pollRetryAt = now() + (difference.final ? Math.max(MIN_POLL_MS, (difference.timeout ?? 1) * 1000) : MIN_POLL_MS);
@@ -199,16 +261,8 @@ export function createApeWireReader(client, {
     if (ticking) return;
     ticking = true;
     try {
-      for (const [, entry] of [...pending].slice(0, 20)) ingest(entry.message, entry.origin);
       const current = ensureStore();
-      if (!current) return;
-      try {
-        const event = flushApeWirePush(current, pushOptions());
-        if (event) log("apewire_push_merged", { id: event.id, items: event.evidence.length });
-      } catch (error) {
-        log("apewire_push_flush_failed", { error: errorText(error) });
-        status({ push: `合并推送失败：${errorText(error)}` });
-      }
+      if (current) drain(current, true);
     } finally { ticking = false; }
   }
 
@@ -221,7 +275,7 @@ export function createApeWireReader(client, {
     start() {
       void sync();
       intervals.push(timers.setInterval(() => { void poll(); }, MIN_POLL_MS));
-      intervals.push(timers.setInterval(() => tick(), 5000));
+      intervals.push(timers.setInterval(() => tick(), RETRY_MS));
       intervals.push(timers.setInterval(() => { void sync(); }, syncIntervalMs));
     },
     /** Realtime NewMessage events. */

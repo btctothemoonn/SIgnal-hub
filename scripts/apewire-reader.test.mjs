@@ -48,31 +48,32 @@ function scenario(overrides = {}) {
 }
 
 try {
-  // [blocker 4] Start-up snapshot never pushes, even a 30 s old post; the checkpoint is taken before the snapshot.
+  // A fresh snapshot post pushes once even if replayed in the first difference.
   {
     const { reader, calls, state } = scenario({ state: { history: [message(10, "*旧帖 $BTC", nowMs - 3_600_000), message(11, "*刚发的 $ETH", nowMs - 30_000), { className: "MessageService", id: 12, date: sec(nowMs) }] } });
     assert.equal(reader.matches(message(1, "x")), false, "nothing matches before the channel is resolved");
     await reader.sync();
-    assert.deepEqual(calls.slice(0, 3), ["getEntity", "getPts", "getMessages"], "update checkpoint before the snapshot");
+    assert.deepEqual(calls, ["getEntity", "getMessages"], "snapshot needs no checkpoint");
     assert.deepEqual(store.feed({ source: "apewire" }).items.map(item => item.id), [`ape:${CHANNEL}:11`, `ape:${CHANNEL}:10`]);
-    assert.deepEqual(outbox(), [], "start-up snapshot pushes nothing");
-    // The same post replayed by the first difference stays silent; a post that is new after the checkpoint pushes.
+    assert.deepEqual(outbox(), [`ape:${CHANNEL}:11`]);
+    // A duplicate stays silent while a new difference post pushes.
     state.difference = [message(11, "*刚发的 $ETH", nowMs - 30_000), message(13, "*检查点之后的新帖 $SOL", clock)];
     await reader.poll();
     assert.ok(calls.includes("difference:100"));
-    assert.deepEqual(outbox(), [`ape:${CHANNEL}:13`]);
+    assert.deepEqual(outbox(), [`ape:${CHANNEL}:11`, `ape:${CHANNEL}:13`]);
     // Realtime: matched by channel ID, pushed at once and only once (difference replay is idempotent).
     clock += 5_000;
     const live = message(14, "*实时快讯 $SOL", clock);
     assert.equal(reader.matches({ ...live, peerId: { channelId: "999" } }), false, "other channels stay with the signal pipeline");
     reader.onMessage(live);
     reader.ingest(live, "difference");
-    assert.deepEqual(outbox(), [`ape:${CHANNEL}:13`, `ape:${CHANNEL}:14`]);
-    // Periodic catch-up sees a post the live paths missed: stored, silent.
+    assert.deepEqual(outbox(), [`ape:${CHANNEL}:11`, `ape:${CHANNEL}:13`, `ape:${CHANNEL}:14`]);
+    // The periodic snapshot can rescue a missed live post.
+    clock += 60_000;
     state.history = [message(15, "*补漏才看到的帖", clock)];
     await reader.sync();
     assert.ok(store.get(`ape:${CHANNEL}:15`));
-    assert.equal(outbox().length, 2, "catch-up never pushes");
+    assert.equal(outbox().at(-1), `ape:${CHANNEL}:15`);
     assert.deepEqual([status().joined, status().read.ok, status().read.error, status().lastMessageId], [true, true, null, 15]);
     assert.deepEqual(reader.identity(), { channelId: CHANNEL, username: "apewirenewscn" });
     reader.close();
@@ -109,6 +110,7 @@ try {
     assert.ok(logs.some(row => row.event === "apewire_store_unavailable"));
     assert.equal(reader.pendingCount(), 1);
     available = true;
+    clock += 5000;
     reader.tick();
     assert.equal(reader.pendingCount(), 0);
     assert.ok(outbox().includes(`ape:${CHANNEL}:20`), "a live post retried within 5 minutes still pushes");
@@ -127,6 +129,7 @@ try {
     await reader.sync();
     assert.match(status().ingest.error, /database is locked/, "sync success does not overwrite the ingest error");
     fail = false;
+    clock += 5000;
     reader.tick();
     assert.equal(status().ingest.error, null);
     reader.close();

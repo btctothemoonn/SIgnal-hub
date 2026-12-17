@@ -37,6 +37,11 @@ import {
   upsertTelegramPipelineMessage,
 } from "../src/lib/telegram-pipeline-store.ts";
 import { createChannelUpdatePoller } from "./telegram-channel-updates.mjs";
+import {
+  TELEGRAM_MEDIA_RETENTION_INTERVAL_MS,
+  getTelegramMediaRetentionDays,
+  pruneTelegramMedia,
+} from "../src/lib/telegram-media-retention.ts";
 import { apewireChannelRef, apewireNewsEnabled } from "../src/lib/apewire-news.ts";
 import { writeApeWireStatus } from "../src/lib/apewire-news-push.ts";
 import { openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
@@ -463,8 +468,11 @@ async function configuredRefs() {
     .map((ref) => ref.trim())
     .filter((ref) => {
       const key = channelKey(ref);
-      if (!key || seen.has(key)) return false;
-      seen.add(key);
+      // Nonstandard GramJS URLs can normalize to just "https:" or "s".
+      // Keep those distinct until getEntity supplies a real channel identity.
+      const lookup = key.endsWith(":") || key === "s" ? ref.toLowerCase() : key;
+      if (!lookup || seen.has(lookup)) return false;
+      seen.add(lookup);
       return true;
     })
     .map((ref) => ({ ref, tags: tagByRef.get(channelKey(ref)) || [] }));
@@ -472,22 +480,23 @@ async function configuredRefs() {
 
 async function syncChannels(client, config) {
   const targets = await configuredRefs();
-  const excluded = new Set();
+  const keep = new Set();
+  let unresolved = false;
   const apewireId = await resolveApewireIdentity(client);
-  const existing = new Map(
-    listTelegramPipelineChannels().map((channel) => [channelKey(channel.ref), channel]),
-  );
+  const previousChannels = listTelegramPipelineChannels().filter(channel =>
+    !isApewireEntity({ id: channel.channelId, username: channel.username }, apewireId));
+  const byId = new Map(previousChannels.map(channel => [channel.channelId, channel]));
+  const byRef = new Map(previousChannels.map(channel => [channelKey(channel.ref), channel]));
   const channels = [];
   for (const target of targets) {
     try {
       const entity = await client.getEntity(target.ref);
       if (isApewireEntity(entity, apewireId)) {
         // Checked before the channel is saved, so an alias never reaches the signal store.
-        excluded.add(channelKey(target.ref));
         log("telegram_channel_apewire_excluded", { ref: target.ref });
         continue;
       }
-      const previous = existing.get(channelKey(target.ref));
+      const previous = byId.get(normalizeId(entity.id)) ?? byRef.get(channelKey(target.ref));
       const base = normalizeChannel(
         entity,
         target.ref.replace(/^@+/, ""),
@@ -504,9 +513,13 @@ async function syncChannels(client, config) {
         lastBackfillAt: previous?.lastBackfillAt || null,
       };
       upsertTelegramPipelineChannel(channel);
+      keep.add(channel.ref);
       channels.push({ channel, entity });
       log("telegram_channel_synced", { ref: channel.ref, title: channel.title });
     } catch (error) {
+      const prior = byId.get(normalizeId(target.ref)) ?? byRef.get(channelKey(target.ref));
+      if (prior) keep.add(prior.ref);
+      else unresolved = true;
       setTelegramPipelineHealth({
         scope: `channel:${target.ref}`,
         status: "error",
@@ -515,7 +528,10 @@ async function syncChannels(client, config) {
       log("telegram_channel_sync_failed", { ref: target.ref, error: String(error) });
     }
   }
-  disableTelegramPipelineChannelsExcept(targets.map((target) => channelKey(target.ref)).filter((key) => !excluded.has(key)));
+  // A failed alias lookup may refer to any previously enabled username. Defer
+  // removals until a complete refresh, without ever retaining ApeWire.
+  if (unresolved) for (const channel of previousChannels) keep.add(channel.ref);
+  disableTelegramPipelineChannelsExcept([...keep]);
   return channels;
 }
 

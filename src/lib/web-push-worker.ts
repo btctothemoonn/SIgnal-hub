@@ -1,20 +1,16 @@
 import type { EnvLike, PushEvent, SequencedPushEvent } from './important-push-types.ts';
 import { qualifyOpportunity, qualifySqueeze } from './important-push-policy.ts';
 import { isDailyBriefNewsPushEnabled, qualifyImportantNews } from './important-news-push.ts';
-import { revalidateEqnNewsPush } from './eqn-news-push.ts';
 import { revalidateApeWirePush } from './apewire-news-push.ts';
-import { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
+import { revalidateEqnNewsPush } from './eqn-news-push.ts';
 import { openEqnNewsStore } from './eqn-news-store.ts';
 import { getRuntimeDataPath } from './runtime-storage.ts';
 import type { HynixPremiumPushStore } from './hynix-premium-push.ts';
 import { getMarketSignalRules, legacyMarketPushAllowed, type MarketSignalsStore } from './market-signals.ts';
-import { readDailyBriefPushEvidence, readDailyBriefPushOutboxAfter, getDailyBriefPushBaseline, getDailyBriefDbPath } from './daily-investment-brief.ts';
+import { readDailyBriefPushEvidence, readDailyBriefPushOutboxAfter, getDailyBriefPushBaseline } from './daily-investment-brief.ts';
 import type { openMarketAlertsStore } from './market-alerts-store.ts';
 import type { WebPushSender } from './web-push-sender.ts';
-import { NEWS_PUSH_PARALLEL, type DeviceBaseline, type PushSourceKind, type WebPushStore } from './web-push-store.ts';
-/** Extra claim rounds per cycle for news, so a short queue empties at once instead of one delivery per 5 s cycle. */
-const NEWS_DRAIN_ROUNDS = 20;
+import type { DeviceBaseline, PushSourceKind, WebPushStore } from './web-push-store.ts';
 export type PushSourceAdapter = { readAfter(sequence: number, limit: number): SequencedPushEvent[]; getBaseline(): { lastSequence: number }; revalidate(event: PushEvent, nowMs: number): boolean };
 export function createMarketPushSource(
   store: ReturnType<typeof openMarketAlertsStore>,
@@ -38,19 +34,8 @@ export function createMarketPushSource(
     });
   } };
 }
-/** Cheap read-only peek so a fresh news event (ApeWire) is ingested on the next 5s cycle instead of the 60s news cadence. */
-export function peekNewsOutboxSequence(env: EnvLike = process.env) {
-  const path = getDailyBriefDbPath(env);
-  if (path === ':memory:' || !existsSync(path)) return 0;
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(path, { readOnly: true });
-    db.exec('PRAGMA busy_timeout=1000');
-    return Number(db.prepare('SELECT COALESCE(MAX(sequence),0) AS sequence FROM important_push_outbox').get()?.sequence ?? 0);
-  } catch { return 0; } finally { db?.close(); }
-}
-export function createNewsPushSource(env: EnvLike = process.env): PushSourceAdapter & { latestSequence(): number } {
-  return { latestSequence: () => peekNewsOutboxSequence(env), readAfter: (sequence, limit) => readDailyBriefPushOutboxAfter(sequence, limit, env), getBaseline: () => getDailyBriefPushBaseline(env), revalidate(event, nowMs) {
+export function createNewsPushSource(env: EnvLike = process.env): PushSourceAdapter {
+  return { readAfter: (sequence, limit) => readDailyBriefPushOutboxAfter(sequence, limit, env), getBaseline: () => getDailyBriefPushBaseline(env), revalidate(event, nowMs) {
     if (event.stage === 'apewire_news') {
       const store = openEqnNewsStore(env.EQN_NEWS_DB?.trim() || getRuntimeDataPath(env, 'eqn-news', 'news.sqlite'));
       try { return revalidateApeWirePush(store, event, nowMs, env); } finally { store.close(); }
@@ -112,11 +97,10 @@ export async function runPushSources(input: PushCycleInput, sources: Partial<Rec
       if (kind === "holding" || events.length < 1000) break;
     }
   }
-  const claim = (kind: PushSourceKind) => input.pushStore.claimDeliveries({ kind,
-    limit: kind === "market" || kind === "ops" ? 3 : kind === "news" ? NEWS_PUSH_PARALLEL : 1,
-    leaseOwner: input.owner, leaseMs: 30000, nowMs: now() });
-  const jobs = input.signal?.aborted ? [] : kinds.filter(kind => sources[kind]).flatMap(claim);
-  const deliver = async (job: (typeof jobs)[number]) => {
+  const jobs = input.signal?.aborted ? [] : kinds.filter(kind => sources[kind]).flatMap(kind =>
+    input.pushStore.claimDeliveries({ kind, limit: kind === "market" || kind === "ops" ? 3 : 1,
+      leaseOwner: input.owner, leaseMs: 30000, nowMs: now() }));
+  await Promise.all(jobs.map(async job => {
     const current = now();
     const kind = job.event.source;
     const adapter = kind === "test" ? undefined : sources[kind];
@@ -146,14 +130,7 @@ export async function runPushSources(input: PushCycleInput, sources: Partial<Rec
       input.pushStore.expireDelivery({ ...job, nowMs: finished, reason: sent.errorCode ?? 'push_rejected' }); result.failed++;
       if (sent.errorCode === 'push_auth_failed' || sent.errorCode === 'push_not_configured') authErrors.add(sent.errorCode);
     }
-  };
-  await Promise.all(jobs.map(deliver));
-  // Drain news in this cycle: an ApeWire flash ahead of an EquationNews item no longer pushes it to a later cycle.
-  for (let round = 0; sources.news && round < NEWS_DRAIN_ROUNDS && !input.signal?.aborted; round++) {
-    const more = claim("news");
-    if (!more.length) break;
-    await Promise.all(more.map(deliver));
-  }
+  }));
   return { result, errorCode: [...authErrors].at(-1) ?? null, finishedAt: now() };
 }
 

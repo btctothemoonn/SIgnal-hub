@@ -33,19 +33,21 @@ try {
     ops = openOpsPushOutbox();
     const marketSource = createMarketPushSource(market, signals), newsSource = createNewsPushSource(), hynixSource = createHynixPushSource(hynix), signalsSource = createSignalsPushSource(signals), holdingSource = createHoldingPushSource(holding); const sender = createWebPushSender(config);
     let nextNewsAt = 0;
+    let newsWake = false;
     // ApeWire (Telegram collector) touches the wake directory after committing an outbox event: deliver at once.
     waker = once ? null : createPushWaker(controller.signal);
     do {
       const nowMs = Date.now();
       try {
-        // ApeWire flashes land in the news outbox in real time; read it as soon as it moves.
-        const readNews = nowMs >= nextNewsAt || newsSource.latestSequence() > pushStore.readSourceCursor('news'); if (readNews) nextNewsAt = nowMs + 60000;
+        const readNews = newsWake || nowMs >= nextNewsAt;
+        if (nowMs >= nextNewsAt) nextNewsAt = nowMs + 60000;
+        newsWake = false;
         const counts = await runWebPushCycle({ pushStore, marketSource, newsSource, hynixSource, signalsSource, holdingSource, opsSource: ops, sender, nowMs, now: Date.now, owner, readNews, signal: controller.signal });
         if (counts.marketSent || counts.newsSent || counts.hynixSent || counts.signalsSent || counts.holdingSent || counts.opsSent || counts.failed) logWorker('web.push.cycle', counts);
       } catch {
         pushStore.setWorkerHealth({ status: 'error', updatedAt: new Date().toISOString(), errorCode: 'push_cycle_failed', counts: pushStore.readDeliveryCounts() }); logWorker('web.push.cycle_failed'); if (once) process.exitCode = 1;
       }
-      if (!once && !controller.signal.aborted) await waker.wait(nextWorkerDelay(5000, nowMs));
+      if (!once && !controller.signal.aborted) newsWake = await waker.wait(nextWorkerDelay(5000, nowMs));
     } while (!once && !controller.signal.aborted);
   }
 } finally { waker?.close(); market?.close(); hynix?.close(); signals?.close(); holding?.close(); ops?.close(); pushStore.close(); }

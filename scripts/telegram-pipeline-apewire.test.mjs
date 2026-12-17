@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import test from "node:test";
+import { utimesSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { collectSignalSummaryInput } from "../src/lib/signal-summary-input.ts";
 
-// Runs the real Telegram collector (`--once`) against a fake GramJS, to prove that
+// Runs the real Telegram collector (daemon and `--once`) against a fake GramJS, to prove that
 // [blocker 3] every ApeWire alias is recognised by the resolved channel and never enters the signal store, and
 // [blocker 2] a broken news database or a failing ApeWire channel does not stop the signal channels.
 const worker = fileURLToPath(new URL("./telegram-pipeline-worker.mjs", import.meta.url));
@@ -23,6 +25,14 @@ const entities = {
   // A former username still resolving to the same channel: only the channel ID can tell.
   apewire_legacy: { className: "Channel", id: { toString: () => "${APEWIRE_ID}" }, username: "", title: "ApeWire 中文", left: false },
 };
+entities["-100${SIGNAL_ID}"] = entities.signalold = entities.signalone;
+if (scenario.daemon) {
+  // Exercise the actual delayed media sweep, then end this fixture process.
+  const later = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => ms === 83_000
+    ? later(async () => { await fn(); process.exit(0); }, 50)
+    : later(fn, ms, ...args);
+}
 const usernameOf = (ref) => String(typeof ref === "string" ? ref : ref?.username || "")
   .trim().replace(/^https?:\\/\\//i, "").replace(/^(www\\.)?(t\\.me|telegram\\.me|telegram\\.dog)\\//i, "").replace(/^s\\//i, "").replace(/^@+/, "").split(/[/?#]/)[0].toLowerCase();
 const isApe = (entity) => String(entity?.id) === "${APEWIRE_ID}";
@@ -38,7 +48,7 @@ export class TelegramClient {
   async getMe() { return { id: 1 }; }
   async getEntity(ref) {
     const entity = entities[usernameOf(ref)];
-    if (!entity) throw new Error("USERNAME_NOT_OCCUPIED");
+    if (!entity || (scenario.signalBroken && !isApe(entity))) throw new Error("USERNAME_NOT_OCCUPIED");
     if (isApe(entity) && scenario.apewireBroken) throw Object.assign(new Error("CHANNEL_PRIVATE"), { errorMessage: "CHANNEL_PRIVATE" });
     return entity;
   }
@@ -75,11 +85,17 @@ function run(name, { channels, env = {}, scenario = {} }) {
   // A regular file where the news database's directory should be: the news store cannot open at all.
   writeFileSync(join(dir, "not-a-dir"), "x");
   const pipelineDb = join(dir, "telegram-pipeline.sqlite");
+  const preview = join(dir, "media", SIGNAL_ID, "old.jpg");
+  if (scenario.daemon) {
+    mkdirSync(join(dir, "media", SIGNAL_ID), { recursive: true });
+    writeFileSync(preview, "stale");
+    utimesSync(preview, 1, 1);
+  }
   const result = spawnSync(process.execPath, [
     "--experimental-strip-types", "--experimental-transform-types", "--no-warnings",
-    "--import", pathToFileURL(join(root, "register.mjs")).href, worker, "--once",
+    "--import", pathToFileURL(join(root, "register.mjs")).href, worker, ...(scenario.daemon ? [] : ["--once"]),
   ], {
-    cwd: dir, encoding: "utf8", timeout: 60_000,
+    cwd: dir, encoding: "utf8", timeout: 15_000,
     env: {
       PATH: process.env.PATH, HOME: dir, SIGNAL_HUB_RUNTIME_DIR: dir, TELEGRAM_PIPELINE_DB: pipelineDb,
       TELEGRAM_PIPELINE_MEDIA_DIR: join(dir, "media"), WEB_PUSH_WAKE_DIR: join(dir, "wake"),
@@ -91,7 +107,12 @@ function run(name, { channels, env = {}, scenario = {} }) {
   const db = new DatabaseSync(pipelineDb);
   try {
     return {
-      status: result.status, stderr: result.stderr, logs,
+      summaryIds: collectSignalSummaryInput({
+        scope: "7d",
+        startAt: new Date((nowSec - 3600) * 1000).toISOString(),
+        endAt: new Date(nowSec * 1000).toISOString(),
+      }, { SIGNAL_HUB_RUNTIME_DIR: dir, TELEGRAM_PIPELINE_DB: pipelineDb }).items.map(item => item.id),
+      pruned: !existsSync(preview), status: result.status, stderr: result.stderr, logs,
       channels: db.prepare("SELECT channel_id, username, enabled FROM telegram_channels ORDER BY channel_id").all().map((row) => ({ ...row })),
       messages: db.prepare("SELECT channel_id, message_id FROM telegram_messages ORDER BY channel_id").all().map((row) => ({ ...row })),
     };
@@ -102,12 +123,35 @@ const signalOnly = (out, label) => {
   assert.equal(out.status, 0, `${label}: collector exits cleanly\n${out.stderr}\n${JSON.stringify(out.logs.slice(-8))}`);
   assert.deepEqual(out.channels, [{ channel_id: SIGNAL_ID, username: "signalone", enabled: 1 }], `${label}: only the signal channel is saved`);
   assert.deepEqual(out.messages, [{ channel_id: SIGNAL_ID, message_id: 5 }], `${label}: signal message stored, no ApeWire post`);
+  assert.deepEqual(out.summaryIds, [`telegram:${SIGNAL_ID}:5`], `${label}: summary retains the ordinary channel only`);
   assert.ok(out.logs.some((row) => row.event === "telegram_channel_backfilled" && row.ref === "signalone"), `${label}: signal channel backfilled`);
 };
 const excluded = (out) => out.logs.filter((row) => row.event === "telegram_channel_apewire_excluded").map((row) => row.ref);
 
 try {
+  await test("resident worker starts with and without ApeWire and runs media retention", () => {
+    for (const enabled of ["true", "false"]) {
+      const out = run("resident-" + enabled, { channels: ["signalone"], env: { APEWIRE_NEWS_ENABLED: enabled }, scenario: { daemon: true } });
+      signalOnly(out, "daemon");
+      assert.ok(out.logs.some(row => row.event === "telegram_pipeline_worker_started"));
+      assert.ok(out.logs.some(row => row.event === "telegram_media_pruned" && row.removed === 1));
+      assert.equal(out.pruned, true);
+    }
+  });
+  await test("ordinary numeric IDs and aliases retain their resolved channel through a lookup failure", () => {
+    for (const ref of [`-100${SIGNAL_ID}`, "signalold", "signalone"]) {
+      const channels = [ref, "apewire_legacy"];
+      signalOnly(run(ref, { channels }), ref);
+      const retry = run(ref, { channels, scenario: { signalBroken: true } });
+      assert.equal(retry.status, 0);
+      assert.deepEqual(retry.channels, [{ channel_id: SIGNAL_ID, username: "signalone", enabled: 1 }]);
+    }
+  });
   const aliases = ["https://telegram.dog/apewirenewsCN", "t.me/s/APEWIRENEWSCN", "apewire_legacy"];
+  await test("distinct public URLs cannot collapse into the same raw ref key", () => {
+    signalOnly(run("same-host", { channels: [aliases[0], "https://telegram.dog/signalold"] }), "two telegram.dog aliases");
+    signalOnly(run("same-path", { channels: [aliases[1], "t.me/s/signalold"] }), "two /s/ aliases");
+  });
   // Aliases with the ApeWire reader on, while the news database cannot even be opened.
   const on = run("reader-on", { channels: ["signalone", ...aliases] });
   signalOnly(on, "reader on, news DB broken");
