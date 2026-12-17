@@ -1,7 +1,8 @@
+import { DatabaseSync } from "node:sqlite";
 import { Api, utils } from "telegram";
-import { apewireChannelRef, normalizeApeWireMessage } from "../src/lib/apewire-news.ts";
-import { apewireCanPush, apewirePushEnvEnabled, enqueueApeWirePush, flushApeWirePush, writeApeWireStatus } from "../src/lib/apewire-news-push.ts";
-import { openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
+import { APEWIRE_STATUS_KEY, apewireChannelRef, normalizeApeWireMessage } from "../src/lib/apewire-news.ts";
+import { apewireCanPush, enqueueApeWirePush, flushApeWirePush, writeApeWireStatus } from "../src/lib/apewire-news-push.ts";
+import { eqnNewsDbPath, openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
 
 const pickString = (value) => typeof value === "string" ? value : "";
 const messageNumber = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -16,6 +17,21 @@ export function isApewireEntity(entity, identity) {
   const id = normalizeId(entity?.id);
   const username = pickString(entity?.username).replace(/^@+/, "").toLowerCase();
   return Boolean((identity?.channelId && id === identity.channelId) || (username && username === identity?.username));
+}
+// Telegram may stop resolving the public name after a rename. Only reuse an ID
+// learned for this configured name. Never initialize the news schema on this path.
+function savedChannelId(ref) {
+  let db;
+  try {
+    db = new DatabaseSync(eqnNewsDbPath(), { readOnly: true });
+    db.exec("PRAGMA busy_timeout=0");
+    const row = db.prepare("SELECT json FROM eqn_news_state WHERE key=?").get(APEWIRE_STATUS_KEY);
+    const saved = row && JSON.parse(row.json);
+    if (pickString(saved?.channel).toLowerCase() !== ref.toLowerCase()) return null;
+    const id = normalizeId(saved.channelId);
+    return /^\d{1,20}$/.test(id) ? id : null;
+  } catch { return null; }
+  finally { db?.close(); }
 }
 /** The signal pipeline asks this before saving any channel; it resolves ApeWire once even when its reader is off. */
 export function createApewireIdentityResolver(reader, channelRef = () => apewireChannelRef(), { timeoutMs = 10_000 } = {}) {
@@ -34,7 +50,7 @@ export function createApewireIdentityResolver(reader, channelRef = () => apewire
         ]).finally(() => clearTimeout(timer));
         cached = { channelId: normalizeId(entity?.id), username: pickString(entity?.username).replace(/^@+/, "").toLowerCase() || ref.toLowerCase() };
       } catch {
-        return { channelId: null, username: ref.toLowerCase() };
+        return { channelId: savedChannelId(ref), username: ref.toLowerCase() };
       }
     }
     return cached;
@@ -112,7 +128,7 @@ export function createApeWireReader(client, {
 
   // The two stages have independent backoff. A locked outbox never prevents storing the rest of a snapshot.
   const retryAt = { ingest: 0, push: 0 };
-  const errors = { ingest: null, push: null, flush: null };
+  const errors = { ingest: null, push: null, flush: null, setting: null };
   function failed(stage, error, id) {
     const part = stage === "flush" ? "push" : stage;
     retryAt[part] = now() + RETRY_MS;
@@ -126,7 +142,6 @@ export function createApeWireReader(client, {
       for (const entry of pending.values()) {
         if (entry.stored) continue;
         try {
-          entry.first.enabled ??= apewireCanPush(current, env);
           entry.changed = current.upsert(entry.item);
           entry.stored = true;
           errors.ingest = null;
@@ -163,7 +178,7 @@ export function createApeWireReader(client, {
         } catch (error) { failed("flush", error); }
       }
       if (patch.lastMessageId || errors.push || errors.flush || retryAt.push) {
-        patch.push = errors.push ?? errors.flush;
+        patch.push = errors.push ?? errors.flush ?? errors.setting;
         if (!patch.push) retryAt.push = 0;
       }
     }
@@ -175,14 +190,16 @@ export function createApeWireReader(client, {
     const at = now();
     const current = ensureStore();
     // Take one settings snapshot before any write, including posts behind the first BUSY.
-    let enabled = apewirePushEnvEnabled(env) ? undefined : false;
-    if (current) {
-      try { enabled = apewireCanPush(current, env); }
-      catch (error) {
-        // If even the switch cannot be read, avoid a possible opt-out replay.
-        enabled = false;
-        failed("ingest", error);
-      }
+    // A later successful open cannot tell us whether this batch arrived during an opt-out.
+    let enabled = false;
+    try {
+      if (!current) throw new Error("新闻库暂不可用");
+      enabled = apewireCanPush(current, env);
+      errors.setting = null;
+    } catch (error) {
+      errors.setting = `无法读取推送开关，本批不推送：${errorText(error)}`;
+      log("apewire_push_setting_failed", { error: errors.setting });
+      status({ push: errors.setting });
     }
     for (const message of messages) {
       if (message?.className !== "Message") continue;

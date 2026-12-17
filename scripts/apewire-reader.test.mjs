@@ -113,7 +113,9 @@ try {
     clock += 5000;
     reader.tick();
     assert.equal(reader.pendingCount(), 0);
-    assert.ok(outbox().includes(`ape:${CHANNEL}:20`), "a live post retried within 5 minutes still pushes");
+    assert.ok(store.get(`ape:${CHANNEL}:20`), "news storage recovers");
+    assert.ok(!outbox().includes(`ape:${CHANNEL}:20`), "an unreadable switch stays silent even if it was always enabled");
+    assert.match(status().push.error, /推送开关/);
     reader.close();
   }
 
@@ -132,6 +134,7 @@ try {
     clock += 5000;
     reader.tick();
     assert.equal(status().ingest.error, null);
+    assert.ok(outbox().includes(`ape:${CHANNEL}:30`), "a readable enabled switch still allows a delayed news write to push");
     reader.close();
   }
 

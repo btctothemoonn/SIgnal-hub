@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
 import { collectSignalSummaryInput } from "../src/lib/signal-summary-input.ts";
 
 // Runs the real Telegram collector (daemon and `--once`) against a fake GramJS, to prove that
@@ -26,6 +27,10 @@ const entities = {
   apewire_legacy: { className: "Channel", id: { toString: () => "${APEWIRE_ID}" }, username: "", title: "ApeWire 中文", left: false },
 };
 entities["-100${SIGNAL_ID}"] = entities.signalold = entities.signalone;
+if (scenario.renamed) {
+  entities["-100${APEWIRE_ID}"] = { ...entities.apewirenewscn, username: "renamed_wire" };
+  delete entities.apewirenewscn;
+}
 if (scenario.daemon) {
   // Exercise the actual delayed media sweep, then end this fixture process.
   const later = globalThis.setTimeout;
@@ -129,6 +134,30 @@ const signalOnly = (out, label) => {
 const excluded = (out) => out.logs.filter((row) => row.event === "telegram_channel_apewire_excluded").map((row) => row.ref);
 
 try {
+  await test("cold start excludes a renamed ApeWire by the last known ID, including an alias without username", () => {
+    const path = join(root, "renamed.sqlite");
+    const news = openEqnNewsStore(path);
+    news.setState("apewireStatus", { channel: "apewirenewsCN", channelId: APEWIRE_ID });
+    news.close();
+    const aliases = [`-100${APEWIRE_ID}`, "apewire_legacy"];
+    for (const enabled of ["true", "false"]) {
+      const out = run("renamed-" + enabled, {
+        channels: [`-100${SIGNAL_ID}`, ...aliases],
+        env: { EQN_NEWS_DB: path, APEWIRE_NEWS_ENABLED: enabled }, scenario: { renamed: true },
+      });
+      signalOnly(out, "renamed");
+      assert.deepEqual(excluded(out).sort(), [...aliases].sort());
+    }
+  });
+  await test("a previous ID from a different configured channel cannot suppress an ordinary channel", () => {
+    const path = join(root, "unrelated.sqlite");
+    const news = openEqnNewsStore(path);
+    news.setState("apewireStatus", { channel: "previous_wire", channelId: SIGNAL_ID });
+    news.close();
+    const opts = { channels: [`-100${SIGNAL_ID}`], env: { EQN_NEWS_DB: path }, scenario: { renamed: true } };
+    signalOnly(run("unrelated", opts), "changed config");
+    signalOnly(run("unrelated-restart", opts), "changed config after restart");
+  });
   await test("resident worker starts with and without ApeWire and runs media retention", () => {
     for (const enabled of ["true", "false"]) {
       const out = run("resident-" + enabled, { channels: ["signalone"], env: { APEWIRE_NEWS_ENABLED: enabled }, scenario: { daemon: true } });

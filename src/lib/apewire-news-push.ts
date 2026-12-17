@@ -169,8 +169,8 @@ export function flushApeWirePush(store: Store, options: PushOptions = {}) {
     for (const id of queued) {
       const item = store.get(id);
       const reason: ApeWirePushDecision | null = !item || blocked.has(eqnSourceKey(item.source)) ? "missing" : !enabled ? "disabled"
-        // A digest must have positive TTL even when its newest member was published just now.
-        : pushTimestamp(item) + APEWIRE_PUSH_FRESH_MS <= now ? "expired" : null;
+        // The shared sender floors its TTL to whole seconds. Drop unusable members before merging.
+        : pushTimestamp(item) + APEWIRE_PUSH_FRESH_MS - now < 1000 ? "expired" : null;
       if (reason) mark.run(reason, null, id);
       else ready.push(item!);
     }
@@ -222,6 +222,8 @@ export function writeApeWireStatus(store: Pick<Store, "getState" | "setState">, 
     read: emptyPart(), ingest: emptyPart(), push: emptyPart(),
     ...previous, ...rest, updatedAt: now,
   };
+  // A failed lookup for a newly configured name must not relabel the old channel ID.
+  if (rest.channelId === undefined && previous?.channel?.toLowerCase() !== rest.channel.toLowerCase()) next.channelId = null;
   if (read !== undefined) next.read = apewireStatusPart(previous?.read, read, now);
   if (ingest !== undefined) next.ingest = apewireStatusPart(previous?.ingest, ingest, now);
   if (push !== undefined) next.push = apewireStatusPart(previous?.push, push, now);
