@@ -41,7 +41,8 @@ export function createVolumeObservationStore(db: DatabaseSync, transaction: <T>(
 
   let lastPrune = -Infinity;
   function prune(nowMs: number) {
-    deleteBars.run(nowMs - CANDLE_RETENTION_MS);
+    // A late backfill at the admission boundary still spans two hourly pulls.
+    deleteBars.run(nowMs - CANDLE_RETENTION_MS - 120 * MINUTE);
     deleteCoverage.run(nowMs - ALERTS_LIQUIDATION_RETENTION_MS);
   }
 

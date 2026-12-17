@@ -56,7 +56,14 @@ def export_table(db, table, old):
     state = {}
     total = 0
     if table == SCAN:
-        # INSERT OR IGNORE only. Check the last row in case a DB was restored
+        # Before the VPS upgrade, also revisit old NULLs even behind a valid anchor.
+        predicates = " AND ".join(f'"{name}"=?' for name, _, pk in schema if pk)
+        for key in old.pop("null_keys", []):
+            fixed = db.execute(f"SELECT * FROM {table} WHERE {predicates} AND scanned_at IS NOT NULL",
+                               key).fetchone()
+            if fixed:
+                emit(["repair", 1, fixed])
+        # Check the last row in case a DB was restored
         # or the old high water mark expired during a prolonged outage.
         cursor = old.get("rowid", 0)
         anchor = db.execute(f"SELECT * FROM {table} WHERE rowid=?", (cursor,)).fetchone()
@@ -97,14 +104,38 @@ def export_table(db, table, old):
     emit(["end", total, state])
 
 
+def export_versions(db, prior):
+    """Fetch bounded seq ranges after snapshots, including on hourly runs."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_source'").fetchone():
+        emit(["versions", None, 0, []])
+        return
+    generation = db.execute("SELECT generation FROM archive_source").fetchone()[0]
+    cursor = prior[1] if prior and prior[0] == generation else 0
+    end = db.execute("SELECT coalesce(max(seq),0) FROM archive_changes").fetchone()[0]
+    sources = [r[0] for r in db.execute(
+        "SELECT DISTINCT tbl_name FROM sqlite_master WHERE type='trigger' AND name GLOB 'archive_*_UPDATE'")]
+    emit(["versions", generation, end, sources])
+    while cursor < end:
+        start, cpu = time.monotonic(), time.process_time()
+        rows = db.execute("SELECT seq,at_ms,source_table,payload FROM archive_changes "
+                          "WHERE seq>? AND seq<=? ORDER BY seq LIMIT 512", (cursor, end)).fetchall()
+        if not rows:
+            raise RuntimeError("archive_changes expired during export")
+        cursor = rows[-1][0]
+        _, size = page(rows, None)
+        throttle(start, cpu, size)
+
+
 def main():
     for path, entries in json.load(sys.stdin).items():
         db = sqlite3.connect((ROOT / path).as_uri() + "?mode=ro", uri=True, timeout=4)
         try:
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA temp_store=MEMORY")
+            prior = entries.pop("_prior")
             for table, old in entries.items():
                 export_table(db, table, old)
+            export_versions(db, prior)
         finally:
             db.close()
     emit(["done"])

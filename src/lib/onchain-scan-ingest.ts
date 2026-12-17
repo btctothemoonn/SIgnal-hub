@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 // HK VPS side of the independent on-chain scan: verify the signed push, store it in NEW tables of the existing
 // altcoin-probe.sqlite, and read it back for /alerts/probe. No background work: everything happens inside the
 // request (one small write every few minutes) or the page render (a few indexed reads).
@@ -99,6 +100,7 @@ export function ensureOnchainTables(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS onchain_scan_profiles (chain TEXT NOT NULL, contract TEXT NOT NULL, address TEXT NOT NULL, symbol TEXT NOT NULL,
       json TEXT NOT NULL, generated_ms INTEGER NOT NULL, PRIMARY KEY (chain, contract, address));
     CREATE TABLE IF NOT EXISTS onchain_scan_status (k TEXT PRIMARY KEY, json TEXT NOT NULL, updated_ms INTEGER NOT NULL);`);
+  captureArchiveChanges(db, ["onchain_scan_events", "onchain_scan_status"]);
 }
 
 /** A previous scanner version may have sent URL-bearing errors, also repeated in coverage. */

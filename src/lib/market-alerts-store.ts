@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -489,6 +490,7 @@ export function openMarketAlertsStore(dbPath = defaultDbPath()) {
     );
     INSERT OR IGNORE INTO market_alert_revision (id, revision) VALUES (1, 0);
   `);
+  captureArchiveChanges(db, ["market_alert_tickers", "market_volatility_state", "market_squeeze_delivery_guard", "market_alert_events", "market_liquidation_minutes", "important_push_market_scans"]);
   const revisionTables = [
     "market_alert_brief",
     "market_volatility_state",

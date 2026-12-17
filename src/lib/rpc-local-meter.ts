@@ -1,3 +1,4 @@
+import { ARCHIVE_CHANGE_SCHEMA, archiveTriggers } from "./backtest-archive.ts";
 // Local usage meter for the site-side RPC readers (重点币 watch-coin, 山寨尽调 altcoin-probe) that run in the Hong Kong
 // market-opportunity worker. Counts are kept in memory and handed about once a minute to a short-lived child process
 // that writes rpc-local-usage.sqlite in one small transaction, so no SQLite call (lock wait or disk stall) runs on the
@@ -151,7 +152,8 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS rpc_local_usage (
     calls INTEGER NOT NULL DEFAULT 0, est_units INTEGER NOT NULL DEFAULT 0,
     failures INTEGER NOT NULL DEFAULT 0, limited INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, provider, chain, consumer)) WITHOUT ROWID;
-  CREATE TABLE IF NOT EXISTS rpc_local_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`;
+  CREATE TABLE IF NOT EXISTS rpc_local_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);` + ARCHIVE_CHANGE_SCHEMA +
+    archiveTriggers("rpc_local_usage", ["day", "provider", "chain", "consumer", "calls", "est_units", "failures", "limited"]);
 
 /**
  * How a write ended. "not_written": the transaction surely rolled back, so the counts may be sent again. "unknown": the

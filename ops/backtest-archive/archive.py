@@ -96,6 +96,112 @@ def values(table, rows, now):
             yield (*row, now, version)
 
 
+def setup_history(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS _completion(
+            name TEXT, started_ms INTEGER, completed_ms INTEGER, PRIMARY KEY(name,started_ms));
+        CREATE INDEX IF NOT EXISTS _pending ON _completion(completed_ms) WHERE completed_ms IS NULL;
+        CREATE TABLE IF NOT EXISTS _source(
+            path TEXT PRIMARY KEY, generation TEXT, seq INTEGER, polled_ms INTEGER, tables_json TEXT);
+        CREATE TABLE IF NOT EXISTS _pages(
+            path TEXT, generation TEXT, first_seq INTEGER, last_seq INTEGER, started_ms INTEGER,
+            packed BLOB, PRIMARY KEY(path,generation,first_seq));
+        CREATE INDEX IF NOT EXISTS _page_source ON _pages(path);
+        CREATE TABLE IF NOT EXISTS _gaps(
+            path TEXT, detected_ms INTEGER, missing INTEGER, detail TEXT);
+    """)
+    # Only post-commit wall time may be used for as-of queries. On upgrade, or after
+    # a crash between commit and timestamping, use this first confirmed read conservatively.
+    with db:
+        if not db.execute("SELECT 1 FROM _completion LIMIT 1").fetchone():
+            db.execute("INSERT OR IGNORE INTO _completion SELECT name,at_ms,NULL FROM _runs")
+    mark_complete(db)
+
+
+def mark_complete(db):
+    with db:
+        db.execute("UPDATE _completion SET completed_ms=? WHERE completed_ms IS NULL",
+                   (time.time_ns() // 1_000_000 + 1,))
+
+
+def scan_view(db, schema):
+    columns = ",".join(f'"{name}"' for name, _, _ in schema)
+    keys = ",".join(f'"{name}"' for name, _, pk in schema if pk)
+    db.execute(f"CREATE TABLE IF NOT EXISTS _scan_fixes AS SELECT {columns}, _archived_ms, CAST(NULL AS TEXT) AS batch FROM {SCAN} LIMIT 0")
+    db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS _fixed_key ON _scan_fixes({keys})")
+    db.execute(f"""CREATE VIEW IF NOT EXISTS effective_scans AS
+        SELECT s.*,c.completed_ms FROM {SCAN} s JOIN _completion c
+        ON c.name='{SCAN}' AND c.started_ms=s._archived_ms
+        LEFT JOIN _scan_fixes f USING ({keys})
+        WHERE f.scanned_at IS NULL UNION ALL SELECT {columns},f._archived_ms,c.completed_ms
+        FROM _scan_fixes f JOIN _completion c ON c.name=f.batch AND c.started_ms=f._archived_ms""")
+
+
+def fix_scan(db, row, started, batch=SCAN):
+    db.execute(f"INSERT OR IGNORE INTO _scan_fixes VALUES ({','.join('?' for _ in row)},?,?)",
+               (*row, started, batch))
+
+
+def receive_versions(db, stream, path, prior, started):
+    generation, end, sources = read_header(stream, "versions")
+    if not generation and not prior:
+        return  # Compatible with the old VPS until the release is authorised.
+    if not generation:
+        raise RuntimeError(f"version stream disappeared: {path}")
+    now = started
+    cursor = prior[1] if prior and prior[0] == generation else 0
+    if end < cursor:
+        raise RuntimeError(f"version sequence went backwards: {path} {cursor} -> {end}")
+    total = 0
+
+    def gap(missing, reason):
+        print(f"ERROR archive gap {path} {reason}, missing={missing}", flush=True)
+        db.execute("INSERT INTO _gaps VALUES(?,?,?,?)", (path, now, missing, reason))
+
+    with db:
+        db.execute("BEGIN")
+        if prior and prior[0] != generation:
+            gap(None, "source generation changed")
+        while cursor < end:
+            size, expected = read_header(stream, "page")
+            packed = stream.read(size)
+            rows = json.loads(zlib.decompress(packed))
+            if not rows or len(rows) != expected:
+                raise ValueError(f"incomplete version page for {path}")
+            for seq, _, table, payload in rows:
+                if seq <= cursor or seq > end:
+                    raise ValueError(f"invalid sequence in {path}")
+                if seq != cursor + 1:
+                    gap(seq - cursor - 1, f"seq {cursor+1}..{seq-1}")
+                cursor = seq
+                if table == SCAN:
+                    record = json.loads(payload)
+                    if record["scanned_at"] is not None:
+                        fix_scan(db, [record[c[1]] for c in db.execute(f"PRAGMA table_info({SCAN})")
+                                      if c[1] != "_archived_ms"], now, path)
+            db.execute("INSERT INTO _pages VALUES(?,?,?,?,?,?)",
+                       (path, generation, rows[0][0], cursor, now, packed))
+            total += len(rows)
+        db.execute("INSERT OR REPLACE INTO _source VALUES(?,?,?,?,?)",
+                   (path, generation, cursor, now, json.dumps(sources)))
+        db.execute("INSERT INTO _completion VALUES(?,?,NULL)", (path, now))
+    mark_complete(db)
+    print(f"{path} changes={total} through={cursor}", flush=True)
+
+
+def read_versions(db, table, as_of_ms=2**63 - 1):
+    """Read committed revisions, including repeated states, in source sequence order."""
+    path = next(path for path, tables in TABLES.items() if table in tables)
+    sql = """SELECT p.generation,p.packed,c.completed_ms FROM _pages p
+        JOIN _completion c ON c.name=p.path AND c.started_ms=p.started_ms
+        WHERE p.path=? AND c.completed_ms<=? ORDER BY p.rowid"""
+    for generation, packed, completed in db.execute(sql, (path, as_of_ms)):
+        for seq, at, name, payload in json.loads(zlib.decompress(packed)):
+            if name == table:
+                yield dict(generation=generation, seq=seq, at_ms=at,
+                           completed_ms=completed, row=json.loads(payload))
+
+
 def read_header(stream, tag):
     line = stream.readline()
     if not line:
@@ -106,16 +212,18 @@ def read_header(stream, tag):
     return record[1:]
 
 
-def receive(db, stream, table, clock, previous):
+def receive(db, stream, table, clock, previous, started):
     name, schema = read_header(stream, "begin")
     if name != table or (previous and previous[0] != json.dumps(schema)):
         raise ValueError(f"unexpected table or changed schema for {table}")
-    now = time.time_ns() // 1_000_000
+    now = started
     received = size = 0
     before = db.total_changes
     with db:
         db.execute("BEGIN")
         sql = prepare(db, table, schema, clock)
+        if table == SCAN:
+            scan_view(db, schema)
         while True:
             line = stream.readline()
             if not line:
@@ -123,6 +231,11 @@ def receive(db, stream, table, clock, previous):
             tag, count, extra = json.loads(line)
             if tag == "end":
                 break
+            if tag == "repair" and table == SCAN:
+                changed = db.total_changes
+                fix_scan(db, extra, now)
+                before += db.total_changes - changed
+                continue
             if tag != "page":
                 raise ValueError(f"bad page for {table}")
             rows = json.loads(zlib.decompress(stream.read(count)))
@@ -138,6 +251,8 @@ def receive(db, stream, table, clock, previous):
                    (table, now, count, received, inserted, size, json.dumps(schema)))
         db.execute("INSERT INTO _cursor VALUES (?,?) ON CONFLICT(name) DO UPDATE SET state=excluded.state",
                    (table, json.dumps(extra)))
+        db.execute("INSERT INTO _completion VALUES(?,?,NULL)", (table, now))
+    mark_complete(db)
     print(f"{table} scanned={count} transferred={received} new={inserted} bytes={size}", flush=True)
 
 
@@ -151,22 +266,36 @@ def sync(db, command, short=False, tables=TABLES):
             added INTEGER, packed_bytes INTEGER, schema_json TEXT, PRIMARY KEY(name,at_ms));
         CREATE TABLE IF NOT EXISTS _cursor(name TEXT PRIMARY KEY, state TEXT);
     """)
+    setup_history(db)
+    started = time.time_ns() // 1_000_000
     request, previous = {}, {}
     for path, entries in tables.items():
+        prior = db.execute("SELECT generation,seq FROM _source WHERE path=?", (path,)).fetchone()
+        request[path] = {"_prior": prior}
         for table in entries:
-            if short and table not in SHORT:
+            if short and table not in SHORT and not (table == SCAN and not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='_scan_fixes'").fetchone()):
                 continue
             previous[table] = db.execute("SELECT schema_json FROM _runs WHERE name=? "
                                          "ORDER BY at_ms DESC LIMIT 1", (table,)).fetchone()
             row = db.execute("SELECT state FROM _cursor WHERE name=?", (table,)).fetchone()
-            request.setdefault(path, {})[table] = json.loads(row[0]) if row else {}
+            request[path][table] = json.loads(row[0]) if row else {}
+            if table == SCAN and previous[table]:
+                keys = ",".join(f'"{name}"' for name, _, pk in json.loads(previous[table][0]) if pk)
+                request[path][table]["null_keys"] = db.execute(
+                    f"SELECT {keys} FROM {SCAN} WHERE scanned_at IS NULL "
+                    f"EXCEPT SELECT {keys} FROM _scan_fixes" if db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='_scan_fixes'").fetchone()
+                    else f"SELECT {keys} FROM {SCAN} WHERE scanned_at IS NULL").fetchall()
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             proc.stdin.write(json.dumps(request).encode())
             proc.stdin.close()
             for path, entries in request.items():
+                prior = entries.pop("_prior")
                 for table in entries:
-                    receive(db, proc.stdout, table, tables[path][table], previous[table])
+                    receive(db, proc.stdout, table, tables[path][table], previous[table], started)
+                receive_versions(db, proc.stdout, path, prior, started)
             read_header(proc.stdout, "done")
             if proc.wait(timeout=30):
                 raise RuntimeError(f"export exited {proc.returncode}")

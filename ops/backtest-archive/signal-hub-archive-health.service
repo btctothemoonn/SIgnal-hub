@@ -1,0 +1,13 @@
+[Unit]
+Description=Check Signal Hub archive progress and expiry risk
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -B %h/.local/lib/signal-hub-archive/check.py --status
+MemoryMax=128M
+CPUQuota=25%
+Nice=15
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal

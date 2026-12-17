@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 // SQLite for the watched coin: its own file, so the coin page never contends with the signals database.
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -94,6 +95,7 @@ export function openWatchCoinStore(path = watchCoinDbPath()) {
     try { const value = fn(); db.exec("COMMIT;"); return value; } catch (error) { db.exec("ROLLBACK;"); throw error; }
   }
 
+  captureArchiveChanges(db, ["wc_points", "wc_reserves", "wc_transfers", "wc_flow_hourly"]);
   const insertTransfer = db.prepare(`INSERT OR IGNORE INTO wc_transfers
     (coin, tx, log_index, block, at_ms, from_addr, to_addr, amount, usd, kind, via_exchange) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
   const upsertFlow = db.prepare(`INSERT INTO wc_flow_hourly (coin, hour_ms, ex_in, ex_out, dex_buy, dex_sell, transfers)

@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -117,6 +118,7 @@ export async function runDailyBriefIntraday({
         url TEXT PRIMARY KEY, published_ms INTEGER NOT NULL, payload TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS daily_brief_intraday_progress (id INTEGER PRIMARY KEY, slot INTEGER NOT NULL);`);
+    captureArchiveChanges(db, ["daily_brief_intraday_candidate"]);
     const last = db.prepare("SELECT slot FROM daily_brief_intraday_progress WHERE id=1").get();
     if (last && Number(last.slot) >= slot) return skipped;
 

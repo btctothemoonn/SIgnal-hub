@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -77,6 +78,7 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
       END;
       INSERT INTO eqn_news_fts(eqn_news_fts) VALUES('rebuild');`);
   });
+  captureArchiveChanges(db, ["eqn_news", "eqn_news_alias", "eqn_news_coins", "eqn_news_channels", "eqn_news_state"]);
   const bump = () => db.prepare("UPDATE eqn_news_revision SET revision=revision+1 WHERE id=1").run();
   const bumpStatus = () => db.prepare("UPDATE eqn_news_status_revision SET revision=revision+1 WHERE id=1").run();
   function getState<T = unknown>(key: string): T | null {

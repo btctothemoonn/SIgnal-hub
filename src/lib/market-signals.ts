@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -483,6 +484,7 @@ export function openMarketSignalsStore(path = marketSignalsDbPath()) {
       });
     }
   }
+  captureArchiveChanges(db, ["market_positioning_hourly", "market_equity_hourly", "market_alert_outcomes"]);
   const ledger = createSignalLedgerRepo(db, recordTrigger);
   const hasRunnerChecks = () => db.prepare("PRAGMA table_info(market_runner_snapshot)").all().some(row => row.name === "checks_json");
   if (!hasRunnerChecks()) transaction(() => {

@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import type { DatabaseSync } from 'node:sqlite';
 import type { TwitterFeedItem, TwitterRealtimeUpdate } from './6551-twitter.ts';
 import { getXPipelineDb } from './x-pipeline-store.ts';
@@ -30,7 +31,9 @@ export function initX985AuditDb(db:DatabaseSync=getXPipelineDb()) {
     create table if not exists x_985_author_monitoring(username_key text primary key,configured_since_at text not null,monitored_since_at text);
     create table if not exists x_985_recovery_state(username_key text primary key,covered_through_at text not null);
     create table if not exists x_985_post_rechecks(tweet_id text primary key,username_key text not null,created_at text not null,requested_at text not null,scheduled_at text,attempted_at text);
-  `);initialized.add(db);
+  `);
+  captureArchiveChanges(db, ["x_985_post_rechecks"]);
+  initialized.add(db);
 }
 export function record985RawObservation(update:Pick<TwitterRealtimeUpdate,'account'|'feedItem'>,db:DatabaseSync=getXPipelineDb(),nowMs=Date.now()) {
   const item=update.feedItem;const username=normalizeXOwnedUsername(item.username);

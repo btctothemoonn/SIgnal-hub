@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -1282,6 +1283,7 @@ function openDailyBriefDb(path = getDailyBriefDbPath()) {
       updated_at text not null
     )
   `);
+  captureArchiveChanges(db, ["daily_brief_cache"]);
   createImportantNewsPushStore(db);
   return db;
 }

@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -52,6 +53,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
     CREATE TABLE IF NOT EXISTS holding_monitor_cooldowns(key TEXT PRIMARY KEY,at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS holding_risk_settings(position_key TEXT PRIMARY KEY,trail_pct REAL NOT NULL,updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS holding_risk_stats(id INTEGER PRIMARY KEY CHECK(id=1),computed_at INTEGER NOT NULL,json TEXT NOT NULL);`);
+  captureArchiveChanges(db, ["holding_monitor_cooldowns"]);
   function read():State {const row=db.prepare('SELECT json FROM holding_monitor_state WHERE id=1').get();return row?JSON.parse(String(row.json)):emptyState();}
   function save(state:State) {db.prepare('INSERT OR REPLACE INTO holding_monitor_state VALUES(1,?)').run(JSON.stringify(state));}
   function transaction<T>(fn:()=>T):T {db.exec('BEGIN IMMEDIATE');try {const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}

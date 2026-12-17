@@ -1,3 +1,4 @@
+import { captureArchiveChanges } from "./backtest-archive.ts";
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 // 山寨尽调 worker: open a case when the runner board flags a coin (主升中 / 庄撤退) or it gains ≥ 40% in 24h, then
 // every cycle re-read its last 24h of large transfers on ETH/BSC/Base, trace them, and write a ProbeCase card.
@@ -50,6 +51,7 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
       PRIMARY KEY(chain, height)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS probe_headers_time ON probe_headers(at_ms);
     CREATE TABLE IF NOT EXISTS probe_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+  captureArchiveChanges(db, ["probe_headers"]);
   const headerAt = db.prepare("SELECT at_ms FROM probe_headers WHERE chain=? AND height=? AND hash=?");
   const saveHeaders = db.prepare(`INSERT OR REPLACE INTO probe_headers(chain,height,hash,at_ms)
     SELECT ?, value->>0, value->>1, value->>2 FROM json_each(?)`);
