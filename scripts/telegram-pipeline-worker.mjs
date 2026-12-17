@@ -37,6 +37,10 @@ import {
   upsertTelegramPipelineMessage,
 } from "../src/lib/telegram-pipeline-store.ts";
 import { createChannelUpdatePoller } from "./telegram-channel-updates.mjs";
+import { apewireChannelRef, apewireNewsEnabled } from "../src/lib/apewire-news.ts";
+import { writeApeWireStatus } from "../src/lib/apewire-news-push.ts";
+import { openEqnNewsStore } from "../src/lib/eqn-news-store.ts";
+import { createApeWireReader } from "./apewire-reader.mjs";
 import {
   TELEGRAM_MEDIA_RETENTION_INTERVAL_MS,
   getTelegramMediaRetentionDays,
@@ -453,7 +457,8 @@ async function configuredRefs() {
     ...runtime.telegramChannels.map((item) => item.ref),
     ...parseList(process.env.TELEGRAM_CHANNELS),
   ];
-  const seen = new Set();
+  // ApeWire goes to the news terminal only, never the signal pipeline or AI summary.
+  const seen = new Set(apewireNewsEnabled() ? [channelKey(apewireChannelRef())] : []);
   return refs
     .map((ref) => ref.trim())
     .filter((ref) => {
@@ -571,6 +576,9 @@ async function main() {
       );
   }
 
+  const apewire = apewireNewsEnabled() ? createApeWireReader(client, { log }) : null;
+  await apewire?.sync();
+
   setTelegramPipelineHealth({
     scope: "collector",
     status: "live",
@@ -582,6 +590,7 @@ async function main() {
   });
 
   if (once) {
+    apewire?.close();
     await client.disconnect();
     return;
   }
@@ -614,6 +623,7 @@ async function main() {
   client.addEventHandler((event) => {
     try {
       const message = event.message;
+      if (apewire?.matches(message)) { apewire.ingest(message, "realtime"); return; }
       const matched = matchChannel(channels, message);
       if (!matched) return;
       ingestLive(message, matched, "push");
@@ -653,6 +663,27 @@ async function main() {
   });
   void poll(channels);
   setInterval(() => { void poll(channels); }, 1000);
+  if (apewire) {
+    // Its own poller: the shared one caps at ten channels and must never crowd ApeWire out.
+    const pollApewire = createChannelUpdatePoller({
+      getPts: async ({ entity }) => {
+        const full = await client.invoke(new Api.channels.GetFullChannel({ channel: utils.getInputChannel(entity) }));
+        return full.fullChat.pts;
+      },
+      getDifference: ({ entity }, pts) => client.invoke(new Api.updates.GetChannelDifference({
+        channel: utils.getInputChannel(entity), pts, limit: 30, filter: new Api.ChannelMessagesFilterEmpty(),
+      })),
+      onMessages: (_target, messages) => {
+        for (const message of messages) apewire.ingest(message, "difference");
+      },
+      onError: ({ channel }, error) => {
+        log("apewire_channel_difference_failed", { ref: channel.ref, code: error.errorMessage || error.name, retrySeconds: error.seconds });
+        apewire.fail(`频道更新读取失败：${error.errorMessage || error.name || error}`);
+      },
+    });
+    setInterval(() => { const target = apewire.target(); if (target) void pollApewire([target]); }, 1000);
+    setInterval(() => apewire.flush(), 5000);
+  }
 
   const pruneMedia = async () => {
     try {
@@ -672,6 +703,7 @@ async function main() {
       for (const { channel, entity } of channels) {
         await backfillChannel(client, config, channel, entity, "incremental");
       }
+      await apewire?.sync();
       void backfillMissingTranslations().catch((error) => {
         log("telegram_translation_backfill_failed", { error: String(error) });
       });
@@ -694,6 +726,13 @@ async function main() {
 }
 
 main().catch((error) => {
+  if (apewireNewsEnabled()) {
+    try {
+      const store = openEqnNewsStore();
+      try { writeApeWireStatus(store, { channel: apewireChannelRef(), readable: false, error: `Telegram 采集器停止：${String(error).slice(0, 300)}` }); }
+      finally { store.close(); }
+    } catch {}
+  }
   setTelegramPipelineHealth({
     scope: "collector",
     status: "error",

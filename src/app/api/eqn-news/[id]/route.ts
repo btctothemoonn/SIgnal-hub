@@ -5,7 +5,7 @@ export const runtime = "nodejs";
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   const { id } = await context.params;
   const headers = { "Cache-Control": "private, no-store" };
-  if (!/^(?:[1-9]\d{0,15}|ws:[a-f0-9]{64})$/.test(id)) return Response.json({ error: "Invalid news id" }, { status: 400, headers });
+  if (!/^(?:[1-9]\d{0,15}|ws:[a-f0-9]{64}|ape:\d{1,20}:\d{1,12})$/.test(id)) return Response.json({ error: "Invalid news id" }, { status: 400, headers });
   let selection;
   try { selection = parseEqnDetailQuery(new URL(request.url).searchParams); }
   catch (error) { return Response.json({ error: (error as Error).message }, { status: 400, headers }); }

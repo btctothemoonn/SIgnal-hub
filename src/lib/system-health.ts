@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { APEWIRE_STATUS_KEY, APEWIRE_STATUS_STALE_MS, apewireNewsEnabled, type ApeWireStatus } from "./apewire-news.ts";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getMarketAlertsStore } from "./market-alerts-store.ts";
@@ -555,6 +556,32 @@ function eqnNewsHealthItem(env: EnvLike, now: Date): SystemHealthItem {
   }
 }
 
+// ApeWire is read by the Telegram collector (no unit of its own), so it is checked whenever enabled.
+export function apewireHealthItem(env: EnvLike, now: Date): SystemHealthItem {
+  const id = "apewire-news";
+  const label = "ApeWire 快讯";
+  const path = env.EQN_NEWS_DB?.trim() || getRuntimeDataPath(env, "eqn-news", "news.sqlite");
+  let db: DatabaseSync | undefined;
+  try {
+    const entry = existsSync(path)
+      ? (db = new DatabaseSync(path, { readOnly: true })).prepare("SELECT json FROM eqn_news_state WHERE key=?").get(APEWIRE_STATUS_KEY)
+      : undefined;
+    const status = entry ? JSON.parse(String(entry.json)) as ApeWireStatus : null;
+    const updatedAt = Number.isFinite(status?.updatedAt) ? new Date(status!.updatedAt).toISOString() : null;
+    const stale = isStale(updatedAt, now, APEWIRE_STATUS_STALE_MS);
+    const meta = { channel: status?.channel ?? null, joined: status?.joined ?? null, lastMessageAt: status?.lastMessageAt ? new Date(status.lastMessageAt).toISOString() : null };
+    if (!status) return { id, label, status: "warning", detail: "等待 Telegram 采集器首次读取 ApeWire 频道", updatedAt: null, stale: false, meta };
+    if (stale) return { id, label, status: "error", detail: "ApeWire 读取心跳已过期：Telegram 采集器停止或会话失效", updatedAt, stale, meta };
+    if (!status.readable) return { id, label, status: "error", detail: status.error || "ApeWire 频道读取失败", updatedAt, stale, meta };
+    if (status.joined === false || status.error) return { id, label, status: "warning", detail: status.error || `未关注 @${status.channel}`, updatedAt, stale, meta };
+    return { id, label, status: "ok", detail: `已读取 @${status.channel}`, updatedAt, stale, meta };
+  } catch (error) {
+    return healthErrorItem(id, label, error);
+  } finally {
+    db?.close();
+  }
+}
+
 export async function getSystemHealthSnapshot({
   env = process.env,
   now = new Date(),
@@ -605,6 +632,7 @@ export async function getSystemHealthSnapshot({
     webPushHealthItem(env, now),
     holdingMonitorHealthItem(env, now),
     ...(eqn && (eqn.activeState === "active" || eqn.enabled) ? [eqnNewsHealthItem(env, now), summarizeServiceState(eqn)] : []),
+    ...(apewireNewsEnabled(env) ? [apewireHealthItem(env, now)] : []),
     ...(autoUpdate ? summarizeOpsHealth(env, now, autoUpdate) : []),
     ...serviceStates.filter(service => service.name !== EQN_NEWS_UNIT && service.name !== AUTO_UPDATE_UNIT &&
       isSignalHubServiceEnabled(service.name, env)).map(summarizeServiceState),

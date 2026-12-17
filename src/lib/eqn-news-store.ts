@@ -239,6 +239,7 @@ export function openEqnNewsStore(path = eqnNewsDbPath()) {
     recentPushCandidateIds: (after: number, through: number, minScore: number) =>
       db.prepare(`SELECT id FROM eqn_news WHERE published>? AND published<=?
         AND json_extract(json,'$.score')>=? AND lower(source) NOT IN (SELECT value FROM json_each(?))
+        AND lower(source)!='apewire'
         ORDER BY published,id`).all(after, through, minScore, blockedJson()).map(row => String(row.id)),
     aliasesFor: (id: string) => db.prepare("SELECT alias FROM eqn_news_alias WHERE id=?").all(id).map(row => String(row.alias)),
     setBlockedSources: (value: unknown) => { const blocked = normalizeEqnBlockedSources(value); setState("blockedSources", blocked); return blocked; },

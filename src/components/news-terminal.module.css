@@ -280,6 +280,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.apewireSource {
+  border-radius: 4px;
+  padding: 0 5px;
+  background: var(--info-soft);
+  color: var(--info);
+}
 .newsMeta time {
   margin-left: auto;
   font-family: var(--app-font-mono);

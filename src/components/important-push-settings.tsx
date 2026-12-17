@@ -10,6 +10,48 @@ type PushLayerReport = {
   deliveries: Array<{ kind: string; state: string; epoch: number; attempts: number; errorCode: string | null; title: string }>;
 };
 
+type ApeWirePushSetting = {
+  enabled: boolean;
+  envEnabled: boolean;
+  effective: boolean;
+  reader: { updatedAt: number; joined: boolean | null; readable: boolean; lastMessageAt: number | null; error: string | null } | null;
+};
+
+/** ApeWire 中文快讯：每条都推送（默认开）。关掉后已入库和以后的快讯都不再推送，也不会补推。 */
+export function ApeWirePushToggle() {
+  const [setting, setSetting] = useState<ApeWirePushSetting | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (typeof fetch !== 'function') return;
+    let cancelled = false;
+    void fetch('/api/eqn-news/apewire-push', { cache: 'no-store' }).then(async (response) => {
+      if (response.ok && !cancelled) setSetting(await response.json() as ApeWirePushSetting);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+  async function toggle(enabled: boolean) {
+    setSaving(true); setError('');
+    try {
+      const response = await fetch('/api/eqn-news/apewire-push', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) });
+      if (!response.ok) throw new Error();
+      setSetting(await response.json() as ApeWirePushSetting);
+    } catch { setError('保存失败，请重试。'); } finally { setSaving(false); }
+  }
+  const reader = setting?.reader;
+  return <div className="mt-4 rounded-lg border border-line p-3" data-apewire-push="true">
+    <label className="flex items-center justify-between gap-3 text-sm text-foreground">
+      <span className="font-semibold">ApeWire 快讯推送</span>
+      <input type="checkbox" aria-label="ApeWire 快讯推送" checked={setting?.enabled ?? true} disabled={!setting || saving}
+        onChange={(event) => void toggle(event.target.checked)} />
+    </label>
+    <p className="mt-1 text-xs leading-5 text-muted">ApeWire 中文频道每条快讯都弹窗，带识别到的币种，点开到新闻页详情。只推几分钟内的新帖；一分钟内超过 3 条时合并成一条。</p>
+    {setting && !setting.envEnabled ? <p className="mt-1 text-xs text-muted">服务器环境变量 APEWIRE_NEWS_PUSH 已关闭，开关暂不生效。</p> : null}
+    {reader?.error ? <p className="mt-1 text-xs text-muted" role="status">频道读取：{reader.error}</p> : null}
+    {error ? <p className="mt-1 text-xs text-muted" role="status">{error}</p> : null}
+  </div>;
+}
+
 export function ImportantPushSettings({ client: supplied }: { client?: WebPushClient }) {
   const client = useMemo(() => supplied ?? createWebPushClient(), [supplied]);
   const [status, setStatus] = useState<PushClientStatus | { state: 'loading' | 'enabling' | 'disabling'; enabled: boolean }>({ state: 'loading', enabled: false });
@@ -48,6 +90,7 @@ export function ImportantPushSettings({ client: supplied }: { client?: WebPushCl
       {!['loading', 'enabling', 'disabling'].includes(status.state) ? <button type="button" className="rounded-lg border border-line px-4 py-2 text-sm text-muted" onClick={async () => { setStatus({ state: 'loading', enabled: status.enabled }); setStatus(await client.readStatus()); }}>刷新状态</button> : null}
     </div>
     {message ? <p role="status" className="mt-3 text-sm text-muted">{message}</p> : null}
+    <ApeWirePushToggle />
     <div className="mt-5 space-y-2 border-t border-line pt-4 text-xs leading-5 text-muted" data-push-layers="true">
       <p className="font-semibold text-foreground">投递分层</p>
       <p>心跳只说明发送进程还在。下面分开看最近 outbox、设备 epoch 和实际投递状态，不包含订阅地址或密钥。</p>

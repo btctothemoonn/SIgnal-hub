@@ -2,11 +2,14 @@ import type { EnvLike, PushEvent, SequencedPushEvent } from './important-push-ty
 import { qualifyOpportunity, qualifySqueeze } from './important-push-policy.ts';
 import { isDailyBriefNewsPushEnabled, qualifyImportantNews } from './important-news-push.ts';
 import { revalidateEqnNewsPush } from './eqn-news-push.ts';
+import { revalidateApeWirePush } from './apewire-news-push.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
 import { openEqnNewsStore } from './eqn-news-store.ts';
 import { getRuntimeDataPath } from './runtime-storage.ts';
 import type { HynixPremiumPushStore } from './hynix-premium-push.ts';
 import { getMarketSignalRules, legacyMarketPushAllowed, type MarketSignalsStore } from './market-signals.ts';
-import { readDailyBriefPushEvidence, readDailyBriefPushOutboxAfter, getDailyBriefPushBaseline } from './daily-investment-brief.ts';
+import { readDailyBriefPushEvidence, readDailyBriefPushOutboxAfter, getDailyBriefPushBaseline, getDailyBriefDbPath } from './daily-investment-brief.ts';
 import type { openMarketAlertsStore } from './market-alerts-store.ts';
 import type { WebPushSender } from './web-push-sender.ts';
 import type { DeviceBaseline, PushSourceKind, WebPushStore } from './web-push-store.ts';
@@ -33,8 +36,23 @@ export function createMarketPushSource(
     });
   } };
 }
-export function createNewsPushSource(env: EnvLike = process.env): PushSourceAdapter {
-  return { readAfter: (sequence, limit) => readDailyBriefPushOutboxAfter(sequence, limit, env), getBaseline: () => getDailyBriefPushBaseline(env), revalidate(event, nowMs) {
+/** Cheap read-only peek so a fresh news event (ApeWire) is ingested on the next 5s cycle instead of the 60s news cadence. */
+export function peekNewsOutboxSequence(env: EnvLike = process.env) {
+  const path = getDailyBriefDbPath(env);
+  if (path === ':memory:' || !existsSync(path)) return 0;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=1000');
+    return Number(db.prepare('SELECT COALESCE(MAX(sequence),0) AS sequence FROM important_push_outbox').get()?.sequence ?? 0);
+  } catch { return 0; } finally { db?.close(); }
+}
+export function createNewsPushSource(env: EnvLike = process.env): PushSourceAdapter & { latestSequence(): number } {
+  return { latestSequence: () => peekNewsOutboxSequence(env), readAfter: (sequence, limit) => readDailyBriefPushOutboxAfter(sequence, limit, env), getBaseline: () => getDailyBriefPushBaseline(env), revalidate(event, nowMs) {
+    if (event.stage === 'apewire_news') {
+      const store = openEqnNewsStore(env.EQN_NEWS_DB?.trim() || getRuntimeDataPath(env, 'eqn-news', 'news.sqlite'));
+      try { return revalidateApeWirePush(store, event, nowMs, env); } finally { store.close(); }
+    }
     if (event.stage === 'eqn_news') {
       // Only the reader's systemd unit owns its enable flag; validate durable evidence here.
       const store = openEqnNewsStore(env.EQN_NEWS_DB?.trim() || getRuntimeDataPath(env, 'eqn-news', 'news.sqlite'));

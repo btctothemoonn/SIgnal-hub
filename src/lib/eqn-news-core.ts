@@ -3,7 +3,7 @@ import { ASIA_WATCH_SYMBOLS, US_WATCH_SYMBOLS } from "./equity-watchlist.ts";
 import type { NewsItem } from "./news-terminal-types.ts";
 
 export const EQN_CHANNELS = ["all", "main", "tradfi", "binance", "korea", "pricechange", "oi", "major", "tier2", "tier3", "alpha", "cz", "earn"] as const;
-export type EqnOrigin = "ws" | "mcp" | "rss";
+export type EqnOrigin = "ws" | "mcp" | "rss" | "tg";
 export type EqnRecord = NewsItem & { origin: EqnOrigin; identity: string; sourceUrl: string; detail: boolean };
 export type EqnFeedQuery = { channel?: string; coin?: string; source?: string; q?: string; before?: string; limit?: number };
 export const eqnObject = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

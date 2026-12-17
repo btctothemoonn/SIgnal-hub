@@ -11,6 +11,8 @@ export default async function NewsPage({ searchParams }: {
     alertAt?: string | string[];
     alertDir?: string | string[];
     alertPct?: string | string[];
+    story?: string | string[];
+    source?: string | string[];
   }>;
 }) {
   const params = await searchParams;
@@ -18,6 +20,9 @@ export default async function NewsPage({ searchParams }: {
   const rawAt = typeof params.alertAt === "string" ? Number(params.alertAt) : NaN;
   const rawDir: "up" | "down" | undefined =
     params.alertDir === "up" || params.alertDir === "down" ? params.alertDir : undefined;
+  // Push notifications link here: ?story=<news id> opens that flash, ?source=apewire filters the feed.
+  const story = typeof params.story === "string" && /^(?:[1-9]\d{0,15}|ws:[a-f0-9]{64}|ape:\d{1,20}:\d{1,12})$/.test(params.story) ? params.story : undefined;
+  const source = typeof params.source === "string" && /^[a-z0-9_-]{1,40}$/i.test(params.source) ? params.source : undefined;
   const rawPct = typeof params.alertPct === "string" ? Number(params.alertPct) : NaN;
   const initialAlertContext =
     symbol && Number.isFinite(rawAt) && rawAt > 0
@@ -35,9 +40,11 @@ export default async function NewsPage({ searchParams }: {
       mainClassName="min-h-0 w-full p-0"
     >
       <NewsTerminal
-        key={symbol ?? "default"}
+        key={`${symbol ?? "default"}|${story ?? ""}|${source ?? ""}`}
         initialSymbol={symbol}
         initialAlertContext={initialAlertContext}
+        initialStory={story}
+        initialSource={source}
       />
     </AppShell>
   );

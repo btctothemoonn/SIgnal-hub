@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getDailyBriefDbPath } from "./daily-investment-brief.ts";
 import { eqnSourceKey, type openEqnNewsStore } from "./eqn-news-store.ts";
+import { APEWIRE_SOURCE } from "./apewire-news.ts";
 import { createImportantPushOutbox } from "./important-push-outbox.ts";
 import { IMPORTANT_PUSH_RULE_VERSION } from "./important-push-policy.ts";
 import type { PushEvent } from "./important-push-types.ts";
@@ -14,7 +15,8 @@ export const EQN_PUSH_TTL_MS = 10 * 60_000;
 const minScore = 80;
 const prefix = "eqn:";
 function qualify(item: NewsItem, now: number): PushEvent | null {
-  if (!Number.isFinite(item.score) || item.score < minScore || !Number.isSafeInteger(item.publishedAt) ||
+  // ApeWire rows share this store but have their own push rule (apewire-news-push.ts).
+  if (eqnSourceKey(item.source) === APEWIRE_SOURCE || !Number.isFinite(item.score) || item.score < minScore || !Number.isSafeInteger(item.publishedAt) ||
       item.publishedAt > now || item.publishedAt + EQN_PUSH_TTL_MS <= now) return null;
   const symbol = item.coins.map(coin => parseNewsMarketSymbol(coin.symbol)).find(Boolean);
   if (!symbol) return null;

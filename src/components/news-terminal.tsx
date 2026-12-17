@@ -172,9 +172,14 @@ export type NewsAlertContext = {
 export function NewsTerminal({
   initialSymbol,
   initialAlertContext,
+  initialStory,
+  initialSource,
 }: {
   initialSymbol?: string;
   initialAlertContext?: NewsAlertContext;
+  /** News id from a push notification (for example an ApeWire flash): opened once on load. */
+  initialStory?: string;
+  initialSource?: string;
 }) {
   const [alertContext, setAlertContext] = useState<NewsAlertContext | null>(
     initialAlertContext ?? null,
@@ -184,7 +189,7 @@ export function NewsTerminal({
   const [channel, setChannel] = useState("all");
   const [query, setQuery] = useState("");
   const searchQuery = useDebouncedValue(query);
-  const [source, setSource] = useState("");
+  const [source, setSource] = useState(initialSource ?? "");
   const [onlyCoins, setOnlyCoins] = useState(false);
   const [compact, setCompact] = useState(false);
   const [original, setOriginal] = useState(false);
@@ -352,6 +357,19 @@ export function NewsTerminal({
   }
 
   const loadFeedRef = useRef<(() => void) | null>(null);
+  const storyOpened = useRef(false);
+
+  useEffect(() => {
+    if (!initialStory || storyOpened.current) return;
+    storyOpened.current = true;
+    const controller = new AbortController();
+    readNewsJson<NewsDetail>(`/api/eqn-news/${encodeURIComponent(initialStory)}`, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) selectStory(data.item); })
+      .catch(() => { /* A pruned or unknown story leaves the normal feed in place. */ });
+    return () => controller.abort();
+    // selectStory only reads setters and the current venue; the link is opened once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialStory]);
 
   useEffect(() => {
     const events = new EventSource("/api/eqn-news/stream");
@@ -1079,7 +1097,12 @@ export function NewsTerminal({
                 ].join(" ")}
               >
                 <div className={styles.newsMeta}>
-                  <span className={styles.sourceName}>{item.sourceName}</span>
+                  <span
+                    className={[styles.sourceName, item.source.toLowerCase() === "apewire" ? styles.apewireSource : ""].join(" ")}
+                    data-source={item.source.toLowerCase()}
+                  >
+                    {item.sourceName}
+                  </span>
                   {item.kind === "listing" ? (
                     <span className={styles.listingBadge}>上币</span>
                   ) : null}

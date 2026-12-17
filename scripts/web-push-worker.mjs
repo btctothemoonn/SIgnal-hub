@@ -34,7 +34,8 @@ try {
     do {
       const nowMs = Date.now();
       try {
-        const readNews = nowMs >= nextNewsAt; if (readNews) nextNewsAt = nowMs + 60000;
+        // ApeWire flashes land in the news outbox in real time; read it as soon as it moves.
+        const readNews = nowMs >= nextNewsAt || newsSource.latestSequence() > pushStore.readSourceCursor('news'); if (readNews) nextNewsAt = nowMs + 60000;
         const counts = await runWebPushCycle({ pushStore, marketSource, newsSource, hynixSource, signalsSource, holdingSource, opsSource: ops, sender, nowMs, now: Date.now, owner, readNews, signal: controller.signal });
         if (counts.marketSent || counts.newsSent || counts.hynixSent || counts.signalsSent || counts.holdingSent || counts.opsSent || counts.failed) logWorker('web.push.cycle', counts);
       } catch {
