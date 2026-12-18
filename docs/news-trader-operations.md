@@ -109,8 +109,12 @@ every income row since Beijing midnight without an `incomeType` filter (no enum 
 forced on either endpoint), walks `startTime` because neither endpoint pages, dedupes by
 `(incomeType, tranId)`, and counts only `REALIZED_PNL`, `COMMISSION`, `FUNDING_FEE`,
 `SPECIAL_FUNDING_FEE` (TradFi dividend funding), `INSURANCE_CLEAR` and `DELIVERED_SETTELMENT`.
-Transfers, bonuses and rebates are excluded, so they cannot offset a loss. Exchange rejections are shown in Chinese;
-unknown codes show the code plus the exchange reason reduced to plain printable text.
+Transfers, bonuses and rebates are excluded, so they cannot offset a loss. Exchange rejections are shown in Chinese
+with the code, translated from the official USDⓈ-M / Portfolio Margin error-code pages (e.g.
+-2028 = margin balance too low for the leverage, -4141 = symbol closed, -4003 = negative
+quantity). Unknown codes show the code and the exchange's own reason (Chinese kept), with
+control characters removed and key/signature/address-like runs masked. -1006/-1007 timeouts
+stay uncertain and are never resubmitted.
 Han-named Binance perpetuals (e.g. `龙虾USDT`, `币安人生USDT`) are accepted on Binance only. Signed
 requests UTF-8 percent-encode the query once and sign exactly that string (Binance change log
 2025-10-09: Chinese `symbol` must be URL-encoded).

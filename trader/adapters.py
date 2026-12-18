@@ -4,7 +4,9 @@ import hmac
 import json
 import logging
 import math
+import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,35 +19,42 @@ def truth(value):
     return value is True or value == 'true'
 
 
-# Binance rejection codes shown to the owner in Chinese. Codes are from the official USDⓈ-M error
-# page except -4411 (TradFi-Perps agreement), which Binance returns as "Please sign TradFi-Perps
-# agreement contract" but does not list there; the message match below covers both.
+# Binance rejection codes shown to the owner in Chinese, translated from the official USDⓈ-M and
+# Portfolio Margin error-code pages (same meanings on both where listed). -4411 (TradFi-Perps
+# agreement) is not on those pages; Binance answers "Please sign TradFi-Perps agreement contract",
+# and the message match below covers both.
 BINANCE_REJECTIONS = {
-    -1022: '交易所签名校验失败', -1111: '价格或数量精度不符合交易所要求', -1121: '交易所不认识这个合约',
-    -1122: '合约当前状态不允许交易', -2015: 'API Key 或 IP 白名单权限被交易所拒绝',
-    -2019: '保证金不足', -2021: '止盈止损触发价会立即触发', -2022: '只减仓订单被拒（没有可减的仓位）',
-    -2027: '超过当前杠杆下允许的最大仓位', -2028: '超过当前杠杆下允许的最大仓位',
-    -4003: '下单数量过小', -4005: '下单数量超过交易所上限', -4140: '合约当前状态不允许开仓（可能休市或暂停）',
-    -4141: '合约已下架', -4164: '低于交易所最小名义价值', -4402: '所在地区不可使用该功能',
+    -1022: '签名无效', -1111: '价格或数量的小数位超出该合约允许的精度', -1121: '无效的合约代码',
+    -1122: '合约状态无效', -2015: 'API Key、IP 或权限不允许此操作', -2019: '保证金不足',
+    -2021: '止盈止损触发价会立即触发', -2022: '只减仓订单被拒',
+    -2027: '超过当前杠杆下允许的最大仓位', -2028: '保证金余额不足，杠杆低于允许值',
+    -4003: '下单数量小于零', -4005: '下单数量超过最大值', -4140: '合约当前状态不允许开仓',
+    -4141: '合约已关闭', -4164: '订单名义价值低于交易所最小值（只减仓除外）',
+    -4402: '根据当地合规要求，所在地区暂不可使用此功能', -4405: '当前只允许只减仓订单，请稍后再试',
     -4411: '需先在币安 App 签署美股合约（TradFi）协议',
 }
 AGREEMENT = BINANCE_REJECTIONS[-4411]
+SECRETISH = re.compile(r'0x[0-9a-fA-F]{8,}|[A-Za-z0-9+/=_-]{24,}')
 
 
 def exchange_text(value, limit=120):
-    """Exchange-provided reason text, reduced to plain printable ASCII so it cannot carry markup."""
+    """Exchange-provided reason: printable text only (Chinese kept), long key/signature/address-like
+    runs masked, whitespace collapsed, length capped."""
     if not isinstance(value, str):
         return ''
-    return ''.join(c for c in value if c.isascii() and (c.isalnum() or c in " .,:;'()%-_/=")).strip()[:limit]
+    text = ''.join(c if not unicodedata.category(c).startswith(('C', 'Z')) or c == ' ' else ' ' for c in value)
+    text = SECRETISH.sub('***', ' '.join(text.split()))
+    return text[:limit].strip()
 
 
 class ExchangeFailure(TradeError):
     def __init__(self, code=None, msg=None):
         reason = exchange_text(msg)
-        if code == -4411 or ('tradfi' in reason.lower() and ('agreement' in reason.lower() or 'sign' in reason.lower())):
+        lowered = reason.lower()
+        if code == -4411 or ('tradfi' in lowered and ('agreement' in lowered or 'sign' in lowered)):
             message = AGREEMENT
         elif code in BINANCE_REJECTIONS:
-            message = BINANCE_REJECTIONS[code]
+            message = f'{BINANCE_REJECTIONS[code]}（{code}）'
         elif code is not None:
             message = f'交易所拒单（{code}）' + (f'：{reason}' if reason else '')
         else:

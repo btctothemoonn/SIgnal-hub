@@ -42,11 +42,21 @@ class AdapterTests(unittest.TestCase):
 
     def test_binance_error_mapping_is_chinese_and_sanitized(self):
         self.assertNotIn('secret', str(ExchangeFailure(-2015)))
-        self.assertEqual(str(ExchangeFailure(-2019, 'Margin is insufficient.')), '保证金不足')
+        # Official meanings (USDⓈ-M / PM error-code pages), code kept for tracing.
+        for code, text in ((-2019, '保证金不足'), (-2027, '超过当前杠杆下允许的最大仓位'), (-2028, '保证金余额不足，杠杆低于允许值'),
+                           (-4141, '合约已关闭'), (-4003, '下单数量小于零'), (-4140, '合约当前状态不允许开仓'), (-4405, '当前只允许只减仓订单')):
+            self.assertTrue(str(ExchangeFailure(code, 'x')).startswith(text), code)
+            self.assertIn(f'（{code}）', str(ExchangeFailure(code)))
+        self.assertNotIn('下架', str(ExchangeFailure(-4141)))
         self.assertEqual(str(ExchangeFailure()), '交易所暂时无法连接或拒绝了请求')
-        # Unknown codes keep the exchange reason, reduced to plain printable text.
-        self.assertEqual(str(ExchangeFailure(-4999, 'Market is <b>closed</b>.\n\x00')), '交易所拒单（-4999）：Market is bclosed/b.')
-        self.assertLessEqual(len(str(ExchangeFailure(-4999, 'x' * 500))), 140)
+        # Unknown codes keep the code and the exchange's own reason, Chinese included.
+        self.assertEqual(str(ExchangeFailure(-4999, '合约暂时停牌')), '交易所拒单（-4999）：合约暂时停牌')
+        self.assertEqual(str(ExchangeFailure(-4999, 'Market is\n\x00closed\u200b.')), '交易所拒单（-4999）：Market is closed .')
+        leaked = str(ExchangeFailure(-4999, 'bad signature=' + 'a' * 64 + ' key vmPUZE6mv9SD5VNHk4HlWFsOr6aKE2zvsw0MuIgwCIPy6utIco14y7Ju91duEh8A wallet 0x' + 'b' * 40))
+        self.assertNotIn('a' * 24, leaked)
+        self.assertNotIn('vmPUZE6mv9SD5VNHk4HlWFsO', leaked)
+        self.assertNotIn('b' * 12, leaked)
+        self.assertLessEqual(len(str(ExchangeFailure(-4999, 'x ' * 500))), 140)
         a = Binance('fake', 'fake')
         a.call = lambda *args: (_ for _ in ()).throw(ExchangeFailure(-1007))
         with self.assertRaises(ExchangeFailure):
