@@ -136,7 +136,8 @@ try {
   assert.equal(resolveEqnAsset("黄金", "binance", [equity]), null, "an alias never invents an unlisted contract");
   assert.equal(resolveEqnAsset("PAXG", "binance", [{ ...tradfi("XAU") }, { symbol: "PAXGUSDT", baseAsset: "PAXG", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }]).pair, "PAXGUSDT", "gold tokens are not rerouted to the commodity contract");
   assert.equal(resolveEqnAsset("XAU", "binance", [{ ...tradfi("XAU"), status: "PENDING_TRADING" }]), null, "only TRADING TradFi contracts resolve");
-  assert.deepEqual(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "xyz:NVDA" }]), { symbol: "NVDA", pair: "xyz:NVDA", multiplier: 1, tradable: false }, "HIP-3 equity markets are chart-only");
+  assert.deepEqual(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "xyz:NVDA" }]), { symbol: "NVDA", pair: "xyz:NVDA", multiplier: 1, tradable: true }, "HIP-3 xyz equity markets are tradable");
+  assert.equal(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "xyz:NVDA", isDelisted: true }]), null, "delisted xyz markets do not resolve");
   assert.equal(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "flx:NVDA" }]), null, "only the xyz builder dex is trusted");
   assert.equal(resolveEqnAsset("BTC", "hyperliquid", [{ name: "BTC" }, { name: "xyz:BTC" }]).pair, "BTC", "main crypto perpetual wins");
   const candles = [0, 60000, 120000, 180000].map((time, i) => ({ time, open: 100 + i * 10, close: 109 + i * 10, high: 120 + i * 10, low: 90 + i * 10, volume: 1 }));
@@ -187,7 +188,7 @@ try {
   assert.equal(hlScaled.candles[0].open, 100);
   const hlEquity = await market.getMarket({ symbol: "NVDA", venue: "hyperliquid", interval: "1m" });
   assert.equal(hlEquity.pair, "xyz:NVDA");
-  assert.equal(hlEquity.tradable, false);
+  assert.equal(hlEquity.tradable, true);
   assert.equal(hlEquity.price, 157, "xyz contexts stay aligned after main universe rows");
   assert.equal(hlEquity.candles[0].open, 100);
   assert.equal(hl.tradable, true);

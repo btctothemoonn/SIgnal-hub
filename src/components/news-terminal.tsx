@@ -457,8 +457,8 @@ export function NewsTerminal({
     if (next) selectSymbol(next);
   }
   function showPositionChart(contract: string) {
-    // Hyperliquid uses kPEPE for the contract and PEPE for the chart lookup.
-    const base = venue === "hyperliquid" ? contract.replace(/^k(?=[A-Z0-9])/, "") : contract;
+    // Hyperliquid uses kPEPE / xyz:NVDA for the contract and PEPE / NVDA for the chart lookup.
+    const base = venue === "hyperliquid" ? contract.replace(/^xyz:/, "").replace(/^k(?=[A-Z0-9])/, "") : contract;
     const next = base.toUpperCase();
     if (next !== symbol) {
       setSelected(null);

@@ -63,7 +63,21 @@ the unified account equity, so keep only USDT/USDC in that account.
 Hyperliquid: authorized API/agent wallet private key plus the **trading account**
 address, not the agent address. Mainnet/testnet authorizations are separate.
 Only native perpetual symbols are supported (e.g. `1000PEPE` on Binance, `kPEPE`
-on HL); no speculative symbol/quantity conversion or HIP-3/spot routing.
+on HL); no speculative symbol/quantity conversion or spot routing. The one HIP-3 dex
+supported is Hyperliquid `xyz` (US equities, commodities, indices), addressed explicitly as
+`xyz:NVDA`, `xyz:GOLD`, `xyz:CL`; a bare `NVDA` is never routed to it, and other HIP-3
+dexes are refused. The SDK maps xyz names to asset ids `100000 + dex_index*10000 + index`
+(Hyperliquid asset-id docs; xyz is dex 1). Orders are isolated with the asset's `maxLeverage`
+under the 10x ceiling. Status/risk read both clearinghouses (`dex=""` and `dex="xyz"`):
+positions, open orders, mids, equity and withdrawable are summed; fills/funding are per
+user and include `xyz:` coins. Exposure groups `xyz:NVDA` with Binance `NVDA` and
+`xyz:GOLD`/`SILVER`/`PLATINUM`/`PALLADIUM`/`BRENTOIL` with `XAU`/`XAG`/`XPT`/`XPD`/`BZ`.
+xyz has its own USDC margin: the trader never transfers funds or changes the account's
+abstraction mode. If an xyz order is rejected for margin, the panel tells the owner to move
+USDC to xyz or turn on HIP-3 auto-transfer (dex abstraction) in Hyperliquid. An xyz market
+listed after the service started is refused until the service restarts (the SDK asset map is
+built at startup). The service lists HIP-3 dexes at startup and uses only xyz when it exists
+(testnet may have none).
 Binance TradFi perpetuals (`contractType=TRADIFI_PERPETUAL`: US equities such as `NVDA`,
 commodities such as `XAU`, `XAG`, `CL`, `BZ`, `NATGAS`) trade through the same USDⓈ-M
 paths (fapi and papi) with the same limits, isolation (fapi), leverage ceiling and

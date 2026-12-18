@@ -158,6 +158,23 @@ class EngineTests(unittest.TestCase):
             with self.subTest(venue=venue, symbol=symbol), self.assertRaises(TradeError):
                 self.engine.place(req)
 
+    def test_hyperliquid_xyz_symbols_share_exposure_with_binance_tradfi(self):
+        self.b.symbols |= {'xyz:NVDA', 'xyz:GOLD'}
+        self.a.symbols |= {'NVDA', 'XAU'}
+        for venue, symbol in (('binance', 'xyz:NVDA'), ('hyperliquid', 'flx:NVDA'), ('hyperliquid', 'xyz:'), ('hyperliquid', 'xyz:xyz:NVDA')):
+            with self.subTest(venue=venue, symbol=symbol), self.assertRaises(TradeError) as caught:
+                self.engine.place(self.request(clientOrderId='bad-' + venue, venue=venue, symbol=symbol))
+            self.assertEqual(str(caught.exception), 'Invalid symbol')
+        result = self.engine.place(self.request(clientOrderId='xyz-ok-1', venue='hyperliquid', symbol='xyz:NVDA', stopLossPct=5, takeProfitPct=5))
+        self.assertEqual((result['status'], result['protectionStatus']), ('filled', 'active'))
+        self.assertEqual([o['symbol'] for o in self.b.sent], ['xyz:NVDA'] * 3)
+        for theirs, ours in (('NVDA', 'xyz:NVDA'), ('XAU', 'xyz:GOLD')):
+            self.a.state['positions'] = [position(9, symbol=theirs)]  # 900 USD on Binance
+            self.now += 20
+            with self.subTest(binance=theirs), self.assertRaises(TradeError) as caught:
+                self.engine.place(self.request(clientOrderId='xyz-' + ours[4:], venue='hyperliquid', symbol=ours, notional=200))
+            self.assertIn('Symbol exposure', str(caught.exception))
+
     def test_leverage_ceiling_is_ten(self):
         path = Path(self.tmp.name) / 'ceiling.sqlite'
         engine = Engine(path, {}, limits=dict(maxLeverage=10))

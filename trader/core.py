@@ -51,7 +51,10 @@ PROTECTION_WARNING = 'PROTECTION FAILURE/UNCERTAIN: position may be unprotected.
 
 # Binance lists some perpetuals under Han names (龙虾USDT, 币安人生USDT); only Binance accepts them.
 HAN = '\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff'
-SYMBOLS = {'binance': re.compile(f'[A-Za-z0-9{HAN}]{{1,24}}'), 'hyperliquid': re.compile(r'[A-Za-z0-9]{1,24}')}
+# Hyperliquid: native perps, or the xyz HIP-3 dex (US equities, commodities) as xyz:NAME.
+SYMBOLS = {'binance': re.compile(f'[A-Za-z0-9{HAN}]{{1,24}}'), 'hyperliquid': re.compile(r'(?:xyz:)?[A-Za-z0-9]{1,24}')}
+# Same underlying under the Hyperliquid xyz name and the Binance TradFi base asset.
+XYZ_ALIASES = {'GOLD': 'XAU', 'SILVER': 'XAG', 'PLATINUM': 'XPT', 'PALLADIUM': 'XPD', 'BRENTOIL': 'BZ'}
 
 
 def valid_symbol(venue, symbol):
@@ -60,6 +63,10 @@ def valid_symbol(venue, symbol):
 
 def risk_symbol(symbol):
     # Group explicit native multiplier contracts for exposure only, never for execution sizing.
+    if symbol.startswith('xyz:'):
+        # xyz:NVDA and Binance NVDA (or xyz:GOLD and XAU) share one per-asset exposure limit.
+        symbol = symbol[4:].upper()
+        return XYZ_ALIASES.get(symbol, symbol)
     if symbol.startswith('1000'):
         symbol = symbol[4:]
     elif symbol.startswith('k') and len(symbol) > 1 and symbol[1].isupper():

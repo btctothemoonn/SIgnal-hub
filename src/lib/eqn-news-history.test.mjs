@@ -62,7 +62,7 @@ test("infer canonical TradFi tickers from unambiguous mentions", () => {
     for (const title of examples) {
       const [coin] = make(title).coins;
       assert.equal(coin?.symbol, symbol, title);
-      assert.equal(resolveEqnAsset(coin.symbol, "hyperliquid", [{ name: `xyz:${symbol}` }]).tradable, false);
+      assert.equal(resolveEqnAsset(coin.symbol, "hyperliquid", [{ name: `xyz:${symbol}` }]).tradable, true, "xyz HIP-3 markets are tradable");
     }
   }
   for (const title of ["a coin trading strategy", "GOLD COIN giveaway", "Apple pie recipe", "苹果价格随水果丰收下跌",

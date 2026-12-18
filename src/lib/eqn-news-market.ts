@@ -56,10 +56,10 @@ export function resolveEqnAsset(symbol: string, venue: EqnMarketRequest["venue"]
   const scaledFallback = venue === "binance" ? `1000${canonical}` : `k${canonical}`;
   const scaledCandidate = SCALED[canonical]?.[venue] ?? scaledFallback;
   const candidates = [...new Set([canonical, scaledCandidate, NAMED[canonical]?.[venue], COMMODITY_NAMES.get(canonical)?.[venue]].filter((value): value is string => Boolean(value)))];
-  // Crypto perpetuals win over TradFi (US equities, commodities) of the same name. Both are tradable.
+  // Crypto perpetuals win over TradFi (Binance TRADIFI_PERPETUAL, Hyperliquid xyz) of the same name. All are tradable.
   const kinds = venue === "binance"
     ? [{ market: "PERPETUAL", tradable: true }, { market: "TRADIFI_PERPETUAL", tradable: true }]
-    : [{ market: "", tradable: true }, { market: "xyz", tradable: false }];
+    : [{ market: "", tradable: true }, { market: "xyz", tradable: true }];
   for (const kind of kinds) for (const candidate of candidates) {
     const matches = rows.filter((row) => venue === "binance"
       ? row.baseAsset === candidate && row.quoteAsset === "USDT" && row.status === "TRADING" && row.contractType === kind.market && row.symbol === `${candidate}USDT`

@@ -31,12 +31,19 @@ class OfficialSdkTests(unittest.TestCase):
             kind = payload['type']
             if kind == 'spotMeta':
                 return {'universe': [], 'tokens': []}
+            if kind == 'perpDexs':
+                return [None, {'name': 'xyz'}, {'name': 'flx'}]
             if kind == 'meta':
+                if payload.get('dex') == 'xyz':
+                    return {'universe': [{'name': 'xyz:XYZ100', 'szDecimals': 4, 'maxLeverage': 30},
+                                         {'name': 'xyz:NVDA', 'szDecimals': 3, 'maxLeverage': 10}]}
+                self.assertEqual(payload.get('dex', ''), '')
                 return {'universe': [{'name': 'BTC', 'szDecimals': 3, 'maxLeverage': 50}]}
             if kind == 'allMids':
-                return {'BTC': '100'}
+                return {'xyz:NVDA': '180', 'xyz:XYZ100': '25000'} if payload.get('dex') == 'xyz' else {'BTC': '100'}
             if kind == 'clearinghouseState':
-                return {'assetPositions': [], 'marginSummary': {'accountValue': '1000'}, 'withdrawable': '999'}
+                value = '200' if payload.get('dex') == 'xyz' else '1000'
+                return {'assetPositions': [], 'marginSummary': {'accountValue': value}, 'withdrawable': value}
             if kind == 'orderStatus':
                 return {'status': 'unknownOid'}
             if kind in ('userFillsByTime', 'userFunding', 'frontendOpenOrders'):
@@ -58,6 +65,31 @@ class OfficialSdkTests(unittest.TestCase):
             self.assertIsNone(a.query('BTC', 'synthetic-test-id'))
             self.assertEqual(a.snapshot(1)['realized'], 0)
             self.assertEqual(a.cancel('BTC', '2')['status'], 'cancel_requested')
+            self.assertEqual(a.snapshot(1)['equity'], 1200, 'native + xyz clearinghouses')
+            # HIP-3 asset id = 100000 + perp_dex_index(xyz=1) * 10000 + index_in_meta(NVDA=1).
+            self.assertEqual(a.metadata('xyz:NVDA').max_leverage, 10)
+            a.prepare('xyz:NVDA', 3)
+            self.assertEqual((actions[-1]['type'], actions[-1]['asset'], actions[-1]['isCross']), ('updateLeverage', 110001, False))
+            order = dict(cid='synthetic-xyz-id', symbol='xyz:NVDA', side='buy', qty='.5', price='181', tif='IOC', reduceOnly=False)
+            a.submit(order)
+            self.assertEqual((actions[-1]['orders'][0]['a'], actions[-1]['orders'][0]['p']), (110001, '181'))
+            a.cancel('xyz:NVDA', '2')
+            self.assertEqual(actions[-1]['cancels'][0]['a'], 110001)
+
+    def test_testnet_without_xyz_uses_native_dex_only(self):
+        def post(path, payload):
+            kind = payload['type']
+            if kind == 'perpDexs':
+                return [None]
+            if kind == 'spotMeta':
+                return {'universe': [], 'tokens': []}
+            if kind == 'meta':
+                self.assertEqual(payload.get('dex', ''), '')
+                return {'universe': [{'name': 'BTC', 'szDecimals': 3, 'maxLeverage': 50}]}
+            self.fail('Unexpected SDK read method')
+        with patch('hyperliquid.api.API.post', side_effect=post):
+            a = Hyperliquid('0x' + '22' * 20, '0x' + '11' * 32, testnet=True)
+            self.assertEqual(a.dexes(), [''])
 
 
 if __name__ == '__main__':

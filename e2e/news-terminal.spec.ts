@@ -233,6 +233,36 @@ test("TradFi commodity aliases and Han-named Binance contracts submit their exch
   await expect(page.getByRole("button", { name: "开空", exact: true })).toBeDisabled();
 });
 
+test("Hyperliquid xyz equity and commodity contracts trade and open their charts from positions", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const xyzStatus: TradeStatus = { ...status, accounts: status.accounts.map(account => account.venue === "hyperliquid"
+    ? { ...account, positions: [{ symbol: "xyz:GOLD", side: "long", size: .05, notional: 215, entryPrice: 4200, markPrice: 4300, unrealizedPnl: 5, liquidationPrice: 3000, leverage: 5 }] }
+    : account) };
+  const orders = await setup(page, { tradeStatus: xyzStatus, markets: {
+    "hyperliquid:NVDA": { pair: "xyz:NVDA" },
+    "hyperliquid:原油": { pair: "xyz:CL" },
+    "hyperliquid:GOLD": { pair: "xyz:GOLD" },
+  } });
+  await page.getByLabel("交易 PIN", { exact: true }).fill("123456");
+  await page.getByRole("button", { name: "解锁", exact: true }).click();
+  await page.getByRole("combobox", { name: "交易账户" }).selectOption("hyperliquid");
+  const search = page.getByRole("textbox", { name: "行情币种" });
+  for (const [input, symbol] of [["NVDA", "xyz:NVDA"], ["原油", "xyz:CL"]]) {
+    await search.fill(input);
+    await search.press("Enter");
+    const openLong = page.getByRole("button", { name: "开多", exact: true });
+    await expect(openLong).toBeEnabled();
+    await openLong.click();
+    await page.getByRole("button", { name: "确认开多", exact: true }).click();
+    await expect.poll(() => orders.length).toBeGreaterThan(0);
+    expect(orders.at(-1)).toMatchObject({ venue: "hyperliquid", symbol, side: "buy" });
+    orders.length = 0;
+  }
+  await page.getByTitle("查看 xyz:GOLD K 线", { exact: true }).click();
+  await expect(search).toHaveValue("GOLD");
+  await expect(page.getByRole("button", { name: "开多", exact: true })).toBeEnabled();
+});
+
 test("news desktop links story to chart, verifies nonblank canvas, and submits one confirmed order", async ({ page }, testInfo) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));

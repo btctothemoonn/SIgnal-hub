@@ -405,77 +405,105 @@ def hl_tick(price, sz_decimals):
     return str(Decimal(1).scaleb(-digits))
 
 
+# '' is the native perp dex; 'xyz' is the HIP-3 dex with US equities and commodities (xyz:NVDA, xyz:GOLD).
+# Each dex is its own clearinghouse: positions, orders, mids and margin are read per dex.
+HL_DEXES = ('', 'xyz')
+HL_MARGIN_HINT = ('Hyperliquid xyz（美股/商品）使用独立保证金：请先在 Hyperliquid 把 USDC 划转到 xyz，'
+                  '或在 Hyperliquid 开启 HIP-3 自动划转，再下单')
+
+
+def hl_dex(symbol):
+    return symbol.split(':', 1)[0] if ':' in symbol else ''
+
+
 class Hyperliquid:
     def __init__(self, account, private_key, testnet=False):
         # Optional SDK import is deliberately behind complete account configuration.
         logging.getLogger().setLevel(logging.WARNING)
         from eth_account import Account
+        from hyperliquid.api import API
         from hyperliquid.exchange import Exchange
         from hyperliquid.info import Info
         from hyperliquid.utils.types import Cloid
         self.Cloid = Cloid
         self.account = account
         base = 'https://api.hyperliquid-testnet.xyz' if testnet else 'https://api.hyperliquid.xyz'
-        self.info = Info(base, skip_ws=True, timeout=8)
-        self.exchange = Exchange(Account.from_key(private_key), base, account_address=account, timeout=8)
+        # Testnet may not run an xyz dex: use only the supported dexes the venue actually lists.
+        listed = {d['name'] for d in API(base, 8).post('/info', {'type': 'perpDexs'})[1:] if d}
+        self.dex_list = [d for d in HL_DEXES if d == '' or d in listed]
+        # perp_dexs makes the SDK map xyz names to HIP-3 asset ids (100000 + dex_index * 10000 + index).
+        self.info = Info(base, skip_ws=True, perp_dexs=self.dex_list, timeout=8)
+        self.exchange = Exchange(Account.from_key(private_key), base, account_address=account,
+                                 perp_dexs=self.dex_list, timeout=8)
         self.universe = {}
         self.meta_at = 0
 
+    def dexes(self):
+        return getattr(self, 'dex_list', HL_DEXES)
+
     def metadata(self, symbol):
         if not self.universe or time.monotonic() - self.meta_at > 300:
-            self.universe = {r['name']: r for r in self.info.meta()['universe'] if not r.get('isDelisted')}
+            self.universe = {r['name']: r for dex in self.dexes() for r in self.info.meta(dex=dex)['universe'] if not r.get('isDelisted')}
             self.meta_at = time.monotonic()
         matches = [s for s in self.universe if s.upper() == symbol.upper()]
         if len(matches) != 1:
-            raise TradeError('No unambiguous Hyperliquid native perpetual symbol')
+            raise TradeError('No unambiguous Hyperliquid perpetual (native or xyz) for symbol')
         symbol = matches[0]
+        if hasattr(self, 'exchange') and symbol not in self.exchange.info.name_to_coin:
+            # A market listed after startup has no SDK asset id yet; never let order signing fail mid-intent.
+            raise TradeError('Hyperliquid 新上架合约：重启交易服务后再下单', 409)
         row = self.universe[symbol]
         step = str(Decimal(1).scaleb(-row['szDecimals']))
         return Metadata(symbol, step, hl_tick(self.price(symbol), row['szDecimals']), step, '10', min(MAX_LEVERAGE_CEILING, row['maxLeverage']))
 
     def price(self, symbol):
-        return float(self.info.all_mids()[symbol])
+        return float(self.info.all_mids(dex=hl_dex(symbol))[symbol])
 
     def prepare(self, symbol, leverage):
-        positions = self.info.user_state(self.account)['assetPositions']
+        dex = hl_dex(symbol)
+        positions = self.info.user_state(self.account, dex=dex)['assetPositions']
         if any(p['position']['coin'] == symbol and float(p['position']['szi']) != 0 and p['position']['leverage']['type'] != 'isolated' for p in positions):
             raise TradeError('Existing Hyperliquid cross position; close explicitly first', 409)
         result = self.exchange.update_leverage(leverage, symbol, is_cross=False)
         if result.get('status') != 'ok':
             raise TradeError('Isolated leverage update rejected', 409)
-        verify = self.info.user_state(self.account)['assetPositions']
+        verify = self.info.user_state(self.account, dex=dex)['assetPositions']
         for item in verify:
             p = item['position']
             if p['coin'] == symbol and float(p['szi']) != 0 and (p['leverage']['type'] != 'isolated' or int(p['leverage']['value']) != leverage):
                 raise TradeError('Cannot confirm isolated leverage', 409)
 
     def snapshot(self, since, *, include_pnl=True):
-        state = self.info.user_state(self.account)
-        positions = []
-        for item in state['assetPositions']:
-            p = item['position']
-            qty = float(p['szi'])
-            if qty == 0:
-                continue
-            positions.append(dict(symbol=p['coin'], side='long' if qty > 0 else 'short', size=abs(qty),
-                                  notional=abs(float(p['positionValue'])), entryPrice=float(p['entryPx']),
-                                  markPrice=abs(float(p['positionValue']) / qty), unrealizedPnl=float(p['unrealizedPnl']),
-                                  liquidationPrice=float(p['liquidationPx']) if p.get('liquidationPx') else None,
-                                  leverage=int(p['leverage']['value'])))
-        mids = self.info.all_mids()
-        orders = [dict(id=str(o['oid']), symbol=o['coin'], side='buy' if o['side'] == 'B' else 'sell',
-                       type=o.get('orderType', 'limit'), price=float(o['limitPx']) or None, size=float(o['sz']),
-                       reduceOnly=bool(o.get('reduceOnly', False)), clientOrderId=o.get('cloid'), status='open',
-                       markPrice=float(mids[o['coin']]),
-                       createdAt=int(o['timestamp'])) for o in self.info.frontend_open_orders(self.account)]
+        positions, orders, equity, available = [], [], 0.0, 0.0
+        for dex in self.dexes():
+            state = self.info.user_state(self.account, dex=dex)
+            # Separate clearinghouses hold separate collateral, so account values add up.
+            equity += float(state['marginSummary']['accountValue'])
+            available += float(state['withdrawable'])
+            for item in state['assetPositions']:
+                p = item['position']
+                qty = float(p['szi'])
+                if qty == 0:
+                    continue
+                positions.append(dict(symbol=p['coin'], side='long' if qty > 0 else 'short', size=abs(qty),
+                                      notional=abs(float(p['positionValue'])), entryPrice=float(p['entryPx']),
+                                      markPrice=abs(float(p['positionValue']) / qty), unrealizedPnl=float(p['unrealizedPnl']),
+                                      liquidationPrice=float(p['liquidationPx']) if p.get('liquidationPx') else None,
+                                      leverage=int(p['leverage']['value'])))
+            mids = self.info.all_mids(dex=dex)
+            orders += [dict(id=str(o['oid']), symbol=o['coin'], side='buy' if o['side'] == 'B' else 'sell',
+                            type=o.get('orderType', 'limit'), price=float(o['limitPx']) or None, size=float(o['sz']),
+                            reduceOnly=bool(o.get('reduceOnly', False)), clientOrderId=o.get('cloid'), status='open',
+                            markPrice=float(mids[o['coin']]),
+                            createdAt=int(o['timestamp'])) for o in self.info.frontend_open_orders(self.account, dex=dex)]
+        # Fills and funding are per user and include HIP-3 coins (prefixed xyz:).
         fills = self.fills_since(int(since * 1000)) if include_pnl else []
         realized = sum(float(f['closedPnl']) - float(f['fee']) for f in fills)
         funding = self.info.user_funding_history(self.account, int(since * 1000)) if include_pnl else []
         if len(funding) >= 500:
             raise TradeError('Daily funding history incomplete')
         realized += sum(float(f['delta']['usdc']) for f in funding)
-        return dict(equity=float(state['marginSummary']['accountValue']), availableBalance=float(state['withdrawable']),
-                    positions=positions, orders=orders, realized=realized)
+        return dict(equity=equity, availableBalance=available, positions=positions, orders=orders, realized=realized)
 
     def fills_since(self, start):
         collected = {}
@@ -493,6 +521,14 @@ class Hyperliquid:
     def cloid(self, cid):
         return self.Cloid.from_str('0x' + hashlib.sha256(cid.encode()).hexdigest()[:32])
 
+    @staticmethod
+    def rejection(symbol, reason):
+        reason = exchange_text(reason)
+        message = 'Hyperliquid 拒单' + (f'：{reason}' if reason else '')
+        if hl_dex(symbol) and 'margin' in reason.lower():
+            message += '。' + HL_MARGIN_HINT
+        return message
+
     def submit(self, order):
         meta = self.metadata(order['symbol'])
         tick = hl_tick(order['price'], self.universe[meta.symbol]['szDecimals'])
@@ -502,10 +538,10 @@ class Hyperliquid:
         response = self.exchange.order(meta.symbol, order['side'] == 'buy', float(order['qty']), float(price), kind,
                                        reduce_only=order['reduceOnly'], cloid=self.cloid(order['cid']))
         if response.get('status') != 'ok':
-            return dict(id='', status='rejected', filled=0, price=0, warning='Hyperliquid order rejected')
+            return dict(id='', status='rejected', filled=0, price=0, warning=self.rejection(meta.symbol, response.get('response')))
         status = response['response']['data']['statuses'][0]
         if 'error' in status:
-            return dict(id='', status='rejected', filled=0, price=0, warning='Hyperliquid rejected the order; check margin/market filters')
+            return dict(id='', status='rejected', filled=0, price=0, warning=self.rejection(meta.symbol, status['error']))
         if 'filled' in status:
             fill = status['filled']
             return dict(id=str(fill['oid']), status='filled', filled=float(fill['totalSz']), price=float(fill['avgPx']))

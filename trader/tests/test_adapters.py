@@ -161,19 +161,106 @@ class AdapterTests(unittest.TestCase):
 
     def test_hl_funding_uses_pinned_official_sdk_method(self):
         class Info:
-            def user_state(self, account):
+            def user_state(self, account, dex=''):
                 return dict(assetPositions=[], marginSummary={'accountValue': '1000'}, withdrawable='999')
-            def frontend_open_orders(self, account):
+            def frontend_open_orders(self, account, dex=''):
                 return []
-            def all_mids(self):
+            def all_mids(self, dex=''):
                 return {}
             def user_fills_by_time(self, *args, **kw):
                 return [dict(tid=1, oid=2, closedPnl='-5', fee='1')]
             def user_funding_history(self, *args):
                 return [{'delta': {'usdc': '-2'}}]
         a = Hyperliquid.__new__(Hyperliquid)
-        a.account, a.info = 'fake', Info()
+        a.account, a.info, a.dex_list = 'fake', Info(), ['']
         self.assertEqual(a.snapshot(1)['realized'], -8)
+
+    def hl_with_xyz(self):
+        position = lambda coin, szi, value, upnl: dict(position=dict(coin=coin, szi=szi, positionValue=value, entryPx='1', unrealizedPnl=upnl,
+                                                                     liquidationPx=None, leverage=dict(type='isolated', value=3)))
+        test = self
+        class Info:
+            calls = []
+            def meta(self, dex=''):
+                return dict(universe=[dict(name='BTC', szDecimals=3, maxLeverage=40)] if dex == '' else
+                            [dict(name='xyz:NVDA', szDecimals=3, maxLeverage=20), dict(name='xyz:GOLD', szDecimals=4, maxLeverage=25),
+                             dict(name='xyz:CORN', szDecimals=2, maxLeverage=20, isDelisted=True)])
+            def all_mids(self, dex=''):
+                test.assertIn(dex, ('', 'xyz'))
+                return {'BTC': '100000'} if dex == '' else {'xyz:NVDA': '180.5', 'xyz:GOLD': '4300'}
+            def user_state(self, account, dex=''):
+                self.calls.append(('user_state', dex))
+                if dex == '':
+                    return dict(assetPositions=[position('BTC', '0.01', '1000', '5')], marginSummary={'accountValue': '1000'}, withdrawable='800')
+                return dict(assetPositions=[position('xyz:NVDA', '-2', '361', '-4')], marginSummary={'accountValue': '200'}, withdrawable='50')
+            def frontend_open_orders(self, account, dex=''):
+                return [] if dex == '' else [dict(oid=7, coin='xyz:GOLD', side='B', limitPx='4200', sz='0.1', reduceOnly=False, timestamp=1)]
+            def user_fills_by_time(self, *args, **kw):
+                return [dict(tid=1, oid=2, closedPnl='-3', fee='1', coin='xyz:NVDA')]
+            def user_funding_history(self, *args):
+                return [{'delta': {'coin': 'xyz:NVDA', 'usdc': '-1'}}]
+        class Exchange:
+            sent = []
+            info = type('SdkInfo', (), dict(name_to_coin={'BTC': 'BTC', 'xyz:NVDA': 'xyz:NVDA', 'xyz:GOLD': 'xyz:GOLD'}))()
+            def update_leverage(self, leverage, name, is_cross=True):
+                self.sent.append(('leverage', name, leverage, is_cross))
+                return dict(status='ok')
+            def order(self, name, is_buy, sz, px, kind, reduce_only=False, cloid=None):
+                self.sent.append(('order', name, is_buy, sz, px, kind, reduce_only))
+                return self.reply
+            def cancel(self, name, oid):
+                self.sent.append(('cancel', name, oid))
+                return dict(status='ok', response=dict(data=dict(statuses=['success'])))
+        a = Hyperliquid.__new__(Hyperliquid)
+        a.account, a.info, a.exchange, a.dex_list, a.universe, a.meta_at = 'fake', Info(), Exchange(), ['', 'xyz'], {}, 0
+        a.cloid = lambda cid: cid
+        return a
+
+    def test_hl_xyz_metadata_routing_and_snapshot(self):
+        a = self.hl_with_xyz()
+        meta = a.metadata('XYZ:nvda')
+        self.assertEqual((meta.symbol, meta.step, meta.max_leverage), ('xyz:NVDA', '0.001', 10))
+        self.assertEqual(a.metadata('xyz:GOLD').max_leverage, 10)
+        for symbol in ('NVDA', 'GOLD', 'xyz:CORN', 'flx:NVDA'):  # never routed implicitly; delisted/other dexes refused
+            with self.subTest(symbol=symbol), self.assertRaises(TradeError):
+                a.metadata(symbol)
+        self.assertEqual(a.price('xyz:NVDA'), 180.5)
+        s = a.snapshot(1)
+        self.assertEqual((s['equity'], s['availableBalance'], s['realized']), (1200, 850, -5))
+        self.assertEqual(sorted(p['symbol'] for p in s['positions']), ['BTC', 'xyz:NVDA'])
+        self.assertEqual((s['orders'][0]['symbol'], s['orders'][0]['markPrice']), ('xyz:GOLD', 4300))
+        a.prepare('xyz:NVDA', 3)
+        self.assertEqual(a.exchange.sent[-1], ('leverage', 'xyz:NVDA', 3, False))
+        with self.assertRaises(TradeError):
+            a.prepare('xyz:NVDA', 5)  # the exchange did not confirm the isolated leverage
+        self.assertEqual(a.info.calls[-2:], [('user_state', 'xyz'), ('user_state', 'xyz')])
+        a.cancel('xyz:GOLD', '7')
+        self.assertEqual(a.exchange.sent[-1], ('cancel', 'xyz:GOLD', 7))
+
+    def test_hl_xyz_orders_and_margin_hint(self):
+        a = self.hl_with_xyz()
+        a.exchange.reply = dict(status='ok', response=dict(data=dict(statuses=[dict(resting=dict(oid=9))])))
+        r = a.submit(dict(cid='c1', symbol='xyz:NVDA', side='buy', qty='1', price='181.234', reduceOnly=False, tif='GTC'))
+        self.assertEqual((r['status'], a.exchange.sent[-1][1], a.exchange.sent[-1][4]), ('open', 'xyz:NVDA', 181.23))
+        a.submit(dict(cid='c2', symbol='xyz:NVDA', side='sell', qty='1', price='170', reduceOnly=True, tif='GTC', trigger='sl'))
+        self.assertEqual((a.exchange.sent[-1][5]['trigger']['tpsl'], a.exchange.sent[-1][6]), ('sl', True))
+        a.exchange.reply = dict(status='ok', response=dict(data=dict(statuses=[dict(error='Insufficient margin to place order. asset=110001')])))
+        r = a.submit(dict(cid='c3', symbol='xyz:NVDA', side='buy', qty='1', price='181', reduceOnly=False, tif='IOC'))
+        self.assertEqual(r['status'], 'rejected')
+        self.assertTrue(r['warning'].startswith('Hyperliquid 拒单：Insufficient margin to place order.'))
+        self.assertIn('把 USDC 划转到 xyz', r['warning'])
+        r = a.submit(dict(cid='c4', symbol='BTC', side='buy', qty='.01', price='100000', reduceOnly=False, tif='IOC'))
+        self.assertNotIn('xyz', r['warning'], 'native perps get no HIP-3 hint')
+        a.exchange.reply = dict(status='err', response='User or API Wallet 0xabc does not exist.')
+        self.assertEqual(a.submit(dict(cid='c5', symbol='xyz:GOLD', side='buy', qty='.01', price='4300', reduceOnly=False, tif='IOC'))['warning'],
+                         'Hyperliquid 拒单：User or API Wallet 0xabc does not exist.')
+
+    def test_hl_new_listing_after_start_is_refused_before_any_intent(self):
+        a = self.hl_with_xyz()
+        a.exchange.info.name_to_coin = {'BTC': 'BTC'}
+        with self.assertRaises(TradeError) as caught:
+            a.metadata('xyz:NVDA')
+        self.assertIn('重启交易服务', str(caught.exception))
 
     def test_hl_precision(self):
         for price, decimals, expected in [(12345, 3, '1'), (.123456, 3, '0.001'), (123.456, 2, '0.01'), (100001, 0, '1')]:
