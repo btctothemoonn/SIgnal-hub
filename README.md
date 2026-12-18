@@ -6,7 +6,7 @@
 
 ## 现行数据流
 
-- **X 信号流**：生产开启 `X_6551_WS_ENABLED=true`，6551 WSS（`signal-hub-x-pipeline`）为 X 实时主通道；985（`signal-hub-monitor985`）与 Linux VPS 自有读者（`signal-hub-x-owned-reader`）负责核对补漏。三路按推文 ID 合并，保留首采来源。`TWITTER_CONNECTOR_ENABLED` 和 `X_HYBRID_ENABLED` 关闭。作者覆盖以生产库和 `/api/x/coverage` 为准。
+- **X 信号流**：生产由 Linux VPS 自有读者（`signal-hub-x-owned-reader`）与 985（`signal-hub-monitor985`）采集，按推文 ID 合并并保留首采来源。6551 实时推送已关闭（`X_6551_WS_ENABLED=false`，`signal-hub-x-pipeline` 已停用）。6551 令牌暂留给新增作者回补等普通接口，剩余积分用完后下线。`TWITTER_CONNECTOR_ENABLED` 和 `X_HYBRID_ENABLED` 关闭。作者覆盖以生产库和 `/api/x/coverage` 为准。
 - **自有读者间隔**：未设置 `X_OWNED_READER_INTERVAL_MS` 时默认 10 分钟，代码下限 5 分钟；生产环境设为 `960000`（16 分钟），并开启 `X_OWNED_READER_ACTIVITY_TIERS=true`。回复补采仅使用主帖之后的剩余请求预算。
 - **Telegram**：MTProto 用户会话加独立 worker（`signal-hub-telegram`）。
 - **AI 模型**：共享 AI（`AI_SUMMARY_*`：盘中巡检、新闻推送、财报、告警等）只用 MiniMax-M3；首页信号总结可经 `ALPHA_SUMMARY_*` 单独指定模型（生产试用 OpenAI），额度耗尽自动回退 MiniMax-M3。
