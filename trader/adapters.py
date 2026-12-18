@@ -121,17 +121,34 @@ class Binance:
             raise TradeError('Cannot encode request')
         return query + '&signature=' + hmac.new(self.secret.encode(), query.encode('ascii'), hashlib.sha256).hexdigest()
 
+    def refresh(self):
+        info = self.public('/fapi/v1/exchangeInfo')
+        # TRADIFI_PERPETUAL (US equities, gold, oil...) shares the USDⓈ-M order/position API.
+        # No session logic: status TRADING is the only gate; closed-market rejections surface as-is.
+        self.markets = {row['symbol']: row for row in info['symbols']
+                        if row['contractType'] in BINANCE_CONTRACT_TYPES and row['status'] == 'TRADING'
+                        and row['quoteAsset'] == 'USDT' and row['marginAsset'] == 'USDT'}
+        # Asset class of every listed USDⓈ-M symbol, including ones no longer trading (exposure keys).
+        self.classes = {row['symbol']: 'tradfi' if row['contractType'] == 'TRADIFI_PERPETUAL' else 'crypto'
+                        for row in info['symbols'] if row['contractType'] in BINANCE_CONTRACT_TYPES}
+        self.metadata_at = time.monotonic()
+
+    def asset_class(self, symbol):
+        try:
+            if time.monotonic() - self.metadata_at > 300 or not getattr(self, 'classes', None):
+                self.refresh()
+        except Exception:
+            return None  # unknown class: the engine counts both crypto and TradFi exposure
+        return self.classes.get(symbol.upper() + 'USDT')
+
+    def exchange_cid(self, cid):
+        return cid  # newClientOrderId / clientAlgoId are sent and reported verbatim
+
     def metadata(self, symbol):
         if not isinstance(symbol, str):
             raise TradeError('Invalid symbol')
         if time.monotonic() - self.metadata_at > 300 or not self.markets:
-            info = self.public('/fapi/v1/exchangeInfo')
-            # TRADIFI_PERPETUAL (US equities, gold, oil...) shares the USDⓈ-M order/position API.
-            # No session logic: status TRADING is the only gate; closed-market rejections surface as-is.
-            self.markets = {row['symbol']: row for row in info['symbols']
-                            if row['contractType'] in BINANCE_CONTRACT_TYPES and row['status'] == 'TRADING'
-                            and row['quoteAsset'] == 'USDT' and row['marginAsset'] == 'USDT'}
-            self.metadata_at = time.monotonic()
+            self.refresh()
         pair = symbol.upper()
         if not pair.endswith('USDT'):
             pair += 'USDT'
@@ -441,6 +458,14 @@ class Hyperliquid:
     def dexes(self):
         return getattr(self, 'dex_list', HL_DEXES)
 
+    @staticmethod
+    def asset_class(symbol):
+        return 'tradfi' if hl_dex(symbol) else 'crypto'
+
+    @staticmethod
+    def exchange_cid(cid):
+        return '0x' + hashlib.sha256(cid.encode()).hexdigest()[:32]
+
     def metadata(self, symbol):
         if not self.universe or time.monotonic() - self.meta_at > 300:
             self.universe = {r['name']: r for dex in self.dexes() for r in self.info.meta(dex=dex)['universe'] if not r.get('isDelisted')}
@@ -519,7 +544,7 @@ class Hyperliquid:
             start = last  # inclusive; dedup by tid, never skip fills at the boundary
 
     def cloid(self, cid):
-        return self.Cloid.from_str('0x' + hashlib.sha256(cid.encode()).hexdigest()[:32])
+        return self.Cloid.from_str(self.exchange_cid(cid))
 
     @staticmethod
     def rejection(symbol, reason):

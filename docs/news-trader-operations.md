@@ -70,8 +70,20 @@ dexes are refused. The SDK maps xyz names to asset ids `100000 + dex_index*10000
 (Hyperliquid asset-id docs; xyz is dex 1). Orders are isolated with the asset's `maxLeverage`
 under the 10x ceiling. Status/risk read both clearinghouses (`dex=""` and `dex="xyz"`):
 positions, open orders, mids, equity and withdrawable are summed; fills/funding are per
-user and include `xyz:` coins. Exposure groups `xyz:NVDA` with Binance `NVDA` and
-`xyz:GOLD`/`SILVER`/`PLATINUM`/`PALLADIUM`/`BRENTOIL` with `XAU`/`XAG`/`XPT`/`XPD`/`BZ`.
+user and include `xyz:` coins.
+
+Exposure keys carry the asset class: crypto (Binance `PERPETUAL`, HL native) or TradFi
+(Binance `TRADIFI_PERPETUAL`, HL `xyz:`). `xyz:STX` (a stock) never shares a limit with crypto
+`STX`; a symbol whose class cannot be read counts under both. TradFi names map to one
+underlying across venues (`TRADFI_UNDERLYING` in trader/core.py, checked against the
+trade.xyz specification index and Binance listings): `xyz:SKHX`↔`SKHYNIX`, `xyz:SMSN`↔`SAMSUNG`,
+`xyz:TSM`↔`TSM`/`TSMC`, `xyz:ANT`↔`ANT`/`ANTHROPIC`, `xyz:GOLD`/`SILVER`/`PLATINUM`/`PALLADIUM`/
+`BRENTOIL`↔`XAU`/`XAG`/`XPT`/`XPD`/`BZ`; equal names map to themselves. The same key drives the
+10s same-direction guard. Indices/ETFs (`xyz:SP500` vs `SPY`, `xyz:KR200` vs `KODEX200`) are
+different instruments and are not merged. An own resting order is counted once: an intent
+whose exchange order id or reported client id (HL: hashed `0x` cloid) appears in the venue's
+open orders is taken at the exchange's remaining size; an unlisted active intent reserves its
+unfilled remainder; an uncertain intent still blocks openings.
 xyz has its own USDC margin: the trader never transfers funds or changes the account's
 abstraction mode. If an xyz order is rejected for margin, the panel tells the owner to move
 USDC to xyz or turn on HIP-3 auto-transfer (dex abstraction) in Hyperliquid. An xyz market

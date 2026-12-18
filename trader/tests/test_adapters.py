@@ -102,6 +102,20 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual([c[2]['symbol'] for c in calls[:3:2]], ['XAUUSDT', 'XAUUSDT'])
             self.assertEqual(calls[1][2]['symbol'], 'XAUUSDT')
 
+    def test_asset_class_and_reported_client_ids(self):
+        a = Binance('fake', 'fake')
+        a.public = lambda *_: dict(symbols=[
+            dict(symbol='STXUSDT', contractType='PERPETUAL', status='TRADING', quoteAsset='USDT', marginAsset='USDT', filters=[]),
+            dict(symbol='NVDAUSDT', contractType='TRADIFI_PERPETUAL', status='TRADING', quoteAsset='USDT', marginAsset='USDT', filters=[]),
+            dict(symbol='ANTHROPICUSDT', contractType='TRADIFI_PERPETUAL', status='SETTLING', quoteAsset='USDT', marginAsset='USDT', filters=[])])
+        self.assertEqual([a.asset_class(s) for s in ('STX', 'NVDA', 'ANTHROPIC', 'GONE')], ['crypto', 'tradfi', 'tradfi', None])
+        self.assertEqual(a.exchange_cid('sh1'), 'sh1')
+        broken = Binance('fake', 'fake')
+        broken.public = lambda *_: (_ for _ in ()).throw(ExchangeFailure())
+        self.assertIsNone(broken.asset_class('NVDA'), 'unknown class when metadata is unavailable')
+        self.assertEqual((Hyperliquid.asset_class('xyz:STX'), Hyperliquid.asset_class('STX')), ('tradfi', 'crypto'))
+        self.assertRegex(Hyperliquid.exchange_cid('sh1'), r'^0x[0-9a-f]{32}$')
+
     def test_binance_snapshot_counts_tradfi_dividend_funding(self):
         a = Binance('fake', 'fake')
         kinds = []

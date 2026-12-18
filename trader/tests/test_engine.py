@@ -4,7 +4,9 @@ import unittest
 import threading
 from pathlib import Path
 
-from trader.core import Engine, TradeError, Metadata
+import hashlib
+
+from trader.core import Engine, TradeError, Metadata, risk_keys
 
 
 class Fake:
@@ -174,6 +176,87 @@ class EngineTests(unittest.TestCase):
             with self.subTest(binance=theirs), self.assertRaises(TradeError) as caught:
                 self.engine.place(self.request(clientOrderId='xyz-' + ours[4:], venue='hyperliquid', symbol=ours, notional=200))
             self.assertIn('Symbol exposure', str(caught.exception))
+
+    def venues(self):
+        # Binance knows each symbol's class from exchangeInfo; HL from the xyz: prefix.
+        classes = {'STX': 'crypto', 'BTC': 'crypto', 'NVDA': 'tradfi', 'SKHYNIX': 'tradfi', 'SAMSUNG': 'tradfi',
+                   'SAMSUNGEM': 'tradfi', 'XAU': 'tradfi', 'TSMC': 'tradfi'}
+        self.a.asset_class = lambda symbol: classes.get(symbol)
+        self.b.asset_class = lambda symbol: 'tradfi' if symbol.startswith('xyz:') else 'crypto'
+        self.b.exchange_cid = lambda cid: '0x' + hashlib.sha256(cid.encode()).hexdigest()[:32]
+        self.a.symbols |= set(classes)
+        self.b.symbols |= {'STX', 'xyz:STX', 'xyz:SKHX', 'xyz:SMSN', 'xyz:NVDA', 'xyz:GOLD', 'xyz:TSM'}
+
+    def test_same_name_crypto_and_stock_never_share_exposure(self):
+        self.venues()
+        self.assertEqual(risk_keys(self.b, 'xyz:STX'), {'tradfi:STX'})
+        self.assertEqual(risk_keys(self.b, 'STX'), {'crypto:STX'})
+        self.assertEqual(risk_keys(self.a, 'GONE'), {'crypto:GONE', 'tradfi:GONE'}, 'unknown class over-counts')
+        self.a.state['positions'] = [position(9.5, symbol='STX')]  # 950 USD crypto STX
+        self.engine.place(self.request(clientOrderId='xyz-stx-1', venue='hyperliquid', symbol='xyz:STX'))
+        self.assertEqual(self.b.sent[-1]['symbol'], 'xyz:STX')
+        # The 10s duplicate guard also keeps them apart; native STX on HL is the same asset as Binance STX.
+        self.engine.place(self.request(clientOrderId='bn-stx-1', symbol='STX', notional=40))
+        with self.assertRaises(TradeError) as caught:
+            self.engine.place(self.request(clientOrderId='hl-stx-1', venue='hyperliquid', symbol='STX', notional=40))
+        self.assertIn('Duplicate', str(caught.exception))
+
+    def test_renamed_stocks_share_one_limit_both_ways(self):
+        self.venues()
+        pairs = [('SKHYNIX', 'xyz:SKHX'), ('SAMSUNG', 'xyz:SMSN'), ('XAU', 'xyz:GOLD'), ('TSMC', 'xyz:TSM'), ('NVDA', 'xyz:NVDA')]
+        for index, (binance, xyz) in enumerate(pairs):
+            for held, (venue, symbol) in (((self.b, xyz), ('binance', binance)), ((self.a, binance), ('hyperliquid', xyz))):
+                for kind in ('position', 'order'):
+                    self.a.state.update(positions=[], orders=[]); self.b.state.update(positions=[], orders=[])
+                    if kind == 'position':
+                        held[0].state['positions'] = [position(9.5, symbol=held[1])]
+                    else:
+                        held[0].state['orders'] = [dict(id='7', symbol=held[1], side='buy', type='limit', price=100, markPrice=100,
+                                                        size=9.5, status='open', createdAt=1, reduceOnly=False)]
+                    self.now += 20
+                    with self.subTest(binance=binance, held=held[1], kind=kind), self.assertRaises(TradeError) as caught:
+                        self.engine.place(self.request(clientOrderId=f'{index}-{venue}-{kind}', venue=venue, symbol=symbol))
+                    self.assertIn('Symbol exposure', str(caught.exception))
+        # Recent same-direction request across names, and a same-sounding different issuer.
+        self.a.state.update(positions=[], orders=[]); self.b.state.update(positions=[], orders=[])
+        self.now += 20
+        self.engine.place(self.request(clientOrderId='skhynix-1', symbol='SKHYNIX'))
+        with self.assertRaises(TradeError) as caught:
+            self.engine.place(self.request(clientOrderId='skhx-dup-1', venue='hyperliquid', symbol='xyz:SKHX'))
+        self.assertIn('Duplicate', str(caught.exception))
+        self.b.state['positions'] = [position(9.5, symbol='xyz:SMSN')]
+        self.engine.place(self.request(clientOrderId='semco-ok-1', symbol='SAMSUNGEM'))  # Samsung Electro-Mechanics
+
+    def test_own_hl_resting_order_counts_once(self):
+        self.venues()
+        self.engine.limits.update(maxOrderNotional=1000, maxSymbolNotional=1000, maxTotalNotional=1000)
+        sent = self.b.sent
+        def resting(order):
+            sent.append(copy.deepcopy(order))
+            return dict(id='55', status='open', filled=0, price=0)
+        self.b.submit = resting
+        req = self.request(clientOrderId='xyz-limit-1', venue='hyperliquid', symbol='xyz:NVDA', type='limit', limitPrice=100, notional=400)
+        self.assertEqual(self.engine.place(req)['status'], 'open')
+        plan_cid = sent[-1]['cid']
+        listed = dict(id='55', symbol='xyz:NVDA', side='buy', type='limit', price=100, markPrice=100, size=4,
+                      status='open', createdAt=1, reduceOnly=False)
+        for variant in (dict(clientOrderId=self.b.exchange_cid(plan_cid).upper()), dict(clientOrderId=None), dict(id='other', clientOrderId=self.b.exchange_cid(plan_cid))):
+            self.b.state['orders'] = [{**listed, **variant}]
+            self.now += 20
+            with self.subTest(variant=variant):
+                # 400 listed + 600 new = 1000: exactly at both the symbol and total limits.
+                self.engine.place(self.request(clientOrderId='bn-nvda-' + str(self.now), symbol='NVDA', notional=600))
+                self.a.state['positions'] = []
+        # Partially filled and no longer listed: only the unfilled remainder (3 x 100) stays reserved.
+        self.engine.db.execute("UPDATE intents SET result=json_set(result,'$.filled',1),state='partial' WHERE cid='xyz-limit-1'")
+        self.b.state['orders'] = []
+        self.b.state['positions'] = [position(1, symbol='xyz:NVDA')]
+        self.now += 20
+        self.engine.place(self.request(clientOrderId='bn-nvda-partial', symbol='NVDA', notional=600))
+        self.now += 20
+        with self.assertRaises(TradeError) as caught:
+            self.engine.place(self.request(clientOrderId='bn-nvda-over', symbol='NVDA', notional=601))
+        self.assertIn('exposure', str(caught.exception))
 
     def test_leverage_ceiling_is_ten(self):
         path = Path(self.tmp.name) / 'ceiling.sqlite'
