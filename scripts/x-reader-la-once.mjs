@@ -16,9 +16,7 @@ function summarize(input) {
   const [header, ...lines] = input.trimEnd().split("\n");
   const task = JSON.parse(header);
   const doctor = task.mode === "doctor";
-  const sampleId = "2132973758302548014";
-  const sampleSecond = Math.floor(Number((BigInt(sampleId) >> 22n) + 1288834974657n) / 1000);
-  let requests, failure, ready, complete, length;
+  let requests, failure, ready, complete, sample;
   const seen = new Set();
 
   for (const line of lines) {
@@ -41,10 +39,13 @@ function summarize(input) {
       case "tweet": {
         check(!complete);
         const item = event.feedItem;
-        if (item.id === sampleId) {
-          check(!raw.feedItem.inReplyToTweetId && item.eventType !== "NEW_TWEET_REPLY");
-          check(Math.floor(Date.parse(item.createdAt) / 1000) === sampleSecond);
-          length = [...item.text].length;
+        if (!raw.feedItem.inReplyToTweetId && item.eventType !== "NEW_TWEET_REPLY") {
+          // The sample changes with the window. Verify the Snowflake timestamp to the second.
+          const second = Math.floor(Number((BigInt(item.id) >> 22n) + 1288834974657n) / 1000);
+          check(Math.floor(Date.parse(item.createdAt) / 1000) === second);
+          if (!sample || second > sample.second) {
+            sample = { id: item.id, second, length: [...item.text].length };
+          }
         }
         seen.add(item.id);
         break;
@@ -71,9 +72,9 @@ function summarize(input) {
   }
   if (!complete?.complete) return stop("incomplete", requests);
   check(requests >= complete.pages);
-  if (length === undefined) return stop(seen.size ? "sample_missing" : "empty", requests);
-  const createdAt = new Date(sampleSecond * 1000).toISOString();
-  return `READ_OK author=@elonmusk tweetId=${sampleId} createdAt=${createdAt} textLength=${length} requests=${requests} coolingDown=false`;
+  if (!sample) return stop(seen.size ? "sample_missing" : "empty", requests);
+  const createdAt = new Date(sample.second * 1000).toISOString();
+  return `READ_OK author=@elonmusk tweetId=${sample.id} createdAt=${createdAt} textLength=${sample.length} requests=${requests} coolingDown=false`;
 }
 
 try {

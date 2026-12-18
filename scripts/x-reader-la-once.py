@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, ExitStack
 from datetime import datetime
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -25,8 +25,7 @@ CONTROL = Path("/etc/x-reader-la")
 PRIVATE = Path("/var/lib/xreader-la")
 USER = "xreader-la"
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C", "TZ": "UTC"}
-TARGET = dict(username="elonmusk", userId="44196397",
-              fromAt="2026-12-15T22:00:00Z", throughAt="2026-12-16T00:00:00Z")
+MAX_AGE = 6 * 3600
 INTERRUPTED = False
 
 
@@ -66,15 +65,34 @@ def secure(path, uid, mode, directory=False):
     require(not any(key.startswith("system.posix_acl") for key in os.listxattr(path)), "permissions")
 
 
+def utc(value):
+    try:
+        require(isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value),
+                "configuration")
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        raise Stop("configuration") from None
+
+
+def check_plan(start, target):
+    now = time.time()
+    through = utc(target["throughAt"])
+    require(0 < through - utc(target["fromAt"]) <= 24 * 3600, "window")
+    require(through <= start <= now, "outside_slot")
+    require(now - start <= MAX_AGE and now - through <= MAX_AGE, "expired")
+
+
 def configuration():
     secure(CONTROL, 0, 0o700, directory=True)
     path = CONTROL / "once.json"
     secure(path, 0, 0o600)
     data = json.loads(path.read_text())
-    require(set(data) <= {"startUtc", "proxy"}, "configuration")
-    start = datetime.fromisoformat(data["startUtc"])
-    require(start.strftime("%Y-%m-%dT%H:%M:%SZ") == data["startUtc"], "configuration")
-    require(start >= datetime.fromisoformat(TARGET["throughAt"]), "configuration")
+    keys = {"startUtc", "fromAt", "throughAt"}
+    require(keys <= set(data) <= keys | {"proxy"}, "configuration")
+    start = utc(data["startUtc"])
+    target = dict(username="elonmusk", userId="44196397",
+                  fromAt=data["fromAt"], throughAt=data["throughAt"])
+    check_plan(start, target)
     env = ENV.copy()
     if "proxy" in data:
         value = data["proxy"]
@@ -84,7 +102,7 @@ def configuration():
                 and not (url.path or url.query or url.fragment), "configuration")
         # twscrape supplies a custom httpx transport, so HTTPS_PROXY alone is insufficient.
         env.update(TWS_PROXY=value, HTTPS_PROXY=value, HTTP_PROXY=value)
-    return start.timestamp() + 600, env
+    return start + 600, env, target
 
 
 def command(*args, allow_absent=False):
@@ -161,21 +179,31 @@ def session(account):
                  "owned-reader-pause-diagnostics.jsonl"):
         if present(PRIVATE / name):
             secure(PRIVATE / name, uid, 0o600)
-    with (PRIVATE / "accounts.db.reader.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with ExitStack() as stack:
+        # Only the real read may create this lock. Probe existing locks read-only.
+        lock_path = PRIVATE / "accounts.db.reader.lock"
+        if present(lock_path):
+            lock = stack.enter_context(lock_path.open("rb"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Even mode=ro can create or change -wal/-shm files. Check SQLite's
+        # read/write format bytes without loading any account data.
+        with db.open("rb", buffering=0) as header:
+            header.seek(18)
+            require(header.read(2) == b"\x01\x01", "session_format")
+        require(not present(PRIVATE / "accounts.db-wal"), "session_format")
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             # Never fetch proxy values or cookie columns. Fail closed on unknown schema.
             count, = conn.execute("SELECT count(*) FROM accounts WHERE coalesce(proxy,'') != ''").fetchone()
             require(count == 0, "account_proxy")
 
 
-def make_task(doctor):
+def make_task(doctor, target):
     task = dict(version=1, runId=str(uuid4()), sessionDbPath=str(PRIVATE / "accounts.db"),
                 cooldownFilePath=str(PRIVATE / "cooldown.json"), minIntervalMs=2000)
     if doctor:
         task.update(mode="doctor", accounts=[], maxPages=0, maxRequests=0, deadlineMs=10000)
     else:
-        task.update(accounts=[TARGET], maxPages=5, maxRequests=80, deadlineMs=180000)
+        task.update(accounts=[target], maxPages=5, maxRequests=80, deadlineMs=180000)
     return task
 
 
@@ -199,6 +227,8 @@ def reap(child):
 
 
 def bridge(payload, env, timeout):
+    # PR_SET_CHILD_SUBREAPER is not inherited across fork.
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0)
     require(not INTERRUPTED, "interrupted")
     deadline = time.monotonic() + timeout
     output = bytearray()
@@ -230,28 +260,66 @@ def bridge(payload, env, timeout):
         reap(child)
 
 
-def execute(account, end, env):
-    # PR_SET_CHILD_SUBREAPER, also reap orphaned descendants of the detached bridge.
-    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0)
-    for doctor in (True, False):
-        session(account)
-        reserve = 230 if doctor else 200
-        check_time(end, reserve)
-        task = make_task(doctor)
-        payload = json.dumps(task).encode() + b"\n"
-        events = bridge(payload, env, task["deadlineMs"] / 1000 + 5)
-        check_time(end, 6)
-        result = subprocess.run([BASE / "node", BASE / "scripts/x-reader-la-once.mjs"],
-                                input=payload + events, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=5, env=ENV, cwd=BASE)
-        check_time(end, 0)
-        expected = b"DOCTOR_OK " if doctor else b"READ_OK "
-        if result.returncode == 1 and result.stdout.startswith(b"STOP "):
-            print(result.stdout.decode().strip(), flush=True)
-            return 1
-        require(result.returncode == 0 and result.stdout.startswith(expected), "validator")
+def phase(doctor, end, env, target):
+    check_time(end, 230 if doctor else 200)
+    task = make_task(doctor, target)
+    payload = json.dumps(task).encode() + b"\n"
+    events = bridge(payload, env, task["deadlineMs"] / 1000 + 5)
+    check_time(end, 6)
+    result = subprocess.run([BASE / "node", BASE / "scripts/x-reader-la-once.mjs"],
+                            input=payload + events, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=5, env=ENV, cwd=BASE)
+    check_time(end, 0)
+    expected = b"DOCTOR_OK " if doctor else b"READ_OK "
+    if result.returncode == 1 and result.stdout.startswith(b"STOP "):
         print(result.stdout.decode().strip(), flush=True)
+        return 1
+    require(result.returncode == 0 and result.stdout.startswith(expected), "validator")
+    print(result.stdout.decode().strip(), flush=True)
     return 0
+
+
+def drop(account):
+    os.setgroups([])
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+    require(os.getresuid() == (account.pw_uid,) * 3 and os.getresgid() == (account.pw_gid,) * 3
+            and os.getgroups() == [], "identity")
+
+
+def preflight(account, end):
+    drop(account)
+    session(account)
+    # No proxy credentials, no network task and no writable reader lock during preflight.
+    if phase(True, end, ENV, None):
+        return 1
+    session(account)
+    return 0
+
+
+def execute(account, end, env, target):
+    require(not present(CONTROL / "pm80.used"), "already_used")
+    check_time(end, 260)
+    idle()
+    check_schedules(account.pw_uid)
+    # The root parent only receives an exit status. The child cannot claim a read.
+    child = os.fork()
+    if child == 0:
+        status = 1
+        try:
+            status = guarded(preflight, account, end)
+        finally:
+            os._exit(status)
+    _, status = os.waitpid(child, 0)
+    require(os.WIFEXITED(status), "preflight")
+    if os.WEXITSTATUS(status) != 0:
+        return 1
+    idle()
+    check_plan(end - 600, target)
+    check_time(end, 200)
+    consume()
+    drop(account)
+    return phase(False, end, env, target)
 
 
 def main():
@@ -265,24 +333,12 @@ def main():
     operator = pwd.getpwnam("orca")
     require(account.pw_uid not in (0, operator.pw_uid) and account.pw_gid not in (0, operator.pw_gid),
             "identity")
-    end, env = configuration()
-    check_time(end, 260)
-    idle()
-    check_schedules(account.pw_uid)
-    idle()
-    check_time(end, 235)
-    consume()
-    os.setgroups([])
-    os.setgid(account.pw_gid)
-    os.setuid(account.pw_uid)
-    require(os.getresuid() == (account.pw_uid,) * 3 and os.getresgid() == (account.pw_gid,) * 3
-            and os.getgroups() == [], "identity")
-    return execute(account, end, env)
+    return execute(account, *configuration())
 
 
-if __name__ == "__main__":
+def guarded(action, *args):
     try:
-        sys.exit(main())
+        return action(*args)
     except Stop as exc:
         reason = str(exc)
     except FileExistsError:
@@ -291,5 +347,9 @@ if __name__ == "__main__":
         reason = "in_progress"
     except Exception:
         reason = "preflight_or_runtime"
-    print(f"STOP reason={reason} requests=unknown nextRetryAt=unknown")
-    sys.exit(1)
+    print(f"STOP reason={reason} requests=unknown nextRetryAt=unknown", flush=True)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(guarded(main))
