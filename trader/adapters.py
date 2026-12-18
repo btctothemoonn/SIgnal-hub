@@ -101,7 +101,7 @@ class Binance:
         self.markets = {}
 
     def public(self, path, params=None):
-        query = urllib.parse.urlencode(params or {})
+        query = urllib.parse.urlencode(params or {}, quote_via=urllib.parse.quote, safe='', encoding='utf-8')
         return http_json(self.base + path + ('?' + query if query else ''))
 
     def call(self, method, path, params=None):
@@ -111,9 +111,15 @@ class Binance:
             self.offset = remote - (start + time.time() * 1000) / 2
             self.synced_at = time.monotonic()
         params = {**(params or {}), 'timestamp': int(time.time() * 1000 + self.offset), 'recvWindow': 5000}
-        query = urllib.parse.urlencode(params)
-        query += '&signature=' + hmac.new(self.secret.encode(), query.encode(), hashlib.sha256).hexdigest()
-        return http_json(self.signed_base + path + '?' + query, headers={'X-MBX-APIKEY': self.key}, method=method)
+        return http_json(self.signed_base + path + '?' + self.signed_query(params), headers={'X-MBX-APIKEY': self.key}, method=method)
+
+    def signed_query(self, params):
+        # Binance requires non-ASCII symbols (e.g. 龙虾USDT) to be UTF-8 percent-encoded. Encode once and
+        # sign exactly the string that is sent, so the signed payload and the request never diverge.
+        query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote, safe='', encoding='utf-8')
+        if not query.isascii():
+            raise TradeError('Cannot encode request')
+        return query + '&signature=' + hmac.new(self.secret.encode(), query.encode('ascii'), hashlib.sha256).hexdigest()
 
     def metadata(self, symbol):
         if not isinstance(symbol, str):

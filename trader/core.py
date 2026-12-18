@@ -49,6 +49,15 @@ ACTIVE = ('uncertain', 'open', 'partial')
 PROTECTION_WARNING = 'PROTECTION FAILURE/UNCERTAIN: position may be unprotected. Inspect exchange orders immediately; protection is never blindly retried.'
 
 
+# Binance lists some perpetuals under Han names (龙虾USDT, 币安人生USDT); only Binance accepts them.
+HAN = '\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff'
+SYMBOLS = {'binance': re.compile(f'[A-Za-z0-9{HAN}]{{1,24}}'), 'hyperliquid': re.compile(r'[A-Za-z0-9]{1,24}')}
+
+
+def valid_symbol(venue, symbol):
+    return isinstance(symbol, str) and venue in SYMBOLS and SYMBOLS[venue].fullmatch(symbol) is not None
+
+
 def risk_symbol(symbol):
     # Group explicit native multiplier contracts for exposure only, never for execution sizing.
     if symbol.startswith('1000'):
@@ -171,9 +180,9 @@ class Engine:
             raise TradeError('Invalid order fields')
         if not isinstance(req.get('clientOrderId'), str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', req['clientOrderId']):
             raise TradeError('Invalid clientOrderId (8-64 letters, digits, dash, underscore)')
-        if not isinstance(req.get('symbol'), str) or not re.fullmatch(r'[A-Za-z0-9]{1,24}', req['symbol']):
-            raise TradeError('Invalid symbol')
         self.venue(req.get('venue'))
+        if not valid_symbol(req['venue'], req.get('symbol')):
+            raise TradeError('Invalid symbol')
         if req.get('side') not in ('buy', 'sell') or req.get('type') not in ('market', 'limit'):
             raise TradeError('Invalid side or type')
         if type(req.get('reduceOnly', False)) is not bool:

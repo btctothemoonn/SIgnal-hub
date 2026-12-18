@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest.mock import patch
 
@@ -122,6 +123,41 @@ class AdapterTests(unittest.TestCase):
         s = a.snapshot(1)
         self.assertIn('SPECIAL_FUNDING_FEE', kinds)
         self.assertEqual((s['realized'], s['positions'][0]['symbol'], s['positions'][0]['notional']), (-1.5, 'NVDA', 300))
+
+    def test_binance_signs_exactly_the_percent_encoded_han_symbol_it_sends(self):
+        import hashlib, hmac, urllib.parse
+        for adapter, host in ((Binance('fake-key', 'fake-secret'), 'https://fapi.binance.com/'), (BinancePortfolio('fake-key', 'fake-secret'), 'https://papi.binance.com/')):
+            adapter.synced_at = time.monotonic()
+            sent = []
+            with patch('trader.adapters.http_json', side_effect=lambda url, **kw: sent.append((url, kw)) or {'orderId': 1, 'status': 'NEW'}):
+                adapter.submit(dict(cid='sh1', symbol='龙虾', side='buy', qty='10', price='0.5', reduceOnly=False, tif='GTC'))
+            url, kw = sent[0]
+            self.assertTrue(url.startswith(host) and url.isascii())
+            query = url.split('?', 1)[1]
+            payload, signature = query.rsplit('&signature=', 1)
+            self.assertIn('symbol=%E9%BE%99%E8%99%BEUSDT&', payload)
+            self.assertEqual(signature, hmac.new(b'fake-secret', payload.encode(), hashlib.sha256).hexdigest())
+            self.assertEqual(urllib.parse.parse_qs(payload)['symbol'], ['龙虾USDT'])
+            self.assertEqual((kw['method'], kw['headers']), ('POST', {'X-MBX-APIKEY': 'fake-key'}))
+        # Pinned vector: same key, payload and signature a Binance client computes from the encoded string.
+        a = Binance('k', 'secret')
+        self.assertEqual(a.signed_query({'symbol': '龙虾USDT', 'timestamp': 1}),
+                         'symbol=%E9%BE%99%E8%99%BEUSDT&timestamp=1&signature='
+                         + hmac.new(b'secret', b'symbol=%E9%BE%99%E8%99%BEUSDT&timestamp=1', hashlib.sha256).hexdigest())
+        self.assertEqual(a.signed_query({'symbol': 'BTCUSDT', 'quantity': '0.5', 'newClientOrderId': 'sh_a-1'}).split('&signature=')[0],
+                         'symbol=BTCUSDT&quantity=0.5&newClientOrderId=sh_a-1', 'ASCII requests are unchanged')
+
+    def test_binance_han_metadata_and_public_price(self):
+        a = Binance('fake', 'fake')
+        urls = []
+        with patch('trader.adapters.http_json', side_effect=lambda url, **kw: urls.append(url) or (
+                dict(symbols=[dict(symbol='龙虾USDT', contractType='PERPETUAL', status='TRADING', quoteAsset='USDT', marginAsset='USDT',
+                                   filters=[dict(filterType='LOT_SIZE', stepSize='1', minQty='1', maxQty='1000000'),
+                                            dict(filterType='PRICE_FILTER', tickSize='.0001'), dict(filterType='MIN_NOTIONAL', notional='5')])])
+                if 'exchangeInfo' in url else dict(markPrice='0.25'))):
+            self.assertEqual(a.metadata('龙虾').symbol, '龙虾')
+            self.assertEqual(a.price('龙虾'), .25)
+        self.assertTrue(urls[1].endswith('/fapi/v1/premiumIndex?symbol=%E9%BE%99%E8%99%BEUSDT'))
 
     def test_hl_funding_uses_pinned_official_sdk_method(self):
         class Info:

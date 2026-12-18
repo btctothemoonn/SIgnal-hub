@@ -35,6 +35,7 @@ async function setup(page: Page, options: {
   onSocket?: (socket: WebSocketRoute) => void;
   tradeStatus?: TradeStatus;
   equityStory?: NewsFeed["items"][number];
+  markets?: Record<string, Partial<NewsMarket>>;
 } = {}) {
   const items = options.equityStory ? [options.equityStory] : feed.items;
   let unlocked = false;
@@ -64,7 +65,7 @@ async function setup(page: Page, options: {
       });
       const view = url.searchParams.get("view");
       const market: NewsMarket = { symbol, pair: venue === "binance" ? `${symbol}USDT` : symbol, venue: venue as "binance" | "hyperliquid", tradable: !options.equityStory, price: 150, change24h: view === "chart" ? null : 4.2, changeDayStartMs: view === "chart" ? null : Math.floor((Date.now() + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000, marketCap: view === "chart" ? null : 70e9, fdv: view === "chart" ? null : 80e9, volume24h: view === "chart" ? null : 4e9, fundingRate: view === "chart" ? null : .0001, openInterest: view === "chart" ? null : 5e8, candles: view === "stats" ? [] : candles, fetchedAt: Date.now(), error: null };
-      await route.fulfill({ json: market });
+      await route.fulfill({ json: { ...market, ...options.markets?.[`${venue}:${symbol}`] } });
       return;
     }
     if (url.pathname.endsWith(items[0].id)) {
@@ -201,6 +202,35 @@ test("news amount shortcuts split the order cap and clear pending confirmation",
   await expect(buy).toBeDisabled();
   await expect(form.getByRole("button", { name: "开空", exact: true })).toBeDisabled();
   expect(orders).toHaveLength(0);
+});
+
+test("TradFi commodity aliases and Han-named Binance contracts submit their exchange symbols", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const orders = await setup(page, { markets: {
+    "binance:黄金": { pair: "XAUUSDT" },
+    "binance:NVDA": { pair: "NVDAUSDT" },
+    "binance:龙虾": { pair: "龙虾USDT" },
+    "binance:PREIPO": { tradable: false },
+  } });
+  await page.getByLabel("交易 PIN", { exact: true }).fill("123456");
+  await page.getByRole("button", { name: "解锁", exact: true }).click();
+  const search = page.getByRole("textbox", { name: "行情币种" });
+  for (const [input, symbol] of [["黄金", "XAU"], ["nvda", "NVDA"], ["龙虾", "龙虾"]]) {
+    await search.fill(input);
+    await search.press("Enter");
+    await expect(search).toHaveValue(input.toUpperCase());
+    const openShort = page.getByRole("button", { name: "开空", exact: true });
+    await expect(openShort).toBeEnabled();
+    await openShort.click();
+    await page.getByRole("button", { name: "确认开空", exact: true }).click();
+    await expect.poll(() => orders.length).toBeGreaterThan(0);
+    expect(orders.at(-1)).toMatchObject({ venue: "binance", symbol, side: "sell" });
+    orders.length = 0;
+  }
+  await search.fill("PREIPO");
+  await search.press("Enter");
+  await expect(page.getByText("此合约暂仅支持看盘")).toBeVisible();
+  await expect(page.getByRole("button", { name: "开空", exact: true })).toBeDisabled();
 });
 
 test("news desktop links story to chart, verifies nonblank canvas, and submits one confirmed order", async ({ page }, testInfo) => {

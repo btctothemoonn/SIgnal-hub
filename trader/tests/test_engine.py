@@ -15,14 +15,15 @@ class Fake:
         self.timeout = False
         self.protection_fail = False
         self.fill = 1
+        self.symbols = {'BTC'}
 
     def snapshot(self, since, *, include_pnl=True):
         return copy.deepcopy(self.state)
 
     def metadata(self, symbol):
-        if symbol != 'BTC':
+        if symbol not in self.symbols:
             raise TradeError('Unsupported symbol')
-        return Metadata('BTC', '0.001', '0.1', '0.001', '5', 5)
+        return Metadata(symbol, '0.001', '0.1', '0.001', '5', 5)
 
     def price(self, symbol):
         return 100
@@ -67,8 +68,8 @@ class EngineTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def request(self, **kw):
-        return dict(clientOrderId='manual-1', venue='binance', symbol='BTC', side='buy', type='market',
-                    notional=100, leverage=3, **kw)
+        return {**dict(clientOrderId='manual-1', venue='binance', symbol='BTC', side='buy', type='market',
+                       notional=100, leverage=3), **kw}
 
     def test_defaults_off_and_status_contract(self):
         other = Engine(Path(self.tmp.name) / 'off.sqlite', {})
@@ -144,6 +145,18 @@ class EngineTests(unittest.TestCase):
             with self.subTest(field=field, value=value), self.assertRaises(TradeError):
                 self.engine.place(req)
         self.assertEqual(self.a.sent, [])
+
+    def test_han_symbols_trade_on_binance_only(self):
+        self.a.symbols.add('龙虾')
+        self.b.symbols.add('龙虾')
+        result = self.engine.place(self.request(symbol='龙虾', stopLossPct=5))
+        self.assertEqual((result['status'], self.a.sent[0]['symbol'], self.a.sent[1]['trigger']), ('filled', '龙虾', 'sl'))
+        status = self.engine.status()
+        self.assertTrue(any(log['symbol'] == '龙虾' for log in status['logs']))
+        for venue, symbol in (('hyperliquid', '龙虾'), ('binance', '龙虾USDT!'), ('binance', '龙' * 25), ('binance', '😀'), ('binance', 'ＢＴＣ')):
+            req = self.request(clientOrderId='manual-' + str(len(symbol)) + venue, venue=venue, symbol=symbol)
+            with self.subTest(venue=venue, symbol=symbol), self.assertRaises(TradeError):
+                self.engine.place(req)
 
     def test_leverage_ceiling_is_ten(self):
         path = Path(self.tmp.name) / 'ceiling.sqlite'

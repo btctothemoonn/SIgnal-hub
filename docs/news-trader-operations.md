@@ -75,6 +75,9 @@ TradFi-Perps agreement in the Binance App (`POST /fapi/v1/stock/contract`,
 「需先在币安 App 签署美股合约（TradFi）协议」. Daily PnL on fapi also counts
 `SPECIAL_FUNDING_FEE` (TradFi dividend funding). Exchange rejections are shown in Chinese;
 unknown codes show the code plus the exchange reason reduced to plain printable text.
+Han-named Binance perpetuals (e.g. `龙虾USDT`, `币安人生USDT`) are accepted on Binance only. Signed
+requests UTF-8 percent-encode the query once and sign exactly that string (Binance change log
+2025-10-09: Chinese `symbol` must be URL-encoded).
 
 1. `python -m unittest discover -s trader/tests -v` and `node --experimental-strip-types --experimental-transform-types src/lib/trade-auth.test.mjs`;
    also run `src/lib/trade-proxy.test.mjs` with those Node flags and `node scripts/trader-tools.test.mjs`.

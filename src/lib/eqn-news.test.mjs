@@ -194,7 +194,7 @@ try {
   assert.equal((await market.getMarket({ symbol: "BT", venue: "binance", interval: "1m" })).pair, null);
 
   const cjk = { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
-  assert.deepEqual(resolveEqnAsset("龙虾", "binance", [cjk]), { symbol: "龙虾", pair: "龙虾USDT", multiplier: 1, tradable: false }, "CJK perpetual charts but the ASCII-only trader cannot sign it");
+  assert.deepEqual(resolveEqnAsset("龙虾", "binance", [cjk]), { symbol: "龙虾", pair: "龙虾USDT", multiplier: 1, tradable: true }, "CJK perpetuals are tradable");
   assert.equal(resolveEqnAsset("LONGXIA", "binance", [cjk]).pair, "龙虾USDT", "explicit Bybit name alias");
   let releaseSlow;
   const slow = new Promise((resolve) => { releaseSlow = resolve; });

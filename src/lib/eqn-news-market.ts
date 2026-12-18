@@ -64,8 +64,8 @@ export function resolveEqnAsset(symbol: string, venue: EqnMarketRequest["venue"]
     const matches = rows.filter((row) => venue === "binance"
       ? row.baseAsset === candidate && row.quoteAsset === "USDT" && row.status === "TRADING" && row.contractType === kind.market && row.symbol === `${candidate}USDT`
       : row.name === (kind.market ? `${kind.market}:${candidate}` : candidate) && row.isDelisted !== true);
-    // The trader only signs ASCII symbols; CJK-named Binance perpetuals are chart-only.
-    if (matches.length === 1) return { symbol: canonical, pair: venue === "binance" ? String(matches[0].symbol) : String(matches[0].name), multiplier: candidate === scaledCandidate && candidate !== canonical ? 1000 : 1, tradable: kind.tradable && /^[A-Za-z0-9]+$/.test(candidate) };
+    // CJK-named Binance perpetuals (龙虾USDT) are tradable: the trader percent-encodes and signs them.
+    if (matches.length === 1) return { symbol: canonical, pair: venue === "binance" ? String(matches[0].symbol) : String(matches[0].name), multiplier: candidate === scaledCandidate && candidate !== canonical ? 1000 : 1, tradable: kind.tradable };
   }
   return null;
 }
