@@ -83,13 +83,27 @@ export function newsPriceMinMove(price: number | null | undefined): number {
   return 10 ** Math.max(-10, Math.min(-2, exponent));
 }
 
-export const NEWS_SYMBOL_INPUT = /^[A-Z0-9\p{Script=Han}]{1,25}$/u;
+/** "xyz:" selects the Hyperliquid HIP-3 xyz dex explicitly (xyz:STX is a stock, STX a coin). */
+export const NEWS_SYMBOL_INPUT = /^(?:xyz:)?[A-Z0-9\p{Script=Han}]{1,25}$/u;
+
+/** Chart symbol as typed or clicked: uppercase, except the lowercase dex prefix ("xyz:stx" → "xyz:STX"). */
+export function normalizeNewsSymbol(value: string): string {
+  const text = value.trim();
+  return /^xyz:/i.test(text) ? `xyz:${text.slice(4).trim().toUpperCase()}` : text.toUpperCase();
+}
 
 export function parseNewsMarketSymbol(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const normalized = value.trim().toUpperCase();
-  const symbol = normalized.length > 4 ? normalized.replace(/USDT$/, "") : normalized;
+  const normalized = normalizeNewsSymbol(value);
+  const symbol = normalized.length > 4 && !normalized.startsWith("xyz:") ? normalized.replace(/USDT$/, "") : normalized;
   return NEWS_SYMBOL_INPUT.test(symbol) ? symbol : undefined;
+}
+
+/** Chart symbol for a position's contract. Keeps the xyz: dex so the stock never turns into a same-named coin. */
+export function newsPositionSymbol(contract: string, venue: TradeVenue): string {
+  if (venue === "hyperliquid" && /^xyz:/i.test(contract)) return normalizeNewsSymbol(contract);
+  // Hyperliquid uses kPEPE for the contract and PEPE for the chart lookup.
+  return normalizeNewsSymbol(venue === "hyperliquid" ? contract.replace(/^k(?=[A-Z0-9])/, "") : contract);
 }
 
 export function newsExecutionSymbol(pair: string, venue: TradeVenue): string {

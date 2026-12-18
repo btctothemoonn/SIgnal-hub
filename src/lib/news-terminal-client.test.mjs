@@ -116,3 +116,20 @@ assert.notEqual(
 console.log(
   "ok - news client merge, candle markers, tiny prices and exact order confirmation",
 );
+
+// PM #79 r1: the xyz dex prefix survives search, prefs and position jumps.
+{
+  const { normalizeNewsSymbol, newsPositionSymbol, NEWS_SYMBOL_INPUT } = await import("./news-terminal-client.ts");
+  assert.equal(normalizeNewsSymbol(" xyz:stx "), "xyz:STX");
+  assert.equal(normalizeNewsSymbol("XYZ:stx"), "xyz:STX");
+  assert.equal(normalizeNewsSymbol("stx"), "STX");
+  assert.equal(normalizeNewsSymbol("龙虾"), "龙虾");
+  assert.equal(parseNewsMarketSymbol("xyz:stx"), "xyz:STX");
+  assert.equal(parseNewsMarketSymbol("STXUSDT"), "STX");
+  assert.equal(parseNewsMarketSymbol("flx:STX"), undefined);
+  assert.equal(newsPositionSymbol("xyz:STX", "hyperliquid"), "xyz:STX", "a stock position never opens the STX coin chart");
+  assert.equal(newsPositionSymbol("kPEPE", "hyperliquid"), "PEPE");
+  assert.equal(newsPositionSymbol("STX", "hyperliquid"), "STX");
+  assert.equal(newsPositionSymbol("1000PEPE", "binance"), "1000PEPE");
+  assert.ok(NEWS_SYMBOL_INPUT.test("xyz:STX") && !NEWS_SYMBOL_INPUT.test("xyz:stx"));
+}

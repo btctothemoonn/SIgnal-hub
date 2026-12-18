@@ -61,6 +61,8 @@ export type NewsMarket = {
   pair: string | null;
   venue: "binance" | "hyperliquid";
   tradable: boolean;
+  /** Other contracts the same bare name selects explicitly (Hyperliquid native STX vs xyz:STX). */
+  alternatives?: string[];
   price: number | null;
   /** Change since today's 00:00 SGT on Binance (src/lib/sgt-day.ts); Hyperliquid still reports its own prevDayPx (UTC day). Name kept for compatibility. */
   change24h: number | null;

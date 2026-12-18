@@ -36,6 +36,8 @@ import {
   newsExecutionSymbol,
   tradeAvailable,
   NEWS_SYMBOL_INPUT,
+  newsPositionSymbol,
+  normalizeNewsSymbol,
   normalizeNewsOrder,
   readNewsJson,
   tradeConfirmationKey,
@@ -375,10 +377,10 @@ export function NewsTerminal({
         const prefs = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
         if (
           !initialSymbol && typeof prefs.symbol === "string" &&
-          NEWS_SYMBOL_INPUT.test(prefs.symbol.toUpperCase())
+          NEWS_SYMBOL_INPUT.test(normalizeNewsSymbol(prefs.symbol))
         ) {
-          setSymbol(prefs.symbol.toUpperCase());
-          setSymbolDraft(prefs.symbol.toUpperCase());
+          setSymbol(normalizeNewsSymbol(prefs.symbol));
+          setSymbolDraft(normalizeNewsSymbol(prefs.symbol));
         }
         if (!initialSymbol && (prefs.venue === "binance" || prefs.venue === "hyperliquid"))
           setVenue(prefs.venue);
@@ -458,9 +460,8 @@ export function NewsTerminal({
     if (next) selectSymbol(next);
   }
   function showPositionChart(contract: string) {
-    // Hyperliquid uses kPEPE / xyz:NVDA for the contract and PEPE / NVDA for the chart lookup.
-    const base = venue === "hyperliquid" ? contract.replace(/^xyz:/, "").replace(/^k(?=[A-Z0-9])/, "") : contract;
-    const next = base.toUpperCase();
+    // kPEPE charts as PEPE; xyz:STX stays xyz:STX so a stock never lands on the same-named coin.
+    const next = newsPositionSymbol(contract, venue);
     if (next !== symbol) {
       setSelected(null);
       setAlertContext(null);
@@ -922,7 +923,7 @@ export function NewsTerminal({
   const sgtDayStart = useSgtDayStart();
   const todayChange = changeForSgtDay(matchingMarket?.change24h, matchingMarket?.changeDayStartMs, sgtDayStart);
   const volumeSpike = computeVolumeSpike(matchingMarket?.candles);
-  const symbolDraftPending = symbolDraft.trim().toUpperCase() !== symbol;
+  const symbolDraftPending = normalizeNewsSymbol(symbolDraft) !== symbol;
   const fundingRate = matchingMarket?.fundingRate ?? null;
   // Same ±0.03% bar the 异动 runner board uses to flag funding.
   const fundingExtreme = fundingRate != null && Math.abs(fundingRate) >= 0.0003;
@@ -1579,7 +1580,7 @@ export function NewsTerminal({
                 className={styles.symbolSearch}
                 onSubmit={(event) => {
                   event.preventDefault();
-                  const next = symbolDraft.trim().toUpperCase();
+                  const next = normalizeNewsSymbol(symbolDraft);
                   if (!NEWS_SYMBOL_INPUT.test(next)) return;
                   selectSymbol(next);
                   event.currentTarget.querySelector("input")?.blur();
@@ -1589,7 +1590,7 @@ export function NewsTerminal({
                 <input
                   aria-label="行情币种"
                   value={symbolDraft}
-                  maxLength={25}
+                  maxLength={29}
                   spellCheck={false}
                   autoComplete="off"
                   onChange={(event) => setSymbolDraft(event.target.value)}
@@ -1604,6 +1605,19 @@ export function NewsTerminal({
                 </button>
               </form>
               <div className={styles.marketStats}>
+                {matchingMarket?.symbol === symbol &&
+                  matchingMarket.alternatives?.map((alternative) => (
+                    <button
+                      key={alternative}
+                      type="button"
+                      className={styles.altSymbol}
+                      aria-label={`同名合约 ${alternative}`}
+                      title={alternative.startsWith("xyz:") ? `切到同名美股合约 ${alternative}` : `切到同名币合约 ${alternative}`}
+                      onClick={() => selectSymbol(alternative)}
+                    >
+                      同名：<b>{alternative}</b>
+                    </button>
+                  ))}
                 <span>
                   流通市值 <b>{formatNewsMoney(matchingMarket?.marketCap)}</b>
                 </span>

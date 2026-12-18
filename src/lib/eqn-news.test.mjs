@@ -6,7 +6,7 @@ import { join } from "node:path";
 const core = await import("./eqn-news-core.ts");
 const { openEqnNewsStore } = await import("./eqn-news-store.ts");
 const { createEqnClient, fillEqnChannelGap } = await import("./eqn-news-client.ts");
-const { resolveEqnAsset, calculateEqnReactions, createEqnMarketClient } = await import("./eqn-news-market.ts");
+const { resolveEqnAsset, parseEqnMarketQuery, calculateEqnReactions, createEqnMarketClient } = await import("./eqn-news-market.ts");
 const raw = (no, time = 1794826821689) => ({ no, time: new Date(time).toISOString(), channels: ["main"], source: "BWENEWS", zh: `Story ${no}`, en: `Original ${no}`, coins: ["BTC"], url: `https://eqn.news/main/${no}`, source_url: `https://example.com/${no}` });
 const item = core.normalizeEqnNews(raw(15258), "mcp", 1794826822000);
 assert.equal(item.publishedAt, 1794826821689);
@@ -108,24 +108,24 @@ try {
   assert.equal(core.parseEqnFeedQuery(new URLSearchParams("limit=999")).limit, 200);
   assert.throws(() => core.parseEqnFeedQuery(new URLSearchParams("channel=invalid")), /channel/);
 
-  const metadata = [{ symbol: "1000PEPEUSDT", baseAsset: "1000PEPE", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }, { symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }];
+  const metadata = [{ symbol: "1000PEPEUSDT", baseAsset: "1000PEPE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }, { symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }];
   assert.equal(resolveEqnAsset("PEPE", "binance", metadata).pair, "1000PEPEUSDT");
   assert.equal(resolveEqnAsset("PEPE", "binance", metadata).multiplier, 1000);
   assert.equal(resolveEqnAsset("PEPE", "hyperliquid", [{ name: "kPEPE" }]).pair, "kPEPE");
   assert.equal(resolveEqnAsset("PEPE", "binance", metadata, "unrelated-token"), null);
   assert.equal(resolveEqnAsset("BT", "binance", metadata), null);
-  const listing = { symbol: "NEWTOKENUSDT", baseAsset: "NEWTOKEN", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
+  const listing = { symbol: "NEWTOKENUSDT", baseAsset: "NEWTOKEN", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
   assert.equal(resolveEqnAsset("NEWTOKEN", "binance", [listing]).pair, "NEWTOKENUSDT", "new listing exact exchange metadata is sufficient without aliasing");
   assert.equal(resolveEqnAsset("NEWTOKEN", "hyperliquid", [{ name: "NEWTOKEN" }]).pair, "NEWTOKEN");
   assert.equal(resolveEqnAsset("NEWTOKEN", "binance", [listing], "coingecko:newtoken-project").pair, "NEWTOKENUSDT", "newly listed tokens outside static ASSET_IDS should resolve when exchange metadata is unambiguous");
-  const scaledListing = { symbol: "1000NEWMEMEUSDT", baseAsset: "1000NEWMEME", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
+  const scaledListing = { symbol: "1000NEWMEMEUSDT", baseAsset: "1000NEWMEME", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
   assert.deepEqual(resolveEqnAsset("NEWMEME", "binance", [scaledListing], "newmeme-id"), { symbol: "NEWMEME", pair: "1000NEWMEMEUSDT", multiplier: 1000, tradable: true }, "dynamic 1000-scaled perpetual resolves without hardcoded entry");
   assert.equal(resolveEqnAsset("NEWTOKEN", "binance", [listing, listing]), null, "ambiguous metadata fails closed");
   assert.equal(resolveEqnAsset("PEPE", "binance", [{ ...metadata[0], status: "BREAK" }]), null);
   assert.equal(resolveEqnAsset("BTC", "binance", metadata).tradable, true);
-  const equity = { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" };
+  const equity = { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" };
   assert.deepEqual(resolveEqnAsset("NVDA", "binance", [equity]), { symbol: "NVDA", pair: "NVDAUSDT", multiplier: 1, tradable: true }, "TradFi perpetuals are tradable");
-  const tradfi = (base) => ({ symbol: `${base}USDT`, baseAsset: base, quoteAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" });
+  const tradfi = (base) => ({ symbol: `${base}USDT`, baseAsset: base, quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" });
   const commodities = ["XAU", "XAG", "XPT", "XPD", "COPPER", "CL", "BZ", "NATGAS"].map(tradfi);
   for (const [name, pair] of [["黄金", "XAUUSDT"], ["GOLD", "XAUUSDT"], ["XAU", "XAUUSDT"], ["白银", "XAGUSDT"], ["SILVER", "XAGUSDT"], ["原油", "CLUSDT"], ["WTI", "CLUSDT"], ["OIL", "CLUSDT"], ["BRENT", "BZUSDT"], ["布油", "BZUSDT"], ["天然气", "NATGASUSDT"], ["NG", "NATGASUSDT"], ["铂金", "XPTUSDT"], ["钯金", "XPDUSDT"], ["铜", "COPPERUSDT"]]) {
     assert.deepEqual(resolveEqnAsset(name, "binance", commodities), { symbol: name, pair, multiplier: 1, tradable: true }, `${name} resolves to the Binance commodity contract`);
@@ -134,8 +134,27 @@ try {
     assert.equal(resolveEqnAsset(name, "hyperliquid", [{ name: "xyz:GOLD" }, { name: "xyz:SILVER" }, { name: "xyz:CL" }, { name: "xyz:BRENTOIL" }, { name: "xyz:NATGAS" }, { name: "xyz:PLATINUM" }]).pair, pair, `${name} resolves to the Hyperliquid xyz commodity`);
   }
   assert.equal(resolveEqnAsset("黄金", "binance", [equity]), null, "an alias never invents an unlisted contract");
-  assert.equal(resolveEqnAsset("PAXG", "binance", [{ ...tradfi("XAU") }, { symbol: "PAXGUSDT", baseAsset: "PAXG", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }]).pair, "PAXGUSDT", "gold tokens are not rerouted to the commodity contract");
+  assert.equal(resolveEqnAsset("PAXG", "binance", [{ ...tradfi("XAU") }, { symbol: "PAXGUSDT", baseAsset: "PAXG", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }]).pair, "PAXGUSDT", "gold tokens are not rerouted to the commodity contract");
   assert.equal(resolveEqnAsset("XAU", "binance", [{ ...tradfi("XAU"), status: "PENDING_TRADING" }]), null, "only TRADING TradFi contracts resolve");
+  // Same bare name on Hyperliquid: native STX coin and xyz:STX stock (both listed 2026-12-18).
+  const hlStx = [{ name: "STX" }, { name: "xyz:STX" }];
+  assert.deepEqual(resolveEqnAsset("STX", "hyperliquid", hlStx), { symbol: "STX", pair: "STX", multiplier: 1, tradable: true, alternatives: ["xyz:STX"] }, "bare name picks the coin and offers the stock");
+  assert.deepEqual(resolveEqnAsset("xyz:stx", "hyperliquid", hlStx), { symbol: "xyz:STX", pair: "xyz:STX", multiplier: 1, tradable: true, alternatives: ["STX"] }, "explicit xyz picks the stock");
+  assert.deepEqual(resolveEqnAsset("STX", "hyperliquid", [{ name: "STX" }]), { symbol: "STX", pair: "STX", multiplier: 1, tradable: true }, "only the coin listed");
+  assert.equal(resolveEqnAsset("xyz:STX", "hyperliquid", [{ name: "STX" }]), null, "explicit xyz never falls back to the coin (also when xyz metadata failed)");
+  assert.equal(resolveEqnAsset("xyz:STX", "hyperliquid", [{ name: "STX" }, { name: "xyz:STX", isDelisted: true }]), null);
+  assert.equal(resolveEqnAsset("xyz:NVDA", "binance", [equity]).pair, "NVDAUSDT", "on Binance xyz: means the TradFi contract");
+  const cryptoStx = { symbol: "STXUSDT", baseAsset: "STX", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
+  assert.equal(resolveEqnAsset("xyz:STX", "binance", [cryptoStx]), null, "never a crypto perpetual for an explicit TradFi request");
+  // Commodity names only ever select TradFi contracts.
+  const cryptoGold = { symbol: "GOLDUSDT", baseAsset: "GOLD", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
+  assert.equal(resolveEqnAsset("黄金", "binance", [cryptoGold, tradfi("XAU")]).pair, "XAUUSDT");
+  assert.equal(resolveEqnAsset("黄金", "hyperliquid", [{ name: "GOLD" }, { name: "xyz:GOLD", isDelisted: true }]), null, "a delisted xyz:GOLD never turns 黄金 into a GOLD coin");
+  // tradable follows what the trader accepts.
+  assert.equal(resolveEqnAsset("XAU", "binance", [{ ...tradfi("XAU"), marginAsset: "USDC" }]).tradable, false, "USDC-margined: chart only");
+  const longName = "A".repeat(25);
+  assert.equal(resolveEqnAsset(longName, "binance", [{ ...cryptoStx, symbol: `${longName}USDT`, baseAsset: longName }]).tradable, false, "longer than the trader accepts");
+  assert.equal(resolveEqnAsset("X.Y", "hyperliquid", [{ name: "X.Y" }]).tradable, false, "a symbol the trader cannot sign");
   assert.deepEqual(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "xyz:NVDA" }]), { symbol: "NVDA", pair: "xyz:NVDA", multiplier: 1, tradable: true }, "HIP-3 xyz equity markets are tradable");
   assert.equal(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "xyz:NVDA", isDelisted: true }]), null, "delisted xyz markets do not resolve");
   assert.equal(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "flx:NVDA" }]), null, "only the xyz builder dex is trusted");
@@ -193,8 +212,25 @@ try {
   assert.equal(hlEquity.candles[0].open, 100);
   assert.equal(hl.tradable, true);
   assert.equal((await market.getMarket({ symbol: "BT", venue: "binance", interval: "1m" })).pair, null);
+  const explicitXyz = await market.getMarket({ symbol: "xyz:nvda", venue: "hyperliquid", interval: "1m" });
+  assert.deepEqual([explicitXyz.symbol, explicitXyz.pair, explicitXyz.tradable, explicitXyz.price], ["xyz:NVDA", "xyz:NVDA", true, 157]);
+  const noStock = await market.getMarket({ symbol: "xyz:BTC", venue: "hyperliquid", interval: "1m" });
+  assert.deepEqual([noStock.pair, noStock.tradable], [null, false], "xyz:BTC does not exist and never becomes the BTC coin");
+  assert.equal(parseEqnMarketQuery(new URLSearchParams("symbol=xyz:stx&venue=hyperliquid")).symbol, "xyz:STX");
+  assert.throws(() => parseEqnMarketQuery(new URLSearchParams("symbol=flx:STX&venue=hyperliquid")));
+  // xyz metadata down: xyz:STX shows no market (never the STX coin); bare STX still works.
+  const xyzDown = createEqnMarketClient({ fetch: async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.type === "metaAndAssetCtxs" && body.dex === "xyz") throw new Error("xyz down");
+    if (body.type === "metaAndAssetCtxs") return Response.json([{ universe: [{ name: "STX" }] }, [{ markPx: "0.5", prevDayPx: "0.5", dayNtlVlm: "1", funding: "0", openInterest: "1" }]]);
+    if (body.type === "candleSnapshot") return Response.json([]);
+    throw new Error(`unexpected ${url}`);
+  }, now: () => 1794826800000, sleep: async () => {}, valuations: () => ({}), rateLimit: null });
+  const downStock = await xyzDown.getMarket({ symbol: "xyz:STX", venue: "hyperliquid", interval: "1m" });
+  assert.deepEqual([downStock.symbol, downStock.pair, downStock.tradable, downStock.price], ["xyz:STX", null, false, null]);
+  assert.equal((await xyzDown.getMarket({ symbol: "STX", venue: "hyperliquid", interval: "1m" })).pair, "STX");
 
-  const cjk = { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
+  const cjk = { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" };
   assert.deepEqual(resolveEqnAsset("龙虾", "binance", [cjk]), { symbol: "龙虾", pair: "龙虾USDT", multiplier: 1, tradable: true }, "CJK perpetuals are tradable");
   assert.equal(resolveEqnAsset("LONGXIA", "binance", [cjk]).pair, "龙虾USDT", "explicit Bybit name alias");
   let releaseSlow;
@@ -249,7 +285,7 @@ try {
   let quoteAt = null;
   const seen = [];
   const sgt = createEqnMarketClient({ fetch: async (url, opts) => {
-    if (String(url).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+    if (String(url).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
     if (String(url).includes("interval=1h&startTime=") && String(url).endsWith("limit=1")) { seen.push("bn-dayopen"); return Response.json(bnOpen); }
     if (String(url).includes("klines")) return Response.json([[clock - 60000, "1", "1", "1", "1", "1"]]);
     if (String(url).includes("24hr")) return Response.json({ lastPrice: "210", priceChangePercent: "-50", quoteVolume: "1", closeTime: quoteAt ?? clock });
@@ -311,7 +347,7 @@ try {
     let failing = false;
     const across = createEqnMarketClient({ fetch: async (url) => {
       const u = String(url);
-      if (u.includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+      if (u.includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
       if (failing && !u.includes("exchangeInfo")) { t3 = mid + 1000; return new Response("down", { status: 500 }); }
       if (u.includes("interval=1h&startTime=") && u.endsWith("limit=1")) return Response.json([[mid - 86400000, "100", "0", "0", "0", "0"]]);
       if (u.includes("klines")) return Response.json([[t3 - 60000, "120", "120", "120", "120", "1"]]);
