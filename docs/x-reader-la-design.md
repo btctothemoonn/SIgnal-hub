@@ -1,6 +1,6 @@
 # 洛杉矶 X 读取器接入方案（PM #78）
 
-**A 首次实测已获原则同意，待 Claude 复核。** 由运维在洛杉矶手动执行一次，仅查一个已知公开作者、至多 24 小时的固定窗口，与香港采集错开，只看本机摘要。下方操作单约定的入口尚未实现或安装。回传、入库和 B 常驻补位均未批准。6551、985 和香港自有读者的分工、路由、预算、健康检查与部署策略均保持原样。
+**A 首次实测已获原则同意，待 Claude 复核。** 由运维在洛杉矶手动执行一次，仅查一个已知公开作者、至多 24 小时的固定窗口，与香港采集错开，只看本机摘要。PM #80 已实现一次性入口和离线安装脚本，尚未安装或实测。回传、入库和 B 常驻补位均未批准。6551、985 和香港自有读者的分工、路由、预算、健康检查与部署策略均保持原样。
 
 ## 证据边界
 
@@ -63,10 +63,11 @@ B 若获批，优先另设独立签名 GET，绑定节点、请求随机数、�
 
 ## 本次落地与后续授权
 
-已改 `src/lib/x-reader-la.ts`、`src/lib/x-reader-la.test.mjs`、本设计及 `docs/COLLAB_STATUS.md`。只有测试调用 `simulateLaReader`，必须显式传 `enabled: true`。输入为已知作者 ID 的模拟窗口、本地状态快照和内存传输函数。模拟传输返回数字退出码或超时、中断，SDK 错误由事件表达。输出仅为去重数量、覆盖候选和停止原因，不保存正文、不操作任何锁或数据库。真实计时、持锁、HTTP 限制和持久化继续由原 bridge 的离线套件验证。
+PM #78 已改 `src/lib/x-reader-la.ts`、`src/lib/x-reader-la.test.mjs`、本设计及 `docs/COLLAB_STATUS.md`。只有测试调用 `simulateLaReader`，必须显式传 `enabled: true`。输入为已知作者 ID 的模拟窗口、本地状态快照和内存传输函数。模拟传输返回数字退出码或超时、中断，SDK 错误由事件表达。输出仅为去重数量、覆盖候选和停止原因，不保存正文、不操作任何锁或数据库。真实计时、持锁、HTTP 限制和持久化继续由原 bridge 的离线套件验证。
 
 ```sh
-node --experimental-strip-types --experimental-transform-types --test src/lib/x-reader-la.test.mjs
+node --experimental-strip-types --experimental-transform-types --test src/lib/x-reader-la.test.mjs scripts/x-reader-la-once.test.mjs
+bash -n scripts/install-x-reader-la-once.sh
 node --experimental-strip-types --experimental-transform-types --test scripts/x-owned-reader*.test.mjs src/lib/x-owned-reader*.test.mjs
 python scripts/x-owned-reader-bridge.test.py
 node scripts/run-tests.mjs
@@ -76,9 +77,9 @@ node_modules/.bin/eslint
 
 Python 使用独立测试环境及 `scripts/requirements-x-owned-reader.txt`，已有 HTTPx 测试使用本机回环临时模拟服务。未调用真实 doctor 或读取。
 
-| 后续阶段 | 拟改文件（本次均未改） | 缺少的授权或条件 |
+| 后续阶段 | 涉及文件及状态 | 缺少的授权或条件 |
 | --- | --- | --- |
-| A 安装与所有权 | 拟新增 `scripts/x-reader-la-once.mjs`，复用 `scripts/x-owned-reader-bridge.py`、`scripts/x-owned-reader-bridge-core.py` 和协议校验 | 固定入口、两份 Python 脚本、venv 及其解释器、Node 运行时、全部依赖、计划及其父目录均由 root 持有，`orca` 和 `xreader-la` 均不可写或替换。若 `orca` 能改代码，就能在独立用户执行时窃取第二账号会话。禁止直接运行 Orca 工作树、用户家目录下的 Node 或可写 venv |
+| A 安装与所有权 | PM #80 新增 `scripts/install-x-reader-la-once.sh`、`scripts/x-reader-la-once.py`、`scripts/x-reader-la-once.mjs`，将纯协议原因码拆到 `src/lib/x-owned-reader-reasons.ts`，复用 `scripts/x-owned-reader-bridge.py`、`scripts/x-owned-reader-bridge-core.py` 和协议校验 | 固定入口、两份 Python 脚本、venv 及其解释器、Node 运行时、全部依赖、计划及其父目录均由 root 持有，`orca` 和 `xreader-la` 均不可写或替换。若 `orca` 能改代码，就能在独立用户执行时窃取第二账号会话。禁止直接运行 Orca 工作树、用户家目录下的 Node 或可写 venv |
 | A 身份与授权 | 仅限运维本机手动执行 | **不给 orca 添加 `sudo -u xreader-la` 权限**。root/授权运维审核并安装制品，固定入口拒绝参数，确认一次性计划、样本、窗口和错峰时段。禁止给 agent 交付独立用户的 shell |
 | 香港出站与代理 | 本机核对不需要到香港的出站 | 现有链上推送所用的 `orca` 代理环境不授予 `xreader-la`。若由后者直推，需另行批准到香港的 HTTPS 出站和专属代理配置或凭据。不得复制 `orca` 凭据、改防火墙或全局代理。缺授权就不回传 |
 | 结果回传 | 拟新增 `src/lib/x-reader-la-push.ts`、`src/app/api/x-reader-la/ingest/route.ts`，改 `src/proxy.ts` 及路径隔离测试 | 独立密钥、两端默认关闭开关、时钟核对、接口变更审批、重放和超限测试 |
@@ -89,43 +90,101 @@ Python 使用独立测试环境及 `scripts/requirements-x-owned-reader.txt`，�
 
 **回退**：本分支未接生产，可直接不合入。将来先关闭洛杉矶独立入口并停止下发计划，等待在途作业退出。关闭 X 专用接收及消费开关，冻结待发和未处理批次，撤销专用密钥与代理授权。移除 X 专用路由和对应的精确白名单项，核验链上推送、香港读者与 985 路由不受影响。保留会话、锁、冷却、已入库推文、来源、检查点和去重回执。不重置共享库。
 
-## 实测操作单 · A 本机一次
+## 实测操作单 · A 本机一次（PM #80）
 
-**仅供 Claude 复核后由 root/运维手动执行。本提交没有创建入口、安装包或计划。** 路径 `/usr/local/libexec/x-reader-la/once` 和输出均为拟议约定。缺入口或未验收时停在准备阶段，不临时改用探针、仓库脚本、香港 worker 或原始 bridge。
+**待 Claude 审查本分支，由获准运维在洛杉矶本机的受信任 root 控制台执行。** 审查、制品来源、出网或排班有一项未确认就停。不给 orca 加 sudo 或读目录权限，不让 agent 代跑，不改香港或本机全局网络设置。
 
-### 1. 现场准备，无 X 请求
+固定计划写在安装后的 `once` 和校验器里，不能用 CLI、环境或配置更换。只读 `@elonmusk`（`44196397`）的 **2026-12-15 22:00:00 至 2026-12-16 00:00:00 UTC** 两小时窗口。目标主帖 `2132973758302548014`，按 ID 解出的创建时刻为 22:59:07.372 UTC，与 bridge 的秒级时间核对。运维还须从已有记录独立确认它确为该作者的公开主帖。**读取窗口与下面的执行时段是两个时间段**。UserTweets 从最新页向前翻，若五页够不到该窗口，本次未通过，不扩大预算。
 
-- 运维先取得已审核、由 root 安装的独立制品。约定安装目录包含无参数入口 `once`、固定运行时与依赖、两份 bridge 文件、只读一次性计划及 `SHA256SUMS`。先从可信发布记录核对清单来源及完整性，确认父目录、依赖解析路径、链接目标及 ACL 满足上表。入口不得加载用户配置、用户包或工作目录下的脚本。检查不通过则不执行。
-- 在操作记录核对一个已知公开作者的名称与稳定 ID、已知公开主帖 ID 及原发布时间、UTC 窗口和一次性计划有效期。样本需落在该窗口，窗口长度大于零且不超过 24 小时，上界不得晚于执行时刻。作者和时间均预先固定，命令行不能修改。无可靠样本时停止。
-- 运维从已有排班记录确认香港采集空档，给预检、doctor、180 秒读取和退出清理留足余量。禁止为本次试验访问或暂停香港服务。空档不确定、香港限流或认证故障、已有本机采集或探针在运行，均取消本次。禁止并发启动或临时换账号。
+### 1. 核对发行材料并安装（不访问 X）
 
-### 2. 在洛杉矶本机受信任的 root 控制台执行
+- 使用可信 Linux x86_64 系统、Bash、GNU 工具、`acl`（getfacl）、`python3.12` 和 `python3.12-venv`、procps、cron、systemd 系统管理器。核对系统程序、Python 标准库和父目录的 root 所有权、ACL 与挂载，均不可被两位普通用户写入或替换。先确认本地独立账号无登录、无多余组权限。不要沿用私有目录下的 venv。
+- 由可信发布方从 Claude 审定的精确提交制作离线目录，运维独立取得提交号、材料清单哈希及发行记录。目录由 root 安全接收到 **全新** 的 `/root/x-reader-la-release`，不用 orca 的工作树、缓存、解释器或凭据。仅含下面列出的文件和目录，全部 root 持有，禁止链接及非 root 写权限。
+  - `scripts/` 中的 `install-x-reader-la-once.sh`、`x-reader-la-once.py`、`x-reader-la-once.mjs`、`x-owned-reader-bridge.py`、`x-owned-reader-bridge-core.py`、`requirements-x-owned-reader.txt`，`src/lib/` 中的 `x-owned-reader-{config,protocol,reasons}.ts` 三份文件。
+  - `node` 为已独立验证官方签名及哈希的 Node v24.22.3 Linux x64 可执行文件。只放二进制。`wheels/` 仅放审核过的 Python 3.12 离线 wheel 集，含上述 requirements 的两个固定版本和所有传递依赖，每包一个版本。禁止现场联网补包。
+  - 发布方在上述目录执行 `export LC_ALL=C`，再执行 `find . -type f ! -path ./SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS`，将 `sha256sum SHA256SUMS` 的首列另存到独立可信记录。运维不能从待验目录自己生成信任值。
 
-使用 Bash，关闭命令跟踪，不转存标准流。以下整段只运行一次。前半段仅核验公开安装制品和身份，唯一的业务命令由 `runuser` 降到 `xreader-la`，以空白环境和固定路径执行。入口在内部用不同 runId 依次运行 doctor 和至多一次 read，不把 JSONL、stderr 或私有路径交给终端。
+以下 Bash 段逐段执行，只在上一步成功后继续。安装器拒绝覆盖已有目录，先在 0700 目录内构建独立 venv，再开放只读使用权限。安装阶段无会话访问或联网任务。
+
+```bash
+(
+  set +x
+  set -euo pipefail
+  export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+  test "$(id -u)" = 0
+  cd /root/x-reader-la-release
+  read -r -p '输入独立发行记录中的材料清单 SHA256 ' expected
+  [[ $expected =~ ^[a-f0-9]{64}$ ]]
+  printf '%s  SHA256SUMS\n' "$expected" | sha256sum --check --strict --status
+  sha256sum --check --strict --status SHA256SUMS
+  /usr/bin/env -i PATH="$PATH" LC_ALL=C /bin/bash ./scripts/install-x-reader-la-once.sh
+)
+```
+
+安装成功最后输出一行 **安装清单 SHA256** 和文件名 `SHA256SUMS`。将首列与审定提交、材料哈希和安装时间一起另存到 root 控制的独立发布记录。此值覆盖安装后的 Node、venv、入口及内置计划、校验器和两份正式 bridge。它不包含私有配置或会话。失败禁止执行，可按第 5 步清理残留。
+
+### 2. 选定执行时段和出网方式
+
+从已有值班记录核对香港上一轮**实际结束**及下一轮最早启动时间，扣除时钟偏差、延迟、补采和人工任务，挑连续 10 分钟空档，两端均留余量。不要只按默认间隔推算。核对本机 UTC 已同步。香港有异常、限流或挑战，空档不明或无负责人保证此时段独占，都取消。全程不登录、不暂停香港。
+
+确认没有用其他身份或脚本间接调起本机探针的排程，检查私有会话沿用的冷却文件确为同目录 `cooldown.json`，无其他未到期暂停，库为独立账号所有的 0600 常规文件，私有目录 0700。不要重命名、复制或重置原状态。若路径不同或库内存有代理，先停并另行评审。
+
+在 root 控制台用下面命令生成固定配置。开始时间填批准的 **执行空档起点**，必须精确到秒（UTC）。代理隐藏输入，不经命令行、环境或 shell 历史传递。只在已确认允许且能够直连时留空。本机据交接通常需要代理，须由运维单独提供已授权给 xreader-la 的 HTTP CONNECT 代理 URL，带显式端口，例如 `http://proxy.example.invalid:8080`。有凭据时仅用专属短期凭据并按 URL 编码。不得借用 orca 的通道或凭据，不改全局代理和防火墙，无合适出口则停。
 
 ```bash
 (
   set +x
   set -eu
   umask 077
-  export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  test "$EUID" = 0
+  cd /etc/x-reader-la
+  /usr/bin/python3.12 -ISB -c '
+import getpass, json
+start = input("UTC start YYYY-MM-DDTHH:MM:SSZ ").strip()
+proxy = getpass.getpass("Dedicated proxy URL (empty for direct) ")
+data = {"startUtc": start}
+if proxy:
+    data["proxy"] = proxy
+with open("once.json", "x") as file:
+    json.dump(data, file)
+'
+)
+```
+
+固定目录 0700，配置 root:root 0600。仅允许 `startUtc` 与可选 `proxy`。调用前 `env -i`，入口仅向 bridge 子进程传入白名单环境。直连时不设代理变量，选代理时显式设 `TWS_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY`。twscrape 0.20.1 自定义 HTTPx 传输，单设 HTTPS_PROXY 不足以保证使用代理。入口还会以独立用户只读检查账号表，拒绝非空 proxy。doctor 无网络，不能证明出口可用。
+
+### 3. 开始时复核并执行一次
+
+仅在批准的空档内、确保剩余至少 260 秒时开始。不转存标准流。使用空白环境启动受信任入口，它自行完成需要 root 的预检、登记名额和永久降权，不在外层加 `runuser`。
+
+```bash
+(
+  set +x
+  set -euo pipefail
+  umask 077
+  export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
   test "$(id -u)" = 0
-  reader_uid=$(id -u xreader-la)
-  test "$reader_uid" -gt 0
-  date -u '+UTC %Y-%m-%dT%H:%M:%SZ'
-  printf '%s\n' 'IDENTITY_OK'
-
+  test "$(id -u xreader-la)" -gt 0
+  for parent in / /usr /usr/local /usr/local/libexec /usr/bin /usr/bin/python3.12 /etc; do
+    test -O "$parent" && test ! -L "$parent" || exit 1
+    bad=$(find "$parent" -maxdepth 0 -perm /022 -print)
+    test -z "$bad"
+  done
+  test ! -L /usr/local/libexec/x-reader-la
   cd /usr/local/libexec/x-reader-la
-  test -x ./once
-  bad=$(find -L . \( ! -user root -o -perm /022 \) -print -quit 2>/dev/null)
+  bad=$(find . \( ! -user root -o -perm /022 -o \( ! -type f ! -type d \) \) -print -quit)
   test -z "$bad"
-  sha256sum --check --strict --status SHA256SUMS 2>/dev/null
-  printf '%s\n' 'BUNDLE_OK'
-
-  read -r -p '已核对样本、24h 上限和错峰授权，输入 ONCE 继续 ' confirm
+  bad=$(getfacl -R -s -p .)
+  test -z "$bad"
+  read -r -p '输入另存的安装清单 SHA256 ' expected
+  [[ $expected =~ ^[a-f0-9]{64}$ ]]
+  printf '%s  SHA256SUMS\n' "$expected" | sha256sum --check --strict --status
+  find . -type f ! -path ./SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum | cmp -s - SHA256SUMS
+  test -x ./once
+  date -u '+BUNDLE_OK UTC %Y-%m-%dT%H:%M:%SZ'
+  read -r -p '确认样本、出口、香港空档与独占授权，输入 ONCE ' confirm
   test "$confirm" = ONCE
-  if /usr/sbin/runuser -u xreader-la -- /usr/bin/env -i \
-       PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC \
+  if /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC \
        /usr/local/libexec/x-reader-la/once </dev/null 2>/dev/null
   then
     printf '%s\n' 'ENTRY_EXIT=0'
@@ -137,18 +196,32 @@ Python 使用独立测试环境及 `scripts/requirements-x-owned-reader.txt`，�
 )
 ```
 
-预期先看到当前 UTC、`IDENTITY_OK`、`BUNDLE_OK`。任一缺失或当前时间已不在批准时段，停止并通知运维。输入确认仅表示人工复核，入口仍须独立校验身份、固定计划和时段。在独立作业互斥保护下原子登记一次性计划已使用，重复运行或无法判断是否已用一律拒绝。入口检查进程、持锁、会话与冷却，doctor 通过后再次检查并确认剩余时段足够，再交给正式 bridge 获锁读取。失败不能释放已用名额以便重跑。
+入口拒绝参数。先检查 `pgrep -u xreader-la`、该用户的 crontab、系统 cron 条目、linger、已装及已加载的系统 timer 和实际触发服务的身份与命令。检查异常即停。入口用排他创建并同步 `/etc/x-reader-la/pm80.used`，跨重启、卸载和重装保留。此后清空附属组并永久切到独立用户，只有降权后才接触私有目录。两阶段均检查用户自有 systemd 单元目录（存在即停）、其他进程、非阻塞读者锁和代理列。doctor 确认协议、SDK、唯一活跃会话及无冷却。read 获正式锁后复查会话和冷却，维持 80 次、180 秒、2 秒间隔和主帖加回复共 5 页限制。两次 runId 不同。无生产库、无回传。
 
-### 3. 只看摘要并收尾
+### 4. 判定与停止
 
-以下为预期成功示例，次数为示意值。入口仅向 stdout 输出白名单摘要，日志同样禁止凭据、头部、响应、私有路径和推文正文。
+示意输出中的长度和次数不代表真实观测。长度按 Unicode 码点计。成功仅表示本轮未收到暂停事件，不能据此断言下轮额度、回复覆盖或长期稳定性。
 
 ```text
-DOCTOR_OK protocol=1 sdk=0.20.1 sessionAvailable=true coolingDown=false nextRetryAt=null requests=0
-READ_OK authors=1 windowHours=12 uniqueTweets=1 sampleMatched=true primaryComplete=true repliesComplete=false pages=2 requests=3 elapsedSeconds=7 cycleComplete=true
+DOCTOR_OK requests=0 coolingDown=false
+READ_OK author=@elonmusk tweetId=2132973758302548014 createdAt=2026-12-15T22:59:07.000Z textLength=42 requests=3 coolingDown=false
 ENTRY_EXIT=0
 ```
 
-- **成功**要求 doctor 全部条件成立，作者、时间和已知公开样本匹配，至少一条有效推文，主窗口完整，预算合规，唯一正常结束，无暂停或错误，入口退出码 0。回复独立标记。只记录脱敏摘要，不推送、不写业务库、不推进生产检查点。一次命中不能证明连续轮询、全名单、回复完整或重启复用。
-- **未通过**包括零条、样本不符、窗口不完整、输出缺失、身份不符、超时、暂停或异常。即使 Python 返回 0，入口也应报告 `STOP reason=<枚举> nextRetryAt=<UTC或null>` 并以非零码退出。不得凭单个 `ok`、退出码或服务状态宣告成功。
-- **如何停**：确认提示前直接取消，运行中遇到风险按一次 `Ctrl+C`。入口须停止后续请求并等待子进程清理退出，超时也走同一收尾流程。无法确认退出时由运维隔离该作业，不另起读取。保留会话、锁和冷却文件。429 等待最长期限，认证挑战交运维，任何失败均不自动重试、不切换账号。只上报安全原因和计数，后续实测另行授权。
+三行齐全且匹配才通过。要求 v1 逐条合法、主窗口完整、已知主帖及时间命中、去重数一致、唯一终止事件、正常退出、无暂停或错误。0 条、样本未命中、身份异常、超时、暂停或任一 STOP 均失败。仅上报安全摘要。429 等到 SDK 和本地冷却的最晚期限，认证挑战按无限暂停交给运维；无可用会话不等于认证失败。任何失败都不自动重试、不切号、不补跑、不删除名额。
+
+确认前可直接取消。运行时按一次 Ctrl+C，等待退出。bridge 独立进程组，入口收到中断或超过阶段时限（含 5 秒收尾余量）先发整组 SIGTERM，2 秒未退出再发 SIGKILL 并回收后代。中断可能没有终止事件，SDK 队列锁可能留到自然到期，未知冷却不能当作可重试。退出后由 root 用 `pgrep -u xreader-la >/dev/null` 核查，只有退出码 1 表示无进程。异常、残留或清理失败交运维隔离，禁止另起读取。
+
+### 5. 回滚
+
+确认入口与子进程全部退出，核对以下目录仅含本次材料、没有其他挂载后，由 root 移除本次制品和专属配置，撤销专属代理授权。保留独立发行记录、`pm80.used`、会话、锁、诊断和冷却，禁止删除整个配置或私有目录。
+
+```bash
+(
+  set -eu
+  test "$EUID" = 0
+  cd /
+  /usr/bin/rm -rf --one-file-system -- /usr/local/libexec/x-reader-la /root/x-reader-la-release
+  /usr/bin/rm -f -- /etc/x-reader-la/once.json
+)
+```

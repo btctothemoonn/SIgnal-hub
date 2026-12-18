@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import type { TwitterFeedItem } from "./6551-twitter.ts";
 import { normalizeXOwnedUsername, type XOwnedReaderConfig } from "./x-owned-reader-config.ts";
-import { safeXOwnedReason, isUnavailableReason } from "./x-owned-reader-state.ts";
+import { safeXOwnedReason, isUnavailableReason } from "./x-owned-reader-reasons.ts";
 
 // deletedTweetIds: this author's tweets our own pipeline recorded as DELETE events near
 // the window. Only that independent evidence lets the bridge treat an empty TweetDetail
