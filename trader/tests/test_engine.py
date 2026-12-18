@@ -258,6 +258,21 @@ class EngineTests(unittest.TestCase):
             self.engine.place(self.request(clientOrderId='bn-nvda-over', symbol='NVDA', notional=601))
         self.assertIn('exposure', str(caught.exception))
 
+    def test_blocked_hl_mode_refuses_opening_but_allows_reduction(self):
+        reason = 'Hyperliquid 账户模式为统一账户（Unified），交易服务只支持标准（Standard）模式开仓'
+        self.b.prepare = lambda *args: (_ for _ in ()).throw(TradeError(reason, 409))
+        self.b.state.update(openBlocked=reason, availableByDex={'': 10, 'xyz': 5})
+        with self.assertRaises(TradeError) as caught:
+            self.engine.place(self.request(venue='hyperliquid'))
+        self.assertEqual(str(caught.exception), reason)
+        self.assertEqual(self.b.sent, [])
+        self.assertIsNone(self.engine.db.execute('SELECT 1 FROM intents').fetchone(), 'nothing journaled')
+        account = next(a for a in self.engine.status()['accounts'] if a['venue'] == 'hyperliquid')
+        self.assertEqual((account['openBlocked'], account['availableByDex']), (reason, {'': 10, 'xyz': 5}))
+        self.b.state['positions'] = [position(1)]
+        result = self.engine.place(self.request(clientOrderId='hl-close-1', venue='hyperliquid', side='sell', reduceOnly=True))
+        self.assertEqual((result['status'], self.b.sent[-1]['reduceOnly']), ('filled', True))
+
     def test_leverage_ceiling_is_ten(self):
         path = Path(self.tmp.name) / 'ceiling.sqlite'
         engine = Engine(path, {}, limits=dict(maxLeverage=10))

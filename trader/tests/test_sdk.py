@@ -44,6 +44,8 @@ class OfficialSdkTests(unittest.TestCase):
             if kind == 'clearinghouseState':
                 value = '200' if payload.get('dex') == 'xyz' else '1000'
                 return {'assetPositions': [], 'marginSummary': {'accountValue': value}, 'withdrawable': value}
+            if kind == 'userAbstraction':
+                return 'disabled'
             if kind == 'orderStatus':
                 return {'status': 'unknownOid'}
             if kind in ('userFillsByTime', 'userFunding', 'frontendOpenOrders'):

@@ -517,6 +517,8 @@ class Engine:
                 connected = bool(state) and not state.get('_stale')
                 accounts.append(dict(venue=venue, configured=venue in self.adapters, connected=connected,
                                      availableBalance=state['availableBalance'] if state else None,
+                                     availableByDex=state.get('availableByDex') if state else None,
+                                     openBlocked=state.get('openBlocked') if state else None,
                                      equity=state['equity'] if state else None,
                                      positions=state['positions'] if state else [], orders=state['orders'] if state else [],
                                      error=None if connected else 'Account unavailable or not configured; displayed data may be stale',

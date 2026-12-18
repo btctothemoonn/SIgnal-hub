@@ -425,8 +425,16 @@ def hl_tick(price, sz_decimals):
 # '' is the native perp dex; 'xyz' is the HIP-3 dex with US equities and commodities (xyz:NVDA, xyz:GOLD).
 # Each dex is its own clearinghouse: positions, orders, mids and margin are read per dex.
 HL_DEXES = ('', 'xyz')
-HL_MARGIN_HINT = ('Hyperliquid xyz（美股/商品）使用独立保证金：请先在 Hyperliquid 把 USDC 划转到 xyz，'
-                  '或在 Hyperliquid 开启 HIP-3 自动划转，再下单')
+# Account abstraction (Hyperliquid "account abstraction modes"): only Standard keeps separate
+# per-dex perp balances, which is what positions, margin and equity are read from here. In
+# Unified / Portfolio Margin balances live in the spot clearinghouse and per-dex states are not
+# meaningful, so openings are refused there. userAbstraction returns "unifiedAccount" |
+# "portfolioMargin" | "disabled" | "default" | "dexAbstraction"; "disabled" is the value
+# userSetAbstraction uses for Standard. "default" (never chosen) and the discontinued
+# dexAbstraction are not confirmed to be Standard, so they are refused too.
+HL_STANDARD_MODES = ('disabled',)
+HL_MODE_NAMES = {'unifiedAccount': '统一账户（Unified）', 'portfolioMargin': '组合保证金（Portfolio Margin）',
+                 'default': '未明确设置', 'dexAbstraction': 'DEX abstraction（已停用）'}
 
 
 def hl_dex(symbol):
@@ -485,6 +493,9 @@ class Hyperliquid:
         return float(self.info.all_mids(dex=hl_dex(symbol))[symbol])
 
     def prepare(self, symbol, leverage):
+        blocked = self.mode_block()
+        if blocked:
+            raise TradeError(blocked, 409)
         dex = hl_dex(symbol)
         positions = self.info.user_state(self.account, dex=dex)['assetPositions']
         if any(p['position']['coin'] == symbol and float(p['position']['szi']) != 0 and p['position']['leverage']['type'] != 'isolated' for p in positions):
@@ -499,12 +510,12 @@ class Hyperliquid:
                 raise TradeError('Cannot confirm isolated leverage', 409)
 
     def snapshot(self, since, *, include_pnl=True):
-        positions, orders, equity, available = [], [], 0.0, 0.0
+        positions, orders, equity, by_dex = [], [], 0.0, {}
         for dex in self.dexes():
             state = self.info.user_state(self.account, dex=dex)
-            # Separate clearinghouses hold separate collateral, so account values add up.
+            # Standard mode: separate clearinghouses hold separate collateral, so account values add up.
             equity += float(state['marginSummary']['accountValue'])
-            available += float(state['withdrawable'])
+            by_dex[dex] = float(state['withdrawable'])
             for item in state['assetPositions']:
                 p = item['position']
                 qty = float(p['szi'])
@@ -528,7 +539,8 @@ class Hyperliquid:
         if len(funding) >= 500:
             raise TradeError('Daily funding history incomplete')
         realized += sum(float(f['delta']['usdc']) for f in funding)
-        return dict(equity=equity, availableBalance=available, positions=positions, orders=orders, realized=realized)
+        return dict(equity=equity, availableBalance=sum(by_dex.values()), availableByDex=by_dex,
+                    openBlocked=self.mode_block(), positions=positions, orders=orders, realized=realized)
 
     def fills_since(self, start):
         collected = {}
@@ -546,12 +558,29 @@ class Hyperliquid:
     def cloid(self, cid):
         return self.Cloid.from_str(self.exchange_cid(cid))
 
-    @staticmethod
-    def rejection(symbol, reason):
+    def mode_block(self):
+        """None when openings are allowed; otherwise the Chinese reason. Never changes the mode."""
+        try:
+            mode = self.info.query_user_abstraction_state(self.account)
+        except Exception:
+            return 'Hyperliquid 账户模式暂时无法确认，暂停开仓；撤单和平仓不受影响'
+        if mode in HL_STANDARD_MODES:
+            return None
+        name = HL_MODE_NAMES.get(mode, '未知' if not isinstance(mode, str) else exchange_text(mode, 40) or '未知')
+        return (f'Hyperliquid 账户模式为{name}，交易服务只支持标准（Standard）模式开仓：请在 Hyperliquid 把账户切换为'
+                '标准模式后再开仓；撤单和平仓不受影响')
+
+    def rejection(self, symbol, reason):
         reason = exchange_text(reason)
         message = 'Hyperliquid 拒单' + (f'：{reason}' if reason else '')
-        if hl_dex(symbol) and 'margin' in reason.lower():
-            message += '。' + HL_MARGIN_HINT
+        dex = hl_dex(symbol)
+        if dex and 'margin' in reason.lower():
+            try:
+                available = float(self.info.user_state(self.account, dex=dex)['withdrawable'])
+                where = f'当前 {dex} 可用 {available:.2f} USDC'
+            except Exception:
+                where = f'{dex} 可用额暂时读不到'
+            message += (f'。{dex}（美股/商品）保证金与原生永续分开，{where}：请先在 Hyperliquid 把 USDC 划转到 {dex} 再下单')
         return message
 
     def submit(self, order):

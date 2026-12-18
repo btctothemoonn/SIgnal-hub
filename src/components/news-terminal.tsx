@@ -34,6 +34,7 @@ import {
   newsAiPairs,
   refreshNewsPairs,
   newsExecutionSymbol,
+  tradeAvailable,
   NEWS_SYMBOL_INPUT,
   normalizeNewsOrder,
   readNewsJson,
@@ -798,14 +799,19 @@ export function NewsTerminal({
       notify("请输入有效的限价", true);
       return;
     }
+    if (!order.reduceOnly && currentAccount?.openBlocked) {
+      notify(currentAccount.openBlocked, true);
+      return;
+    }
+    const available = tradeAvailable(currentAccount, venue, order.symbol);
     if (
       !order.reduceOnly &&
-      currentAccount?.availableBalance != null &&
+      available != null &&
       order.leverage > 0 &&
-      order.notional / order.leverage > currentAccount.availableBalance
+      order.notional / order.leverage > available
     ) {
       notify(
-        `预计保证金 ${formatNewsPrice(order.notional / order.leverage)} 超出可用余额 ${formatNewsPrice(currentAccount.availableBalance)}`,
+        `预计保证金 ${formatNewsPrice(order.notional / order.leverage)} 超出可用余额 ${formatNewsPrice(available)}`,
         true,
       );
       return;

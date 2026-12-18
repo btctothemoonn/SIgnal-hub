@@ -84,9 +84,14 @@ different instruments and are not merged. An own resting order is counted once: 
 whose exchange order id or reported client id (HL: hashed `0x` cloid) appears in the venue's
 open orders is taken at the exchange's remaining size; an unlisted active intent reserves its
 unfilled remainder; an uncertain intent still blocks openings.
-xyz has its own USDC margin: the trader never transfers funds or changes the account's
-abstraction mode. If an xyz order is rejected for margin, the panel tells the owner to move
-USDC to xyz or turn on HIP-3 auto-transfer (dex abstraction) in Hyperliquid. An xyz market
+Hyperliquid account modes: the service reads `userAbstraction` and opens positions only in
+Standard mode (`disabled`, separate perp and per-dex balances). Unified account, Portfolio
+Margin, `default` (never set), the discontinued `dexAbstraction`, unknown values or an
+unreadable mode refuse openings with a Chinese reason shown on the panel; cancels and closes
+still work. The trader never transfers funds or switches the mode. In Standard mode xyz has
+its own USDC margin: the panel shows and checks the target dex's withdrawable, and an xyz
+margin rejection names the xyz balance and asks the owner to move USDC to xyz first.
+An xyz market
 listed after the service started is refused until the service restarts (the SDK asset map is
 built at startup). The service lists HIP-3 dexes at startup and uses only xyz when it exists
 (testnet may have none).

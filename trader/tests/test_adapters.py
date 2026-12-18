@@ -213,6 +213,11 @@ class AdapterTests(unittest.TestCase):
                 return [dict(tid=1, oid=2, closedPnl='-3', fee='1', coin='xyz:NVDA')]
             def user_funding_history(self, *args):
                 return [{'delta': {'coin': 'xyz:NVDA', 'usdc': '-1'}}]
+            mode = 'disabled'
+            def query_user_abstraction_state(self, account):
+                if isinstance(self.mode, Exception):
+                    raise self.mode
+                return self.mode
         class Exchange:
             sent = []
             info = type('SdkInfo', (), dict(name_to_coin={'BTC': 'BTC', 'xyz:NVDA': 'xyz:NVDA', 'xyz:GOLD': 'xyz:GOLD'}))()
@@ -262,12 +267,32 @@ class AdapterTests(unittest.TestCase):
         r = a.submit(dict(cid='c3', symbol='xyz:NVDA', side='buy', qty='1', price='181', reduceOnly=False, tif='IOC'))
         self.assertEqual(r['status'], 'rejected')
         self.assertTrue(r['warning'].startswith('Hyperliquid 拒单：Insufficient margin to place order.'))
-        self.assertIn('把 USDC 划转到 xyz', r['warning'])
+        self.assertIn('当前 xyz 可用 50.00 USDC：请先在 Hyperliquid 把 USDC 划转到 xyz 再下单', r['warning'])
+        self.assertNotIn('自动', r['warning'])
         r = a.submit(dict(cid='c4', symbol='BTC', side='buy', qty='.01', price='100000', reduceOnly=False, tif='IOC'))
         self.assertNotIn('xyz', r['warning'], 'native perps get no HIP-3 hint')
         a.exchange.reply = dict(status='err', response='User or API Wallet 0xabc does not exist.')
         self.assertEqual(a.submit(dict(cid='c5', symbol='xyz:GOLD', side='buy', qty='.01', price='4300', reduceOnly=False, tif='IOC'))['warning'],
                          'Hyperliquid 拒单：User or API Wallet 0xabc does not exist.')
+
+    def test_hl_only_standard_mode_opens(self):
+        a = self.hl_with_xyz()
+        s = a.snapshot(1)
+        self.assertEqual((s['availableByDex'], s['openBlocked']), ({'': 800, 'xyz': 50}, None))
+        for mode, shown in (('unifiedAccount', '统一账户'), ('portfolioMargin', '组合保证金'), ('default', '未明确设置'),
+                            ('dexAbstraction', 'DEX abstraction'), ('somethingNew', 'somethingNew'), (RuntimeError('down'), '无法确认')):
+            a.info.mode = mode
+            sent = len(a.exchange.sent)
+            with self.subTest(mode=mode):
+                with self.assertRaises(TradeError) as caught:
+                    a.prepare('xyz:NVDA', 3)
+                self.assertIn(shown, str(caught.exception))
+                self.assertIn('撤单和平仓不受影响', str(caught.exception))
+                self.assertEqual(len(a.exchange.sent), sent, 'no leverage change, no transfer, no mode switch')
+                self.assertIn(shown, a.snapshot(1)['openBlocked'])
+                a.cancel('xyz:GOLD', '7')  # cancels and reduce-only orders do not consult the mode
+                a.exchange.reply = dict(status='ok', response=dict(data=dict(statuses=[dict(resting=dict(oid=9))])))
+                self.assertEqual(a.submit(dict(cid='c9', symbol='xyz:NVDA', side='buy', qty='2', price='181', reduceOnly=True, tif='IOC'))['status'], 'open')
 
     def test_hl_new_listing_after_start_is_refused_before_any_intent(self):
         a = self.hl_with_xyz()

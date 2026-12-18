@@ -110,6 +110,10 @@ export type TradeAccount = {
   configured: boolean;
   connected: boolean;
   availableBalance: number | null;
+  /** Hyperliquid Standard mode: withdrawable per perp dex ("" native, "xyz" HIP-3). */
+  availableByDex?: Record<string, number> | null;
+  /** Why the trader refuses new positions on this account (closing still works). */
+  openBlocked?: string | null;
   equity: number | null;
   positions: TradePosition[];
   orders: TradeOrder[];

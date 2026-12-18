@@ -1,6 +1,7 @@
 import type {
   NewsCandle,
   NewsItem,
+  TradeAccount,
   TradeRequest,
   TradeVenue,
 } from "./news-terminal-types.ts";
@@ -93,6 +94,14 @@ export function parseNewsMarketSymbol(value: unknown): string | undefined {
 
 export function newsExecutionSymbol(pair: string, venue: TradeVenue): string {
   return venue === "binance" ? pair.replace(/USDT$/, "") : pair;
+}
+
+/** Margin available for a contract: Hyperliquid HIP-3 dexes (xyz:NVDA) have their own balance. */
+export function tradeAvailable(account: Pick<TradeAccount, "availableBalance" | "availableByDex"> | null | undefined, venue: TradeVenue, contract: string | null | undefined): number | null {
+  if (!account) return null;
+  if (venue !== "hyperliquid" || !account.availableByDex) return account.availableBalance;
+  const dex = contract?.includes(":") ? contract.split(":")[0] : "";
+  return account.availableByDex[dex] ?? null;
 }
 
 export function tradeAmountPresets(
