@@ -10,7 +10,7 @@ type Replay = {
   accounts: Target[];
   localState: () => { readerRunning: boolean; lockHeld: boolean; coolingDown: boolean };
   transport: (task: Task) => {
-    exit: "ok" | "timeout" | "interrupted" | "NoAccountError";
+    exit: number | "timeout" | "interrupted";
     events: Record<string, unknown>[];
   };
 };
@@ -66,9 +66,9 @@ export function simulateLaReader(input: Replay) {
       const validationTask = { ...task, sessionDbPath: "", cooldownFilePath: "" };
       const { exit, events } = input.transport(structuredClone(task));
       if (exit === "timeout") return stop("bridge_timeout");
-      if (exit === "NoAccountError") return stop("session_unavailable");
-      if (exit !== "ok") return stop("bridge_interrupted");
+      if (exit !== 0) return stop("bridge_interrupted");
 
+      // The bridge also exits 0 on SDK exceptions. A pause invalidates even earlier completions.
       let ready = false;
       let ended = false;
       for (const raw of events) {

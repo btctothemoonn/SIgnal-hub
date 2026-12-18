@@ -36,7 +36,7 @@ const success = [tweet, done, endRead];
 
 function replay({
   accounts = [alpha], preflight = [doctor, endDoctor], read = success,
-  doctorExit = "ok", readExit = "ok", localState = () => idle,
+  doctorExit = 0, readExit = 0, localState = () => idle,
 } = {}) {
   const calls = [];
   const result = simulateLaReader({
@@ -120,23 +120,32 @@ test("doctor ok cannot override indefinite cooldown or a retry timestamp alone",
 });
 
 test("timeout, interruption and missing terminal discard tentative completions", () => {
-  for (const [exit, reason] of [["timeout", "bridge_timeout"], ["interrupted", "bridge_interrupted"]]) {
+  for (const [exit, reason] of [["timeout", "bridge_timeout"], ["interrupted", "bridge_interrupted"], [1, "bridge_interrupted"]]) {
     stopped(replay({ doctorExit: exit }), reason, 1);
     stopped(replay({ readExit: exit }), reason);
   }
   stopped(replay({ read: [tweet, done] }), "bridge_missing_completion");
 });
 
-test("NoAccountError and challenges stop without switching or retrying", () => {
-  stopped(replay({ readExit: "NoAccountError" }), "session_unavailable");
+test("NoAccountError follows the SDK exception path, exits 0 and discards even earlier coverage without retry", () => {
+  const reason = "network_error_paused";
+  for (const completed of [false, true]) {
+    const read = [
+      ...(completed ? [tweet, done] : []),
+      { type: "paused", reason, nextRetryAt: retry },
+      { type: "error", reason: "library_or_network_error" },
+      { type: "cycle_complete", requests: completed ? 3 : 0, completedAccounts: completed ? 1 : 0, reason },
+    ];
+    stopped(replay({ accounts: [alpha, beta], readExit: 0, read }), reason, 2, retry);
+  }
+});
+
+test("an explicit login challenge pauses indefinitely even when the bridge exits 0", () => {
+  const reason = "login_or_access_challenge";
   stopped(replay({ read: [
-    { type: "paused", reason: "login_or_access_challenge", nextRetryAt: null }, endRead,
-  ] }), "login_or_access_challenge");
+    tweet, done, { type: "paused", reason, nextRetryAt: null }, { ...endRead, reason },
+  ] }), reason);
   stopped(replay({ read: [{ type: "error", reason: "sensitive fixture" }, endRead] }), "bridge_failed");
-  stopped(replay({ read: [
-    { type: "paused", reason: "network_error_paused", nextRetryAt: retry },
-    { type: "error", reason: "library_or_network_error" }, endRead,
-  ] }), "network_error_paused", 2, retry);
 });
 
 test("429 pause wins over completed author and the next preflight checks cooldown again", () => {
@@ -181,6 +190,13 @@ test("explicitly incomplete or missing authors never advance", () => {
     assert.equal(result.status, "incomplete");
     assert.deepEqual(result.coverage, replay().result.coverage);
   }
+});
+
+test("an optional v1 total cannot replace individual author confirmations", () => {
+  const end = { type: "cycle_complete", requests: 3 };
+  const { result } = replay({ accounts: [alpha, beta], read: [tweet, done, end] });
+  assert.equal(result.status, "incomplete");
+  assert.deepEqual(result.coverage, replay().result.coverage);
 });
 
 test("reject foreign runs, late events, duplicate completion and budget violations", () => {
