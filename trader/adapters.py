@@ -88,6 +88,11 @@ def normalized_binance(row, algo=False):
 
 
 BINANCE_CONTRACT_TYPES = ('PERPETUAL', 'TRADIFI_PERPETUAL')
+# Income types that are profit or loss (USDⓈ-M and PM income docs; SPECIAL_FUNDING_FEE is the TradFi
+# dividend funding fee, USDⓈ-M change log 2026-09-10). Everything else (TRANSFER, WELCOME_BONUS,
+# rebates, kickbacks...) is excluded, so a deposit or bonus can never hide a loss.
+PNL_INCOME = frozenset(('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE', 'SPECIAL_FUNDING_FEE',
+                        'INSURANCE_CLEAR', 'DELIVERED_SETTELMENT'))
 
 
 class Binance:
@@ -95,6 +100,7 @@ class Binance:
         self.key, self.secret = key, secret
         self.base = 'https://demo-fapi.binance.com' if testnet else 'https://fapi.binance.com'
         self.signed_base = self.base
+        self.income_path = '/fapi/v1/income'
         self.offset = 0
         self.synced_at = 0
         self.metadata_at = 0
@@ -140,6 +146,35 @@ class Binance:
         except Exception:
             return None  # unknown class: the engine counts both crypto and TradFi exposure
         return self.classes.get(symbol.upper() + 'USDT')
+
+    def income(self, since):
+        """Today's realized PnL from every income row since `since`.
+
+        incomeType is omitted ("all kinds of flow will be returned"), so no enum value is forced on
+        an endpoint that may not accept it. Neither /fapi/v1/income nor /papi/v1/um/income has a
+        page parameter: walk startTime (inclusive) and dedupe by (incomeType, tranId), which is
+        unique per type. Only PnL types count; transfers, bonuses and rebates never offset a loss.
+        """
+        seen, total, start = set(), Decimal(0), int(since * 1000)
+        for _ in range(100):
+            rows = self.call('GET', self.income_path, {'startTime': start, 'limit': 1000})
+            for r in rows:
+                key = (r.get('incomeType'), str(r['tranId']))
+                if key in seen:
+                    continue
+                seen.add(key)
+                if key[0] not in PNL_INCOME:
+                    continue
+                if r.get('asset', 'USDT') != 'USDT':
+                    raise TradeError('Non-USDT fee/PnL history unsupported; disable fee-token discount')
+                total += Decimal(r['income'])
+            if len(rows) < 1000:
+                return total
+            last = max(int(r['time']) for r in rows)
+            if last <= start:
+                break  # more than a full page in one millisecond: cannot prove completeness
+            start = last
+        raise TradeError('Daily PnL history incomplete')
 
     def exchange_cid(self, cid):
         return cid  # newClientOrderId / clientAlgoId are sent and reported verbatim
@@ -203,18 +238,7 @@ class Binance:
                                   markPrice=float(row['markPrice']), unrealizedPnl=float(row['unRealizedProfit']),
                                   liquidationPrice=float(row['liquidationPrice']) or None, leverage=int(row['leverage'])))
         orders = self.open_orders(self.call('GET', '/fapi/v1/openOrders'), self.call('GET', '/fapi/v1/openAlgoOrders'), marks)
-        realized = Decimal(0)
-        # SPECIAL_FUNDING_FEE is the TradFi dividend funding fee (USDⓈ-M change log 2026-09-10).
-        for kind in (('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE', 'SPECIAL_FUNDING_FEE') if include_pnl else ()):
-            for page in range(1, 101):
-                rows = self.call('GET', '/fapi/v1/income', {'incomeType': kind, 'startTime': int(since * 1000), 'limit': 1000, 'page': page})
-                if any(r.get('asset', 'USDT') != 'USDT' for r in rows):
-                    raise TradeError('Non-USDT fee/PnL history unsupported; disable fee-token discount')
-                realized += sum((Decimal(r['income']) for r in rows), Decimal(0))
-                if len(rows) < 1000:
-                    break
-            else:
-                raise TradeError('Daily PnL history incomplete')
+        realized = self.income(since) if include_pnl else Decimal(0)
         return dict(equity=float(account['totalMarginBalance']), availableBalance=float(account['availableBalance']),
                     positions=positions, orders=orders, realized=float(realized))
 
@@ -303,6 +327,7 @@ class BinancePortfolio(Binance):
     def __init__(self, key, secret):
         super().__init__(key, secret, False)
         self.signed_base = 'https://papi.binance.com'
+        self.income_path = '/papi/v1/um/income'
 
     def prepare(self, symbol, leverage):
         if truth(self.call('GET', '/papi/v1/um/positionSide/dual')['dualSidePosition']):
@@ -315,25 +340,6 @@ class BinancePortfolio(Binance):
         verify = self.call('GET', '/papi/v1/um/positionRisk', {'symbol': pair})
         if int(result['leverage']) != leverage or any(p.get('positionSide', 'BOTH') != 'BOTH' or int(p['leverage']) != leverage for p in verify):
             raise TradeError('Cannot confirm one-way leverage', 409)
-
-    def income(self, kind, since):
-        # /papi/v1/um/income has no page parameter: walk startTime (inclusive), dedupe by tranId.
-        seen, total, start = set(), Decimal(0), int(since * 1000)
-        for _ in range(100):
-            rows = self.call('GET', '/papi/v1/um/income', {'incomeType': kind, 'startTime': start, 'limit': 1000})
-            if any(r.get('asset', 'USDT') != 'USDT' for r in rows):
-                raise TradeError('Non-USDT fee/PnL history unsupported; disable fee-token discount')
-            for r in rows:
-                if r['tranId'] not in seen:
-                    seen.add(r['tranId'])
-                    total += Decimal(r['income'])
-            if len(rows) < 1000:
-                return total
-            last = max(int(r['time']) for r in rows)
-            if last <= start:
-                break
-            start = last
-        raise TradeError('Daily PnL history incomplete')
 
     def snapshot(self, since, *, include_pnl=True):
         account = self.call('GET', '/papi/v1/account')
@@ -353,7 +359,7 @@ class BinancePortfolio(Binance):
                                   markPrice=float(row['markPrice']), unrealizedPnl=float(row['unRealizedProfit']),
                                   liquidationPrice=float(row.get('liquidationPrice') or 0) or None, leverage=int(row['leverage'])))
         orders = self.open_orders(self.call('GET', '/papi/v1/um/openOrders'), self.call('GET', '/papi/v1/um/algo/openAlgoOrders'), marks)
-        realized = sum((self.income(kind, since) for kind in (('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') if include_pnl else ())), Decimal(0))
+        realized = self.income(since) if include_pnl else Decimal(0)
         return dict(equity=float(account['accountEquity']), availableBalance=float(account['totalAvailableBalance']),
                     positions=positions, orders=orders, realized=float(realized))
 

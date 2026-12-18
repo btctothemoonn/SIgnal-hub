@@ -130,12 +130,13 @@ class AdapterTests(unittest.TestCase):
                 return [dict(symbol='NVDAUSDT', positionAmt='2', markPrice='150', entryPrice='140', unRealizedProfit='20',
                              liquidationPrice='70', leverage='3', positionSide='BOTH')]
             if path.endswith('/income'):
-                kinds.append(params['incomeType'])
-                return [dict(income='-1.5', asset='USDT')] if params['incomeType'] == 'SPECIAL_FUNDING_FEE' else []
+                kinds.append(params)
+                return [dict(incomeType='SPECIAL_FUNDING_FEE', tranId=1, income='-1.5', asset='USDT', time=2),
+                        dict(incomeType='TRANSFER', tranId=1, income='500', asset='USDT', time=2)]
             return []
         a.call = call
         s = a.snapshot(1)
-        self.assertIn('SPECIAL_FUNDING_FEE', kinds)
+        self.assertEqual(kinds, [{'startTime': 1000, 'limit': 1000}], 'all income types, no page/enum parameters')
         self.assertEqual((s['realized'], s['positions'][0]['symbol'], s['positions'][0]['notional']), (-1.5, 'NVDA', 300))
 
     def test_binance_signs_exactly_the_percent_encoded_han_symbol_it_sends(self):
@@ -426,17 +427,17 @@ class AdapterTests(unittest.TestCase):
                              orderType='STOP_MARKET', clientAlgoId='shx', createTime=1)]
             if path.endswith('/income'):
                 income_calls.append(params)
-                if params['incomeType'] != 'REALIZED_PNL':
-                    return []
                 if params['startTime'] == 0:  # full page, last row repeats at the boundary
-                    return [dict(tranId=i, income='-1', asset='USDT', time=i // 2) for i in range(1000)]
-                return [dict(tranId=999, income='-1', asset='USDT', time=499), dict(tranId=1000, income='-1', asset='USDT', time=500)]
+                    return [dict(incomeType='REALIZED_PNL', tranId=i, income='-1', asset='USDT', time=i // 2) for i in range(1000)]
+                return [dict(incomeType='REALIZED_PNL', tranId=999, income='-1', asset='USDT', time=499),
+                        dict(incomeType='REALIZED_PNL', tranId=1000, income='-1', asset='USDT', time=500)]
             raise AssertionError(path)
         a.call = call
         s = a.snapshot(0)
         self.assertEqual((s['equity'], s['availableBalance'], s['realized']), (1200, 800, -1001))
         self.assertEqual(income_calls[1]['startTime'], 499)
         self.assertNotIn('page', income_calls[0])
+        self.assertNotIn('incomeType', income_calls[0])
         self.assertEqual(s['positions'][0]['side'], 'short')
         self.assertEqual((s['orders'][0]['id'], s['orders'][0]['price']), ('algo:8', 2200))
         self.assertTrue(s['orders'][0]['reduceOnly'])
@@ -454,6 +455,28 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(calls[1][1], {'symbol': 'ETHUSDT', 'orderId': '99'})
         a.call = lambda *args: (_ for _ in ()).throw(ExchangeFailure(-2013))
         self.assertIsNone(a.query('ETH', 'shx', trigger=True))
+
+    def test_portfolio_income_counts_every_pnl_type_and_never_transfers(self):
+        a = BinancePortfolio('fake', 'fake')
+        pages = {
+            0: [dict(incomeType='TRANSFER', tranId=7, income='1000', asset='USDT', time=1),
+                dict(incomeType='TRANSFER', tranId=8, income='5', asset='BNB', time=1),  # excluded type: asset irrelevant
+                dict(incomeType='WELCOME_BONUS', tranId=9, income='50', asset='USDT', time=2),
+                dict(incomeType='COMMISSION_REBATE', tranId=10, income='3', asset='USDT', time=2),
+                dict(incomeType='REALIZED_PNL', tranId=7, income='-199', asset='USDT', time=3),   # same tranId, other type
+                dict(incomeType='SPECIAL_FUNDING_FEE', tranId=1, income='-2', asset='USDT', time=4)]
+               + [dict(incomeType='FUNDING_FEE', tranId=100 + i, income='0', asset='USDT', time=5) for i in range(994)],
+            5: [dict(incomeType='FUNDING_FEE', tranId=1093, income='0', asset='USDT', time=5),  # boundary repeat
+                dict(incomeType='INSURANCE_CLEAR', tranId=2, income='-1', asset='USDT', time=6)],
+        }
+        a.call = lambda method, path, params: pages[params['startTime']] if path == '/papi/v1/um/income' else self.fail(path)
+        self.assertEqual(a.income(0), -202)
+        a.call = lambda method, path, params: [dict(incomeType='COMMISSION', tranId=1, income='-1', asset='BNB', time=1)]
+        with self.assertRaises(TradeError):
+            a.income(0)  # a PnL row in another asset cannot be valued
+        a.call = lambda method, path, params: [dict(incomeType='COMMISSION', tranId=i, income='0', asset='USDT', time=1) for i in range(1000)]
+        with self.assertRaises(TradeError):
+            a.income(1)  # a full page inside one millisecond cannot prove completeness
 
     def test_portfolio_config_requires_mainnet(self):
         env = dict(BINANCE_TRADE_API_KEY='k', BINANCE_TRADE_API_SECRET='s', BINANCE_TRADE_ACCOUNT='portfolio')

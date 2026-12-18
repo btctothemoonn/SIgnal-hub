@@ -273,6 +273,43 @@ class EngineTests(unittest.TestCase):
         result = self.engine.place(self.request(clientOrderId='hl-close-1', venue='hyperliquid', side='sell', reduceOnly=True))
         self.assertEqual((result['status'], self.b.sent[-1]['reduceOnly']), ('filled', True))
 
+    def test_portfolio_first_read_of_day_counts_dividend_funding_despite_profit(self):
+        from trader.adapters import BinancePortfolio
+        day_start_ms = int(self.engine.day()[1] * 1000)
+        a = BinancePortfolio('fake', 'fake')
+        a.public = lambda path, params=None: (dict(symbols=[dict(symbol='NVDAUSDT', contractType='TRADIFI_PERPETUAL', status='TRADING',
+            quoteAsset='USDT', marginAsset='USDT', filters=[dict(filterType='LOT_SIZE', stepSize='.01', minQty='.01', maxQty='1000'),
+            dict(filterType='PRICE_FILTER', tickSize='.01'), dict(filterType='MIN_NOTIONAL', notional='5')])])
+            if path.endswith('exchangeInfo') else dict(markPrice='100'))
+        incomes = []
+        def call(method, path, params=None):
+            if path == '/papi/v1/account':
+                return dict(accountEquity='4800', totalAvailableBalance='4000')
+            if path.endswith('/dual'):
+                return dict(dualSidePosition=False)
+            if path.endswith('/positionRisk'):  # an open profit must not offset today's losses
+                return [dict(symbol='NVDAUSDT', positionAmt='1', markPrice='150', entryPrice='100', unRealizedProfit='50',
+                             liquidationPrice='0', leverage='3', positionSide='BOTH')]
+            if path.endswith('/income'):
+                incomes.append(params)
+                self.assertGreaterEqual(params['startTime'], day_start_ms, 'never reads yesterday')
+                return [dict(incomeType='REALIZED_PNL', tranId=1, income='-199', asset='USDT', time=day_start_ms + 1),
+                        dict(incomeType='SPECIAL_FUNDING_FEE', tranId=1, income='-2', asset='USDT', time=day_start_ms + 2),
+                        dict(incomeType='TRANSFER', tranId=2, income='300', asset='USDT', time=day_start_ms + 3)]
+            if 'open' in path.lower():
+                return []
+            raise AssertionError(path)
+        a.call = call
+        engine = Engine(Path(self.tmp.name) / 'pm.sqlite', {'binance': a}, enabled=True, mode='live', clock=lambda: self.now)
+        try:
+            with self.assertRaises(TradeError) as caught:
+                engine.place(self.request(symbol='NVDA', notional=50))
+            self.assertIn('Daily loss', str(caught.exception))
+            self.assertEqual(engine.db.execute('SELECT loss FROM daily').fetchone()[0], 201)
+            self.assertNotIn('incomeType', incomes[0])
+        finally:
+            engine.close()
+
     def test_leverage_ceiling_is_ten(self):
         path = Path(self.tmp.name) / 'ceiling.sqlite'
         engine = Engine(path, {}, limits=dict(maxLeverage=10))

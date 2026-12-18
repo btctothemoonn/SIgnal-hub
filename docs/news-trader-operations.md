@@ -59,7 +59,8 @@ Binance Portfolio Margin (unified) account: set `BINANCE_TRADE_ACCOUNT=portfolio
 Signed UM calls go to `papi.binance.com` (`/papi/v1/um/*`, SL/TP via `/papi/v1/um/algo/*`);
 market data stays on fapi. PM positions are always cross-margined, so the isolated step is
 skipped; one-way mode, leverage and every engine limit still apply. Equity/daily loss use
-the unified account equity, so keep only USDT/USDC in that account.
+the unified account equity, so keep only USDT/USDC in that account. Cross margin on PM is an
+accepted pre-existing exception (isolated margin is enforced on fapi and Hyperliquid only).
 Hyperliquid: authorized API/agent wallet private key plus the **trading account**
 address, not the agent address. Mainnet/testnet authorizations are separate.
 Only native perpetual symbols are supported (e.g. `1000PEPE` on Binance, `kPEPE`
@@ -103,8 +104,12 @@ accepted; there is no trading-session logic, so a weekend commodity rejection is
 as the exchange's reason. Before the first TradFi order the account owner must sign the
 TradFi-Perps agreement in the Binance App (`POST /fapi/v1/stock/contract`,
 `POST /papi/v1/um/stock/contract`); the trader never signs it and maps the rejection to
-「需先在币安 App 签署美股合约（TradFi）协议」. Daily PnL on fapi also counts
-`SPECIAL_FUNDING_FEE` (TradFi dividend funding). Exchange rejections are shown in Chinese;
+「需先在币安 App 签署美股合约（TradFi）协议」. Daily realized PnL (fapi and papi) reads
+every income row since Beijing midnight without an `incomeType` filter (no enum value is
+forced on either endpoint), walks `startTime` because neither endpoint pages, dedupes by
+`(incomeType, tranId)`, and counts only `REALIZED_PNL`, `COMMISSION`, `FUNDING_FEE`,
+`SPECIAL_FUNDING_FEE` (TradFi dividend funding), `INSURANCE_CLEAR` and `DELIVERED_SETTELMENT`.
+Transfers, bonuses and rebates are excluded, so they cannot offset a loss. Exchange rejections are shown in Chinese;
 unknown codes show the code plus the exchange reason reduced to plain printable text.
 Han-named Binance perpetuals (e.g. `龙虾USDT`, `币安人生USDT`) are accepted on Binance only. Signed
 requests UTF-8 percent-encode the query once and sign exactly that string (Binance change log
