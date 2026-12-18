@@ -26,7 +26,7 @@ import { readHoldingMonitorHealth } from "./holding-monitor-store.ts";
 import { HOLDING_NEWS_STALE_MS, holdingNewsSourceError } from "./holding-news-health.ts";
 import { AUTO_UPDATE_UNIT, EQN_NEWS_UNIT } from "./system-health-systemd.ts";
 import { summarizeOpsHealth } from "./system-health-ops.ts";
-import { ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
+import { findKnownHistoryGap, ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
 
 type EnvLike = Record<string, string | undefined>;
 type AlphaSummaryAudience = "signals";
@@ -280,6 +280,7 @@ type XOwnedCoverageHealthInput = {
     structuralIsolated?: boolean;
     unavailableSinceAt?: string | null;
     unavailableReason?: string | null;
+    historyGapFromAt?: string | null;
     historyGapThroughAt?: string | null;
     replyCoverageComplete?: boolean | null;
     subscriberContentExcluded?: number;
@@ -327,7 +328,8 @@ export function summarizeXOwnedReaderCoverage({
   const coolingSet = new Set(cooling);
   const failedCount = assigned.filter(account => !coolingSet.has(account) && ["error", "paused", "failed"].includes(account.status)).length;
   const structuralCount = assigned.filter(ownedCoverageStructural).length;
-  const historyGapCount = assigned.filter(account => account.historyGapThroughAt).length;
+  const historyGapCount = assigned.filter(account => account.historyGapThroughAt &&
+    !findKnownHistoryGap(account.username, account.historyGapFromAt, account.historyGapThroughAt)).length;
   const incompleteCount = assigned.filter(account => account.status === "incomplete" && !ownedCoverageStructural(account)).length;
   const replyIncomplete = assigned.filter(account => account.replyCoverageComplete !== true).length;
   const subscriberContentExcluded = assigned.reduce((sum, account) => sum + Math.max(0, account.subscriberContentExcluded || 0), 0);

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { getXPipelineDb } from "./x-pipeline-store.ts";
-import { getXOwnedReaderConfig, normalizeXOwnedUsername, selectXOwnedReaderAccounts, X_OWNED_STRUCTURAL_RETRY_MS, type XOwnedReaderConfig, type XOwnedReaderEnv } from "./x-owned-reader-config.ts";
+import { findKnownHistoryGap, getXOwnedReaderConfig, normalizeXOwnedUsername, selectXOwnedReaderAccounts, X_OWNED_STRUCTURAL_RETRY_MS, type XOwnedReaderConfig, type XOwnedReaderEnv } from "./x-owned-reader-config.ts";
 import { get985Promotions, get985AuditSnapshot } from "./x-985-audit.ts";
 import { xOwnedReaderCheckRounds, xOwnedReaderStaleAfterForRounds } from "./x-owned-reader-activity.ts";
 import { get985FailoverStatus } from './x-985-failover.ts';
@@ -261,6 +261,7 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
     const route=owned.has(key) ? "owned-reader" : "monitor985";
     const evidence=monitorEvidence(key,db);
     const state=getXOwnedReaderAccountState(key,db);
+    const knownGap = findKnownHistoryGap(key, state?.historyGapFromAt, state?.historyGapThroughAt);
     const checkedMs=state?.lastSuccessfulCheckAt ? Date.parse(state.lastSuccessfulCheckAt) : NaN;
     const throughMs=state?.coveredThroughAt ? Date.parse(state.coveredThroughAt) : NaN;
     const invalidTimestamp=Boolean((state?.lastSuccessfulCheckAt && (!Number.isFinite(checkedMs) || checkedMs>nowMs+60_000)) ||
@@ -281,6 +282,9 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
     let lastIngestedAt=state?.lastIngestedAt || null;
     if (!lastIngestedAt && tableExists(db,"x_feed")) lastIngestedAt=text((db.prepare("select max(inserted_at) as inserted_at from x_feed where account_username_key=?").get(key) as Row)?.inserted_at);
     return [{username,route,unavailable,
+      historyGapAcknowledged: Boolean(knownGap),
+      historyGapAcknowledgedOn: knownGap?.acknowledgedOn ?? null,
+      historyGapAcknowledgmentReason: knownGap?.reason ?? null,
       unavailableReason:state?.unavailableReason ?? null, unavailableSinceAt:state?.unavailableSinceAt ?? null,
       temporaryCollector:route==='monitor985' && failover.active ? 'owned-reader' : null,routeReason:routeReason(key,route==='owned-reader',db),audit:get985AuditSnapshot(key,db),...evidence,checkRounds,bootstrapFromAt:state?.bootstrapFromAt || null,pendingThroughAt:state?.pendingThroughAt || null,coveredThroughAt:state?.coveredThroughAt || null,historyGapFromAt:state?.historyGapFromAt ?? null,historyGapThroughAt:state?.historyGapThroughAt ?? null,lastAttemptAt:state?.lastAttemptAt || null,lastSuccessfulCheckAt:state?.lastSuccessfulCheckAt || null,lastIngestedAt,checkAgeMs,stale,cooling,structuralIncomplete,structuralIsolated,status:paused ? "paused" : invalidTimestamp ? "error" : state?.status || (route === "owned-reader" ? "starting" : "primary"),reason:paused ? config.enabled ? pause?.reason || "session_cooldown" : "disabled" : invalidTimestamp ? "invalid_check_timestamp" : state?.reason || (route === "owned-reader" ? "never_checked" : null),nextRetryAt:pauseActive && !unavailable ? pause?.nextRetryAt || null : state?.nextRetryAt || null,lastIncompleteReason:state?.lastIncompleteReason ?? null,incompleteCount:state?.incompleteCount || 0,coverageKind:state?.coverageKind || null,replyCoverageComplete:state?.replyCoverageComplete ?? null,replyReason:state?.replyReason || null,subscriberContentExcluded:state?.subscriberContentExcluded || 0,subscriberExcludedTweetIds:state?.subscriberExcludedTweetIds || []}];
   });

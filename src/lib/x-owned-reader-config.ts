@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import gaps from "../../config/x-owned-reader-known-gaps.json" with { type: "json" };
 
 export const X_OWNED_READER_DEFAULT_USERNAMES = [
   "hzzzz666", "photoncap", "woody168888", "fi56622380", "chaoxiangooo", "1kbxx", "fffffiyes_yu",
@@ -31,6 +32,23 @@ export function normalizeXOwnedUsername(value: unknown): string {
   if (typeof value !== "string") return "";
   const username = value.trim().replace(/^@+/, "");
   return /^[A-Za-z0-9_]{1,15}$/.test(username) ? username.toLowerCase() : "";
+}
+
+type KnownHistoryGap = {
+  username: string;
+  historyGapFromAt: string;
+  historyGapThroughAt: string;
+  acknowledgedOn: string;
+  reason: string;
+};
+
+const knownGaps: readonly KnownHistoryGap[] = gaps;
+
+export function findKnownHistoryGap(username: string, fromAt?: string | null, throughAt?: string | null) {
+  if (!fromAt || !throughAt) return;
+  const key = normalizeXOwnedUsername(username);
+  return knownGaps.find(gap => gap.username === key &&
+    gap.historyGapFromAt === fromAt && gap.historyGapThroughAt === throughAt);
 }
 
 function positive(raw: string | undefined, fallback: number) {
