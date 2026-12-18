@@ -1,5 +1,6 @@
 
 import { existsSync } from "node:fs";
+import WebSocket from "ws";
 import {
   get6551TwitterToken,
   get6551TwitterWebSocketUrl,
@@ -8,7 +9,8 @@ import {
 import { loadRuntimeConfig } from "../src/lib/runtime-config.ts";
 import { getXPipelineConfiguredAccounts } from "../src/lib/x-pipeline-accounts.ts";
 import { getXPipelineConfig, isX6551WsEnabled } from "../src/lib/x-pipeline-config.ts";
-import { setXPipelineHealth, upsertXPipelineRealtimeUpdate } from "../src/lib/x-pipeline-store.ts";
+import { readX6551State, X_6551_SCOPE } from "../src/lib/x-6551-health.ts";
+import { getXPipelineHealth, setXPipelineHealth, upsertXPipelineRealtimeUpdate } from "../src/lib/x-pipeline-store.ts";
 import { backfillMissingXTranslations } from "../src/lib/x-translation-backfill.ts";
 
 const MAX_RECONNECT_MS = 60_000;
@@ -39,8 +41,24 @@ function log(event, fields = {}) {
   console.log(JSON.stringify({ at: new Date().toISOString(), event, ...fields }));
 }
 
-function markHealth(status, detail) {
-  setXPipelineHealth({ scope: "6551-wss", status, detail });
+let health;
+function markHealth(status, httpStatus = null, closeCode = null) {
+  health ??= readX6551State(getXPipelineHealth(X_6551_SCOPE));
+  const now = new Date().toISOString();
+  if (status === "live") {
+    health.lastReceivedAt = now;
+    health.disconnectedSince = null;
+  } else {
+    // Neither retries nor a subscription acknowledgement prove data is flowing.
+    health.disconnectedSince ??= now;
+    if (status === "subscribed") health.lastSubscribedAt = now;
+    if (status === "closed") {
+      health.lastFailureAt = now;
+      health.httpStatus = httpStatus;
+      health.closeCode = closeCode;
+    }
+  }
+  setXPipelineHealth({ scope: X_6551_SCOPE, status, detail: JSON.stringify(health) });
 }
 
 function scheduleReconnect(url) {
@@ -50,9 +68,16 @@ function scheduleReconnect(url) {
 }
 
 function connectUpstream(url) {
-  markHealth("connecting", "connecting to 6551 websocket");
+  markHealth("connecting");
   const socket = new WebSocket(url);
   activeSocket = socket;
+  let httpStatus = null;
+  socket.once("unexpected-response", (_request, response) => {
+    // ws leaves the handshake open when this listener is installed. Abort it
+    // and let the normal close path schedule exactly one retry.
+    httpStatus = response.statusCode;
+    socket.terminate();
+  });
   let subscribed = false;
   let waitingForPong = false;
   let heartbeat;
@@ -70,6 +95,7 @@ function connectUpstream(url) {
     if (stopping || typeof data !== "string") return;
     if (data === "pong") {
       waitingForPong = false;
+      if (subscribed) markHealth("live");
       return;
     }
 
@@ -84,7 +110,7 @@ function connectUpstream(url) {
         subscribed = true;
         reconnectAttempts = 0;
         clearTimeout(deadline);
-        markHealth("subscribed", "6551 twitter.subscribe active");
+        markHealth("subscribed");
         log("x_6551_subscribed");
         if (once) {
           socket.close(1000, "subscription verified");
@@ -105,6 +131,7 @@ function connectUpstream(url) {
       if (!subscribed || once || payload?.method !== "twitter.event") return;
       const update = normalize6551PushedTweet(payload.params);
       if (!update) return;
+      markHealth("live");
       const runtime = await loadRuntimeConfig();
       const allowed = getXPipelineConfiguredAccounts(runtime).some(
         ({ username }) => username.toLowerCase() === update.account.toLowerCase(),
@@ -113,7 +140,6 @@ function connectUpstream(url) {
       upsertXPipelineRealtimeUpdate(update);
       if (pendingTranslations.size < 512) pendingTranslations.add(update.feedItem.id);
       drainTranslations();
-      markHealth("live", "received a tweet from 6551");
       log("x_6551_tweet_observed", { id: update.feedItem.id, eventType: update.eventType });
     } catch {
       // Error objects and close reasons can contain the token-bearing URL or raw payload.
@@ -128,8 +154,8 @@ function connectUpstream(url) {
     activeSocket = undefined;
     if (stopping) return;
     if (once && subscribed) return;
-    markHealth("closed", "6551 websocket closed, code=" + code);
-    log("x_6551_websocket_closed", { code });
+    markHealth("closed", httpStatus, code);
+    log("x_6551_websocket_closed", { code, httpStatus });
     if (once) process.exitCode = 1;
     else scheduleReconnect(url);
   });

@@ -1570,6 +1570,18 @@ export function getXPipelineSnapshot(
   };
 }
 
+// A 6551 connection attempt also refreshes x_health. Look for independent
+// collection evidence before claiming that a fallback is supplying tweets.
+export function hasRecentXFallback(since: string, db = getXPipelineDb()) {
+  const collector = getXPipelineHealth("collector", db);
+  if (collector?.status === "live" && collector.updatedAt >= since) return true;
+  return Boolean(db.prepare(`
+    select 1 from x_feed_observations
+    where source in ('owned-reader', 'monitor985') and last_seen_at >= ?
+    order by rowid desc limit 1
+  `).get(since));
+}
+
 export function getXPipelineLatestUpdatedAt(db = getXPipelineDb()) {
   const row = db
     .prepare(

@@ -13,9 +13,13 @@ import {
   getTelegramPipelineSnapshot,
 } from "./telegram-pipeline-store.ts";
 import {
+  getXPipelineHealth,
   getXPipelineLatestUpdatedAt,
   getXPipelineSnapshot,
+  hasRecentXFallback,
 } from "./x-pipeline-store.ts";
+import { isX6551WsEnabled } from "./x-pipeline-config.ts";
+import { summarizeX6551, X_6551_SCOPE } from "./x-6551-health.ts";
 import { getSignalHubSystemdServiceLabel, isSignalHubServiceEnabled } from "./signal-hub-services.ts";
 import { isPushHeartbeatStale, readWebPushDiagnostics } from "./web-push-diagnostics.ts";
 import { getWebPushConfig } from "./web-push-config.ts";
@@ -236,7 +240,15 @@ function telegramHealthItem(now: Date): SystemHealthItem {
   }
 }
 
-function xHealthItem(now: Date): SystemHealthItem {
+function x6551HealthItem(now: Date): SystemHealthItem {
+  try {
+    return summarizeX6551(getXPipelineHealth(X_6551_SCOPE), now);
+  } catch {
+    return healthErrorItem("x-6551-wss", "X 6551 实时通道", "无法读取 6551 通道状态");
+  }
+}
+
+function xHealthItem(now: Date, realtime: SystemHealthItem | null): SystemHealthItem {
   try {
     const snapshot = getXPipelineSnapshot(0);
     const updatedAt = getXPipelineLatestUpdatedAt();
@@ -247,13 +259,18 @@ function xHealthItem(now: Date): SystemHealthItem {
       : stale || !snapshot.isConnected
         ? "warning"
         : "ok";
+    const summary = snapshot.errors[0] ||
+      `${snapshot.watchAccounts.length} accounts · ${snapshot.status} · ${ageLabel(updatedAt, now)}`;
+    let detail = summary;
+    if (realtime?.updatedAt && realtime.status !== "ok") {
+      const fallback = hasRecentXFallback(new Date(now.getTime() - DEFAULT_STALE_MS.x).toISOString());
+      detail = `${summary} · 6551 断线，${fallback ? "正由自有读者/985 补采" : "暂无近期补采记录"}`;
+    }
     return {
       id: "x",
       label: "X 采集",
       status,
-      detail:
-        snapshot.errors[0] ||
-        `${snapshot.watchAccounts.length} accounts · ${snapshot.status} · ${ageLabel(updatedAt, now)}`,
+      detail,
       updatedAt,
       stale,
       meta: {
@@ -641,9 +658,11 @@ export async function getSystemHealthSnapshot({
   }
   const eqn = serviceStates.find(service => service.name === EQN_NEWS_UNIT);
   const autoUpdate = serviceStates.find(service => service.name === AUTO_UPDATE_UNIT);
+  const realtime = isX6551WsEnabled(env) ? x6551HealthItem(now) : null;
   const items: SystemHealthItem[] = [
     telegramHealthItem(now),
-    xHealthItem(now),
+    xHealthItem(now, realtime),
+    ...(realtime ? [realtime] : []),
     ...(ownedReader ? [ownedReader] : []),
     summaryHealthItem({ audience: "signals", label: "AI 总结(信号)", env, now }),
     tigerHealthItem(env, now),
