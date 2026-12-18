@@ -1,5 +1,5 @@
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import gaps from "../../config/x-owned-reader-known-gaps.json" with { type: "json" };
 
 export const X_OWNED_READER_DEFAULT_USERNAMES = [
   "hzzzz666", "photoncap", "woody168888", "fi56622380", "chaoxiangooo", "1kbxx", "fffffiyes_yu",
@@ -42,11 +42,40 @@ type KnownHistoryGap = {
   reason: string;
 };
 
-const knownGaps: readonly KnownHistoryGap[] = gaps;
+function isUtcTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 24) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+function parseKnownHistoryGaps(value: unknown): KnownHistoryGap[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((gap): gap is KnownHistoryGap => {
+    if (!gap || typeof gap !== "object" || Array.isArray(gap)) return false;
+    const { username, historyGapFromAt, historyGapThroughAt, acknowledgedOn, reason } = gap;
+    return username !== "" && normalizeXOwnedUsername(username) === username &&
+      isUtcTimestamp(historyGapFromAt) && isUtcTimestamp(historyGapThroughAt) &&
+      historyGapFromAt < historyGapThroughAt &&
+      typeof acknowledgedOn === "string" && isUtcTimestamp(`${acknowledgedOn}T00:00:00.000Z`) &&
+      typeof reason === "string" && reason.trim().length > 0;
+  });
+}
+
+export function loadKnownHistoryGaps(path: string): KnownHistoryGap[] {
+  try {
+    return parseKnownHistoryGaps(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    // An unreadable acknowledgement list must leave every gap eligible for alerts.
+    return [];
+  }
+}
+
+const knownGaps = loadKnownHistoryGaps(resolve(process.cwd(), "config", "x-owned-reader-known-gaps.json"));
 
 export function findKnownHistoryGap(username: string, fromAt?: string | null, throughAt?: string | null) {
   if (!fromAt || !throughAt) return;
   const key = normalizeXOwnedUsername(username);
+  if (!key) return;
   return knownGaps.find(gap => gap.username === key &&
     gap.historyGapFromAt === fromAt && gap.historyGapThroughAt === throughAt);
 }

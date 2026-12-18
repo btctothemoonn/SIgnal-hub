@@ -89,7 +89,7 @@ X 明确返回目标作者 `UserUnavailable`、受保护、停用或不存在时
 
 长期冻结的自有采集窗口超出48小时回补范围后，会重新从最近48小时开始，不再重复扫描已不可达的旧窗口。旧检查点不会被当作完成；覆盖接口返回 `historyGapFromAt` / `historyGapThroughAt`，系统健康继续提示尚未确认的历史缺口。新窗口验证成功也不会删除缺口或历史推文。旧窗口的结构隔离不阻挡新窗口的首次尝试；新窗口仍解析失败时照常计数和隔离。
 
-**确认或撤销「已知、不补」**。经批准放弃回补后，在 `config/x-owned-reader-known-gaps.json` 增加一条记录。填写小写用户名 `username`（去掉 `@`），从 `/api/x/coverage` 原样复制 `historyGapFromAt` 和 `historyGapThroughAt`（UTC，保留毫秒），并注明确认日期 `acknowledgedOn`（北京时间 YYYY-MM-DD）和原因 `reason`。撤销时删除对应条目，全部撤销则保留 `[]`。两种变更都随代码发布生效。
+**确认或撤销「已知、不补」**。经批准放弃回补后，在 `config/x-owned-reader-known-gaps.json` 增加一条记录。填写小写用户名 `username`（去掉 `@`），从 `/api/x/coverage` 原样复制 `historyGapFromAt` 和 `historyGapThroughAt`（UTC，保留毫秒），并注明确认日期 `acknowledgedOn`（北京时间 YYYY-MM-DD）和原因 `reason`。撤销时删除对应条目，全部撤销则保留 `[]`。两种变更都随代码发布生效。配置缺失、无法读取、JSON 语法错误或根节点不是数组时，服务仍可启动，所有缺口按未确认处理。数组内只忽略非法条目，对应缺口按原规则继续告警。
 
 作者和起止时间完全匹配时，覆盖接口保留原区间，返回 `historyGapAcknowledged=true`、`historyGapAcknowledgedOn` 和 `historyGapAcknowledgmentReason`。系统健康只从 `historyGapCount` 排除该段。撤销确认或任一端点变化后，缺口按原规则告警。确认不改数据库、检查点、回补或其他告警规则。
 
