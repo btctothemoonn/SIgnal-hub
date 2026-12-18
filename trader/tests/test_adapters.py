@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from trader.adapters import Binance, BinancePortfolio, Hyperliquid, ExchangeFailure, hl_tick, configured_adapters
+from trader.adapters import Binance, BinancePortfolio, Hyperliquid, ExchangeFailure, hl_tick, configured_adapters, http_json
 from trader.core import TradeError
 
 
@@ -39,12 +39,89 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(TradeError):
             a.prepare('1000PEPE', 3)
 
-    def test_binance_error_mapping_never_uses_raw_exchange_text(self):
+    def test_binance_error_mapping_is_chinese_and_sanitized(self):
         self.assertNotIn('secret', str(ExchangeFailure(-2015)))
+        self.assertEqual(str(ExchangeFailure(-2019, 'Margin is insufficient.')), '保证金不足')
+        self.assertEqual(str(ExchangeFailure()), '交易所暂时无法连接或拒绝了请求')
+        # Unknown codes keep the exchange reason, reduced to plain printable text.
+        self.assertEqual(str(ExchangeFailure(-4999, 'Market is <b>closed</b>.\n\x00')), '交易所拒单（-4999）：Market is bclosed/b.')
+        self.assertLessEqual(len(str(ExchangeFailure(-4999, 'x' * 500))), 140)
         a = Binance('fake', 'fake')
         a.call = lambda *args: (_ for _ in ()).throw(ExchangeFailure(-1007))
         with self.assertRaises(ExchangeFailure):
             a.submit(dict(symbol='BTC', side='buy', qty='1', price='100', reduceOnly=False, tif='IOC', cid='sh1'))
+
+    def test_tradfi_agreement_rejection_is_explained_never_signed(self):
+        hint = '需先在币安 App 签署美股合约（TradFi）协议'
+        self.assertEqual(str(ExchangeFailure(-4411)), hint)
+        self.assertEqual(str(ExchangeFailure(-9000, 'Please sign TradFi-Perps agreement contract')), hint)
+        for adapter in (Binance('fake', 'fake'), BinancePortfolio('fake', 'fake')):
+            calls = []
+            def call(method, path, params=None):
+                calls.append(path)
+                raise ExchangeFailure(-4411, 'Please sign TradFi-Perps agreement contract')
+            adapter.call = call
+            result = adapter.submit(dict(symbol='NVDA', side='buy', qty='1', price='100', reduceOnly=False, tif='IOC', cid='sh1'))
+            self.assertEqual((result['status'], result['warning']), ('rejected', hint))
+            self.assertFalse(any('stock/contract' in p for p in calls), 'the agreement is never signed for the owner')
+        with patch('trader.adapters.urllib.request.OpenerDirector.open') as opened:
+            import io, urllib.error
+            opened.side_effect = urllib.error.HTTPError('u', 400, 'bad', {}, io.BytesIO(b'{"code":-4411,"msg":"Please sign TradFi-Perps agreement contract"}'))
+            with self.assertRaises(ExchangeFailure) as caught:
+                http_json('https://fapi.binance.com/fapi/v1/leverage')
+            self.assertEqual(str(caught.exception), hint)
+
+    def test_binance_tradfi_contracts_trade_like_perpetuals(self):
+        filters = [dict(filterType='LOT_SIZE', stepSize='.001', minQty='.001', maxQty='1000'),
+                   dict(filterType='PRICE_FILTER', tickSize='.01'), dict(filterType='MIN_NOTIONAL', notional='5')]
+        row = lambda symbol, kind, status='TRADING', quote='USDT': dict(symbol=symbol + quote, contractType=kind, status=status,
+            quoteAsset=quote, marginAsset=quote, filters=filters)
+        info = dict(symbols=[row('BTC', 'PERPETUAL'), row('NVDA', 'TRADIFI_PERPETUAL'), row('XAU', 'TRADIFI_PERPETUAL'),
+                             row('CL', 'TRADIFI_PERPETUAL'), row('ANTHROPIC', 'TRADIFI_PERPETUAL', 'SETTLING'),
+                             row('XAG', 'TRADIFI_PERPETUAL', quote='USDC'), row('BTC', 'CURRENT_QUARTER', quote='USDT_251226')])
+        for adapter in (Binance('fake', 'fake'), BinancePortfolio('fake', 'fake')):
+            adapter.public = lambda *_: info
+            for symbol in ('NVDA', 'XAU', 'CL', 'nvda'):
+                meta = adapter.metadata(symbol)
+                self.assertEqual((meta.symbol, meta.step, meta.tick, meta.max_leverage), (symbol.upper(), '.001', '.01', 10))
+            for symbol in ('ANTHROPIC', 'XAG'):  # not TRADING / not USDT-margined
+                with self.assertRaises(TradeError):
+                    adapter.metadata(symbol)
+        # Every USDⓈ-M write path is symbol-agnostic: TradFi pairs reach the same endpoints.
+        for adapter, prefix in ((Binance('fake', 'fake'), '/fapi/v1/'), (BinancePortfolio('fake', 'fake'), '/papi/v1/um/')):
+            calls = []
+            def call(method, path, params=None):
+                calls.append((method, path, params))
+                return dict(algoId=3) if 'algo' in path else dict(orderId=4, status='NEW', executedQty='0')
+            adapter.call = call
+            adapter.submit(dict(cid='sh1', symbol='XAU', side='sell', qty='.01', price='4000', reduceOnly=False, tif='GTC'))
+            adapter.submit(dict(cid='sh2', symbol='XAU', side='buy', qty='.01', price='4100', reduceOnly=True, tif='GTC', trigger='sl'))
+            adapter.cancel('XAU', '4')
+            self.assertTrue(all(c[1].startswith(prefix) for c in calls))
+            self.assertEqual([c[2]['symbol'] for c in calls[:3:2]], ['XAUUSDT', 'XAUUSDT'])
+            self.assertEqual(calls[1][2]['symbol'], 'XAUUSDT')
+
+    def test_binance_snapshot_counts_tradfi_dividend_funding(self):
+        a = Binance('fake', 'fake')
+        kinds = []
+        def call(method, path, params=None):
+            if path.endswith('/account'):
+                return dict(totalMarginBalance='1000', availableBalance='900')
+            if path.endswith('/dual'):
+                return dict(dualSidePosition=False)
+            if path.endswith('/multiAssetsMargin'):
+                return dict(multiAssetsMargin=False)
+            if path.endswith('/positionRisk'):
+                return [dict(symbol='NVDAUSDT', positionAmt='2', markPrice='150', entryPrice='140', unRealizedProfit='20',
+                             liquidationPrice='70', leverage='3', positionSide='BOTH')]
+            if path.endswith('/income'):
+                kinds.append(params['incomeType'])
+                return [dict(income='-1.5', asset='USDT')] if params['incomeType'] == 'SPECIAL_FUNDING_FEE' else []
+            return []
+        a.call = call
+        s = a.snapshot(1)
+        self.assertIn('SPECIAL_FUNDING_FEE', kinds)
+        self.assertEqual((s['realized'], s['positions'][0]['symbol'], s['positions'][0]['notional']), (-1.5, 'NVDA', 300))
 
     def test_hl_funding_uses_pinned_official_sdk_method(self):
         class Info:

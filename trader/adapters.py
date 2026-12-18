@@ -17,12 +17,40 @@ def truth(value):
     return value is True or value == 'true'
 
 
+# Binance rejection codes shown to the owner in Chinese. Codes are from the official USDⓈ-M error
+# page except -4411 (TradFi-Perps agreement), which Binance returns as "Please sign TradFi-Perps
+# agreement contract" but does not list there; the message match below covers both.
+BINANCE_REJECTIONS = {
+    -1022: '交易所签名校验失败', -1111: '价格或数量精度不符合交易所要求', -1121: '交易所不认识这个合约',
+    -1122: '合约当前状态不允许交易', -2015: 'API Key 或 IP 白名单权限被交易所拒绝',
+    -2019: '保证金不足', -2021: '止盈止损触发价会立即触发', -2022: '只减仓订单被拒（没有可减的仓位）',
+    -2027: '超过当前杠杆下允许的最大仓位', -2028: '超过当前杠杆下允许的最大仓位',
+    -4003: '下单数量过小', -4005: '下单数量超过交易所上限', -4140: '合约当前状态不允许开仓（可能休市或暂停）',
+    -4141: '合约已下架', -4164: '低于交易所最小名义价值', -4402: '所在地区不可使用该功能',
+    -4411: '需先在币安 App 签署美股合约（TradFi）协议',
+}
+AGREEMENT = BINANCE_REJECTIONS[-4411]
+
+
+def exchange_text(value, limit=120):
+    """Exchange-provided reason text, reduced to plain printable ASCII so it cannot carry markup."""
+    if not isinstance(value, str):
+        return ''
+    return ''.join(c for c in value if c.isascii() and (c.isalnum() or c in " .,:;'()%-_/=")).strip()[:limit]
+
+
 class ExchangeFailure(TradeError):
-    def __init__(self, code=None):
-        messages = {-2019: 'Insufficient exchange margin', -1111: 'Exchange precision rejected',
-                    -2015: 'Exchange key/IP permissions rejected', -2021: 'Trigger would execute immediately',
-                    -4164: 'Exchange minimum notional rejected'}
-        super().__init__(messages.get(code, 'Exchange request unavailable or rejected'), 502)
+    def __init__(self, code=None, msg=None):
+        reason = exchange_text(msg)
+        if code == -4411 or ('tradfi' in reason.lower() and ('agreement' in reason.lower() or 'sign' in reason.lower())):
+            message = AGREEMENT
+        elif code in BINANCE_REJECTIONS:
+            message = BINANCE_REJECTIONS[code]
+        elif code is not None:
+            message = f'交易所拒单（{code}）' + (f'：{reason}' if reason else '')
+        else:
+            message = '交易所暂时无法连接或拒绝了请求'
+        super().__init__(message, 502)
         self.code = code
 
 
@@ -35,13 +63,13 @@ def http_json(url, data=None, headers=None, method=None):
         with urllib.request.build_opener(NoRedirect).open(request, timeout=8) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        code = None
+        code, msg = None, None
         try:
             body = json.loads(exc.read(32768))
-            code = body.get('code')
+            code, msg = body.get('code'), body.get('msg')
         except Exception:
             pass
-        raise ExchangeFailure(code) from None
+        raise ExchangeFailure(code, msg) from None
     except Exception:
         raise ExchangeFailure() from None
 
@@ -57,6 +85,9 @@ def normalized_binance(row, algo=False):
         price = float(row.get('cumQuote') or 0) / qty
     return dict(id=('algo:' + str(row['algoId'])) if algo else str(row['orderId']), status=state,
                 filled=qty, price=price)
+
+
+BINANCE_CONTRACT_TYPES = ('PERPETUAL', 'TRADIFI_PERPETUAL')
 
 
 class Binance:
@@ -89,15 +120,17 @@ class Binance:
             raise TradeError('Invalid symbol')
         if time.monotonic() - self.metadata_at > 300 or not self.markets:
             info = self.public('/fapi/v1/exchangeInfo')
+            # TRADIFI_PERPETUAL (US equities, gold, oil...) shares the USDⓈ-M order/position API.
+            # No session logic: status TRADING is the only gate; closed-market rejections surface as-is.
             self.markets = {row['symbol']: row for row in info['symbols']
-                            if row['contractType'] == 'PERPETUAL' and row['status'] == 'TRADING'
+                            if row['contractType'] in BINANCE_CONTRACT_TYPES and row['status'] == 'TRADING'
                             and row['quoteAsset'] == 'USDT' and row['marginAsset'] == 'USDT'}
             self.metadata_at = time.monotonic()
         pair = symbol.upper()
         if not pair.endswith('USDT'):
             pair += 'USDT'
         if pair not in self.markets:
-            raise TradeError('No supported Binance USDT perpetual for symbol')
+            raise TradeError('No supported Binance USDT perpetual (crypto or TradFi) for symbol')
         row = self.markets[pair]
         filters = {f['filterType']: f for f in row['filters']}
         lot, tick = filters['LOT_SIZE'], filters['PRICE_FILTER']
@@ -148,7 +181,8 @@ class Binance:
                                   liquidationPrice=float(row['liquidationPrice']) or None, leverage=int(row['leverage'])))
         orders = self.open_orders(self.call('GET', '/fapi/v1/openOrders'), self.call('GET', '/fapi/v1/openAlgoOrders'), marks)
         realized = Decimal(0)
-        for kind in (('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') if include_pnl else ()):
+        # SPECIAL_FUNDING_FEE is the TradFi dividend funding fee (USDⓈ-M change log 2026-09-10).
+        for kind in (('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE', 'SPECIAL_FUNDING_FEE') if include_pnl else ()):
             for page in range(1, 101):
                 rows = self.call('GET', '/fapi/v1/income', {'incomeType': kind, 'startTime': int(since * 1000), 'limit': 1000, 'page': page})
                 if any(r.get('asset', 'USDT') != 'USDT' for r in rows):

@@ -64,6 +64,17 @@ Hyperliquid: authorized API/agent wallet private key plus the **trading account*
 address, not the agent address. Mainnet/testnet authorizations are separate.
 Only native perpetual symbols are supported (e.g. `1000PEPE` on Binance, `kPEPE`
 on HL); no speculative symbol/quantity conversion or HIP-3/spot routing.
+Binance TradFi perpetuals (`contractType=TRADIFI_PERPETUAL`: US equities such as `NVDA`,
+commodities such as `XAU`, `XAG`, `CL`, `BZ`, `NATGAS`) trade through the same USDⓈ-M
+paths (fapi and papi) with the same limits, isolation (fapi), leverage ceiling and
+protections as crypto perpetuals. Only USDT-margined contracts in `TRADING` status are
+accepted; there is no trading-session logic, so a weekend commodity rejection is shown
+as the exchange's reason. Before the first TradFi order the account owner must sign the
+TradFi-Perps agreement in the Binance App (`POST /fapi/v1/stock/contract`,
+`POST /papi/v1/um/stock/contract`); the trader never signs it and maps the rejection to
+「需先在币安 App 签署美股合约（TradFi）协议」. Daily PnL on fapi also counts
+`SPECIAL_FUNDING_FEE` (TradFi dividend funding). Exchange rejections are shown in Chinese;
+unknown codes show the code plus the exchange reason reduced to plain printable text.
 
 1. `python -m unittest discover -s trader/tests -v` and `node --experimental-strip-types --experimental-transform-types src/lib/trade-auth.test.mjs`;
    also run `src/lib/trade-proxy.test.mjs` with those Node flags and `node scripts/trader-tools.test.mjs`.

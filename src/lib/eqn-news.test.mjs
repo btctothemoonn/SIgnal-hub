@@ -124,7 +124,18 @@ try {
   assert.equal(resolveEqnAsset("PEPE", "binance", [{ ...metadata[0], status: "BREAK" }]), null);
   assert.equal(resolveEqnAsset("BTC", "binance", metadata).tradable, true);
   const equity = { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" };
-  assert.deepEqual(resolveEqnAsset("NVDA", "binance", [equity]), { symbol: "NVDA", pair: "NVDAUSDT", multiplier: 1, tradable: false }, "TradFi perpetuals are chart-only");
+  assert.deepEqual(resolveEqnAsset("NVDA", "binance", [equity]), { symbol: "NVDA", pair: "NVDAUSDT", multiplier: 1, tradable: true }, "TradFi perpetuals are tradable");
+  const tradfi = (base) => ({ symbol: `${base}USDT`, baseAsset: base, quoteAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" });
+  const commodities = ["XAU", "XAG", "XPT", "XPD", "COPPER", "CL", "BZ", "NATGAS"].map(tradfi);
+  for (const [name, pair] of [["黄金", "XAUUSDT"], ["GOLD", "XAUUSDT"], ["XAU", "XAUUSDT"], ["白银", "XAGUSDT"], ["SILVER", "XAGUSDT"], ["原油", "CLUSDT"], ["WTI", "CLUSDT"], ["OIL", "CLUSDT"], ["BRENT", "BZUSDT"], ["布油", "BZUSDT"], ["天然气", "NATGASUSDT"], ["NG", "NATGASUSDT"], ["铂金", "XPTUSDT"], ["钯金", "XPDUSDT"], ["铜", "COPPERUSDT"]]) {
+    assert.deepEqual(resolveEqnAsset(name, "binance", commodities), { symbol: name, pair, multiplier: 1, tradable: true }, `${name} resolves to the Binance commodity contract`);
+  }
+  for (const [name, pair] of [["黄金", "xyz:GOLD"], ["XAU", "xyz:GOLD"], ["XAG", "xyz:SILVER"], ["原油", "xyz:CL"], ["BRENT", "xyz:BRENTOIL"], ["天然气", "xyz:NATGAS"], ["XPT", "xyz:PLATINUM"]]) {
+    assert.equal(resolveEqnAsset(name, "hyperliquid", [{ name: "xyz:GOLD" }, { name: "xyz:SILVER" }, { name: "xyz:CL" }, { name: "xyz:BRENTOIL" }, { name: "xyz:NATGAS" }, { name: "xyz:PLATINUM" }]).pair, pair, `${name} resolves to the Hyperliquid xyz commodity`);
+  }
+  assert.equal(resolveEqnAsset("黄金", "binance", [equity]), null, "an alias never invents an unlisted contract");
+  assert.equal(resolveEqnAsset("PAXG", "binance", [{ ...tradfi("XAU") }, { symbol: "PAXGUSDT", baseAsset: "PAXG", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }]).pair, "PAXGUSDT", "gold tokens are not rerouted to the commodity contract");
+  assert.equal(resolveEqnAsset("XAU", "binance", [{ ...tradfi("XAU"), status: "PENDING_TRADING" }]), null, "only TRADING TradFi contracts resolve");
   assert.deepEqual(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "xyz:NVDA" }]), { symbol: "NVDA", pair: "xyz:NVDA", multiplier: 1, tradable: false }, "HIP-3 equity markets are chart-only");
   assert.equal(resolveEqnAsset("NVDA", "hyperliquid", [{ name: "flx:NVDA" }]), null, "only the xyz builder dex is trusted");
   assert.equal(resolveEqnAsset("BTC", "hyperliquid", [{ name: "BTC" }, { name: "xyz:BTC" }]).pair, "BTC", "main crypto perpetual wins");

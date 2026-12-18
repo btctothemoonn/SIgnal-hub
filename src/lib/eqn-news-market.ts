@@ -32,6 +32,19 @@ const SCALED: Record<string, { binance: string; hyperliquid: string }> = {
 };
 // Explicit cross-exchange names for the same contract (Bybit LONGXIAUSDT is Binance 龙虾USDT).
 const NAMED: Record<string, Partial<Record<EqnMarketRequest["venue"], string>>> = { LONGXIA: { binance: "龙虾" } };
+// Common names for commodity contracts each venue actually lists (Binance TRADIFI_PERPETUAL base asset,
+// Hyperliquid xyz dex coin). Checked against both live listings 2026-12-18; nothing here is guessed.
+const COMMODITIES: { names: string[]; binance: string; hyperliquid: string }[] = [
+  { names: ["XAU", "GOLD", "黄金"], binance: "XAU", hyperliquid: "GOLD" },
+  { names: ["XAG", "SILVER", "白银"], binance: "XAG", hyperliquid: "SILVER" },
+  { names: ["XPT", "PLATINUM", "铂金"], binance: "XPT", hyperliquid: "PLATINUM" },
+  { names: ["XPD", "PALLADIUM", "钯金"], binance: "XPD", hyperliquid: "PALLADIUM" },
+  { names: ["COPPER", "铜", "期铜"], binance: "COPPER", hyperliquid: "COPPER" },
+  { names: ["CL", "WTI", "OIL", "原油", "美油", "美原油"], binance: "CL", hyperliquid: "CL" },
+  { names: ["BZ", "BRENT", "BRENTOIL", "布油", "布伦特"], binance: "BZ", hyperliquid: "BRENTOIL" },
+  { names: ["NATGAS", "NG", "天然气"], binance: "NATGAS", hyperliquid: "NATGAS" },
+];
+const COMMODITY_NAMES = new Map(COMMODITIES.flatMap((entry) => entry.names.map((name) => [name, entry] as const)));
 export function resolveEqnAsset(symbol: string, venue: EqnMarketRequest["venue"], metadata: unknown[], assetId?: string | null): EqnAsset | null {
   const canonical = symbol.trim().toUpperCase();
   if (!isEqnSymbol(canonical)) return null;
@@ -42,10 +55,10 @@ export function resolveEqnAsset(symbol: string, venue: EqnMarketRequest["venue"]
   const rows = metadata.map(eqnObject);
   const scaledFallback = venue === "binance" ? `1000${canonical}` : `k${canonical}`;
   const scaledCandidate = SCALED[canonical]?.[venue] ?? scaledFallback;
-  const candidates = [...new Set([canonical, scaledCandidate, NAMED[canonical]?.[venue]].filter((value): value is string => Boolean(value)))];
-  // Crypto perpetuals are tradable. Equity/TradFi markets are chart-only until the trader explicitly supports them.
+  const candidates = [...new Set([canonical, scaledCandidate, NAMED[canonical]?.[venue], COMMODITY_NAMES.get(canonical)?.[venue]].filter((value): value is string => Boolean(value)))];
+  // Crypto perpetuals win over TradFi (US equities, commodities) of the same name. Both are tradable.
   const kinds = venue === "binance"
-    ? [{ market: "PERPETUAL", tradable: true }, { market: "TRADIFI_PERPETUAL", tradable: false }]
+    ? [{ market: "PERPETUAL", tradable: true }, { market: "TRADIFI_PERPETUAL", tradable: true }]
     : [{ market: "", tradable: true }, { market: "xyz", tradable: false }];
   for (const kind of kinds) for (const candidate of candidates) {
     const matches = rows.filter((row) => venue === "binance"
