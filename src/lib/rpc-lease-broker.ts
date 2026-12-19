@@ -1,0 +1,1269 @@
+// Plan A Quota Lease Broker: lightweight centralized SQLite control plane for cross-machine RPC budget sharing.
+// Data plane stays direct from each machine to upstream providers; this module only handles small JSON lease
+// acquire/renew/report/release transactions, btw-shadow 2x watermark reserve, dynamic BlockPI plan contraction,
+// priority QoS watermarks (P0/P1/P2), and shared circuit-breaker state.
+// Never stores or emits API keys, endpoint URLs, or secrets.
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { EnvLike } from "./important-push-types.ts";
+import { redactRpcError } from "./rpc-error.ts";
+import {
+  isProviderConfigured,
+  isRpcPoolChain,
+  isRpcPoolEnabled,
+  isRpcPoolProvider,
+  isRpcPriority,
+  loadRpcPoolConfig,
+  readRpcLeaseSecret,
+  RPC_POOL_PROVIDERS,
+  type RpcPoolChain,
+  type RpcPoolConfig,
+  type RpcPoolProvider,
+  type RpcPriority,
+  type RpcProviderUnit,
+} from "./rpc-pool-config.ts";
+import { getRuntimeStorageRoot } from "./runtime-storage.ts";
+
+export const RPC_LEASE_SIGNATURE_HEADER = "x-rpc-lease-signature";
+export const RPC_LEASE_TIMESTAMP_HEADER = "x-rpc-lease-timestamp";
+export const RPC_LEASE_MAX_BYTES = 64 * 1024;
+export const RPC_LEASE_MAX_SKEW_MS = 5 * 60_000;
+
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const BLOCKPI_SNAPSHOT_STALE_MS = 15 * 60_000;
+const BLOCKPI_SAMPLE_STALE_MS = 6 * HOUR_MS;
+const LEASE_RETENTION_MS = 7 * DAY_MS;
+const USAGE_RETENTION_DAYS = 400;
+
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const safeCount = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const safeTime = (n: unknown): n is number => safeCount(n) && n > 0 && n < 1e13;
+
+// ── Dedicated HMAC-SHA256 authentication (independent from admin cookie & ONCHAIN_SCAN_PUSH_SECRET) ──
+
+export function signLeaseRequest(secret: string, timestampMs: number, body: string): string {
+  return `v1=${createHmac("sha256", secret).update(`${timestampMs}.${body}`).digest("hex")}`;
+}
+
+export type LeaseAuthResult =
+  | { ok: true }
+  | { ok: false; status: 401 | 413 | 503; reason: string };
+
+function configuredSecret(secret: string | null | undefined): string | null {
+  const trimmed = secret?.trim();
+  return trimmed && trimmed.length >= 32 ? trimmed : null;
+}
+
+export function precheckLeaseAuth(input: {
+  secret: string | null | undefined;
+  signature: string | null;
+  timestamp: string | null;
+  contentLength: string | null;
+  nowMs: number;
+}): LeaseAuthResult {
+  if (!configuredSecret(input.secret)) {
+    return { ok: false, status: 503, reason: "lease broker disabled" };
+  }
+  if (
+    !input.signature ||
+    !/^v1=[0-9a-f]{64}$/.test(input.signature.trim()) ||
+    !input.timestamp ||
+    !/^\d{12,14}$/.test(input.timestamp)
+  ) {
+    return { ok: false, status: 401, reason: "missing or malformed lease signature" };
+  }
+  if (Math.abs(input.nowMs - Number(input.timestamp)) > RPC_LEASE_MAX_SKEW_MS) {
+    return { ok: false, status: 401, reason: "stale lease timestamp" };
+  }
+  if (
+    input.contentLength !== null &&
+    (!/^\d+$/.test(input.contentLength) || Number(input.contentLength) > RPC_LEASE_MAX_BYTES)
+  ) {
+    return { ok: false, status: 413, reason: "lease request too large" };
+  }
+  return { ok: true };
+}
+
+export function verifyLeaseSignature(input: {
+  secret: string | null | undefined;
+  signature: string;
+  timestamp: string;
+  body: string;
+}): LeaseAuthResult {
+  const secret = configuredSecret(input.secret);
+  if (!secret) return { ok: false, status: 503, reason: "lease broker disabled" };
+  const expected = Buffer.from(signLeaseRequest(secret, Number(input.timestamp), input.body));
+  const given = Buffer.from(input.signature.trim());
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) {
+    return { ok: false, status: 401, reason: "invalid lease signature" };
+  }
+  return { ok: true };
+}
+
+export function verifyLeaseRequest(input: {
+  secret: string | null | undefined;
+  signature: string | null;
+  timestamp: string | null;
+  body: string;
+  nowMs: number;
+}): LeaseAuthResult {
+  const pre = precheckLeaseAuth({
+    secret: input.secret,
+    signature: input.signature,
+    timestamp: input.timestamp,
+    contentLength: String(Buffer.byteLength(input.body)),
+    nowMs: input.nowMs,
+  });
+  if (!pre.ok) return pre;
+  return verifyLeaseSignature({
+    secret: input.secret,
+    signature: input.signature!,
+    timestamp: input.timestamp!,
+    body: input.body,
+  });
+}
+
+// ── SQLite Lease Ledger ──
+
+export function rpcLeaseDbPath(root: string = getRuntimeStorageRoot()): string {
+  return join(root, "market-alerts", "rpc-lease-broker.sqlite");
+}
+
+export function ensureRpcLeaseTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS rpc_leases (
+      lease_id TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      priority TEXT NOT NULL,
+      unit TEXT NOT NULL,
+      granted_units INTEGER NOT NULL,
+      used_units INTEGER NOT NULL DEFAULT 0,
+      calls INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0,
+      limited INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      issued_ms INTEGER NOT NULL,
+      expires_ms INTEGER NOT NULL,
+      updated_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS rpc_leases_provider_status ON rpc_leases(provider, status, expires_ms);
+    CREATE INDEX IF NOT EXISTS rpc_leases_client_status ON rpc_leases(client_id, status);
+    CREATE TABLE IF NOT EXISTS rpc_pool_usage (
+      day TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      priority TEXT NOT NULL,
+      used_units INTEGER NOT NULL DEFAULT 0,
+      calls INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0,
+      limited INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (day, provider, chain, priority)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS rpc_provider_state (
+      provider TEXT PRIMARY KEY,
+      breaker_until_ms INTEGER NOT NULL DEFAULT 0,
+      breaker_reason TEXT,
+      failure_streak INTEGER NOT NULL DEFAULT 0,
+      observed_cap INTEGER,
+      observed_remaining INTEGER,
+      observed_at_ms INTEGER,
+      updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS rpc_external_daily_samples (
+      day TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      daily_units INTEGER NOT NULL,
+      updated_ms INTEGER NOT NULL,
+      PRIMARY KEY (day, provider)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS rpc_broker_meta (
+      k TEXT PRIMARY KEY,
+      v TEXT NOT NULL
+    );
+  `);
+}
+
+export function openRpcLeaseDb(path: string = rpcLeaseDbPath()): DatabaseSync {
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
+  ensureRpcLeaseTables(db);
+  return db;
+}
+
+// ── External btw-shadow BlockPI Snapshot Reader (strictly read-only, dynamic plan cap aware) ──
+
+export type BrokerBlockpiSnapshot = {
+  at: number;
+  since: string;
+  today: number;
+  month: number;
+  spent: number;
+  sample: { checked: number; remaining: number } | null;
+  plan: { total: number; expires: number } | null;
+  snapshotStale: boolean;
+  sampleExpired: boolean;
+  planExpired: boolean;
+};
+
+export function readBlockpiSnapshotForBroker(
+  root: string,
+  nowMs: number,
+): BrokerBlockpiSnapshot | null {
+  try {
+    const file = join(root, "rpc-blockpi.json");
+    if (!existsSync(file) || statSync(file).size > 4096) return null;
+    const p = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    if (
+      !safeTime(p.at) ||
+      p.at > nowMs + 60_000 ||
+      !safeTime(p.since) ||
+      p.since > p.at ||
+      !safeCount(p.today) ||
+      !safeCount(p.month) ||
+      !safeCount(p.spent) ||
+      p.today > p.month ||
+      p.month > p.spent
+    ) {
+      return null;
+    }
+    const sample =
+      safeTime(p.checked) && p.checked <= p.at && safeCount(p.remaining) && p.remaining <= 1e12
+        ? { checked: p.checked, remaining: p.remaining }
+        : null;
+    const plan =
+      sample &&
+      safeCount(p.total) &&
+      p.total > 0 &&
+      p.total <= 1e12 &&
+      p.total >= sample.remaining &&
+      safeTime(p.expires)
+        ? { total: p.total, expires: p.expires }
+        : null;
+    const snapshotStale = nowMs - p.at >= BLOCKPI_SNAPSHOT_STALE_MS;
+    const sampleExpired = !sample || nowMs - sample.checked >= BLOCKPI_SAMPLE_STALE_MS;
+    const planExpired = Boolean(plan && plan.expires <= nowMs);
+    return {
+      at: p.at,
+      since: utcDay(p.since),
+      today: p.today,
+      month: p.month,
+      spent: p.spent,
+      sample,
+      plan,
+      snapshotStale,
+      sampleExpired,
+      planExpired,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ── Public Types for Lease Protocol & Dashboard Snapshot ──
+
+export type LeaseRecord = {
+  leaseId: string;
+  clientId: string;
+  provider: RpcPoolProvider;
+  chain: RpcPoolChain;
+  priority: RpcPriority;
+  unit: RpcProviderUnit;
+  grantedUnits: number;
+  usedUnits: number;
+  issuedAtMs: number;
+  expiresAtMs: number;
+  maxGetLogsRange: number;
+};
+
+export type ProviderPoolStatus =
+  | "healthy"
+  | "degraded_p2"
+  | "degraded_p1"
+  | "exhausted"
+  | "breaker_open"
+  | "stale"
+  | "unconfigured";
+
+export type ProviderPoolSnapshot = {
+  provider: RpcPoolProvider;
+  label: string;
+  unit: RpcProviderUnit;
+  configured: boolean;
+  /** Effective monthly cap in provider's own unit (dynamic for BlockPI; null for PublicNode). */
+  monthlyCap: number | null;
+  /** Base configured monthly cap before dynamic contraction. */
+  configuredCap: number | null;
+  /** True when dynamic plan cap contracted below configured/previously observed cap (e.g. BlockPI downgrade). */
+  planShrunk: boolean;
+  usedToday: number;
+  usedMonth: number;
+  callsToday: number;
+  callsMonth: number;
+  failuresToday: number;
+  limitedToday: number;
+  activeLeasedUnits: number;
+  activeLeaseCount: number;
+  /** Reserved units protected from pool allocation (e.g. btw-shadow 2x daily RU on BlockPI). */
+  reservedUnits: number;
+  /** Allocatable remaining units available to pool consumers (strictly excludes reservedUnits & activeLeasedUnits). */
+  availableUnits: number | null;
+  /** Allocatable remaining percentage (0..100), or null for unbounded/unconfigured providers. */
+  remainingPct: number | null;
+  status: ProviderPoolStatus;
+  allowedPriorities: RpcPriority[];
+  breakerUntilMs: number | null;
+  breakerReason: string | null;
+  maxGetLogsRange: number;
+  maxRps: number | null;
+  planNote: string | null;
+};
+
+export type BtwReserveSnapshot = {
+  dailyRu: number;
+  multiplier: number;
+  reserveRu: number;
+  source: "measured_2x" | "fallback";
+  snapshotAtMs: number | null;
+  snapshotStale: boolean;
+  sampleExpired: boolean;
+  planExpired: boolean;
+  planShrunk: boolean;
+  effectiveCap: number | null;
+  configuredCap: number | null;
+};
+
+export type RpcLeasePoolSnapshot = {
+  enabled: boolean;
+  updatedAtMs: number;
+  day: string;
+  month: string;
+  activeLeaseCount: number;
+  activeLeases: LeaseRecord[];
+  btwReserve: BtwReserveSnapshot;
+  providers: Record<RpcPoolProvider, ProviderPoolSnapshot>;
+};
+
+export type LeaseAcquireRequest = {
+  action: "acquire";
+  clientId: string;
+  provider?: RpcPoolProvider;
+  providers?: RpcPoolProvider[];
+  chain: RpcPoolChain;
+  priority: RpcPriority;
+  requestedUnits: number;
+  ttlMs?: number;
+};
+
+export type LeaseRenewRequest = {
+  action: "renew";
+  leaseId: string;
+  clientId: string;
+  usedUnits: number;
+  calls?: number;
+  failures?: number;
+  limited?: number;
+  additionalUnits?: number;
+  ttlMs?: number;
+};
+
+export type LeaseReportRequest = {
+  action: "report" | "release";
+  leaseId: string;
+  clientId: string;
+  usedUnits: number;
+  calls?: number;
+  failures?: number;
+  limited?: number;
+  rateLimited?: boolean;
+  errorReason?: string;
+};
+
+export type LeaseStatusRequest = {
+  action: "status";
+};
+
+export type LeaseRequest =
+  | LeaseAcquireRequest
+  | LeaseRenewRequest
+  | LeaseReportRequest
+  | LeaseStatusRequest;
+
+export type LeaseDenialReason =
+  | "breaker_open"
+  | "blockpi_snapshot_stale"
+  | "plan_expired"
+  | "btw_shadow_reserved"
+  | "quota_exhausted"
+  | "watermark_p1_protected"
+  | "watermark_p2_protected"
+  | "no_eligible_provider";
+
+export type LeaseResponse = {
+  status: 200 | 400 | 404;
+  body: Record<string, unknown>;
+};
+
+// ── Internal Accounting Computation ──
+
+type ProviderEvaluation = {
+  snapshot: ProviderPoolSnapshot;
+  allocatableCap: number | null;
+  rawRemaining: number | null;
+  blockpiSnapshotStale: boolean;
+  blockpiPlanExpired: boolean;
+};
+
+function computeBtwReserve(
+  db: DatabaseSync,
+  pi: BrokerBlockpiSnapshot | null,
+  config: RpcPoolConfig,
+  nowMs: number,
+  allowWrite: boolean,
+): {
+  reserveRu: number;
+  dailyRu: number;
+  source: "measured_2x" | "fallback";
+} {
+  const today = utcDay(nowMs);
+  const month = today.slice(0, 7);
+  const dayOfMonth = Math.max(1, Number(today.slice(8, 10)) || 1);
+
+  if (allowWrite && pi) {
+    const sampleDay = utcDay(pi.at);
+    db.prepare(
+      `INSERT INTO rpc_external_daily_samples (day, provider, daily_units, updated_ms)
+       VALUES (?, 'blockpi', ?, ?)
+       ON CONFLICT (day, provider) DO UPDATE SET
+         daily_units = MAX(daily_units, excluded.daily_units),
+         updated_ms = excluded.updated_ms`,
+    ).run(sampleDay, pi.today, nowMs);
+    db.prepare("DELETE FROM rpc_external_daily_samples WHERE day < ?").run(
+      utcDay(nowMs - 30 * DAY_MS),
+    );
+  }
+
+  const priorRows = db
+    .prepare(
+      `SELECT daily_units FROM rpc_external_daily_samples
+       WHERE provider = 'blockpi' AND day < ? AND day >= ? AND daily_units > 0`,
+    )
+    .all(today, utcDay(nowMs - 7 * DAY_MS)) as { daily_units: number }[];
+  const storedPriorAvg = priorRows.length
+    ? Math.ceil(
+        priorRows.reduce((sum, r) => sum + Number(r.daily_units), 0) / priorRows.length,
+      )
+    : 0;
+
+  const todayRu = pi && utcDay(pi.at) === today ? pi.today : 0;
+  const priorMonthAvg =
+    pi && utcDay(pi.at).startsWith(month) && dayOfMonth > 1 && pi.month > todayRu
+      ? Math.ceil((pi.month - todayRu) / (dayOfMonth - 1))
+      : 0;
+
+  const measuredDailyRu = Math.max(todayRu, priorMonthAvg, storedPriorAvg);
+  if (measuredDailyRu > 0) {
+    const reserveRu = Math.max(
+      config.btwReserve.minReserveRu,
+      Math.ceil(measuredDailyRu * config.btwReserve.multiplier),
+    );
+    return { reserveRu, dailyRu: measuredDailyRu, source: "measured_2x" };
+  }
+
+  const fallbackDailyRu = config.btwReserve.fallbackDailyRu;
+  const reserveRu = Math.max(
+    config.btwReserve.minReserveRu,
+    Math.ceil(fallbackDailyRu * config.btwReserve.multiplier),
+  );
+  return { reserveRu, dailyRu: fallbackDailyRu, source: "fallback" };
+}
+
+function evaluateProvider(input: {
+  db: DatabaseSync;
+  provider: RpcPoolProvider;
+  config: RpcPoolConfig;
+  pi: BrokerBlockpiSnapshot | null;
+  btwReserveRu: number;
+  nowMs: number;
+  env: EnvLike;
+  allowWrite: boolean;
+}): ProviderEvaluation {
+  const { db, provider, config, pi, btwReserveRu, nowMs, env, allowWrite } = input;
+  const policy = config.providers[provider];
+  const today = utcDay(nowMs);
+  const monthStart = `${today.slice(0, 7)}-01`;
+
+  const usageRow = db
+    .prepare(
+      `SELECT
+        COALESCE(SUM(CASE WHEN day = ? THEN used_units ELSE 0 END), 0) AS ut,
+        COALESCE(SUM(used_units), 0) AS um,
+        COALESCE(SUM(CASE WHEN day = ? THEN calls ELSE 0 END), 0) AS ct,
+        COALESCE(SUM(calls), 0) AS cm,
+        COALESCE(SUM(CASE WHEN day = ? THEN failures ELSE 0 END), 0) AS ft,
+        COALESCE(SUM(CASE WHEN day = ? THEN limited ELSE 0 END), 0) AS lt
+       FROM rpc_pool_usage WHERE provider = ? AND day >= ? AND day <= ?`,
+    )
+    .get(today, today, today, today, provider, monthStart, today) as Record<string, unknown>;
+
+  const leaseAgg = db
+    .prepare(
+      `SELECT
+        COUNT(*) AS cnt,
+        COALESCE(SUM(MAX(0, granted_units - used_units)), 0) AS outstanding
+       FROM rpc_leases
+       WHERE provider = ? AND status = 'active' AND expires_ms > ?`,
+    )
+    .get(provider, nowMs) as { cnt: number; outstanding: number };
+
+  const stateRow = db
+    .prepare(
+      `SELECT breaker_until_ms, breaker_reason, failure_streak, observed_cap
+       FROM rpc_provider_state WHERE provider = ?`,
+    )
+    .get(provider) as
+    | {
+        breaker_until_ms: number;
+        breaker_reason: string | null;
+        failure_streak: number;
+        observed_cap: number | null;
+      }
+    | undefined;
+
+  const usedToday = Number(usageRow?.ut ?? 0);
+  const usedMonth = Number(usageRow?.um ?? 0);
+  const callsToday = Number(usageRow?.ct ?? 0);
+  const callsMonth = Number(usageRow?.cm ?? 0);
+  const failuresToday = Number(usageRow?.ft ?? 0);
+  const limitedToday = Number(usageRow?.lt ?? 0);
+  const activeLeaseCount = Number(leaseAgg?.cnt ?? 0);
+  const activeLeasedUnits = Number(leaseAgg?.outstanding ?? 0);
+  const breakerUntilMs =
+    stateRow && Number(stateRow.breaker_until_ms) > nowMs ? Number(stateRow.breaker_until_ms) : null;
+  const breakerReason = breakerUntilMs ? stateRow?.breaker_reason ?? "circuit_open" : null;
+  const prevObservedCap =
+    stateRow?.observed_cap != null && Number.isSafeInteger(Number(stateRow.observed_cap))
+      ? Number(stateRow.observed_cap)
+      : null;
+
+  const configuredCap = policy.monthlyCap;
+  let effectiveCap = configuredCap;
+  let planShrunk = false;
+  let blockpiSnapshotStale = false;
+  let blockpiPlanExpired = false;
+
+  if (provider === "blockpi") {
+    if (pi) {
+      blockpiSnapshotStale = pi.snapshotStale || pi.sampleExpired;
+      blockpiPlanExpired = pi.planExpired;
+      if (pi.planExpired) {
+        effectiveCap = policy.postExpiryCap ?? 0;
+        planShrunk = configuredCap != null && effectiveCap < configuredCap;
+      } else if (pi.plan?.total != null) {
+        effectiveCap = configuredCap != null ? Math.min(configuredCap, pi.plan.total) : pi.plan.total;
+        planShrunk =
+          (configuredCap != null && pi.plan.total < configuredCap) ||
+          (prevObservedCap != null && effectiveCap < prevObservedCap);
+      } else if (prevObservedCap != null && effectiveCap != null && effectiveCap < prevObservedCap) {
+        planShrunk = true;
+      }
+    } else if (prevObservedCap != null && effectiveCap != null && effectiveCap < prevObservedCap) {
+      planShrunk = true;
+    }
+
+    if (allowWrite && effectiveCap != null) {
+      const nextObservedCap =
+        prevObservedCap == null ? effectiveCap : Math.max(prevObservedCap, effectiveCap);
+      db.prepare(
+        `INSERT INTO rpc_provider_state (provider, observed_cap, observed_remaining, observed_at_ms, updated_ms)
+         VALUES ('blockpi', ?, ?, ?, ?)
+         ON CONFLICT (provider) DO UPDATE SET
+           observed_cap = COALESCE(MAX(observed_cap, excluded.observed_cap), excluded.observed_cap),
+           observed_remaining = excluded.observed_remaining,
+           observed_at_ms = excluded.observed_at_ms,
+           updated_ms = excluded.updated_ms`,
+      ).run(nextObservedCap, pi?.sample?.remaining ?? null, pi?.sample?.checked ?? null, nowMs);
+    }
+  }
+
+  const configured = isProviderConfigured(provider, env) || callsMonth > 0 || activeLeaseCount > 0 || (provider === "blockpi" && pi != null);
+  const reservedUnits = provider === "blockpi" ? btwReserveRu : 0;
+
+  let rawRemaining: number | null = null;
+  let allocatableCap: number | null = null;
+  let availableUnits: number | null = null;
+  let remainingPct: number | null = null;
+
+  if (effectiveCap != null) {
+    if (provider === "blockpi" && pi?.sample && !pi.sampleExpired) {
+      // Subtract any broker-reported BlockPI usage committed after the last package sample so we cannot double-spend
+      // during the 5-minute window before export-rpc-usage.py refreshes rpc-blockpi.json.
+      const interimRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(used_units), 0) AS interim
+           FROM rpc_leases
+           WHERE provider = 'blockpi' AND updated_ms > ?`,
+        )
+        .get(pi.sample.checked) as { interim: number };
+      const interimUsed = Number(interimRow?.interim ?? 0);
+      rawRemaining = Math.max(0, Math.min(effectiveCap, pi.sample.remaining) - interimUsed);
+    } else {
+      rawRemaining = Math.max(0, effectiveCap - usedMonth);
+    }
+
+    allocatableCap = Math.max(0, effectiveCap - reservedUnits);
+    availableUnits = Math.max(0, rawRemaining - reservedUnits - activeLeasedUnits);
+    remainingPct =
+      allocatableCap > 0
+        ? Math.max(0, Math.min(100, Math.round((availableUnits / allocatableCap) * 1000) / 10))
+        : 0;
+  }
+
+  const allowedPriorities: RpcPriority[] = [];
+  let status: ProviderPoolStatus;
+
+  if (breakerUntilMs != null) {
+    status = "breaker_open";
+  } else if (provider === "publicnode") {
+    status = "healthy";
+    allowedPriorities.push("P0", "P1", "P2");
+  } else if (!configured && effectiveCap == null) {
+    status = "unconfigured";
+  } else if (provider === "blockpi" && blockpiPlanExpired && (effectiveCap ?? 0) <= 0) {
+    status = "exhausted";
+  } else if (provider === "blockpi" && blockpiSnapshotStale) {
+    status = "stale";
+    if ((availableUnits ?? 0) > 0) allowedPriorities.push("P0");
+  } else if (availableUnits != null && availableUnits <= 0) {
+    status = "exhausted";
+  } else if (remainingPct != null) {
+    allowedPriorities.push("P0");
+    if (remainingPct > policy.p1MinRemainingPct) allowedPriorities.push("P1");
+    if (remainingPct > policy.p2MinRemainingPct) allowedPriorities.push("P2");
+    if (!allowedPriorities.includes("P1")) status = "degraded_p1";
+    else if (!allowedPriorities.includes("P2")) status = "degraded_p2";
+    else status = "healthy";
+  } else {
+    status = configured ? "healthy" : "unconfigured";
+    if (configured) allowedPriorities.push("P0", "P1", "P2");
+  }
+
+  // Note: for BlockPI show official btw-shadow today/month only on the BlockPI official row; lease pool snapshot
+  // tracks broker-managed pool usage cleanly without double-counting external collector RU.
+  return {
+    snapshot: {
+      provider,
+      label: policy.label,
+      unit: policy.unit,
+      configured,
+      monthlyCap: effectiveCap,
+      configuredCap,
+      planShrunk,
+      usedToday,
+      usedMonth,
+      callsToday,
+      callsMonth,
+      failuresToday,
+      limitedToday,
+      activeLeasedUnits,
+      activeLeaseCount,
+      reservedUnits,
+      availableUnits,
+      remainingPct,
+      status,
+      allowedPriorities,
+      breakerUntilMs,
+      breakerReason,
+      maxGetLogsRange: policy.maxGetLogsRange,
+      maxRps: policy.maxRps,
+      planNote: policy.planNote,
+    },
+    allocatableCap,
+    rawRemaining,
+    blockpiSnapshotStale,
+    blockpiPlanExpired,
+  };
+}
+
+export function reclaimExpiredLeases(db: DatabaseSync, nowMs: number): number {
+  const res = db
+    .prepare(
+      `UPDATE rpc_leases SET status = 'expired', updated_ms = ?
+       WHERE status = 'active' AND expires_ms <= ?`,
+    )
+    .run(nowMs, nowMs);
+  db.prepare(
+    `DELETE FROM rpc_leases WHERE status IN ('released', 'expired') AND updated_ms < ?`,
+  ).run(nowMs - LEASE_RETENTION_MS);
+  db.prepare("DELETE FROM rpc_pool_usage WHERE day < ?").run(
+    utcDay(nowMs - USAGE_RETENTION_DAYS * DAY_MS),
+  );
+  return Number(res.changes ?? 0);
+}
+
+function checkAdmission(
+  evalResult: ProviderEvaluation,
+  priority: RpcPriority,
+  config: RpcPoolConfig,
+): { ok: true; headroom: number; maxSingleLease: number } | { ok: false; reason: LeaseDenialReason } {
+  const { snapshot, allocatableCap, rawRemaining, blockpiSnapshotStale, blockpiPlanExpired } =
+    evalResult;
+  const policy = config.providers[snapshot.provider];
+
+  if (snapshot.breakerUntilMs != null) {
+    return { ok: false, reason: "breaker_open" };
+  }
+  if (snapshot.provider === "publicnode") {
+    return {
+      ok: true,
+      headroom: policy.maxLeaseUnits[priority],
+      maxSingleLease: policy.maxLeaseUnits[priority],
+    };
+  }
+  if (snapshot.provider === "blockpi" && blockpiPlanExpired && (snapshot.monthlyCap ?? 0) <= 0) {
+    return { ok: false, reason: "plan_expired" };
+  }
+  if (snapshot.provider === "blockpi" && blockpiSnapshotStale && priority !== "P0") {
+    return { ok: false, reason: "blockpi_snapshot_stale" };
+  }
+
+  const available = snapshot.availableUnits ?? 0;
+  if (available <= 0) {
+    if (
+      snapshot.provider === "blockpi" &&
+      rawRemaining != null &&
+      rawRemaining > 0 &&
+      rawRemaining <= snapshot.reservedUnits
+    ) {
+      return { ok: false, reason: "btw_shadow_reserved" };
+    }
+    return { ok: false, reason: "quota_exhausted" };
+  }
+
+  const cap = allocatableCap ?? snapshot.monthlyCap ?? 0;
+  let floor = 0;
+  if (priority === "P1" && cap > 0) {
+    floor = Math.ceil((cap * policy.p1MinRemainingPct) / 100);
+  } else if (priority === "P2" && cap > 0) {
+    floor = Math.ceil((cap * policy.p2MinRemainingPct) / 100);
+  }
+
+  const headroom = available - floor;
+  if (headroom <= 0) {
+    return {
+      ok: false,
+      reason: priority === "P2" ? "watermark_p2_protected" : "watermark_p1_protected",
+    };
+  }
+
+  // Dynamically tighten max grant size if plan cap shrunk below configured cap.
+  let maxSingleLease = policy.maxLeaseUnits[priority];
+  if (snapshot.planShrunk && cap > 0) {
+    const shrunkCeiling = Math.max(100, Math.floor(cap * 0.1));
+    maxSingleLease = Math.min(maxSingleLease, shrunkCeiling);
+  }
+
+  return { ok: true, headroom, maxSingleLease };
+}
+
+function tx<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const out = fn();
+    db.exec("COMMIT");
+    return out;
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+}
+
+function buildSnapshotFromDb(
+  db: DatabaseSync,
+  root: string,
+  nowMs: number,
+  env: EnvLike,
+  allowWrite: boolean,
+): RpcLeasePoolSnapshot {
+  const config = loadRpcPoolConfig(env);
+  const pi = readBlockpiSnapshotForBroker(root, nowMs);
+  const btw = computeBtwReserve(db, pi, config, nowMs, allowWrite);
+
+  const providers = {} as Record<RpcPoolProvider, ProviderPoolSnapshot>;
+  let blockpiEval!: ProviderEvaluation;
+  for (const p of RPC_POOL_PROVIDERS) {
+    const ev = evaluateProvider({
+      db,
+      provider: p,
+      config,
+      pi,
+      btwReserveRu: btw.reserveRu,
+      nowMs,
+      env,
+      allowWrite,
+    });
+    providers[p] = ev.snapshot;
+    if (p === "blockpi") blockpiEval = ev;
+  }
+
+  const activeRows = db
+    .prepare(
+      `SELECT lease_id, client_id, provider, chain, priority, unit, granted_units, used_units, issued_ms, expires_ms
+       FROM rpc_leases
+       WHERE status = 'active' AND expires_ms > ?
+       ORDER BY issued_ms DESC LIMIT 20`,
+    )
+    .all(nowMs) as Record<string, unknown>[];
+
+  const activeLeases: LeaseRecord[] = activeRows.flatMap((r) => {
+    const provider = String(r.provider);
+    const chain = String(r.chain);
+    const priority = String(r.priority);
+    if (!isRpcPoolProvider(provider) || !isRpcPoolChain(chain) || !isRpcPriority(priority)) {
+      return [];
+    }
+    return [
+      {
+        leaseId: String(r.lease_id),
+        clientId: String(r.client_id),
+        provider,
+        chain,
+        priority,
+        unit: config.providers[provider].unit,
+        grantedUnits: Number(r.granted_units),
+        usedUnits: Number(r.used_units),
+        issuedAtMs: Number(r.issued_ms),
+        expiresAtMs: Number(r.expires_ms),
+        maxGetLogsRange: config.providers[provider].maxGetLogsRange,
+      },
+    ];
+  });
+
+  const activeCountRow = db
+    .prepare("SELECT COUNT(*) AS n FROM rpc_leases WHERE status = 'active' AND expires_ms > ?")
+    .get(nowMs) as { n: number };
+
+  const metaUpdated = db
+    .prepare("SELECT v FROM rpc_broker_meta WHERE k = 'updated_ms'")
+    .get() as { v: string } | undefined;
+  const updatedAtMs = Number(metaUpdated?.v) || nowMs;
+
+  const day = utcDay(nowMs);
+  return {
+    enabled: Boolean(readRpcLeaseSecret(env)),
+    updatedAtMs,
+    day,
+    month: day.slice(0, 7),
+    activeLeaseCount: Number(activeCountRow?.n ?? 0),
+    activeLeases,
+    btwReserve: {
+      dailyRu: btw.dailyRu,
+      multiplier: config.btwReserve.multiplier,
+      reserveRu: btw.reserveRu,
+      source: btw.source,
+      snapshotAtMs: pi?.at ?? null,
+      snapshotStale: pi?.snapshotStale ?? false,
+      sampleExpired: pi?.sampleExpired ?? false,
+      planExpired: pi?.planExpired ?? false,
+      planShrunk: blockpiEval.snapshot.planShrunk,
+      effectiveCap: blockpiEval.snapshot.monthlyCap,
+      configuredCap: blockpiEval.snapshot.configuredCap,
+    },
+    providers,
+  };
+}
+
+function validClientId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const clean = value.trim();
+  return /^[A-Za-z0-9._:@-]{1,80}$/.test(clean) ? clean : null;
+}
+
+function validLeaseId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const clean = value.trim();
+  return /^ls_[a-f0-9]{12,32}$/.test(clean) ? clean : null;
+}
+
+/**
+ * Execute one validated lease broker command inside a single SQLite BEGIN IMMEDIATE transaction.
+ * Guarantees concurrent cross-machine requests never over-allocate caps or breach btw-shadow reserve.
+ */
+export function handleLeaseCommand(input: {
+  db: DatabaseSync;
+  body: string;
+  nowMs?: number;
+  root?: string;
+  env?: EnvLike;
+}): LeaseResponse {
+  const { db, body } = input;
+  const nowMs = input.nowMs ?? Date.now();
+  const root = input.root ?? getRuntimeStorageRoot();
+  const env = input.env ?? process.env;
+
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(body) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { status: 400, body: { ok: false, error: "invalid request object" } };
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch {
+    return { status: 400, body: { ok: false, error: "invalid json" } };
+  }
+
+  const action = parsed.action;
+  const config = loadRpcPoolConfig(env);
+
+  if (action === "status") {
+    const snapshot = tx(db, () => {
+      reclaimExpiredLeases(db, nowMs);
+      return buildSnapshotFromDb(db, root, nowMs, env, true);
+    });
+    return { status: 200, body: { ok: true, snapshot } };
+  }
+
+  if (action === "acquire") {
+    const clientId = validClientId(parsed.clientId);
+    if (!clientId) return { status: 400, body: { ok: false, error: "invalid clientId" } };
+    if (!isRpcPoolChain(parsed.chain)) {
+      return { status: 400, body: { ok: false, error: "invalid chain" } };
+    }
+    if (!isRpcPriority(parsed.priority)) {
+      return { status: 400, body: { ok: false, error: "invalid priority" } };
+    }
+    const requestedUnits = Number(parsed.requestedUnits);
+    if (!Number.isSafeInteger(requestedUnits) || requestedUnits <= 0 || requestedUnits > 50_000_000) {
+      return { status: 400, body: { ok: false, error: "invalid requestedUnits" } };
+    }
+    let candidates: RpcPoolProvider[] = [];
+    if (Array.isArray(parsed.providers) && parsed.providers.length > 0) {
+      candidates = parsed.providers.filter(isRpcPoolProvider);
+    } else if (isRpcPoolProvider(parsed.provider)) {
+      candidates = [parsed.provider];
+    }
+    if (!candidates.length) {
+      return { status: 400, body: { ok: false, error: "invalid provider" } };
+    }
+    const requestedTtlMs =
+      parsed.ttlMs !== undefined && Number.isSafeInteger(Number(parsed.ttlMs))
+        ? Number(parsed.ttlMs)
+        : undefined;
+
+    const chain = parsed.chain;
+    const priority = parsed.priority;
+
+    return tx(db, (): LeaseResponse => {
+      reclaimExpiredLeases(db, nowMs);
+      const pi = readBlockpiSnapshotForBroker(root, nowMs);
+      const btw = computeBtwReserve(db, pi, config, nowMs, true);
+      const rejections: Record<string, LeaseDenialReason> = {};
+
+      for (const provider of candidates) {
+        const evalResult = evaluateProvider({
+          db,
+          provider,
+          config,
+          pi,
+          btwReserveRu: btw.reserveRu,
+          nowMs,
+          env,
+          allowWrite: true,
+        });
+        const verdict = checkAdmission(evalResult, priority, config);
+        if (!verdict.ok) {
+          rejections[provider] = verdict.reason;
+          continue;
+        }
+        const policy = config.providers[provider];
+        const grantedUnits = Math.min(requestedUnits, verdict.maxSingleLease, verdict.headroom);
+        if (grantedUnits <= 0) {
+          rejections[provider] = "quota_exhausted";
+          continue;
+        }
+        const ttlMs = Math.max(
+          10_000,
+          Math.min(policy.maxLeaseTtlMs, requestedTtlMs ?? policy.defaultLeaseTtlMs),
+        );
+        const expiresAtMs = nowMs + ttlMs;
+        const leaseId = `ls_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+
+        db.prepare(
+          `INSERT INTO rpc_leases
+            (lease_id, client_id, provider, chain, priority, unit, granted_units, used_units, calls, failures, limited, status, issued_ms, expires_ms, updated_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?)`,
+        ).run(
+          leaseId,
+          clientId,
+          provider,
+          chain,
+          priority,
+          policy.unit,
+          grantedUnits,
+          nowMs,
+          expiresAtMs,
+          nowMs,
+        );
+        db.prepare(
+          "INSERT OR REPLACE INTO rpc_broker_meta (k, v) VALUES ('updated_ms', ?)",
+        ).run(String(nowMs));
+
+        const lease: LeaseRecord = {
+          leaseId,
+          clientId,
+          provider,
+          chain,
+          priority,
+          unit: policy.unit,
+          grantedUnits,
+          usedUnits: 0,
+          issuedAtMs: nowMs,
+          expiresAtMs,
+          maxGetLogsRange: policy.maxGetLogsRange,
+        };
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            granted: true,
+            lease,
+            rejections,
+          },
+        };
+      }
+
+      db.prepare("INSERT OR REPLACE INTO rpc_broker_meta (k, v) VALUES ('updated_ms', ?)").run(
+        String(nowMs),
+      );
+      const firstReason = rejections[candidates[0]] ?? "no_eligible_provider";
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          granted: false,
+          reason: firstReason,
+          rejections,
+        },
+      };
+    });
+  }
+
+  if (action === "report" || action === "release" || action === "renew") {
+    const leaseId = validLeaseId(parsed.leaseId);
+    const clientId = validClientId(parsed.clientId);
+    if (!leaseId || !clientId) {
+      return { status: 400, body: { ok: false, error: "invalid leaseId or clientId" } };
+    }
+    const usedUnits = Number(parsed.usedUnits);
+    if (!Number.isSafeInteger(usedUnits) || usedUnits < 0 || usedUnits > 1e9) {
+      return { status: 400, body: { ok: false, error: "invalid usedUnits" } };
+    }
+    const calls = parsed.calls === undefined ? undefined : Number(parsed.calls);
+    const failures = parsed.failures === undefined ? undefined : Number(parsed.failures);
+    const limited = parsed.limited === undefined ? undefined : Number(parsed.limited);
+    for (const v of [calls, failures, limited]) {
+      if (v !== undefined && (!Number.isSafeInteger(v) || v < 0 || v > 1e8)) {
+        return { status: 400, body: { ok: false, error: "invalid telemetry counts" } };
+      }
+    }
+    const rateLimited = parsed.rateLimited === true;
+    const errorReason =
+      typeof parsed.errorReason === "string" ? redactRpcError(parsed.errorReason).slice(0, 160) : null;
+    const additionalUnits =
+      parsed.additionalUnits !== undefined && Number.isSafeInteger(Number(parsed.additionalUnits))
+        ? Math.max(0, Number(parsed.additionalUnits))
+        : 0;
+    const requestedTtlMs =
+      parsed.ttlMs !== undefined && Number.isSafeInteger(Number(parsed.ttlMs))
+        ? Number(parsed.ttlMs)
+        : undefined;
+
+    return tx(db, (): LeaseResponse => {
+      reclaimExpiredLeases(db, nowMs);
+      const row = db
+        .prepare("SELECT * FROM rpc_leases WHERE lease_id = ?")
+        .get(leaseId) as Record<string, unknown> | undefined;
+      if (!row || String(row.client_id) !== clientId) {
+        return { status: 404, body: { ok: false, error: "lease not found" } };
+      }
+      const provider = String(row.provider) as RpcPoolProvider;
+      const chain = String(row.chain) as RpcPoolChain;
+      const priority = String(row.priority) as RpcPriority;
+      const prevUsed = Number(row.used_units);
+      const prevCalls = Number(row.calls);
+      const prevFailures = Number(row.failures);
+      const prevLimited = Number(row.limited);
+      const prevGranted = Number(row.granted_units);
+      const currentStatus = String(row.status);
+
+      const nextUsed = Math.max(prevUsed, usedUnits);
+      const nextCalls = Math.max(prevCalls, calls ?? prevCalls);
+      const nextFailures = Math.max(prevFailures, failures ?? prevFailures);
+      const nextLimited = Math.max(prevLimited, limited ?? prevLimited);
+
+      const deltaUsed = nextUsed - prevUsed;
+      const deltaCalls = nextCalls - prevCalls;
+      const deltaFailures = nextFailures - prevFailures;
+      const deltaLimited = nextLimited - prevLimited;
+
+      if (deltaUsed > 0 || deltaCalls > 0 || deltaFailures > 0 || deltaLimited > 0) {
+        db.prepare(
+          `INSERT INTO rpc_pool_usage (day, provider, chain, priority, used_units, calls, failures, limited)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (day, provider, chain, priority) DO UPDATE SET
+             used_units = used_units + excluded.used_units,
+             calls = calls + excluded.calls,
+             failures = failures + excluded.failures,
+             limited = limited + excluded.limited`,
+        ).run(utcDay(nowMs), provider, chain, priority, deltaUsed, deltaCalls, deltaFailures, deltaLimited);
+      }
+
+      // Shared circuit-breaker update
+      const prevState = db
+        .prepare("SELECT breaker_until_ms, failure_streak FROM rpc_provider_state WHERE provider = ?")
+        .get(provider) as { breaker_until_ms: number; failure_streak: number } | undefined;
+      let streak = Number(prevState?.failure_streak ?? 0);
+      let breakerUntil = Number(prevState?.breaker_until_ms ?? 0);
+      let breakerReason: string | null = null;
+      if (rateLimited || deltaLimited > 0) {
+        streak += Math.max(1, deltaLimited);
+        breakerUntil = Math.max(breakerUntil, nowMs + config.breakerCooldownMs);
+        breakerReason = errorReason || "HTTP 429 / rate limit";
+      } else if (deltaFailures > 0) {
+        streak += deltaFailures;
+        if (streak >= config.breakerFailureThreshold) {
+          breakerUntil = Math.max(breakerUntil, nowMs + config.breakerCooldownMs);
+          breakerReason = errorReason || `${streak} consecutive failures`;
+          streak = 0;
+        }
+      } else if (deltaCalls > 0) {
+        streak = 0;
+      }
+      if (rateLimited || deltaLimited > 0 || deltaFailures > 0 || deltaCalls > 0) {
+        db.prepare(
+          `INSERT INTO rpc_provider_state (provider, breaker_until_ms, breaker_reason, failure_streak, updated_ms)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (provider) DO UPDATE SET
+             breaker_until_ms = CASE WHEN excluded.breaker_until_ms > rpc_provider_state.breaker_until_ms
+               THEN excluded.breaker_until_ms ELSE rpc_provider_state.breaker_until_ms END,
+             breaker_reason = COALESCE(excluded.breaker_reason, rpc_provider_state.breaker_reason),
+             failure_streak = excluded.failure_streak,
+             updated_ms = excluded.updated_ms`,
+        ).run(provider, breakerUntil, breakerReason, streak, nowMs);
+      }
+
+      let nextStatus = currentStatus;
+      let nextGranted = prevGranted;
+      let nextExpires = Number(row.expires_ms);
+      let renewed = false;
+
+      if (action === "release") {
+        nextStatus = "released";
+      } else if (action === "renew" && currentStatus === "active") {
+        const policy = config.providers[provider];
+        const ttlMs = Math.max(
+          10_000,
+          Math.min(policy.maxLeaseTtlMs, requestedTtlMs ?? policy.defaultLeaseTtlMs),
+        );
+        nextExpires = Math.max(nextExpires, nowMs + ttlMs);
+        renewed = true;
+        if (additionalUnits > 0) {
+          const pi = readBlockpiSnapshotForBroker(root, nowMs);
+          const btw = computeBtwReserve(db, pi, config, nowMs, true);
+          const evalResult = evaluateProvider({
+            db,
+            provider,
+            config,
+            pi,
+            btwReserveRu: btw.reserveRu,
+            nowMs,
+            env,
+            allowWrite: true,
+          });
+          const verdict = checkAdmission(evalResult, priority, config);
+          if (verdict.ok) {
+            const added = Math.min(additionalUnits, verdict.maxSingleLease, verdict.headroom);
+            nextGranted += Math.max(0, added);
+          }
+        }
+      }
+
+      db.prepare(
+        `UPDATE rpc_leases
+         SET granted_units = ?, used_units = ?, calls = ?, failures = ?, limited = ?,
+             status = ?, expires_ms = ?, updated_ms = ?
+         WHERE lease_id = ?`,
+      ).run(nextGranted, nextUsed, nextCalls, nextFailures, nextLimited, nextStatus, nextExpires, nowMs, leaseId);
+      db.prepare("INSERT OR REPLACE INTO rpc_broker_meta (k, v) VALUES ('updated_ms', ?)").run(
+        String(nowMs),
+      );
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          leaseId,
+          status: nextStatus,
+          grantedUnits: nextGranted,
+          usedUnits: nextUsed,
+          releasedUnits: action === "release" ? Math.max(0, prevGranted - nextUsed) : 0,
+          expiresAtMs: nextExpires,
+          renewed,
+          breakerUntilMs: breakerUntil > nowMs ? breakerUntil : null,
+        },
+      };
+    });
+  }
+
+  return { status: 400, body: { ok: false, error: "unsupported action" } };
+}
+
+/**
+ * Read-only snapshot for /settings/rpc (GET /api/rpc-usage). Never writes SQLite and never throws.
+ * Returns null when the lease broker has not been initialized and is not enabled (zero regression).
+ */
+export function readRpcLeaseSnapshot(
+  root: string = getRuntimeStorageRoot(),
+  nowMs: number = Date.now(),
+  env: EnvLike = process.env,
+): RpcLeasePoolSnapshot | null {
+  const path = rpcLeaseDbPath(root);
+  const dbExists = existsSync(path);
+  const enabled = Boolean(readRpcLeaseSecret(env)) || isRpcPoolEnabled(env);
+  if (!dbExists && !enabled) return null;
+
+  if (!dbExists) {
+    // Enabled via env before first lease write: synthesize clean initial snapshot in memory.
+    const mem = openRpcLeaseDb(":memory:");
+    try {
+      return buildSnapshotFromDb(mem, root, nowMs, env, false);
+    } finally {
+      mem.close();
+    }
+  }
+
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    db.exec("PRAGMA busy_timeout=100");
+    return buildSnapshotFromDb(db, root, nowMs, env, false);
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}

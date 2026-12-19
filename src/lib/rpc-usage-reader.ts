@@ -11,6 +11,8 @@ import {
   type LocalRpcUsage,
   type LocalRpcUsageRow,
 } from "./rpc-local-meter.ts";
+import { readRpcLeaseSnapshot, type RpcLeasePoolSnapshot } from "./rpc-lease-broker.ts";
+import { isRpcPoolEnabled, readRpcLeaseSecret } from "./rpc-pool-config.ts";
 
 const hour = 3600_000;
 const LOCAL_STALE_MS = 15 * 60_000;
@@ -27,6 +29,7 @@ export type RpcProviderKind = "blockpi" | "ankr" | "public" | "alchemy" | "custo
 export type RpcQuotaScope =
   | "plan"
   | "ankr_estimate"
+  | "drpc_pool"
   | "shared_budget"
   | "unbounded"
   | "shared_chain"
@@ -296,14 +299,28 @@ function optional<T>(read: () => T) {
   }
 }
 
+function envCacheTag(env: EnvLike): string {
+  return [
+    env.ANKR_MONTHLY_CAP?.trim() ?? "",
+    env.RPC_POOL_MODE?.trim() ?? "",
+    env.RPC_LEASE_ENABLED?.trim() ?? "",
+    env.RPC_BLOCKPI_MONTHLY_CAP?.trim() ?? "",
+    env.RPC_DRPC_MONTHLY_CAP?.trim() ?? "",
+    isRpcPoolEnabled(env) ? "1" : "0",
+    readRpcLeaseSecret(env) ? "1" : "0",
+  ].join("|");
+}
+
 function sources(root: string, now: number, env: EnvLike) {
   return {
     root,
     day: date(now),
+    envTag: envCacheTag(env),
     loaded: now,
     pi: optional(() => blockpi(root, now)),
     scan: optional(() => readScanStatus(root, now)),
     local: optional(() => readLocalRpcUsage(root, now, env)),
+    leasePool: optional(() => readRpcLeaseSnapshot(root, now, env)),
   };
 }
 let cache: ReturnType<typeof sources> | undefined;
@@ -484,16 +501,18 @@ export function readRpcUsage(
 ) {
   const day = date(now);
   const month = day.slice(0, 7);
+  const envTag = envCacheTag(env);
   if (
     !cache ||
     cache.root !== root ||
     cache.day !== day ||
+    cache.envTag !== envTag ||
     now < cache.loaded ||
     now - cache.loaded >= 60_000
   ) {
     cache = sources(root, now, env);
   }
-  const { pi, scan } = cache;
+  const { pi, scan, leasePool } = cache;
   const local = validLocalSnapshot(cache.local, now);
 
   const periods = (at: number) => ({ today: date(at) === day, month: date(at).startsWith(month) });
@@ -887,8 +906,43 @@ export function readRpcUsage(
 
   // ── 5. Other local providers (dRPC, site-side Alchemy, site-side Custom) ──
   const localDrpcRows = localRows.filter((r) => r.provider === "drpc");
+  const leaseDrpc = leasePool?.providers.drpc ?? null;
+  const drpcPoolActive = Boolean(
+    leasePool && leaseDrpc && (leaseDrpc.configured || leaseDrpc.callsMonth > 0 || leaseDrpc.activeLeaseCount > 0),
+  );
   let drpcRow: RpcUsageRow;
-  if (local && localDrpcRows.length > 0) {
+  if (drpcPoolActive && leaseDrpc && leasePool) {
+    const drpcState: RpcRowState =
+      leaseDrpc.status === "breaker_open" || leaseDrpc.status === "stale" ? "已过期" : "已采集";
+    drpcRow = {
+      ...emptyBase,
+      id: "drpc",
+      name: "dRPC",
+      source: `多链共享池 · CU 配额（eth_getLogs 限 ${leaseDrpc.maxGetLogsRange} 块/次）`,
+      provider: "drpc",
+      origin: "shared_budget",
+      chain: "multi",
+      unit: "CU",
+      state: drpcState,
+      periodState: { today: drpcState, month: drpcState },
+      quotaKind: "drpc_pool",
+      accountingNote: `单次 eth_getLogs 严格分段 ≤ ${leaseDrpc.maxGetLogsRange} 区块；Key 仅本机读取，永不入库或回传`,
+      since: leasePool.day,
+      at: leasePool.updatedAtMs,
+      today: {
+        calls: leaseDrpc.usedToday,
+        failures: leaseDrpc.failuresToday,
+        limited: leaseDrpc.limitedToday,
+        opens: leaseDrpc.breakerUntilMs ? 1 : 0,
+      },
+      month: {
+        calls: leaseDrpc.usedMonth,
+        failures: leaseDrpc.failuresToday,
+        limited: leaseDrpc.limitedToday,
+        opens: leaseDrpc.breakerUntilMs ? 1 : 0,
+      },
+    };
+  } else if (local && localDrpcRows.length > 0) {
     const drpcChains = [...new Set(localDrpcRows.map((r) => formatChainName(r.chain)))];
     const dToday = localPeriods.today ? sumLocalTotals(localDrpcRows, "today") : null;
     const dMonth = localPeriods.month ? sumLocalTotals(localDrpcRows, "month") : null;
@@ -1028,6 +1082,7 @@ export function readRpcUsage(
     grant: pi?.grant ?? null,
     ankrEstimate,
     scanBudget,
+    leasePool: (leasePool ?? null) as RpcLeasePoolSnapshot | null,
     sampleExpired:
       !!pi?.sample && (now - pi.sample.checked >= 6 * hour || (pi.plan && pi.plan.expires <= now) === true),
     grantExpired: !!pi?.grant && pi.grant.until <= now + 15_000,

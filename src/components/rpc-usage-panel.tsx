@@ -11,6 +11,8 @@ import {
   Flame,
   Gauge,
   Info,
+  Layers,
+  Lock,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -19,6 +21,7 @@ import {
 import type { RpcUsage } from "@/lib/rpc-usage-reader";
 import {
   buildAnkrEstimateModel,
+  buildLeasePoolView,
   buildQuotaCardModel,
   buildRowVisuals,
   buildSharedBudgetModel,
@@ -34,6 +37,7 @@ import {
   formatUtcStamp,
   summarizeRpcNodes,
   type ErrorRateBadge,
+  type LeasePoolViewModel,
   type QuotaCardModel,
   type QuotaTone,
   type RowQuotaVisual,
@@ -326,7 +330,7 @@ function QuotaSpotlightCard({
                 className={`font-extrabold leading-none tracking-tight tabular-nums ${
                   compact
                     ? "text-2xl xl:text-[1.75rem]"
-                    : "break-all text-3xl sm:text-[2.125rem]"
+                    : "break-words text-2xl sm:text-[2.125rem]"
                 } ${model.kind === "missing" ? "text-muted" : palette.text}`}
               >
                 {model.remaining == null ? "未统计" : formatCount(model.remaining)}
@@ -524,7 +528,7 @@ function RowQuotaBar({ visual }: { visual: RowQuotaVisual }) {
   }
 
   return (
-    <div className="min-w-0 space-y-1.5 text-left" aria-label={visual.ariaLabel}>
+    <div className="min-w-0 space-y-1.5 text-left">
       <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
         <span
           className={`font-semibold leading-tight ${
@@ -574,6 +578,258 @@ function RowQuotaBar({ visual }: { visual: RowQuotaVisual }) {
         {visual.secondaryLabel}
       </div>
     </div>
+  );
+}
+
+function LeasePoolSection({ view, now }: { view: LeasePoolViewModel; now: number }) {
+  const updatedAge = formatRelativeAge(view.updatedAtMs, now);
+  const btwPalette = getTonePalette(view.btwReserve.tone);
+
+  return (
+    <section
+      data-testid="rpc-lease-pool-section"
+      aria-label="共享池与租约中心"
+      className="space-y-3 rounded-2xl border border-line bg-panel/85 p-4 sm:p-5"
+    >
+      {/* Header row: Title, status pill, btw-shadow 2x watermark reserve */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/25 bg-accent-soft text-accent">
+              <Layers size={14} />
+            </span>
+            <h2 className="text-sm font-bold text-foreground sm:text-base">
+              共享池与预算租约中心
+            </h2>
+            <span
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                view.enabled
+                  ? "border-success/30 bg-success-soft text-success"
+                  : "border-line bg-workspace-surface-raised text-muted"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${view.enabled ? "bg-success" : "bg-muted/60"}`}
+              />
+              {view.enabled ? "租约中心在线" : "账本只读"}
+            </span>
+            <span className="rounded-full bg-workspace-surface-raised px-2 py-0.5 text-[11px] font-semibold text-muted tabular-nums">
+              活跃租约 {view.activeLeaseCount}
+            </span>
+          </div>
+          <p className="text-xs text-muted">
+            控制面集中分配租约，数据面直连上游；各提供商按自有单位独立核算，不跨单位相加
+            {updatedAge ? ` · 更新于 ${updatedAge}` : ""}
+          </p>
+        </div>
+
+        {/* btw-shadow 2x reserve watermark pill */}
+        <div
+          data-testid="rpc-btw-reserve-banner"
+          className={`flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border px-3 py-2 text-xs ${btwPalette.badge}`}
+        >
+          <span className="inline-flex items-center gap-1.5 font-semibold">
+            <Lock size={12} className="shrink-0" />
+            btw-shadow 独立预留水位：{view.btwReserve.reserveText}
+          </span>
+          <span className="text-[11px] opacity-85">({view.btwReserve.basisText})</span>
+          {view.btwReserve.planShrunk && (
+            <span className="rounded-md bg-warning/20 px-1.5 py-0.5 text-[10.5px] font-bold text-warning">
+              BlockPI 套餐缩容已收紧
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 4-provider shared pool grid */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {view.providers.map((p) => {
+          const palette = getTonePalette(p.tone, p.tone === "healthy");
+          return (
+            <article
+              key={p.provider}
+              data-testid={`rpc-pool-card-${p.provider}`}
+              className="flex flex-col justify-between rounded-xl border border-line bg-workspace-surface-raised/55 p-3.5"
+            >
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h3 className="text-sm font-bold text-foreground">{p.label}</h3>
+                      <span className="rounded bg-panel px-1.5 py-0.5 text-[10px] font-semibold text-muted">
+                        {p.unit}
+                      </span>
+                    </div>
+                    {p.capabilityBadge && (
+                      <p className="mt-0.5 text-[10.5px] text-muted">{p.capabilityBadge}</p>
+                    )}
+                  </div>
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold ${palette.badge}`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${palette.dot}`} />
+                    {p.statusLabel}
+                  </span>
+                </div>
+
+                {/* Remaining percentage + accessible progress bar */}
+                <div className="mt-3 space-y-1.5">
+                  <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                    <span className={`text-base font-extrabold ${palette.text}`}>
+                      {p.remainingPctText}
+                    </span>
+                    <span className="truncate text-[11px] text-muted" title={p.availableText}>
+                      {p.isUnbounded ? "无配额上限" : `可分 ${p.availableText}`}
+                    </span>
+                  </div>
+
+                  <div
+                    role="progressbar"
+                    aria-label={p.ariaLabel}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={
+                      p.isUnbounded
+                        ? 100
+                        : p.remainingPct != null
+                          ? Math.round(p.remainingPct * 10) / 10
+                          : undefined
+                    }
+                    className="relative h-2 w-full overflow-hidden rounded-full bg-foreground/[0.08]"
+                  >
+                    {p.isUnbounded ? (
+                      <div
+                        className="h-full w-full opacity-45"
+                        style={{
+                          backgroundImage:
+                            "repeating-linear-gradient(90deg, var(--info) 0, var(--info) 5px, transparent 5px, transparent 10px)",
+                        }}
+                      />
+                    ) : (
+                      <div
+                        className={`h-full w-full origin-left rounded-full transition-transform duration-300 ease-out ${palette.bar}`}
+                        style={{
+                          transform: `scaleX(${Math.max(0, Math.min(100, p.fillPct)) / 100})`,
+                        }}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {/* Own-unit breakdown */}
+                <dl className="mt-3 space-y-1 text-[11px] text-muted tabular-nums">
+                  {!p.isUnbounded && (
+                    <div className="flex items-center justify-between gap-2">
+                      <dt>有效月上限</dt>
+                      <dd className="font-semibold text-foreground/85">
+                        {p.capText}
+                        {p.planShrunk && (
+                          <span className="ml-1 text-[10px] font-bold text-warning">缩容</span>
+                        )}
+                      </dd>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="shrink-0 whitespace-nowrap">池今日 / 本月</dt>
+                    <dd
+                      className="truncate font-medium text-foreground/80"
+                      title={`${p.usedTodayText} / ${p.usedMonthText}`}
+                    >
+                      {p.usedSummaryText}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt>活跃租约占用</dt>
+                    <dd className="font-medium text-foreground/80">
+                      {p.activeLeasedText} ({p.activeLeaseCount})
+                    </dd>
+                  </div>
+                  {p.reservedText && (
+                    <div className="flex items-center justify-between gap-2 text-warning">
+                      <dt>btw-shadow 预留</dt>
+                      <dd className="font-semibold">{p.reservedText}</dd>
+                    </div>
+                  )}
+                </dl>
+              </div>
+
+              {/* Footer: P0 / P1 / P2 QoS badges + breaker warning */}
+              <div className="mt-3 space-y-1.5 border-t border-line/70 pt-2.5">
+                <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                  <span className="text-muted">优先级放行</span>
+                  <div className="flex items-center gap-1">
+                    {(["P0", "P1", "P2"] as const).map((prio) => {
+                      const ok = p.allowedPriorities[prio];
+                      return (
+                        <span
+                          key={prio}
+                          className={`rounded px-1.5 py-0.5 font-semibold ${
+                            ok
+                              ? "bg-success-soft text-success"
+                              : "bg-foreground/[0.06] text-muted/70 line-through"
+                          }`}
+                        >
+                          {prio}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+                {p.breakerCountdown && (
+                  <div className="flex items-center justify-between gap-1 rounded-md bg-danger-soft px-2 py-1 text-[10.5px] font-semibold text-danger">
+                    <span className="truncate">{p.breakerReason || "熔断冷却"}</span>
+                    <span className="shrink-0">{p.breakerCountdown.label}</span>
+                  </div>
+                )}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+
+      {/* Active lease table (only rendered when leases are currently held) */}
+      {view.activeLeases.length > 0 && (
+        <div
+          data-testid="rpc-active-leases"
+          className="rounded-xl border border-line bg-panel/70 p-3"
+        >
+          <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-foreground">当前活跃租约</span>
+            <span className="text-[11px] text-muted">
+              超时自动回收未用额度，避免单机异常锁死共享池
+            </span>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {view.activeLeases.map((lease) => (
+              <div
+                key={lease.leaseId}
+                className="flex items-center justify-between gap-2 rounded-lg border border-line/80 bg-workspace-surface-raised/60 px-2.5 py-2 text-xs tabular-nums"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate font-semibold text-foreground">{lease.clientId}</span>
+                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-bold text-accent">
+                      {lease.priority}
+                    </span>
+                    <span className="text-[11px] text-muted">
+                      {lease.providerLabel} · {lease.chainLabel}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-muted">
+                    已报 {lease.usedText} / 租约 {lease.grantedText}
+                  </div>
+                </div>
+                {lease.ttlCountdown && (
+                  <span className="shrink-0 rounded-md bg-panel px-1.5 py-0.5 text-[10.5px] font-semibold text-muted">
+                    {lease.ttlCountdown.label}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -726,6 +982,11 @@ export function RpcUsagePanel() {
 
   const ankrModel = useMemo(
     () => buildAnkrEstimateModel(data?.ankrEstimate),
+    [data],
+  );
+
+  const leasePoolView = useMemo(
+    () => (data ? buildLeasePoolView(data.leasePool, data.now) : null),
     [data],
   );
 
@@ -978,6 +1239,9 @@ export function RpcUsagePanel() {
           />
         )}
       </section>
+
+      {/* Shared Pool & Lease Broker Overview (shown when Step 2 lease pool is active/present) */}
+      {leasePoolView && <LeasePoolSection view={leasePoolView} now={data.now} />}
 
       {/* Mid Overview KPI Strip */}
       <section
@@ -1347,6 +1611,11 @@ export function RpcUsagePanel() {
           <li>
             「三链自设预算」展示 BSC / ETH / Base 三链共用的自设 CU 上限剩余比例，非第三方账号套餐总额。BlockPI 导出与站点本地落盘满 15 分钟、多链扫描快照满 2 小时标过期，各周期按实际贡献来源独立判断新鲜度，跨 UTC 日或跨月缺新快照时显示未统计。
           </li>
+          {leasePoolView && (
+            <li>
+              预算租约中心仅管理跨任务配额分发与熔断状态（数据面直连上游）。BlockPI 始终为独立采集器 btw-shadow 预留其实际日用量 2 倍水位（样本不足时启用安全兜底），且套餐缩容或到期时自动收紧发放；dRPC 单次 eth_getLogs 严格按 100 区块上限分段；不同提供商计量单位（RU / Credits / CU / 次）各自核算，绝不直接相加。
+            </li>
+          )}
         </ul>
       </footer>
     </div>

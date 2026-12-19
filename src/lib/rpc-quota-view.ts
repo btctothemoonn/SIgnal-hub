@@ -1,10 +1,18 @@
 import type {
+  ProviderPoolSnapshot,
+  ProviderPoolStatus,
+  RpcLeasePoolSnapshot,
+} from "./rpc-lease-broker.ts";
+import type { RpcPoolProvider, RpcPriority } from "./rpc-pool-config.ts";
+import type {
   AnkrEstimateQuota,
   RpcRowState,
   RpcUsage,
   RpcUsageRow,
   ScanSharedBudget,
 } from "./rpc-usage-reader.ts";
+
+const LEASE_POOL_PROVIDER_ORDER: readonly RpcPoolProvider[] = ["blockpi", "ankr", "drpc", "publicnode"];
 
 export type QuotaTone = "healthy" | "warning" | "critical" | "expired" | "neutral";
 export type QuotaKind = "metered" | "depleted" | "unbounded" | "zero-cap" | "missing";
@@ -786,6 +794,54 @@ function buildSingleRowVisual(
     };
   }
 
+  if (row.quotaKind === "drpc_pool") {
+    const drpc = data.leasePool?.providers.drpc;
+    const todayPct = formatRatioPercentage(drpc?.usedToday, drpc?.monthlyCap);
+    const monthPct = formatRatioPercentage(drpc?.usedMonth, drpc?.monthlyCap);
+    const remPct =
+      drpc?.availableUnits != null && drpc?.monthlyCap != null && drpc.monthlyCap > 0
+        ? formatQuotaPercentages(drpc.availableUnits, drpc.monthlyCap)
+        : null;
+    const tone: QuotaTone =
+      drpc?.status === "breaker_open" || drpc?.status === "exhausted"
+        ? "critical"
+        : drpc?.status === "degraded_p1" || drpc?.status === "degraded_p2"
+          ? "warning"
+          : drpc?.status === "stale"
+            ? "expired"
+            : "healthy";
+
+    const quotaCell: RowQuotaVisual = remPct
+      ? {
+          kind: "quota",
+          tone,
+          fillPct: remPct.remainingPct,
+          primaryLabel: `池余 ${remPct.remainingPctText}`,
+          secondaryLabel:
+            drpc?.status === "breaker_open"
+              ? "熔断冷却中"
+              : `已用 ${remPct.usedPctText} · getLogs ≤ ${drpc?.maxGetLogsRange ?? 100} 块`,
+          ariaLabel: `dRPC 共享池剩余 ${remPct.remainingPctText}，已用 ${remPct.usedPctText}`,
+        }
+      : {
+          kind: "unconfigured",
+          tone: "neutral",
+          fillPct: 0,
+          primaryLabel: "未配置上限",
+          secondaryLabel: `getLogs ≤ ${drpc?.maxGetLogsRange ?? 100} 块`,
+          ariaLabel: "dRPC 共享池未配置月上限",
+        };
+
+    return {
+      activeState,
+      activeNote,
+      quotaCell,
+      todaySubLabel: todayPct ? `占月上限 ${todayPct.text}` : null,
+      monthSubLabel: monthPct ? `占月上限 ${monthPct.text}` : null,
+      errorRate,
+    };
+  }
+
   if (row.quotaKind === "shared_budget") {
     const todayPct = formatRatioPercentage(data.scanBudget?.today?.used, data.scanBudget?.today?.cap);
     const monthPct = formatRatioPercentage(data.scanBudget?.month?.used, data.scanBudget?.month?.cap);
@@ -923,5 +979,227 @@ function buildSingleRowVisual(
     todaySubLabel: todayShare ? `占多链 ${todayShare.text}` : null,
     monthSubLabel: monthShare ? `占多链 ${monthShare.text}` : null,
     errorRate,
+  };
+}
+
+export type LeaseProviderCardView = {
+  provider: RpcPoolProvider;
+  label: string;
+  unit: ProviderPoolSnapshot["unit"];
+  configured: boolean;
+  status: ProviderPoolStatus;
+  statusLabel: string;
+  tone: QuotaTone | "info";
+  isUnbounded: boolean;
+  remainingPct: number | null;
+  remainingPctText: string;
+  fillPct: number;
+  availableText: string;
+  capText: string;
+  usedTodayText: string;
+  usedMonthText: string;
+  usedSummaryText: string;
+  activeLeasedText: string;
+  activeLeaseCount: number;
+  reservedText: string | null;
+  planShrunk: boolean;
+  capabilityBadge: string | null;
+  allowedPriorities: Record<RpcPriority, boolean>;
+  breakerCountdown: { label: string; tone: "neutral" | "warning" | "critical" } | null;
+  breakerReason: string | null;
+  ariaLabel: string;
+};
+
+export type LeasePoolViewModel = {
+  enabled: boolean;
+  updatedAtMs: number;
+  activeLeaseCount: number;
+  btwReserve: {
+    reserveRu: number;
+    reserveText: string;
+    dailyRuText: string;
+    multiplier: number;
+    basisText: string;
+    source: "measured_2x" | "fallback";
+    tone: QuotaTone;
+    planShrunk: boolean;
+    planExpired: boolean;
+    snapshotStale: boolean;
+  };
+  providers: LeaseProviderCardView[];
+  activeLeases: Array<{
+    leaseId: string;
+    clientId: string;
+    provider: RpcPoolProvider;
+    providerLabel: string;
+    chainLabel: string;
+    priority: RpcPriority;
+    unit: string;
+    usedText: string;
+    grantedText: string;
+    ttlCountdown: { label: string; tone: "neutral" | "warning" | "critical" } | null;
+  }>;
+};
+
+function providerStatusMeta(status: ProviderPoolStatus): { label: string; tone: QuotaTone | "info" } {
+  switch (status) {
+    case "healthy":
+      return { label: "正常放行", tone: "healthy" };
+    case "degraded_p2":
+      return { label: "P2 降级", tone: "warning" };
+    case "degraded_p1":
+      return { label: "仅 P0 放行", tone: "warning" };
+    case "exhausted":
+      return { label: "额度耗尽", tone: "critical" };
+    case "breaker_open":
+      return { label: "熔断冷却", tone: "critical" };
+    case "stale":
+      return { label: "快照过期", tone: "expired" };
+    case "unconfigured":
+    default:
+      return { label: "未配置", tone: "neutral" };
+  }
+}
+
+function formatLeaseChain(chain: string): string {
+  if (chain === "bsc") return "BSC";
+  if (chain === "ethereum") return "ETH";
+  if (chain === "base") return "Base";
+  return chain.toUpperCase();
+}
+
+export function buildLeasePoolView(
+  leasePool: RpcLeasePoolSnapshot | null | undefined,
+  now: number,
+): LeasePoolViewModel | null {
+  if (!leasePool) return null;
+
+  const providers: LeaseProviderCardView[] = LEASE_POOL_PROVIDER_ORDER.map((key) => {
+    const p = leasePool.providers[key];
+    const isUnbounded = p.monthlyCap == null;
+    const meta = providerStatusMeta(p.status);
+    const tone: QuotaTone | "info" =
+      isUnbounded && p.status === "healthy" ? "info" : meta.tone;
+
+    let remainingPctText = "—";
+    let fillPct = 0;
+    if (isUnbounded) {
+      remainingPctText = "无上限";
+      fillPct = 100;
+    } else if (p.remainingPct != null) {
+      const formatted = formatQuotaPercentages(
+        p.availableUnits ?? 0,
+        Math.max(1, (p.monthlyCap ?? 0) - p.reservedUnits),
+      );
+      remainingPctText = formatted.remainingPctText;
+      fillPct = formatted.remainingPct;
+    }
+
+    const compactAvail = formatCompactNumber(p.availableUnits);
+    const compactCap = formatCompactNumber(p.monthlyCap);
+    const availableText = isUnbounded
+      ? "免费兜底（无上限）"
+      : p.availableUnits != null
+        ? `${compactAvail ?? formatCount(p.availableUnits)} ${p.unit}`
+        : "未统计";
+    const capText = isUnbounded
+      ? "无上限"
+      : p.monthlyCap != null
+        ? `${compactCap ?? formatCount(p.monthlyCap)} ${p.unit}`
+        : "未配置";
+
+    const capabilityBadge =
+      p.provider === "drpc"
+        ? `getLogs ≤ ${p.maxGetLogsRange} 块`
+        : p.provider === "blockpi" && p.maxRps
+          ? `≤ ${p.maxRps} req/s`
+          : null;
+
+    const reservedText =
+      p.reservedUnits > 0
+        ? `${formatCompactNumber(p.reservedUnits) ?? formatCount(p.reservedUnits)} ${p.unit}`
+        : null;
+
+    const breakerCountdown = p.breakerUntilMs ? formatCountdown(p.breakerUntilMs, now) : null;
+
+    return {
+      provider: p.provider,
+      label: p.label,
+      unit: p.unit,
+      configured: p.configured,
+      status: p.status,
+      statusLabel: meta.label,
+      tone,
+      isUnbounded,
+      remainingPct: p.remainingPct,
+      remainingPctText,
+      fillPct,
+      availableText,
+      capText,
+      usedTodayText: `${formatCompactNumber(p.usedToday) ?? formatCount(p.usedToday)} ${p.unit}`,
+      usedMonthText: `${formatCompactNumber(p.usedMonth) ?? formatCount(p.usedMonth)} ${p.unit}`,
+      usedSummaryText: `${formatCompactNumber(p.usedToday) ?? formatCount(p.usedToday)} / ${formatCompactNumber(p.usedMonth) ?? formatCount(p.usedMonth)} ${p.unit}`,
+      activeLeasedText: `${formatCompactNumber(p.activeLeasedUnits) ?? formatCount(p.activeLeasedUnits)} ${p.unit}`,
+      activeLeaseCount: p.activeLeaseCount,
+      reservedText,
+      planShrunk: p.planShrunk,
+      capabilityBadge,
+      allowedPriorities: {
+        P0: p.allowedPriorities.includes("P0"),
+        P1: p.allowedPriorities.includes("P1"),
+        P2: p.allowedPriorities.includes("P2"),
+      },
+      breakerCountdown,
+      breakerReason: p.breakerReason,
+      ariaLabel: isUnbounded
+        ? `${p.label} 免费无配额上限，当前状态 ${meta.label}`
+        : `${p.label} 可分配池余量 ${remainingPctText}，状态 ${meta.label}`,
+    };
+  });
+
+  const btw = leasePool.btwReserve;
+  const reserveText = `${formatCompactNumber(btw.reserveRu) ?? formatCount(btw.reserveRu)} RU`;
+  const dailyRuText = `${formatCompactNumber(btw.dailyRu) ?? formatCount(btw.dailyRu)} RU`;
+  const basisText =
+    btw.source === "measured_2x"
+      ? `按 btw-shadow 实测日用量 ${dailyRuText} × ${btw.multiplier} 倍预留`
+      : `btw-shadow 样本不足，按安全兜底 ${dailyRuText} × ${btw.multiplier} 倍预留`;
+  const btwTone: QuotaTone = btw.planExpired
+    ? "critical"
+    : btw.planShrunk || btw.snapshotStale
+      ? "warning"
+      : "healthy";
+
+  const activeLeases = leasePool.activeLeases.map((l) => ({
+    leaseId: l.leaseId,
+    clientId: l.clientId,
+    provider: l.provider,
+    providerLabel: leasePool.providers[l.provider]?.label ?? l.provider,
+    chainLabel: formatLeaseChain(l.chain),
+    priority: l.priority,
+    unit: l.unit,
+    usedText: `${formatCount(l.usedUnits)} ${l.unit}`,
+    grantedText: `${formatCount(l.grantedUnits)} ${l.unit}`,
+    ttlCountdown: formatCountdown(l.expiresAtMs, now),
+  }));
+
+  return {
+    enabled: leasePool.enabled,
+    updatedAtMs: leasePool.updatedAtMs,
+    activeLeaseCount: leasePool.activeLeaseCount,
+    btwReserve: {
+      reserveRu: btw.reserveRu,
+      reserveText,
+      dailyRuText,
+      multiplier: btw.multiplier,
+      basisText,
+      source: btw.source,
+      tone: btwTone,
+      planShrunk: btw.planShrunk,
+      planExpired: btw.planExpired,
+      snapshotStale: btw.snapshotStale,
+    },
+    providers,
+    activeLeases,
   };
 }

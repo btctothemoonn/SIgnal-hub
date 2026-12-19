@@ -882,3 +882,272 @@ test("P2 regressions: Ankr over-cap (1200/1000=120%), isolated scan vs site Publ
 
   expect(errors).toEqual([]);
 });
+
+test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dRPC 100-block cap, active leases and zero overflow", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  await page.route("**/api/rpc-usage", async (route) => {
+    const base = buildMockUsage();
+    await route.fulfill({
+      json: {
+        ...base,
+        leasePool: {
+          enabled: true,
+          updatedAtMs: BASE_NOW - 20_000,
+          day: "2026-12-16",
+          month: "2026-12",
+          activeLeaseCount: 2,
+          activeLeases: [
+            {
+              leaseId: "ls_a1b2c3d4e5f601",
+              clientId: "watch-coin",
+              provider: "ankr",
+              chain: "bsc",
+              priority: "P0",
+              unit: "Credits",
+              grantedUnits: 500_000,
+              usedUnits: 120_000,
+              issuedAtMs: BASE_NOW - 45_000,
+              expiresAtMs: BASE_NOW + 135_000,
+              maxGetLogsRange: 5_000,
+            },
+            {
+              leaseId: "ls_a1b2c3d4e5f602",
+              clientId: "onchain-scan",
+              provider: "drpc",
+              chain: "base",
+              priority: "P1",
+              unit: "CU",
+              grantedUnits: 150_000,
+              usedUnits: 36_000,
+              issuedAtMs: BASE_NOW - 30_000,
+              expiresAtMs: BASE_NOW + 150_000,
+              maxGetLogsRange: 100,
+            },
+          ],
+          btwReserve: {
+            dailyRu: 1_250_000,
+            multiplier: 2,
+            reserveRu: 2_500_000,
+            source: "measured_2x",
+            snapshotAtMs: BASE_NOW - 120_000,
+            snapshotStale: false,
+            sampleExpired: false,
+            planExpired: false,
+            planShrunk: true,
+            effectiveCap: 25_000_000,
+            configuredCap: 50_000_000,
+          },
+          providers: {
+            blockpi: {
+              provider: "blockpi",
+              label: "BlockPI",
+              unit: "RU",
+              configured: true,
+              monthlyCap: 25_000_000,
+              configuredCap: 50_000_000,
+              planShrunk: true,
+              usedToday: 240_000,
+              usedMonth: 4_800_000,
+              callsToday: 2_800,
+              callsMonth: 56_000,
+              failuresToday: 0,
+              limitedToday: 0,
+              activeLeasedUnits: 0,
+              activeLeaseCount: 0,
+              reservedUnits: 2_500_000,
+              availableUnits: 7_875_000,
+              remainingPct: 35,
+              status: "degraded_p2",
+              allowedPriorities: ["P0", "P1"],
+              breakerUntilMs: null,
+              breakerReason: null,
+              maxGetLogsRange: 5_000,
+              maxRps: 20,
+              planNote: null,
+            },
+            ankr: {
+              provider: "ankr",
+              label: "Ankr",
+              unit: "Credits",
+              configured: true,
+              monthlyCap: 200_000_000,
+              configuredCap: 200_000_000,
+              planShrunk: false,
+              usedToday: 320_000,
+              usedMonth: 18_000_000,
+              callsToday: 1_600,
+              callsMonth: 90_000,
+              failuresToday: 1,
+              limitedToday: 0,
+              activeLeasedUnits: 380_000,
+              activeLeaseCount: 1,
+              reservedUnits: 0,
+              availableUnits: 181_620_000,
+              remainingPct: 90.8,
+              status: "healthy",
+              allowedPriorities: ["P0", "P1", "P2"],
+              breakerUntilMs: null,
+              breakerReason: null,
+              maxGetLogsRange: 5_000,
+              maxRps: 30,
+              planNote: null,
+            },
+            drpc: {
+              provider: "drpc",
+              label: "dRPC",
+              unit: "CU",
+              configured: true,
+              monthlyCap: 50_000_000,
+              configuredCap: 50_000_000,
+              planShrunk: false,
+              usedToday: 480_000,
+              usedMonth: 6_200_000,
+              callsToday: 8_000,
+              callsMonth: 103_000,
+              failuresToday: 0,
+              limitedToday: 0,
+              activeLeasedUnits: 114_000,
+              activeLeaseCount: 1,
+              reservedUnits: 0,
+              availableUnits: 43_686_000,
+              remainingPct: 87.4,
+              status: "healthy",
+              allowedPriorities: ["P0", "P1", "P2"],
+              breakerUntilMs: null,
+              breakerReason: null,
+              maxGetLogsRange: 100,
+              maxRps: 25,
+              planNote: null,
+            },
+            publicnode: {
+              provider: "publicnode",
+              label: "PublicNode",
+              unit: "calls",
+              configured: true,
+              monthlyCap: null,
+              configuredCap: null,
+              planShrunk: false,
+              usedToday: 690,
+              usedMonth: 20_400,
+              callsToday: 690,
+              callsMonth: 20_400,
+              failuresToday: 3,
+              limitedToday: 1,
+              activeLeasedUnits: 0,
+              activeLeaseCount: 0,
+              reservedUnits: 0,
+              availableUnits: null,
+              remainingPct: null,
+              status: "healthy",
+              allowedPriorities: ["P0", "P1", "P2"],
+              breakerUntilMs: null,
+              breakerReason: null,
+              maxGetLogsRange: 5_000,
+              maxRps: null,
+              planNote: null,
+            },
+          },
+        },
+        rows: [
+          ...base.rows.slice(0, 5),
+          {
+            id: "drpc",
+            name: "dRPC",
+            source: "多链共享池 · CU 配额（eth_getLogs 限 100 块/次）",
+            provider: "drpc",
+            origin: "shared_budget",
+            chain: "multi",
+            host: null,
+            unit: "CU",
+            state: "已采集",
+            periodState: { today: "已采集", month: "已采集" },
+            quotaKind: "drpc_pool",
+            accountingNote: "单次 eth_getLogs 严格分段 ≤ 100 区块；Key 仅本机读取，永不入库或回传",
+            since: "2026-12-16",
+            detailSince: null,
+            at: BASE_NOW - 20_000,
+            lastSuccessMs: null,
+            today: { calls: 480_000, failures: 0, limited: 0, opens: 0 },
+            month: { calls: 6_200_000, failures: 0, limited: 0, opens: 0 },
+          },
+        ],
+      },
+    });
+  });
+
+  await loginToRpc(page);
+
+  // Unified view must never reintroduce HK / Orca regional labels
+  const mainText = await page.locator("main").innerText();
+  expect(mainText).not.toMatch(/香港|Orca/i);
+
+  const leaseSection = page.getByTestId("rpc-lease-pool-section");
+  await expect(leaseSection).toBeVisible();
+  await expect(leaseSection).toContainText("共享池与预算租约中心");
+  await expect(leaseSection).toContainText("租约中心在线");
+  await expect(leaseSection).toContainText("活跃租约 2");
+
+  const btwBanner = page.getByTestId("rpc-btw-reserve-banner");
+  await expect(btwBanner).toContainText("btw-shadow 独立预留水位：2.5M RU");
+  await expect(btwBanner).toContainText("BlockPI 套餐缩容已收紧");
+
+  const blockpiPoolCard = page.getByTestId("rpc-pool-card-blockpi");
+  await expect(blockpiPoolCard).toContainText("RU");
+  await expect(blockpiPoolCard).toContainText("P2 降级");
+  await expect(blockpiPoolCard).toContainText("2.5M RU");
+
+  const ankrPoolCard = page.getByTestId("rpc-pool-card-ankr");
+  await expect(ankrPoolCard).toContainText("Credits");
+  await expect(ankrPoolCard).toContainText("90.8%");
+
+  const drpcPoolCard = page.getByTestId("rpc-pool-card-drpc");
+  await expect(drpcPoolCard).toContainText("CU");
+  await expect(drpcPoolCard).toContainText("getLogs ≤ 100 块");
+  await expect(drpcPoolCard).toContainText("87.4%");
+
+  const pubPoolCard = page.getByTestId("rpc-pool-card-publicnode");
+  await expect(pubPoolCard).toContainText("无上限");
+
+  const activeLeases = page.getByTestId("rpc-active-leases");
+  await expect(activeLeases).toBeVisible();
+  await expect(activeLeases).toContainText("watch-coin");
+  await expect(activeLeases).toContainText("onchain-scan");
+
+  const drpcRow = page.getByTestId("rpc-row-drpc");
+  await expect(drpcRow).toContainText("池余 87.4%");
+  await expect(drpcRow).toContainText("getLogs ≤ 100 块");
+
+  const screenshotDir = process.env.RPC_STEP2_SCREENSHOT_DIR?.trim();
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  if (screenshotDir) {
+    await page.screenshot({ path: `${screenshotDir}/rpc-step2-desktop-1440.png`, fullPage: true });
+  }
+  const desktopOk = await page.evaluate(
+    () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+  );
+  expect(desktopOk, "desktop 1440px zero horizontal overflow").toBe(true);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  if (screenshotDir) {
+    await page.screenshot({ path: `${screenshotDir}/rpc-step2-mobile-390.png`, fullPage: true });
+  }
+  const mobileOk = await page.evaluate(
+    () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+  );
+  expect(mobileOk, "mobile 390px zero horizontal overflow").toBe(true);
+
+  for (const width of [768, 320]) {
+    await page.setViewportSize({ width, height: 960 });
+    const noOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    );
+    expect(noOverflow, `Step 2 lease pool no overflow at ${width}px`).toBe(true);
+  }
+
+  expect(errors).toEqual([]);
+});

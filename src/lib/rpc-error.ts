@@ -78,12 +78,14 @@ export function rpcSecrets(env: EnvLike = process.env, endpoints: readonly strin
     for (const endpoint of endpoints) available(() => addEndpoint(endpoint));
   });
   const setting = (name: string) => available(() => env[name]?.trim());
-  for (const name of ["ALCHEMY_API_KEY", "DRPC_API_KEY", "DRPC_KEY"]) add(setting(name));
+  for (const name of ["ALCHEMY_API_KEY", "DRPC_API_KEY", "DRPC_KEY", "ANKR_API_KEY", "RPC_ANKR_API_KEY", "RPC_LEASE_SECRET"]) add(setting(name));
   const dir = available(() => join(setting("HOME") || homedir(), ".config", "signal-hub"));
   add(firstLine(setting("ONCHAIN_SCAN_ALCHEMY_KEY_FILE") || setting("ALCHEMY_KEY_FILE") || (dir && join(dir, "alchemy-key"))));
-  add(firstLine(setting("ONCHAIN_SCAN_DRPC_KEY_FILE") || setting("DRPC_KEY_FILE") || (dir && join(dir, "drpc-key"))));
+  add(firstLine(setting("RPC_DRPC_KEY_FILE") || setting("ONCHAIN_SCAN_DRPC_KEY_FILE") || setting("DRPC_KEY_FILE") || (dir && join(dir, "drpc-key"))));
+  add(firstLine(setting("RPC_ANKR_KEY_FILE") || (dir && join(dir, "ankr-key"))));
+  add(firstLine(setting("RPC_LEASE_SECRET_FILE") || (dir && join(dir, "rpc-lease-secret"))));
   for (const name of available(() => Object.keys(env)) ?? []) {
-    if (!/^(WATCH_COIN|PROBE|ONCHAIN_SCAN)_.+_RPC$/.test(name)) continue;
+    if (!/^(?:(?:WATCH_COIN|PROBE|ONCHAIN_SCAN)_.+_RPC|RPC_(?:BLOCKPI|ANKR|DRPC)_.+_URL)$/.test(name)) continue;
     for (const endpoint of setting(name)?.split(/[\s,]+/) ?? []) available(() => addEndpoint(endpoint));
   }
   return [...values];

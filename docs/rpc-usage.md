@@ -34,7 +34,7 @@ python3 /path/to/export-rpc-usage.py "$SIGNAL_HUB_RUNTIME_DIR"
 - BlockPI 今日和本月取 `BLOCKPI` 全部通道的保守 RU，含 WS 通知、套餐检查和未回调的预扣。套餐余量来自最后样本，样本满 6 小时标过期。授权只在样本与 grant 匹配时展示。名义余量按授权上限扣除完整账本，最低为零。剩余授权时间不超过 15 秒也标过期。这里只展示读数，不能判断实际放行状态。
 - 多链扫描（BSC / ETH / Base）的 calls 和 failures 来自 `rpc_usage`，按重试逐次计，排除 blocked。失败按响应日记，跨午夜可能与发送日不同。只有明确 HTTP 429 或 RPC 429 才进入 429 子项。熔断开启归到触发链，拒绝和连续退避不重复计。有效 result 才刷新最近成功。
 - 首次启动从仍完整保留的最近 29 个 UTC 日及当日使用事件回填分类，后续按日持久化到 `rpc_daily_detail`，和 `rpc_usage` 一起保留约 400 天。统计起点按链最早记录显示，分类起点更晚时另标。过期快照保留原时间，同一月跨日只展示月值，跨月不沿用旧值。
-- `dRPC` 固定未启用，页面不读取该服务的配置。
+- `dRPC` 在未启用共享池且无本地调用时展示「未启用」；启用 Step 2 租约共享池并配置本地密钥文件后按 CU 独立核算并强制 `eth_getLogs ≤ 100` 区块分段。
 
 ## 网站侧本地计量（Step 1B）
 
@@ -55,3 +55,20 @@ python3 /path/to/export-rpc-usage.py "$SIGNAL_HUB_RUNTIME_DIR"
 - 读取函数是 `readLocalRpcUsage(root, now, env?)`。它只读打开库，锁等待 100 毫秒，按提供商和链汇总今日和本月（UTC）的全部消费方，同时返回最后写库时间和最早记录日。缺库、锁住或内容无效时返回 null。额度只读环境变量 `ANKR_MONTHLY_CAP`（正整数，单位 credits），默认不设，此时 `caps.ankrMonthly` 为 null，页面不应显示任何上限数字。
 
 回退：撤掉 `scripts/market-opportunity-worker.mjs` 里的 `startRpcLocalMeter()` 和 `stopRpcLocalMeter()` 调用，或在 worker 环境中设 `RPC_LOCAL_METER=off` 后重启，计量即停止，钩子变为透传。如需彻底移除，撤掉两处 `meterRpcFetch` 包装即可。库文件可以留着或直接删除，其他功能都不读它。
+
+## Step 2：预算租约中心与跨机共享池（方案 A，默认关闭）
+
+- **控制面与数据面分离**：控制面通过独立 HMAC-SHA256 鉴权接口 `POST /api/rpc-quota/lease`（`x-rpc-lease-timestamp` + `x-rpc-lease-signature`，密钥 `RPC_LEASE_SECRET` 或 `~/.config/signal-hub/rpc-lease-secret`，独立于管理员 cookie 与 `ONCHAIN_SCAN_PUSH_SECRET`）与轻量 SQLite 账本 `$SIGNAL_HUB_RUNTIME_DIR/market-alerts/rpc-lease-broker.sqlite` 协调配额；数据面由各机器直连上游 RPC（BlockPI / Ankr / dRPC / PublicNode），不经香港转发全量流量。
+- **独立单位与动态上限**：
+  - **BlockPI（RU）**：上限可配（`RPC_BLOCKPI_MONTHLY_CAP`），并动态读取 `rpc-blockpi.json` 套餐样本与到期时间，套餐缩容或到期自动收紧发放（`RPC_BLOCKPI_POST_EXPIRY_CAP`，默认 `0`）。
+  - **Ankr（Credits）**：上限可配（`RPC_ANKR_MONTHLY_CAP` / `ANKR_MONTHLY_CAP`，默认 `200,000,000`）。
+  - **dRPC（CU）**：上限可配（`RPC_DRPC_MONTHLY_CAP`，默认 `50,000,000`）；密钥仅从 `~/.config/signal-hub/drpc-key`（或 `RPC_DRPC_KEY_FILE` / `DRPC_API_KEY`）读取，永不入库或回传；客户端强制 `eth_getLogs` 单次不超过 **100 区块**，超出自动分段并合并结果。
+  - **PublicNode（次）**：无配额免费兜底（不用于深历史归档）。
+  - 四家提供商严格按各自单位核算，绝不横向相加，在 `/settings/rpc` 以百分比与状态统一呈现。
+- **`btw-shadow` 独立水位预留**：`btw-shadow` 不受租约中心控制；租约中心只读 `rpc-blockpi.json` 的实际日用量（兼顾当月历史日均），按 **2 倍**（`RPC_BTW_SHADOW_RESERVE_MULTIPLIER`，默认 `2.0`）预留 BlockPI 水位（样本不足时按 `RPC_BTW_SHADOW_FALLBACK_DAILY_RU × 倍率` 安全兜底），其他所有任务（含 P0）均不可挪用预留额度。
+- **分级优先级（P0 / P1 / P2）与容错**：
+  - `P0`（`watch-coin` 实时监控）：优先放行（仍不突破 `btw-shadow` 预留水位）。
+  - `P1`（`altcoin-probe` 尽调、`onchain-scan` 实时扫描）：池可分配余量 `> 20%` 放行，否则降级至其他可用节点或 PublicNode。
+  - `P2`（`watch-coin` 历史补抓、`onchain-scan` 子钱包/重扫）：池可分配余量 `> 40%` 放行，否则优先降级或暂停保留游标。
+  - 租约超时（默认 3 分钟，上限 5 分钟）自动回收未用额度；控制面不可达时客户端进入冷却并优雅降级（P1/P2 切 PublicNode 或暂停批处理，P0 走小额本地兜底/PublicNode），不卡死业务。
+- **默认开关与回滚**：默认 `RPC_POOL_MODE=off` 且不配置 `RPC_LEASE_SECRET`（接口返回 `503`），零回归。启用时先在控制面配置 `RPC_LEASE_SECRET`，再在各 worker 逐个配置 `RPC_POOL_MODE=lease`、`RPC_LEASE_URL`、`RPC_LEASE_SECRET` 与对应节点 Key 文件；随时将 `RPC_POOL_MODE=off` 即可一键回退。
