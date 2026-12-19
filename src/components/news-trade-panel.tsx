@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { LockKeyhole, LockKeyholeOpen, ShieldCheck, X } from "lucide-react";
-import { formatNewsPrice, formatNewsMoney, tradeAmountPresets } from "@/lib/news-terminal-client";
+import { formatNewsPrice, formatNewsMoney, tradeAmountPresets, tradeAvailable } from "@/lib/news-terminal-client";
 import type {
   NewsMarket,
   TradeRequest,
@@ -55,16 +55,19 @@ export function NewsTradePanel({
   const [pin, setPin] = useState("");
   const account = status?.accounts.find((account) => account.venue === venue);
   const currency = venue === "binance" ? "USDT" : "USDC";
+  // Hyperliquid xyz has its own margin: show and check the target dex's balance, not the sum.
+  const dex = venue === "hyperliquid" && market?.pair?.includes(":") ? market.pair.split(":")[0] : "";
+  const available = tradeAvailable(account, venue, market?.pair);
   const orderLimit = status?.limits.maxOrderNotional;
   const overLimit = orderLimit != null && draft.notional > orderLimit;
   const { fixed, percentages, capped } = tradeAmountPresets(
-    orderLimit ?? 0, account?.availableBalance, draft.leverage,
+    orderLimit ?? 0, available, draft.leverage,
   );
   const estimatedMargin = draft.leverage > 0 ? draft.notional / draft.leverage : draft.notional;
   const marginInsufficient =
-    account?.availableBalance != null &&
+    available != null &&
     Number.isFinite(estimatedMargin) &&
-    estimatedMargin > account.availableBalance;
+    estimatedMargin > available;
   const canSubmit =
     !busy &&
     draft.notional > 0 &&
@@ -74,6 +77,7 @@ export function NewsTradePanel({
     status.mode === "live" &&
     status.unlocked &&
     account?.connected &&
+    !account.openBlocked &&
     market?.pair &&
     market.tradable &&
     market.symbol === symbol &&
@@ -82,9 +86,9 @@ export function NewsTradePanel({
   return (
     <div className={styles.tradeForm} data-news-trade-form>
       <div className={styles.accountBalance}>
-        <span>可用保证金</span>
+        <span>{dex ? `可用保证金（${dex}）` : "可用保证金"}</span>
         <strong>
-          {formatNewsPrice(account?.availableBalance)}{" "}
+          {formatNewsPrice(available)}{" "}
           <small>{currency}</small>
         </strong>
       </div>
@@ -354,6 +358,8 @@ export function NewsTradePanel({
               ? "当前账户待配置"
               : !account.connected
                 ? "账户连接中断"
+                : account.openBlocked
+                  ? account.openBlocked
                 : !market?.pair
                   ? "当前账户暂无此合约"
                   : !market.tradable

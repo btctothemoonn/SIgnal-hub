@@ -59,11 +59,65 @@ Binance Portfolio Margin (unified) account: set `BINANCE_TRADE_ACCOUNT=portfolio
 Signed UM calls go to `papi.binance.com` (`/papi/v1/um/*`, SL/TP via `/papi/v1/um/algo/*`);
 market data stays on fapi. PM positions are always cross-margined, so the isolated step is
 skipped; one-way mode, leverage and every engine limit still apply. Equity/daily loss use
-the unified account equity, so keep only USDT/USDC in that account.
+the unified account equity, so keep only USDT/USDC in that account. Cross margin on PM is an
+accepted pre-existing exception (isolated margin is enforced on fapi and Hyperliquid only).
 Hyperliquid: authorized API/agent wallet private key plus the **trading account**
 address, not the agent address. Mainnet/testnet authorizations are separate.
 Only native perpetual symbols are supported (e.g. `1000PEPE` on Binance, `kPEPE`
-on HL); no speculative symbol/quantity conversion or HIP-3/spot routing.
+on HL); no speculative symbol/quantity conversion or spot routing. The one HIP-3 dex
+supported is Hyperliquid `xyz` (US equities, commodities, indices), addressed explicitly as
+`xyz:NVDA`, `xyz:GOLD`, `xyz:CL`; a bare `NVDA` is never routed to it, and other HIP-3
+dexes are refused. The SDK maps xyz names to asset ids `100000 + dex_index*10000 + index`
+(Hyperliquid asset-id docs; xyz is dex 1). Orders are isolated with the asset's `maxLeverage`
+under the 10x ceiling. Status/risk read both clearinghouses (`dex=""` and `dex="xyz"`):
+positions, open orders, mids, equity and withdrawable are summed; fills/funding are per
+user and include `xyz:` coins.
+
+Exposure keys carry the asset class: crypto (Binance `PERPETUAL`, HL native) or TradFi
+(Binance `TRADIFI_PERPETUAL`, HL `xyz:`). `xyz:STX` (a stock) never shares a limit with crypto
+`STX`; a symbol whose class cannot be read counts under both. TradFi names map to one
+underlying across venues (`TRADFI_UNDERLYING` in trader/core.py, checked against the
+trade.xyz specification index and Binance listings): `xyz:SKHX`↔`SKHYNIX`, `xyz:SMSN`↔`SAMSUNG`,
+`xyz:TSM`↔`TSM`/`TSMC`, `xyz:ANT`↔`ANT`/`ANTHROPIC`, `xyz:GOLD`/`SILVER`/`PLATINUM`/`PALLADIUM`/
+`BRENTOIL`↔`XAU`/`XAG`/`XPT`/`XPD`/`BZ`; equal names map to themselves. The same key drives the
+10s same-direction guard. Indices/ETFs (`xyz:SP500` vs `SPY`, `xyz:KR200` vs `KODEX200`) are
+different instruments and are not merged. An own resting order is counted once: an intent
+whose exchange order id or reported client id (HL: hashed `0x` cloid) appears in the venue's
+open orders is taken at the exchange's remaining size; an unlisted active intent reserves its
+unfilled remainder; an uncertain intent still blocks openings.
+Hyperliquid account modes: the service reads `userAbstraction` and opens positions only in
+Standard mode (`disabled`, separate perp and per-dex balances). Unified account, Portfolio
+Margin, `default` (never set), the discontinued `dexAbstraction`, unknown values or an
+unreadable mode refuse openings with a Chinese reason shown on the panel; cancels and closes
+still work. The trader never transfers funds or switches the mode. In Standard mode xyz has
+its own USDC margin: the panel shows and checks the target dex's withdrawable, and an xyz
+margin rejection names the xyz balance and asks the owner to move USDC to xyz first.
+An xyz market
+listed after the service started is refused until the service restarts (the SDK asset map is
+built at startup). The service lists HIP-3 dexes at startup and uses only xyz when it exists
+(testnet may have none).
+Binance TradFi perpetuals (`contractType=TRADIFI_PERPETUAL`: US equities such as `NVDA`,
+commodities such as `XAU`, `XAG`, `CL`, `BZ`, `NATGAS`) trade through the same USDⓈ-M
+paths (fapi and papi) with the same limits, isolation (fapi), leverage ceiling and
+protections as crypto perpetuals. Only USDT-margined contracts in `TRADING` status are
+accepted; there is no trading-session logic, so a weekend commodity rejection is shown
+as the exchange's reason. Before the first TradFi order the account owner must sign the
+TradFi-Perps agreement in the Binance App (`POST /fapi/v1/stock/contract`,
+`POST /papi/v1/um/stock/contract`); the trader never signs it and maps the rejection to
+「需先在币安 App 签署美股合约（TradFi）协议」. Daily realized PnL (fapi and papi) reads
+every income row since Beijing midnight without an `incomeType` filter (no enum value is
+forced on either endpoint), walks `startTime` because neither endpoint pages, dedupes by
+`(incomeType, tranId)`, and counts only `REALIZED_PNL`, `COMMISSION`, `FUNDING_FEE`,
+`SPECIAL_FUNDING_FEE` (TradFi dividend funding), `INSURANCE_CLEAR` and `DELIVERED_SETTELMENT`.
+Transfers, bonuses and rebates are excluded, so they cannot offset a loss. Exchange rejections are shown in Chinese
+with the code, translated from the official USDⓈ-M / Portfolio Margin error-code pages (e.g.
+-2028 = margin balance too low for the leverage, -4141 = symbol closed, -4003 = negative
+quantity). Unknown codes show the code and the exchange's own reason (Chinese kept), with
+control characters removed and key/signature/address-like runs masked. -1006/-1007 timeouts
+stay uncertain and are never resubmitted.
+Han-named Binance perpetuals (e.g. `龙虾USDT`, `币安人生USDT`) are accepted on Binance only. Signed
+requests UTF-8 percent-encode the query once and sign exactly that string (Binance change log
+2025-10-09: Chinese `symbol` must be URL-encoded).
 
 1. `python -m unittest discover -s trader/tests -v` and `node --experimental-strip-types --experimental-transform-types src/lib/trade-auth.test.mjs`;
    also run `src/lib/trade-proxy.test.mjs` with those Node flags and `node scripts/trader-tools.test.mjs`.

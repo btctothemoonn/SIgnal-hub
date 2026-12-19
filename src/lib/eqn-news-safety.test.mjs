@@ -56,7 +56,7 @@ try {
   assert.equal(related[0].url, "https://x.com/a/status/1");
   let time = now; let failTicker = false; let failCandles = false;
   const market = createEqnMarketClient({ now: () => time, sleep: async (ms) => { time += ms; }, rateLimit: null, fetch: async (url) => {
-    if (String(url).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+    if (String(url).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
     if (String(url).includes("24hr")) return failTicker ? new Response(null, { status: 503 }) : Response.json({ lastPrice: "100", priceChangePercent: "1", quoteVolume: "1000" });
     if (String(url).includes("klines")) return failCandles ? new Response(null, { status: 503 }) : Response.json([[now, 100, 102, 99, 101, 1]]);
     return Response.json({ lastFundingRate: ".01", openInterest: "4" });
