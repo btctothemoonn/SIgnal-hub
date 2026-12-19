@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const ADMIN_SESSION_COOKIE = "signal_hub_admin";
 export const ADMIN_SESSION_TTL_SECONDS = 60 * 60 * 24 * 30;
@@ -8,6 +8,7 @@ export type AdminAuthEnv = Record<string, string | undefined>;
 type AdminSessionPayload = {
   exp: number;
   iat: number;
+  nonce?: string;
   v: 1;
 };
 
@@ -79,6 +80,7 @@ export function createAdminSessionToken(
   const payload = encodePayload({
     exp: nowSeconds + ADMIN_SESSION_TTL_SECONDS,
     iat: nowSeconds,
+    nonce: randomBytes(16).toString("hex"),
     v: 1,
   });
   return `${payload}.${signPayload(payload, secret)}`;

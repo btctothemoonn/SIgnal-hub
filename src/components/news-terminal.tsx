@@ -350,6 +350,7 @@ export function NewsTerminal({
   const olderRequest = useRef<AbortController | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const orderLock = useRef(false);
+  const tradeRefreshId = useRef(0);
   const orderIntent = useRef<{ key: string; id: string } | null>(null);
   const assetId = selected?.coins.find(coin => coin.symbol === symbol)?.assetId || "";
   const { market: matchingMarket, loading: marketLoading, error: marketError, live: marketLive } = useNewsMarket({ symbol, venue, interval, assetId }, revision);
@@ -637,13 +638,15 @@ export function NewsTerminal({
   }
 
   const refreshTrade = useCallback(async (signal?: AbortSignal) => {
+    // A slow poll from before lock/unlock must not overwrite the post-action status.
+    const id = ++tradeRefreshId.current;
     try {
       const data = await readNewsJson<TradeStatus>("/api/trade/status", {
         signal,
       });
-      if (!signal?.aborted) setTrade(data);
+      if (!signal?.aborted && id === tradeRefreshId.current) setTrade(data);
     } catch (error) {
-      if (!signal?.aborted)
+      if (!signal?.aborted && id === tradeRefreshId.current)
         setTrade((previous) =>
           previous
             ? {
@@ -671,10 +674,13 @@ export function NewsTerminal({
       }
     }
     void load();
-    const timer = window.setInterval(() => {
+    function refreshVisible() {
       if (!document.hidden && !orderLock.current) void load();
-    }, 10_000);
+    }
+    const timer = window.setInterval(refreshVisible, 10_000);
+    document.addEventListener("visibilitychange", refreshVisible);
     return () => {
+      document.removeEventListener("visibilitychange", refreshVisible);
       controller.abort();
       window.clearInterval(timer);
     };

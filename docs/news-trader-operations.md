@@ -172,9 +172,39 @@ reopening a symbol. Close-all cancels current-venue orders, verifies cancellatio
 attempts one bounded reduce-only close per current position, then checks again.
 Partial/uncertain results require fresh position/order checks, never blind retry.
 
-Unlock lasts 8h with HttpOnly/SameSite cookies, login binding, same-origin CSRF,
-and five PIN attempts/15m globally. Lock revokes the current token; restarting the
-single web worker invalidates all unlocks. PIN rotation invalidates old tokens.
-Throttles are in-process and reset on web restart; do not expose multiple workers
-without a shared throttle/revocation store. Rotate signing secrets to revoke all
-sessions. Diagnostics are sanitized; do not enable SDK/HTTP debug logging.
+## Trade panel unlock
+
+After website login, enter the PIN once for a fixed **48 hours**. The panel shows
+the expiry in Beijing time (UTC+8). Status reads never extend it. Closing a tab,
+restarting the browser with cookies intact, restarting the web worker or
+switching releases preserves the unlock. The first upgrade from the old
+process-bound 8-hour tokens requires one new PIN entry.
+
+Use the same HTTPS host and browser profile. Both trade cookies are host-only,
+HttpOnly, SameSite=Strict, Secure in production, scoped to `/api/trade`, and set
+with Max-Age 172800 on unlock. A push or external link opens the news page, which
+checks status via a same-origin request. The service worker does not cache
+private pages or APIs. Writes still require login, a matching origin and CSRF
+header/cookie. A different device, browser, private window, in-app browser or
+installed web app with separate cookie storage may require its own login and PIN.
+Clearing site data or automatic cookie deletion also ends browser access.
+
+Lock and logout revoke the current login's grants, including pending PIN checks.
+A new login cannot reuse a previous unlock, even within the same second. Login
+expiry (30 days from login), PIN hash changes and signing-secret rotation
+invalidate access even before the displayed deadline. Rotate the trade signing
+secret to invalidate all trade unlocks or the admin signing secret to expire
+website sessions. Keep keys stable across routine releases.
+
+The web worker uses `$SIGNAL_HUB_RUNTIME_DIR/trade-auth.sqlite` (default
+`.signal-hub/trade-auth.sqlite` on the VPS, mode 0600). Keep the same local
+runtime directory across releases and rollbacks. The file stores active nonces,
+login digests, expiry and PIN attempt metadata. It contains no PIN, signed cookie
+or signing key. Missing or unreadable grant state cannot authorize a trade.
+Do not delete or roll back the file. Restoring an old copy can undo a lock, so
+rotate the signing secret before resuming after a restore.
+
+Five global PIN attempts per rolling 15 minutes are reserved transactionally
+before PIN verification. Successful verification clears prior failures. The
+limit survives restarts. Diagnostics are sanitized. Do not enable SDK/HTTP
+debug logging.
