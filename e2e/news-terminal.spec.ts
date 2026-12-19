@@ -20,7 +20,7 @@ const feed: NewsFeed = {
   status: { enabled: true, connected: true, updatedAt: now, lastMessageAt: now, error: null },
 };
 const status: TradeStatus = {
-  enabled: true, mode: "live", unlocked: false, csrfToken: "fixture-csrf",
+  enabled: true, mode: "live", unlocked: false, unlockExpiresAt: null, csrfToken: "fixture-csrf",
   accounts: ["binance", "hyperliquid"].map(venue => ({
     venue: venue as "binance" | "hyperliquid", configured: true, connected: true,
     availableBalance: 500, equity: 550,
@@ -87,9 +87,10 @@ async function setup(page: Page, options: {
   await page.route("**/api/trade/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
-    if (path.endsWith("status")) { await route.fulfill({ json: { ...(options.tradeStatus ?? status), unlocked } }); return; }
+    if (path.endsWith("status")) { await route.fulfill({ json: { ...(options.tradeStatus ?? status), unlocked, unlockExpiresAt: unlocked ? now + 48 * 3600000 : null } }); return; }
     expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
     if (path.endsWith("unlock")) { unlocked = true; await route.fulfill({ json: { success: true } }); return; }
+    if (path.endsWith("lock")) unlocked = false;
     if (path.endsWith("order")) orders.push(request.postDataJSON());
     await route.fulfill({ json: { success: true } });
   });
@@ -98,6 +99,35 @@ async function setup(page: Page, options: {
   await page.locator('button[type="submit"]').click();
   await expect(page).toHaveURL(/\/news$/);
   return orders;
+}
+
+for (const [width, height] of [[1600, 1000], [390, 844]]) {
+  test(`trade expiry survives reload and clears on lock at ${width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height });
+    const orders = await setup(page);
+    const form = page.locator("[data-news-trade-form]");
+    if (width < 768) await page.goto("/news?symbol=BTC");
+    await expect(form).toBeVisible();
+    const pin = form.getByLabel("交易 PIN", { exact: true });
+    await pin.scrollIntoViewIfNeeded();
+    await expect(pin).toBeInViewport({ ratio: 1 });
+    await pin.fill("123456");
+    await form.getByRole("button", { name: "解锁", exact: true }).click();
+    const expires = new Date(now + 48 * 3600000);
+    const display = new Date(expires.getTime() + 8 * 3600000).toISOString().slice(5, 16).replace("T", " ");
+    await expect(form.locator("time")).toHaveText(`解锁至 ${display}`);
+    await page.reload();
+    await expect(form.locator("time")).toHaveAttribute("datetime", expires.toISOString());
+    await expect(form.getByLabel("交易 PIN", { exact: true })).toHaveCount(0);
+    expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await form.locator("time").evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+    await expect(form.locator("time")).toBeInViewport({ ratio: 1 });
+    await page.screenshot({ path: testInfo.outputPath(`trade-expiry-${width}.png`) });
+    await form.getByRole("button", { name: "锁定", exact: true }).click();
+    await expect(form.locator("time")).toHaveCount(0);
+    await expect(form.getByLabel("交易 PIN", { exact: true })).toBeVisible();
+    expect(orders).toEqual([]);
+  });
 }
 
 test("Tradfin hashtags open the ARM and ANT charts from the same news card", async ({ page }) => {

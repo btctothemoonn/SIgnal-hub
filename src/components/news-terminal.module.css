@@ -1151,16 +1151,27 @@
   border-radius: 8px;
   padding: 6px 10px;
 }
-.lockButton {
+.unlockStatus,
+.unlockStatus button {
   display: flex;
   align-items: center;
-  width: 100%;
   gap: 5px;
   font-size: 11px;
-  color: var(--success);
 }
-.lockButton svg:nth-child(2) {
+.unlockStatus {
+  color: var(--success);
+  flex-wrap: wrap;
+}
+.unlockStatus time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.unlockStatus button {
+  color: var(--foreground);
   margin-left: auto;
+  border: 1px solid var(--news-border);
+  border-radius: 8px;
+  padding: 7px 9px;
 }
 .gateReason {
   color: var(--muted);
@@ -1700,6 +1711,9 @@
     min-height: 280px;
   }
   .tradeAside {
+    /* Scroll the whole sheet. A shrinking overflow-hidden flex item clips the PIN and expiry. */
+    flex: none;
+    align-self: stretch;
     border-top: 1px solid var(--news-border);
     padding-bottom: 15px;
   }

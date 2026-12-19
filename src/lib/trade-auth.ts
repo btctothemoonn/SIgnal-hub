@@ -1,10 +1,11 @@
 import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { TradeAuthStore } from './trade-auth-store.ts';
 import { ADMIN_SESSION_COOKIE, isAdminAuthConfigured, verifyAdminSessionToken } from './admin-auth.ts';
 
 type Env = Record<string, string | undefined>;
 export const PIN_COOKIE = 'signal_hub_trade';
 export const CSRF_COOKIE = 'signal_hub_trade_csrf';
-const TTL = 8 * 60 * 60;
+const TTL = 48 * 60 * 60;
 
 export class TradeHttpError extends Error {
   constructor(message: string, public status = 403) { super(message); }
@@ -23,11 +24,10 @@ function equal(a: string, b: string): boolean {
 function digest(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 
 export class TradeAuth {
-  private boot = randomBytes(24).toString('hex');
-  private revoked = new Map<string, number>();
-  private failures = 0;
-  private windowStart = 0;
-  constructor(private env: Env = process.env, private clock = Date.now) {}
+  private readonly store: TradeAuthStore;
+  constructor(private env: Env = process.env, private clock = Date.now) {
+    this.store = new TradeAuthStore(env);
+  }
 
   private secret(): string {
     const value = this.env.TRADER_SESSION_SECRET || '';
@@ -70,23 +70,33 @@ export class TradeAuth {
     return session;
   }
 
-  private payload(token: string): { session: string; iat: number; exp: number; nonce: string; boot: string; pin: string } | null {
+  private payload(token: string): { session: string; iat: number; exp: number; nonce: string; pin: string } | null {
     try {
       if (token.length > 2048) return null;
       const [body, signature, extra] = token.split('.');
-      if (!body || !signature || extra || !equal(signature, this.sign(body))) return null;
+      if (!body || !signature || extra !== undefined || !equal(signature, this.sign(body))) return null;
       const value = JSON.parse(Buffer.from(body, 'base64url').toString());
       const now = Math.floor(this.clock() / 1000);
       if (!Number.isInteger(value.iat) || !Number.isInteger(value.exp) || value.iat > now || value.exp <= now ||
-          value.exp - value.iat !== TTL || value.boot !== this.boot || value.pin !== digest(this.env.TRADER_PIN_HASH || '') ||
+          value.exp - value.iat !== TTL || value.pin !== digest(this.env.TRADER_PIN_HASH || '') ||
           typeof value.nonce !== 'string' || typeof value.session !== 'string') return null;
       return value;
     } catch { return null; }
   }
 
   unlocked(session: string, token: string): boolean {
+    return this.unlockExpiresAt(session, token) !== null;
+  }
+
+  unlockExpiresAt(session: string, token: string): number | null {
     const payload = this.payload(token);
-    return !!payload && equal(session, payload.session) && !this.revoked.has(payload.nonce);
+    if (!payload || !equal(session, payload.session)) return null;
+    try {
+      return this.store.hasGrant(session, payload.nonce, payload.exp) ? payload.exp * 1000 : null;
+    } catch {
+      // Missing or unreadable state can never authorize a trade.
+      return null;
+    }
   }
 
   async unlock(request: Request, pin: unknown): Promise<string> {
@@ -95,33 +105,45 @@ export class TradeAuth {
     const match = /^scrypt\$([a-zA-Z0-9_-]{16,64})\$([a-f0-9]{64})$/.exec(hash);
     if (!match) throw new TradeHttpError('Trade PIN hash is not configured', 503);
     const now = this.clock();
-    if (now - this.windowStart >= 15 * 60000) { this.windowStart = now; this.failures = 0; }
-    if (this.failures >= 5) throw new TradeHttpError('Too many PIN attempts; wait 15 minutes', 429);
-    this.failures++; // Reserve before async scrypt: parallel attempts cannot bypass the limit.
+    // Reserve before async scrypt so parallel requests and restarts share the limit.
+    const attempt = this.store.reserve(session, now);
+    if (attempt === null) throw new TradeHttpError('Too many PIN attempts; wait 15 minutes', 429);
     if (typeof pin !== 'string' || !/^\d{6,12}$/.test(pin)) throw new TradeHttpError('Invalid trade PIN');
     const key = await new Promise<Buffer>((resolve, reject) => {
       scrypt(pin, match[1], 32, { N: 16384, r: 8, p: 1 }, (error, result) => error ? reject(error) : resolve(result));
     });
     if (!timingSafeEqual(key, Buffer.from(match[2], 'hex'))) throw new TradeHttpError('Invalid trade PIN');
-    this.failures = 0;
-    const iat = Math.floor(now / 1000);
-    const body = Buffer.from(JSON.stringify({ session, iat, exp: iat + TTL, nonce: randomBytes(24).toString('hex'),
-      boot: this.boot, pin: digest(hash) })).toString('base64url');
-    return body + '.' + this.sign(body);
+    const iat = Math.floor(this.clock() / 1000);
+    const exp = iat + TTL;
+    const nonce = randomBytes(24).toString('hex');
+    const body = Buffer.from(JSON.stringify({ session, iat, exp, nonce, pin: digest(hash) })).toString('base64url');
+    const token = body + '.' + this.sign(body);
+    if (!this.store.grant(attempt, session, nonce, exp)) throw new TradeHttpError('Trade unlock cancelled');
+    return token;
   }
 
   lock(token: string): void {
-    for (const [nonce, expiry] of this.revoked) if (expiry <= this.clock() / 1000) this.revoked.delete(nonce);
     const payload = this.payload(token);
-    if (payload) this.revoked.set(payload.nonce, payload.exp);
+    if (payload) this.store.revoke(payload.session);
+  }
+
+  logout(request: Request): void {
+    // /api/logout does not receive cookies scoped to /api/trade.
+    const token = cookieValue(request, ADMIN_SESSION_COOKIE);
+    if (verifyAdminSessionToken(token, this.env, this.clock())) this.store.revoke(digest(token));
+  }
+
+  cookieOptions(clear = false) {
+    return {
+      path: '/api/trade', maxAge: clear ? 0 : TTL, httpOnly: true, sameSite: 'strict' as const,
+      secure: this.env.NODE_ENV === 'production' || this.env.TRADER_PUBLIC_ORIGIN?.startsWith('https:') === true,
+    };
   }
 
   cookie(name: string, value: string, clear = false): string {
-    const secure = this.env.NODE_ENV === 'production' || this.env.TRADER_PUBLIC_ORIGIN?.startsWith('https:');
-    return `${name}=${value}; Path=/api/trade; Max-Age=${clear ? 0 : TTL}; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
+    const { path, maxAge, secure } = this.cookieOptions(clear);
+    return `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
   }
 }
 
-// Next development reloads retain throttles/revocations within the one web process.
-const state = globalThis as typeof globalThis & { signalHubTradeAuth?: TradeAuth };
-export const tradeAuth = state.signalHubTradeAuth ??= new TradeAuth();
+export const tradeAuth = new TradeAuth();

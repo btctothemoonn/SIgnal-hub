@@ -6,7 +6,7 @@ type Env = Record<string, string | undefined>;
 type Fill = { id: string; venue: TradeVenue; symbol: string; side: 'buy' | 'sell'; price: number; size: number; createdAt: number; fee: number | null };
 const headers = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex, noarchive' };
 
-export function offlineStatus(): Omit<TradeStatus, 'csrfToken' | 'unlocked'> {
+export function offlineStatus(): Omit<TradeStatus, 'csrfToken' | 'unlocked' | 'unlockExpiresAt'> {
   return { enabled: false, mode: 'readonly', limits: { maxOrderNotional: 500, maxSymbolNotional: 1000,
     maxTotalNotional: 3000, maxLeverage: 5, maxDailyLoss: 200, slippagePct: 1 },
   accounts: (['binance', 'hyperliquid'] as const).map(venue => ({ venue, configured: false, connected: false,
@@ -62,6 +62,7 @@ export async function handleTrade(request: Request, action: Action, options: {
       const token = await auth.unlock(request, data.pin);
       const response = respond({ unlocked: true });
       response.headers.append('Set-Cookie', auth.cookie(PIN_COOKIE, token));
+      response.headers.append('Set-Cookie', auth.cookie(CSRF_COOKIE, auth.csrf(session)));
       return response;
     }
     if (action === 'lock') {
@@ -102,11 +103,14 @@ export async function handleTrade(request: Request, action: Action, options: {
         return { id: fill.id, venue: fill.venue, symbol: fill.symbol, side: fill.side, price: fill.price,
           size: fill.size, createdAt: fill.createdAt, fee: fill.fee };
       }) : [];
+      const unlockExpiresAt = auth.unlockExpiresAt(session, cookieValue(request, PIN_COOKIE));
       const status: TradeStatus & { fills: Fill[] } = { enabled: value.enabled, mode: value.mode, accounts: value.accounts, fills,
         limits: value.limits, logs: value.logs, error: value.error || null,
-        csrfToken: auth.csrf(session), unlocked: auth.unlocked(session, cookieValue(request, PIN_COOKIE)) };
+        csrfToken: auth.csrf(session), unlocked: unlockExpiresAt !== null, unlockExpiresAt };
       const response = respond(status);
-      response.headers.append('Set-Cookie', auth.cookie(CSRF_COOKIE, status.csrfToken));
+      if (cookieValue(request, CSRF_COOKIE) !== status.csrfToken) {
+        response.headers.append('Set-Cookie', auth.cookie(CSRF_COOKIE, status.csrfToken));
+      }
       return response;
     }
     return respond(value);

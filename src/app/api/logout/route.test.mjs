@@ -16,7 +16,7 @@ const { registerHooks } = await import('node:module');
 const { pathToFileURL } = await import('node:url');
 const order = []; globalThis.__logoutOrder = order; globalThis.__logoutDenied = null;
 const modules = {
- 'next/headers': 'export async function cookies(){return {set(){globalThis.__logoutOrder.push("cookie");}}}',
+ 'next/headers': 'export async function cookies(){return {set(name, value, options){globalThis.__logoutOrder.push([name,value,options.path,options.maxAge]);}}}',
  'next/server': 'export const NextResponse={json:Response.json,redirect(url,init){return new Response(null,{...init,headers:{...init.headers,Location:String(url)}})}};',
 };
 const hooks = registerHooks({ resolve(specifier, context, next) {
@@ -28,7 +28,13 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
 try {
  const { POST } = await import('./route.ts');
  const response = await POST(new Request('https://hub.example.com/api/logout', { method: 'POST' }));
- assert.equal(response.status, 303); assert.deepEqual(order, ['revoke', 'cookie']);
+ assert.equal(response.status, 303);
+ assert.deepEqual(order, [
+   'revoke',
+   ['signal_hub_admin', '', '/', 0],
+   ['signal_hub_trade', '', '/api/trade', 0],
+   ['signal_hub_trade_csrf', '', '/api/trade', 0],
+ ]);
  order.length = 0; globalThis.__logoutDenied = new Response(null, { status: 403 });
  assert.equal((await POST(new Request('https://hub.example.com/api/logout', { method: 'POST' }))).status, 403);
  assert.deepEqual(order, ['revoke']);
