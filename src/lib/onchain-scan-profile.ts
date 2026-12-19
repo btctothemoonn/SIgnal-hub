@@ -27,26 +27,27 @@ export function focusFromDetection(input: {
     const e = input.lookup(chain, a);
     return e && e.role !== "unknown" ? e.label : null;
   };
-  const list: [string, string][] = [];
-  for (const b of input.batches) list.push([b.source, "分发源"]);
-  for (const c of input.clusters) for (const s of c.safes) list.push([s.address, "同签名人多签"]);
+  // Consume one candidate at a time. A hot exchange can account for a large fraction of all logs.
+  const existing = new Set(store.focusList(chain, contract).map((f) => f.address));
+  const fresh: string[] = [];
+  const consider = (address: string, reason: string) => {
+    if (exchangeOf(input.lookup, chain, address)) return;
+    if (!existing.has(address) && existing.size + fresh.length >= SCAN_RULES.maxFocusPerContract) return;
+    store.focus(chain, contract, address, reason, label(address), nowMs);
+    if (!existing.has(address) && !fresh.includes(address)) fresh.push(address);
+  };
+  for (const b of input.batches) consider(b.source, "分发源");
+  for (const c of input.clusters) for (const s of c.safes) consider(s.address, "同签名人多签");
   if (input.price) {
     const min = SCAN_RULES.focusMinUsd / input.price;
     for (const w of store.db.prepare("SELECT to_addr, exchange FROM withdrawal WHERE chain=? AND contract=? AND at_ms>=? AND amount>=?")
-      .all(chain, contract, since, min) as { to_addr: string; exchange: string }[]) list.push([w.to_addr, `大额提币(${w.exchange})`]);
-    for (const d of store.db.prepare("SELECT from_addr, to_addr FROM transfer_log WHERE chain=? AND contract=? AND at_ms>=? AND amount>=?")
-      .all(chain, contract, since, min) as { from_addr: string; to_addr: string }[]) {
-      const ex = exchangeOf(input.lookup, chain, d.to_addr);
-      if (ex && unlabelled(input.lookup, chain, d.from_addr)) list.push([d.from_addr, `大额充值(${ex})`]);
+      .iterate(chain, contract, since, min)) consider(String(w.to_addr), `大额提币(${w.exchange})`);
+    // Keep the time index's original tie order without scanning the entire chain for each contract.
+    for (const d of store.db.prepare(`SELECT from_addr, to_addr FROM transfer_log INDEXED BY transfer_log_contract
+      WHERE chain=? AND contract=? AND at_ms>=? AND amount>=? ORDER BY at_ms, tx, log_index`).iterate(chain, contract, since, min)) {
+      const ex = exchangeOf(input.lookup, chain, String(d.to_addr));
+      if (ex && unlabelled(input.lookup, chain, String(d.from_addr))) consider(String(d.from_addr), `大额充值(${ex})`);
     }
-  }
-  const existing = new Set(store.focusList(chain, contract).map((f) => f.address));
-  const fresh: string[] = [];
-  for (const [address, reason] of list) {
-    if (exchangeOf(input.lookup, chain, address)) continue;
-    if (!existing.has(address) && existing.size + fresh.length >= SCAN_RULES.maxFocusPerContract) continue;
-    store.focus(chain, contract, address, reason, label(address), nowMs);
-    if (!existing.has(address) && !fresh.includes(address)) fresh.push(address);
   }
   return fresh;
 }
@@ -59,37 +60,39 @@ export function focusFromDetection(input: {
  */
 export function updateProfiles(store: ScanStore, chain: ProbeChain, contract: string, lookup: LabelLookup) {
   const markKey = `profileBlock:${chain}:${contract}`;
-  const mark = Number(store.meta(markKey) ?? -1);
+  let mark = Number(store.meta(markKey) ?? -1);
   const upTo = store.cursor(chain)?.block ?? -1;
   const focus = store.focusList(chain, contract);
   const focusSet = new Set(focus.map((f) => f.address));
   let applied = 0;
-  const apply = (l: StoredLog, address: string) => {
+  const apply = (l: Pick<StoredLog, "from" | "to" | "atMs" | "amount">, address: string) => {
     const side = l.from === address ? "out" : "in";
     store.addProfileFlow(chain, contract, address, l.atMs, side, l.amount, isExchange(lookup, chain, side === "out" ? l.to : l.from));
     applied++;
   };
   store.tx(() => {
     // Two indexed lookups instead of "(from_addr=? OR to_addr=?)", which SQLite answers by scanning the whole contract.
-    const byFrom = store.db.prepare(`SELECT * FROM transfer_log INDEXED BY transfer_log_from WHERE chain=? AND contract=? AND from_addr=? AND block<=?
-      UNION ALL SELECT * FROM transfer_log INDEXED BY transfer_log_to WHERE chain=? AND contract=? AND to_addr=? AND block<=? AND from_addr<>?
+    const byFrom = store.db.prepare(`SELECT from_addr, to_addr, at_ms, amount, block, log_index FROM transfer_log INDEXED BY transfer_log_from WHERE chain=? AND contract=? AND from_addr=? AND block<=?
+      UNION ALL SELECT from_addr, to_addr, at_ms, amount, block, log_index FROM transfer_log INDEXED BY transfer_log_to WHERE chain=? AND contract=? AND to_addr=? AND block<=? AND from_addr<>?
       ORDER BY block, log_index`);
     for (const f of focus) {
       if (f.backfilled) continue;
-      for (const r of byFrom.all(chain, contract, f.address, mark, chain, contract, f.address, mark, f.address) as Record<string, unknown>[]) {
-        apply({ from: String(r.from_addr), to: String(r.to_addr), atMs: Number(r.at_ms), amount: Number(r.amount) } as StoredLog, f.address);
+      for (const r of byFrom.iterate(chain, contract, f.address, mark, chain, contract, f.address, mark, f.address)) {
+        apply({ from: String(r.from_addr), to: String(r.to_addr), atMs: Number(r.at_ms), amount: Number(r.amount) }, f.address);
       }
       store.db.prepare("UPDATE focus_addr SET backfilled=1 WHERE chain=? AND contract=? AND address=?").run(chain, contract, f.address);
     }
-    if (upTo > mark) {
-      if (focusSet.size) {
-        for (const l of store.logsBetween(chain, contract, mark, upTo)) {
-          if (focusSet.has(l.from)) apply(l, l.from);
-          if (focusSet.has(l.to)) apply(l, l.to);
-        }
+  });
+  while (mark < upTo) mark = store.tx(() => {
+    const end = focusSet.size ? store.detectionEnd(chain, contract, mark, upTo) : upTo;
+    if (focusSet.size) {
+      for (const l of store.logsBetween(chain, contract, mark, end)) {
+        if (focusSet.has(l.from)) apply(l, l.from);
+        if (focusSet.has(l.to)) apply(l, l.to);
       }
-      store.setMeta(markKey, String(upTo));
     }
+    store.setMeta(markKey, String(end));
+    return end;
   });
   return { applied };
 }

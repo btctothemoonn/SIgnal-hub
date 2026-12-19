@@ -102,6 +102,8 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       PRIMARY KEY (chain, tx, log_index)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS transfer_log_contract ON transfer_log(chain, contract, block, log_index);
     CREATE INDEX IF NOT EXISTS transfer_log_from ON transfer_log(chain, contract, from_addr, block);
+    -- Cover the detector's 6h sender window. WITHOUT ROWID indexes also contain tx and log_index.
+    CREATE INDEX IF NOT EXISTS transfer_log_sender_time ON transfer_log(chain, contract, from_addr, at_ms, block, to_addr);
     CREATE INDEX IF NOT EXISTS transfer_log_to ON transfer_log(chain, contract, to_addr, block);
     CREATE INDEX IF NOT EXISTS transfer_log_time ON transfer_log(chain, at_ms);
     CREATE TABLE IF NOT EXISTS rpc_usage (day TEXT NOT NULL, chain TEXT NOT NULL, method TEXT NOT NULL, calls INTEGER NOT NULL,
@@ -280,26 +282,34 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
       const r = db.prepare("SELECT MAX(at_ms) AS t FROM transfer_log WHERE chain=?").get(chain) as { t: number | null };
       return r.t === null ? null : Number(r.t);
     },
+    /** Bound a detector transaction by block, jumping over empty gaps (including a cold start at block -1). */
+    detectionEnd(chain: ProbeChain, contract: string, from: number, target: number) {
+      const span = 32_000;
+      if (target - from <= span) return target;
+      const first = db.prepare("SELECT block FROM transfer_log WHERE chain=? AND contract=? AND block>? AND block<=? ORDER BY block LIMIT 1")
+        .get(chain, contract, from, target);
+      return first ? Math.min(target, Number(first.block) + span - 1) : target;
+    },
     /** Logs of one contract from `fromMs` on, in chain order. */
     logs(chain: ProbeChain, contract: string, fromMs: number, toMs = Number.MAX_SAFE_INTEGER): StoredLog[] {
-      return (db.prepare("SELECT * FROM transfer_log WHERE chain=? AND contract=? AND at_ms>=? AND at_ms<=? ORDER BY block, log_index")
-        .all(chain, contract, fromMs, toMs) as Record<string, unknown>[]).map(toLog);
+      return Array.from(db.prepare("SELECT * FROM transfer_log WHERE chain=? AND contract=? AND at_ms>=? AND at_ms<=? ORDER BY block, log_index")
+        .iterate(chain, contract, fromMs, toMs), toLog);
     },
     /** Logs of one contract in a block range (fromBlock exclusive, toBlock inclusive), in chain order. */
-    logsBetween(chain: ProbeChain, contract: string, fromBlock: number, toBlock: number): StoredLog[] {
-      return (db.prepare("SELECT * FROM transfer_log WHERE chain=? AND contract=? AND block>? AND block<=? ORDER BY block, log_index")
-        .all(chain, contract, fromBlock, toBlock) as Record<string, unknown>[]).map(toLog);
+    *logsBetween(chain: ProbeChain, contract: string, fromBlock: number, toBlock: number) {
+      const q = db.prepare("SELECT * FROM transfer_log WHERE chain=? AND contract=? AND block>? AND block<=? ORDER BY block, log_index");
+      for (const row of q.iterate(chain, contract, fromBlock, toBlock)) yield toLog(row);
     },
-    /** Outgoing logs of the given senders after a block (sub-wallet secondary transfers; no RPC). */
-    logsFrom(chain: ProbeChain, contract: string, senders: readonly string[], afterBlock: number, upToBlock = Number.MAX_SAFE_INTEGER): StoredLog[] {
-      if (!senders.length) return [];
-      const out: StoredLog[] = [];
-      const q = db.prepare(`SELECT * FROM transfer_log INDEXED BY transfer_log_from WHERE chain=? AND contract=? AND block>? AND block<=? AND from_addr IN (SELECT value FROM json_each(?))
+    /** One ordered stream, even for >500 recipients. json_each uses one bind variable for the entire address list. */
+    *logsFrom(chain: ProbeChain, contract: string, senders: readonly string[], bounds: {
+      afterBlock: number; fromMs?: number; toMs: number;
+    }) {
+      if (!senders.length) return;
+      const q = db.prepare(`SELECT * FROM transfer_log INDEXED BY transfer_log_from WHERE chain=? AND contract=?
+        AND from_addr IN (SELECT value FROM json_each(?)) AND block>? AND at_ms>=? AND at_ms<=?
         ORDER BY block, log_index`);
-      for (let i = 0; i < senders.length; i += 500) {
-        out.push(...(q.all(chain, contract, afterBlock, upToBlock, JSON.stringify(senders.slice(i, i + 500))) as Record<string, unknown>[]).map(toLog));
-      }
-      return out.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+      for (const row of q.iterate(chain, contract, JSON.stringify(senders), bounds.afterBlock,
+        bounds.fromMs ?? Number.MIN_SAFE_INTEGER, bounds.toMs)) yield toLog(row);
     },
     logCount(chain?: ProbeChain) {
       const r = (chain ? db.prepare("SELECT COUNT(*) AS n FROM transfer_log WHERE chain=?").get(chain) : db.prepare("SELECT COUNT(*) AS n FROM transfer_log").get()) as { n: number };
@@ -308,7 +318,11 @@ export function openScanStore(path?: string, env: EnvLike = process.env) {
     /** Lowest detector mark of a chain (every contract, every detector): logs above it are still unprocessed. */
     processedThrough(chain: ProbeChain) {
       let low = Number.MAX_SAFE_INTEGER;
-      for (const c of contractsOn(chain)) for (const kind of MARK_KINDS) low = Math.min(low, Number(meta(`${kind}:${chain}:${c.address}`) ?? -1));
+      for (const c of contractsOn(chain)) {
+        for (const kind of MARK_KINDS) low = Math.min(low, Number(meta(`${kind}:${chain}:${c.address}`) ?? -1));
+        // A later range can still need the first range's legs and inbound counterparties after a restart.
+        low = Math.min(low, Number(meta(`batchReplayFrom:${chain}:${c.address}`) ?? low));
+      }
       // Another chain may trigger cleanup between upgrade and the first detection pass on this chain.
       const pending = db.prepare(`SELECT MIN(b.start_block) AS start FROM batch_rebuild r JOIN batch b ON b.id=r.batch_id
         WHERE b.chain=? AND r.status='pending'`).get(chain) as { start: number | null };

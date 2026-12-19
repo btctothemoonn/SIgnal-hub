@@ -1691,7 +1691,7 @@ test("r6: pruning keeps the unresolved batch and new recipient returns, not unre
   sample.detect(store, 500);
   pruneHistory(store, 500);
   assert.equal(store.logCount(), 25);
-  assert.deepEqual(store.logsBetween("bsc", LAB, 501, 610).map((l) => l.blockNumber), [600, 601]);
+  assert.deepEqual(Array.from(store.logsBetween("bsc", LAB, 501, 610), (l) => l.blockNumber), [600, 601]);
   seed(store, [oldTransfers().find((row) => row[1] === 300)]);
   const resumed = sample.reopen();
   const b = sample.detect(resumed, 501);
@@ -1990,7 +1990,7 @@ for (const late of [false, true]) {
       assert.equal(f.freshRecipients, 19);
     }
     pruneHistory(disk.store, 20);
-    assert.equal(disk.store.logsBetween("bsc", LAB, -1, 90).length, 0);
+    assert.equal(Array.from(disk.store.logsBetween("bsc", LAB, -1, 90)).length, 0);
     for (const h of [21, 74, 75]) {
       const store = disk.reopen();
       if (h === 21 && late) seed(store, [debit]);
@@ -2058,4 +2058,271 @@ test("review55 B3: discard a conflicting saved model result before the next work
   assert.equal(read.verdictSource, "rule");
   assert.match(read.verdict, /146 万.*805\.8 万/);
   assert.equal(store.openCases(card.updatedAtMs)[0].verdictEvidence, undefined);
+});
+
+test("hot sender: 200,000 transfers inside 6h, threshold reached on the final log", (t) => {
+  const { store } = diskScan(t);
+  // Generate on disk, so the test itself never holds the history in JS. Even the first leg must be preserved.
+  store.db.prepare(`WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<199999)
+    INSERT INTO transfer_log (chain, tx, log_index, contract, block, block_hash, tx_index, at_ms, at_exact, decimals,
+      from_addr, to_addr, raw, amount)
+    SELECT 'bsc', printf('0x%064x',n), n%10, ?, 100+n/10, '', 0, ?+(n/10)*450, 1, 18, ?,
+      printf('0x%040x', 8192+CASE WHEN n=199999 THEN 19 ELSE n%19 END), '1000000000000000000', 1 FROM seq`)
+    .run(LAB, T0, SRC);
+  const atMs = T0 + 19_999 * 450;
+  store.commitSpan("bsc", [], { block: 20_099, hash: null, atMs, atExact: true }, atMs);
+  const result = detectContract(store, { chain: "bsc", contract: LAB, lookup: () => null, price: 1, nowMs: atMs });
+  assert.equal(result.opened, 1);
+  const [b] = result.batches;
+  assert.equal(b.startBlock, 100);
+  assert.equal(b.summary.recipients, 20);
+  assert.equal(b.summary.legs, 200_000);
+  assert.equal(b.summary.distributed, 200_000);
+  assert.equal(b.summary.lastLegMs, atMs);
+  assert.equal(store.meta("batchMark:bsc:" + LAB), "20099");
+});
+
+test("block checkpoints: a failed second range resumes on disk with a 6h window crossing the boundary", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk;
+  const first = dispersal(T0 + H, SRC, 0x2000, 100);
+  const second = dispersal(T0 + 2 * H, wallet(0xcafe), 0x3000, 32_090);
+  seed(store, [...first, ...second]);
+  const key = "batchMark:bsc:" + LAB;
+  store.db.exec(`CREATE TEMP TRIGGER interrupted BEFORE INSERT ON meta
+    WHEN NEW.k='${key}' AND CAST(NEW.v AS INTEGER)>32099 BEGIN SELECT RAISE(ABORT, 'test interruption'); END`);
+  assert.throws(() => runLab(store, 3), /test interruption/);
+  const resumed = disk.reopen();
+  assert.equal(resumed.meta(key), "32099");
+  assert.deepEqual(batches(resumed, "bsc", LAB).map((b) => b.summary.legs), [20]);
+  const result = runLab(resumed, 3);
+  assert.equal(result.opened, 1);
+  assert.deepEqual(result.batches.map((b) => b.summary.legs), [20, 20]);
+  assert.equal(resumed.meta(key), String(resumed.cursor("bsc").block));
+});
+
+test("withdrawal and profile checkpoints commit only complete blocks and resume without counting twice", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk;
+  seed(store, [[T0, 100, 0, OKX, SRC, 200_000], [T0, 100, 1, OKX, SRC, 300_000], [T0 + H, 50_000, 0, OKX, SRC, 400_000]]);
+  const L = lookup();
+  const record = (s) => recordWithdrawals(s, { chain: "bsc", contract: LAB, lookup: L, minTokens: 1, nowMs: T0 + H });
+  store.db.exec("CREATE TEMP TRIGGER interrupted BEFORE INSERT ON withdrawal WHEN NEW.block=50000 BEGIN SELECT RAISE(ABORT, 'test interruption'); END");
+  assert.throws(() => record(store), /test interruption/);
+  const resumed = disk.reopen();
+  assert.equal(resumed.meta("withdrawalMark:bsc:" + LAB), "32099");
+  assert.equal(resumed.db.prepare("SELECT count(*) AS n FROM withdrawal").get().n, 2);
+  assert.equal(record(resumed).added, 1);
+  resumed.focus("bsc", LAB, SRC, "test", null, T0);
+  resumed.db.exec("CREATE TEMP TRIGGER failProfile BEFORE INSERT ON profile_daily WHEN NEW.in_amt=400000 BEGIN SELECT RAISE(ABORT, 'test interruption'); END");
+  assert.throws(() => updateProfiles(resumed, "bsc", LAB, L), /test interruption/);
+  const again = disk.reopen();
+  assert.equal(again.meta("profileBlock:bsc:" + LAB), "32099");
+  assert.equal(updateProfiles(again, "bsc", LAB, L).applied, 1);
+  assert.equal(again.profileDays("bsc", LAB, SRC).reduce((sum, day) => sum + day.inAmt, 0), 900_000);
+});
+
+test("checkpoint restart keeps the rejected pool window and still finds the next distribution", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk;
+  const deposits = Array.from({ length: 4 }, (_, i) => [T0 - 71 * H, 100, i, wallet(0x8100 + i), SRC, 5_000]);
+  // At 4h these counterparties are older than 72h. Without the rejected 0..6h window a restart
+  // would combine the 19 legs at 4h with the one at 8h and open a spurious batch.
+  seed(store, [...deposits, ...dispersal(T0), ...dispersal(T0 + 4 * H, SRC, 0x6000, 300).slice(0, 19),
+    [T0 + 8 * H, 40_000, 0, SRC, wallet(0x7000), 123], ...dispersal(T0 + 16 * H, SRC, 0x9000, 40_100)]);
+  store.db.exec(`CREATE TEMP TRIGGER interrupt BEFORE INSERT ON meta WHEN NEW.k='batchMark:bsc:${LAB}'
+    AND CAST(NEW.v AS INTEGER)>32099 BEGIN SELECT RAISE(ABORT, 'test interruption'); END`);
+  assert.throws(() => runLab(store, 17), /test interruption/);
+  const resumed = disk.reopen();
+  const result = runLab(resumed, 17);
+  assert.deepEqual(result.batches.map((b) => [b.startBlock, b.summary.legs]), [[40_100, 20]]);
+  assert.equal(resumed.meta("batchRejected:bsc:" + LAB), "[]");
+});
+
+test("outgoing iterator bounds chain time inclusively and orders senders across the former 500-address split", () => {
+  const store = openScanStore(":memory:");
+  const addresses = Array.from({ length: 501 }, (_, i) => wallet(0x8000 + i));
+  seed(store, [[T0 - 1, 1, 0, addresses[0], SRC, 1], [T0, 2, 1, addresses[500], SRC, 2],
+    [T0, 2, 2, addresses[0], SRC, 3], [T0 + H, 3, 0, addresses[1], SRC, 4], [T0 + H + 1, 4, 0, addresses[1], SRC, 5]]);
+  const rows = store.logsFrom("bsc", LAB, addresses, { afterBlock: -1, fromMs: T0, toMs: T0 + H });
+  assert.deepEqual(Array.from(rows, (r) => r.amount), [2, 3, 4]);
+  store.close();
+});
+
+test("a price gap after a partial withdrawal commit cannot reopen a rejected pool window", (t) => {
+  // At 0h four inbound counterparties disqualify 0..6h. At +4h all four have aged out.
+  // Dropping the exclusion at the withdrawal checkpoint lets 19 recipients at +4h join one at +8h.
+  const send = (block, hour, to, n) => Array.from({ length: n }, (_, i) => [atHour(hour), block, i, SRC, wallet(to + i), 1]);
+  const rows = [
+    ...Array.from({ length: 4 }, (_, i) => [atHour(-71), 100 + i, 0, wallet(1000 + i), SRC, 1]),
+    ...send(568_100, 0, 2000, 20), ...send(600_099, 4, 3000, 19), ...send(632_100, 8, 4000, 1),
+  ];
+  const input = { chain: "bsc", contract: LAB, lookup: () => null, price: 1, nowMs: atHour(8) };
+  for (const [interrupt, missing] of [[false, false], [true, false], [true, true]]) {
+    const disk = diskScan(t);
+    let store = disk.store;
+    seed(store, rows);
+    if (interrupt) {
+      store.db.exec(`CREATE TEMP TRIGGER interrupted BEFORE INSERT ON meta
+        WHEN NEW.k='withdrawalMark:bsc:${LAB}' AND CAST(NEW.v AS INTEGER)>600099
+        BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END`);
+      assert.throws(() => detectContract(store, input), /simulated interruption/);
+      store = disk.reopen();
+      assert.equal(store.meta("withdrawalMark:bsc:" + LAB), "600099");
+    }
+    if (missing) {
+      const waiting = detectContract(store, { ...input, price: null });
+      assert.equal(waiting.waitingForPrice, true);
+      assert.deepEqual(waiting.batches, []);
+      store = disk.reopen();
+    }
+    assert.deepEqual(detectContract(store, input).batches.map((b) => [b.startBlock, b.summary.legs]), []);
+    assert.equal(store.meta("batchMark:bsc:" + LAB), "632100");
+    assert.equal(store.meta("withdrawalMark:bsc:" + LAB), "632100");
+    seed(store, send(696_100, 16, 5000, 20));
+    const next = detectContract(store, { ...input, nowMs: atHour(16) });
+    assert.deepEqual(next.batches.map((b) => [b.startBlock, b.summary.legs]), [[696_100, 20]]);
+  }
+});
+
+test("pruning between batch checkpoints cannot erase the start of a pending 6h window", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk;
+  seed(store, [[atHour(-10), 10, 0, wallet(1), wallet(2), 1]]);
+  runLab(store, -9);
+  const early = dispersal(T0, SRC, 0x2000, 100).slice(0, 19);
+  seed(store, [...early, [atHour(4), 32_100, 0, wallet(4), wallet(5), 1],
+    [atHour(6), 64_100, 0, SRC, wallet(0x3000), 7_000]]);
+  // The profile can already be current after a long price gap. Two batch ranges commit, then the third fails.
+  runLab(store, 200, null);
+  store.db.exec(`CREATE TEMP TRIGGER interrupted BEFORE INSERT ON meta WHEN NEW.k='batchMark:bsc:${LAB}'
+    AND CAST(NEW.v AS INTEGER)>64099 BEGIN SELECT RAISE(ABORT, 'test interruption'); END`);
+  assert.throws(() => runLab(store, 200), /test interruption/);
+  const resumed = disk.reopen();
+  assert.equal(resumed.meta("batchMark:bsc:" + LAB), "64099");
+  pruneHistory(resumed, 200);
+  assert.equal(resumed.db.prepare("SELECT COUNT(*) AS n FROM transfer_log WHERE block=10").get().n, 0);
+  const result = runLab(resumed, 200);
+  assert.deepEqual(result.batches.map((b) => [b.startBlock, b.summary.legs]), [[100, 20]]);
+  pruneHistory(resumed, 201);
+  assert.equal(resumed.logCount("bsc"), 0, "release the replay history after reaching the head");
+});
+
+test("interrupted backfill and profile mark writes never duplicate flows when the focus set grows", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk;
+  const L = lookup();
+  const other = wallet(0x8123);
+  seed(store, [[T0, 100, 0, SRC, other, 5], [atHour(5), 40_000, 0, other, SRC, 7]]);
+  store.focus("bsc", LAB, SRC, "test", null, T0);
+  store.db.exec(`CREATE TEMP TRIGGER interrupted BEFORE INSERT ON meta WHEN NEW.k='profileBlock:bsc:${LAB}'
+    AND CAST(NEW.v AS INTEGER)>32099 BEGIN SELECT RAISE(ABORT, 'profile interruption'); END`);
+  assert.throws(() => updateProfiles(store, "bsc", LAB, L), /profile interruption/);
+  const resumed = disk.reopen();
+  resumed.focus("bsc", LAB, other, "test", null, atHour(5));
+  resumed.db.exec("CREATE TEMP TRIGGER interrupted BEFORE UPDATE OF backfilled ON focus_addr BEGIN SELECT RAISE(ABORT, 'backfill interruption'); END");
+  assert.throws(() => updateProfiles(resumed, "bsc", LAB, L), /backfill interruption/);
+  const again = disk.reopen();
+  assert.equal(again.profileDays("bsc", LAB, other).length, 0);
+  assert.equal(updateProfiles(again, "bsc", LAB, L).applied, 3);
+  assert.equal(updateProfiles(again, "bsc", LAB, L).applied, 0);
+  for (const [address, incoming, outgoing] of [[SRC, 7, 5], [other, 5, 7]]) {
+    const days = again.profileDays("bsc", LAB, address);
+    assert.equal(days.reduce((n, d) => n + d.inAmt, 0), incoming);
+    assert.equal(days.reduce((n, d) => n + d.outAmt, 0), outgoing);
+  }
+});
+
+test("repeated restarts and a moving head commit withdrawal queues and batch origins only once", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk;
+  const second = wallet(0x8abc);
+  seed(store, [[T0, 100, 0, OKX, SRC, 1_000_000], ...dispersal(atHour(1)),
+    [atHour(5), 40_000, 0, OKX, second, 2_000_000], ...dispersal(atHour(6), second, 0x7000, 40_100)]);
+  store.db.exec(`CREATE TEMP TRIGGER interrupted BEFORE INSERT ON meta WHEN NEW.k='withdrawalMark:bsc:${LAB}'
+    AND CAST(NEW.v AS INTEGER)>32099 BEGIN SELECT RAISE(ABORT, 'test interruption'); END`);
+  assert.throws(() => runLab(store, 7), /test interruption/);
+  const count = (s, table) => s.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+  for (const hour of [8, 9]) {
+    const resumed = disk.reopen();
+    assert.equal(runLab(resumed, hour, null).waitingForPrice, true);
+    assert.equal(count(resumed, "withdrawal"), 1);
+    assert.equal(count(resumed, "safe_queue"), 1);
+  }
+  const again = disk.reopen();
+  for (const hour of [10, 11]) {
+    const result = runLab(again, hour);
+    assert.deepEqual(result.batches.map((b) => [b.originAmount, b.summary.legs, b.summary.distributed]),
+      [[1_000_000, 20, 140_000], [2_000_000, 20, 140_000]]);
+    assert.equal(count(again, "withdrawal"), 2);
+    assert.equal(count(again, "safe_queue"), 2);
+    assert.equal(count(again, "batch_leg"), 40);
+    assert.equal(again.meta("batchMark:bsc:" + LAB), String(again.cursor("bsc").block));
+  }
+});
+
+test("merge: streaming dispersal across 32k checkpoint records exact qualifyingBlock against backfill ranges", (t) => {
+  const disk = diskScan(t);
+  const { store } = disk;
+  // First 19 legs lie inside a historical backfill range; the 20th qualifying leg lands in live blocks after a 32k checkpoint.
+  const early = dispersal(T0, SRC, 0x2000, 100).slice(0, 19);
+  const live = [atHour(5), 40_000, 0, SRC, wallet(0x2000 + 19), 7_000];
+  store.markBackfill("bsc", 1, 32_099);
+  seed(store, [...early, live]);
+  store.db.exec(`CREATE TEMP TRIGGER interrupted BEFORE INSERT ON meta
+    WHEN NEW.k='batchMark:bsc:${LAB}' AND CAST(NEW.v AS INTEGER)>32099
+    BEGIN SELECT RAISE(ABORT, 'checkpoint interruption'); END`);
+  assert.throws(() => runLab(store, 6), /checkpoint interruption/);
+  const resumed = disk.reopen();
+  assert.equal(resumed.meta("batchMark:bsc:" + LAB), "32099");
+  assert.equal(resumed.meta("batchReplayFrom:bsc:" + LAB), "-1");
+  const result = runLab(resumed, 6);
+  assert.equal(result.opened, 1);
+  const [b] = result.batches;
+  assert.equal(b.startBlock, 100);
+  assert.equal(b.summary.legs, 20);
+  // Because qualifyingBlock is 40_000 (outside backfill 1..32_099), it is recognized as live, not historical backfill.
+  assert.deepEqual(resumed.discovery(b.id), { firstDetectedMs: atHour(6), historicalBackfill: false });
+  assert.equal(resumed.meta("batchReplayFrom:bsc:" + LAB), null);
+});
+
+test("merge: streaming hot sender preserves chronological attribution, prior funding, and interpolated time counts", (t) => {
+  const { store } = diskScan(t);
+  const hotRecipient = wallet(0x9000);
+  const cleanRecipient = wallet(0x9001);
+  // Prior funding for hotRecipient before the batch starts, plus a self-transfer that must not count as prior funding.
+  seed(store, [
+    [atHour(-2), 50, 0, wallet(0x7777), hotRecipient, 500],
+    [atHour(-1), 60, 0, cleanRecipient, cleanRecipient, 999],
+  ]);
+  // 20,000 repeated transfers to 19 recipients + final 20th recipient in one 6h window, with half interpolated timestamps.
+  store.db.prepare(`WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<19999)
+    INSERT INTO transfer_log (chain, tx, log_index, contract, block, block_hash, tx_index, at_ms, at_exact, decimals,
+      from_addr, to_addr, raw, amount)
+    SELECT 'bsc', printf('0x%064x', 1000000+n), n%10, ?, 100+n/10, '', 0, ?+(n/10)*450, n%2, 18, ?,
+      printf('0x%040x', 36864+CASE WHEN n=19999 THEN 19 ELSE n%19 END), '1000000000000000000', 1 FROM seq`)
+    .run(LAB, T0, SRC);
+  const lastLegMs = T0 + 1_999 * 450;
+  // Follow-up debits: cleanRecipient spends 300 to OKX (within its 1053 batch credit), hotRecipient spends 2000 to OKX (exceeds its 1053 credit).
+  seed(store, [
+    [lastLegMs + 1_000, 3_000, 0, cleanRecipient, OKX, 300],
+    [lastLegMs + 2_000, 3_001, 0, hotRecipient, OKX, 2_000],
+  ]);
+  const res = detectContract(store, { chain: "bsc", contract: LAB, lookup: lookup(), price: 1, nowMs: lastLegMs + 3_000 });
+  assert.equal(res.opened, 1);
+  const [b] = res.batches;
+  assert.equal(b.summary.legs, 20_000);
+  assert.equal(b.summary.recipients, 20);
+  assert.equal(b.summary.timesInterpolated, 10_000);
+  assert.equal(b.summary.freshRecipients, 19);
+  assert.equal(b.summary.followUps.exchange_return.amount, 2_300);
+  // hotRecipient received ceil(19999/19)=1053 tokens from the batch (n=0,19,...,19988 -> 1053), cleanRecipient received 1053 -> limits = 300 + 1053 = 1353.
+  assert.equal(b.summary.attribution.limits.exchange_return, 1_353);
+  assert.equal(b.summary.attribution.uncertain, true);
+  assert.deepEqual(b.summary.attribution.priorFunding, [hotRecipient]);
+  // Verify priorIn stays anchored on transfer_log_to instead of scanning transfer_log_sender_time per recipient.
+  const plan = store.db.prepare(`EXPLAIN QUERY PLAN SELECT 1 FROM transfer_log INDEXED BY transfer_log_to
+    WHERE chain=? AND contract=? AND to_addr=? AND from_addr<>to_addr AND (block<? OR (block=? AND log_index<?)) LIMIT 1`)
+    .all("bsc", LAB, hotRecipient, 100, 100, 0).map((r) => String(r.detail)).join(" ");
+  assert.match(plan, /transfer_log_to \(chain=\? AND contract=\? AND to_addr=\?\)/);
 });
