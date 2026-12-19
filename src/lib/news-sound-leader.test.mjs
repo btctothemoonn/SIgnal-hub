@@ -192,11 +192,12 @@ test("leader broadcasts stream updates to follower tabs so only one SSE connecti
   tabB.dispose();
 });
 
-test("cross-tab prefs change (including volume) notifies leader tab to reload latest persisted volume", () => {
+test("cross-tab prefs change (including volume) notifies leader tab with inline volume even if storage write failed", () => {
   const storage = createMemoryStorage();
   const bus = createChannelBus();
   let leaderPrefs = DEFAULT_NEWS_SOUND_PREFS;
   let remoteNotifications = 0;
+  const receivedVolumes = [];
 
   const leaderTab = createNewsSoundCoordinator({
     tabId: "leader-tab",
@@ -204,10 +205,15 @@ test("cross-tab prefs change (including volume) notifies leader tab to reload la
     channel: bus.connect(),
     setIntervalFn: () => 1,
     clearIntervalFn: () => {},
-    onRemotePrefsChange: () => {
+    onRemotePrefsChange: (remoteVolume) => {
       remoteNotifications += 1;
+      receivedVolumes.push(remoteVolume);
       const raw = storage.getItem(NEWS_SOUND_PREFS_KEY);
-      leaderPrefs = raw ? parseNewsSoundPrefs(JSON.parse(raw)) : DEFAULT_NEWS_SOUND_PREFS;
+      const persisted = raw ? parseNewsSoundPrefs(JSON.parse(raw)) : DEFAULT_NEWS_SOUND_PREFS;
+      leaderPrefs =
+        typeof remoteVolume === "number"
+          ? setNewsSoundVolume(persisted, remoteVolume)
+          : persisted;
     },
   });
   const settingsTab = createNewsSoundCoordinator({
@@ -226,17 +232,18 @@ test("cross-tab prefs change (including volume) notifies leader tab to reload la
   // Settings follower tab updates volume to 35% and broadcasts prefs change
   const updated = setNewsSoundVolume(DEFAULT_NEWS_SOUND_PREFS, 35);
   storage.setItem(NEWS_SOUND_PREFS_KEY, JSON.stringify(updated));
-  settingsTab.broadcastPrefsChanged();
+  settingsTab.broadcastPrefsChanged(35);
 
   assert.equal(remoteNotifications, 1);
   assert.equal(leaderPrefs.volume, 35);
+  assert.deepEqual(receivedVolumes, [35]);
 
-  // Updating again to 100% syncs immediately without changing leadership
-  storage.setItem(NEWS_SOUND_PREFS_KEY, JSON.stringify(setNewsSoundVolume(updated, 100)));
-  settingsTab.broadcastPrefsChanged();
+  // Simulate QuotaExceededError on follower: storage stays 35%, BroadcastChannel still carries 0% directly
+  settingsTab.broadcastPrefsChanged(0);
 
   assert.equal(remoteNotifications, 2);
-  assert.equal(leaderPrefs.volume, 100);
+  assert.equal(leaderPrefs.volume, 0);
+  assert.deepEqual(receivedVolumes, [35, 0]);
   assert.equal(leaderTab.isLeader(), true);
 
   leaderTab.dispose();

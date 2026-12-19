@@ -10,6 +10,7 @@ export type AudioParamLike = {
   setValueAtTime?: (value: number, startTime: number) => unknown;
   linearRampToValueAtTime?: (value: number, endTime: number) => unknown;
   exponentialRampToValueAtTime?: (value: number, endTime: number) => unknown;
+  cancelScheduledValues?: (cancelTime: number) => unknown;
 };
 
 export type OscillatorLike = {
@@ -78,11 +79,13 @@ export const NEWS_CHIME_ATTACK_S = 0.01;
 export const NEWS_CHIME_BODY_FRACTION = 0.35;
 export const NEWS_CHIME_BODY_LEVEL_RATIO = 0.45;
 export const NEWS_CHIME_HEADROOM_CEILING = 0.8;
+/** Short fade-out applied to any in-flight voice before a replacement voice begins. */
+export const NEWS_CHIME_VOICE_FADE_OUT_S = 0.012;
+const IMMEDIATE_CANCEL_WINDOW_S = 0.002;
 
 /**
  * Soft-knee safety limiter inserted before AudioContext.destination.
- * Keeps output loud and clear on laptop/mobile speakers without clipping even at 100%
- * or during rapid back-to-back test plays.
+ * Keeps output loud and clear on laptop/mobile speakers without clipping even at 100%.
  */
 export const NEWS_CHIME_LIMITER_CONFIG = Object.freeze({
   threshold: -3,
@@ -106,9 +109,9 @@ export const NEWS_CHIME_PARTIALS: readonly NewsChimePartialSpec[] = Object.freez
 
 /**
  * Two-tone A5 -> D6 chime (total audible length 0.68s).
- * At default 80% volume, effective per-note peaks are ~0.512 / ~0.556 (>3x the old 0.16 / 0.18)
- * with fuller two-stage decay and upper harmonics for ~3.5-4x perceived loudness, while the
- * worst-case combined instantaneous peak even at 100% stays strictly below 0.80.
+ * At default 80% volume, effective per-note peaks are ~0.512 / ~0.556 (measured rendered
+ * peak ~2.7–3.2x and energy ~+13 dB over the old 0.16 / 0.18 pure-sine chime), while the
+ * worst-case single-voice and voice-managed rapid-trigger peaks stay strictly below 0.80.
  */
 export const NEWS_CHIME_NOTES: readonly NewsChimeNoteSpec[] = Object.freeze([
   Object.freeze({
@@ -131,7 +134,39 @@ export const NEWS_CHIME_TOTAL_DURATION_S = Math.max(
   ...NEWS_CHIME_NOTES.map((note) => note.startOffset + note.duration),
 );
 
-const contextLimiters = new WeakMap<AudioContextLike, DynamicsCompressorLike>();
+type ActiveChimeVoice = {
+  masterGain: GainLike;
+  oscillators: OscillatorLike[];
+  masterGainValue: number;
+  startTime: number;
+  endTime: number;
+  fadeEndTime: number;
+  fadingOut: boolean;
+  disconnectOnce: () => void;
+};
+
+type ContextAudioState = {
+  limiter: DynamicsCompressorLike | null;
+  limiterAttempted: boolean;
+  voices: ActiveChimeVoice[];
+  fadeTailUntil: number;
+};
+
+const contextStates = new WeakMap<AudioContextLike, ContextAudioState>();
+
+function getContextState(ctx: AudioContextLike): ContextAudioState {
+  let state = contextStates.get(ctx);
+  if (!state) {
+    state = {
+      limiter: null,
+      limiterAttempted: false,
+      voices: [],
+      fadeTailUntil: 0,
+    };
+    contextStates.set(ctx, state);
+  }
+  return state;
+}
 
 function getDefaultAudioContextCtor(): AudioContextCtor | null {
   if (typeof window === "undefined") return null;
@@ -258,12 +293,16 @@ export function estimateNewsChimePeakGain(
   return limited ? applyNewsChimeLimiterCurve(maxUnlimited) : maxUnlimited;
 }
 
-function getOrCreateLimiterOutput(ctx: AudioContextLike, nowTime: number): unknown {
-  if (typeof ctx.createDynamicsCompressor !== "function") {
+function getOrCreateLimiterOutput(
+  ctx: AudioContextLike,
+  state: ContextAudioState,
+  nowTime: number,
+): unknown {
+  if (state.limiter) return state.limiter;
+  if (state.limiterAttempted || typeof ctx.createDynamicsCompressor !== "function") {
     return ctx.destination;
   }
-  const existing = contextLimiters.get(ctx);
-  if (existing) return existing;
+  state.limiterAttempted = true;
 
   try {
     const compressor = ctx.createDynamicsCompressor();
@@ -273,16 +312,90 @@ function getOrCreateLimiterOutput(ctx: AudioContextLike, nowTime: number): unkno
     setAudioParam(compressor.attack, NEWS_CHIME_LIMITER_CONFIG.attack, nowTime);
     setAudioParam(compressor.release, NEWS_CHIME_LIMITER_CONFIG.release, nowTime);
     compressor.connect(ctx.destination);
-    contextLimiters.set(ctx, compressor);
+    state.limiter = compressor;
     return compressor;
   } catch {
     return ctx.destination;
   }
 }
 
+function stopOscillatorsSafely(oscillators: readonly OscillatorLike[], stopAt: number): void {
+  for (const osc of oscillators) {
+    try {
+      osc.stop(stopAt);
+    } catch {
+      // Ignore mocks or engines that reject adjusting stop time on an already-ended oscillator.
+    }
+  }
+}
+
+/**
+ * Ensures at most one chime voice is ever audible at a time on a given AudioContext:
+ * - Voices not yet audibly sounding (same-tick or queued future start) are muted immediately.
+ * - Any currently sounding voice is ramped smoothly to 0 over NEWS_CHIME_VOICE_FADE_OUT_S (12ms).
+ * Returns the earliest safe start time for the replacement voice (zero overlap, zero clipping,
+ * even when DynamicsCompressor is unavailable or fails to initialize).
+ */
+function fadeOutActiveVoices(state: ContextAudioState, now: number): number {
+  const remaining: ActiveChimeVoice[] = [];
+  let fadeUntil = state.fadeTailUntil > now ? state.fadeTailUntil : now;
+
+  for (const voice of state.voices) {
+    if (voice.endTime <= now) {
+      continue;
+    }
+
+    if (voice.startTime >= now - IMMEDIATE_CANCEL_WINDOW_S) {
+      // Same-instant or queued future voice: zero it before it contributes audio.
+      const param = voice.masterGain.gain;
+      param.cancelScheduledValues?.(now);
+      setAudioParam(param, 0, now);
+      const stopAt = Math.max(now, voice.startTime) + 0.001;
+      stopOscillatorsSafely(voice.oscillators, stopAt);
+      voice.fadingOut = true;
+      voice.fadeEndTime = now;
+      voice.endTime = stopAt;
+      continue;
+    }
+
+    if (voice.fadingOut) {
+      if (voice.fadeEndTime > fadeUntil) {
+        fadeUntil = voice.fadeEndTime;
+      }
+      remaining.push(voice);
+      continue;
+    }
+
+    // Currently audible voice: apply a short click-free linear fade-out to silence.
+    const fadeEnd = now + NEWS_CHIME_VOICE_FADE_OUT_S;
+    const param = voice.masterGain.gain;
+    param.cancelScheduledValues?.(now);
+    setAudioParam(param, voice.masterGainValue, now);
+    if (typeof param.linearRampToValueAtTime === "function") {
+      param.linearRampToValueAtTime(0, fadeEnd);
+    } else {
+      setAudioParam(param, 0, fadeEnd);
+    }
+    const stopAt = fadeEnd + 0.004;
+    stopOscillatorsSafely(voice.oscillators, stopAt);
+    voice.fadingOut = true;
+    voice.fadeEndTime = fadeEnd;
+    voice.endTime = stopAt;
+    if (fadeEnd > fadeUntil) {
+      fadeUntil = fadeEnd;
+    }
+    remaining.push(voice);
+  }
+
+  state.voices = remaining;
+  state.fadeTailUntil = fadeUntil > now ? fadeUntil : 0;
+  return fadeUntil;
+}
+
 function schedulePartial(
   ctx: AudioContextLike,
   destination: unknown,
+  voiceStart: number,
   {
     frequency,
     type,
@@ -297,8 +410,7 @@ function schedulePartial(
     peakGain: number;
   },
 ): { oscillator: OscillatorLike; stopAt: number } {
-  const baseTime = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
-  const start = baseTime + startOffset;
+  const start = voiceStart + startOffset;
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   if ("type" in osc) {
@@ -312,13 +424,13 @@ function schedulePartial(
 
   const param = gain.gain;
   const floor = NEWS_CHIME_ENVELOPE_FLOOR;
-  const attackEnd = start + Math.min(NEWS_CHIME_ATTACK_S, duration * 0.25);
+  const attackSpan = Math.min(NEWS_CHIME_ATTACK_S, duration * 0.25);
+  const attackEnd = start + attackSpan;
   const bodyEnd =
     start +
     Math.min(
       duration,
-      Math.min(NEWS_CHIME_ATTACK_S, duration * 0.25) +
-        Math.max(0.01, (duration - Math.min(NEWS_CHIME_ATTACK_S, duration * 0.25)) * NEWS_CHIME_BODY_FRACTION),
+      attackSpan + Math.max(0.01, (duration - attackSpan) * NEWS_CHIME_BODY_FRACTION),
     );
   const bodyLevel = Math.max(floor, peakGain * NEWS_CHIME_BODY_LEVEL_RATIO);
 
@@ -346,12 +458,15 @@ function schedulePartial(
 export type PlayNewsChimeOptions = {
   /** Playback volume percentage in [0, 100]. Defaults to 80%. */
   volume?: number;
+  /** Optional trigger classification ("chime" for live alerts, "test" for manual preview). */
+  kind?: "chime" | "test";
 };
 
 /**
  * Plays a clear, bell-like two-tone "ding—dong" notification chime (A5 -> D6, 0.68s)
  * with subtle 2nd/3rd harmonics for laptop speaker clarity, scalable master volume,
- * and a shared DynamicsCompressor safety limiter so output never clips at any volume.
+ * per-context monophonic overlap protection (short fade-out before starting a new voice),
+ * and a shared DynamicsCompressor safety limiter so output never clips under any trigger rate.
  */
 export function playNewsChime(
   ctx: AudioContextLike,
@@ -360,27 +475,35 @@ export function playNewsChime(
   const requestedVolume =
     typeof options === "number" ? options : (options?.volume ?? NEWS_SOUND_DEFAULT_VOLUME);
   const masterGainValue = newsSoundVolumeToGain(requestedVolume);
-  if (masterGainValue <= 0) return false;
+  const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+  const state = getContextState(ctx);
 
-  const baseTime = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+  if (masterGainValue <= 0) {
+    fadeOutActiveVoices(state, now);
+    return false;
+  }
+
+  const voiceStart = fadeOutActiveVoices(state, now);
   const masterGain = ctx.createGain();
-  setAudioParam(masterGain.gain, masterGainValue, baseTime);
+  setAudioParam(masterGain.gain, masterGainValue, voiceStart);
 
-  const outputTarget = getOrCreateLimiterOutput(ctx, baseTime);
+  const outputTarget = getOrCreateLimiterOutput(ctx, state, now);
   masterGain.connect(outputTarget);
 
+  const oscillators: OscillatorLike[] = [];
   let tailOsc: OscillatorLike | null = null;
   let maxStopAt = -Infinity;
 
   for (const note of NEWS_CHIME_NOTES) {
     for (const partial of NEWS_CHIME_PARTIALS) {
-      const scheduled = schedulePartial(ctx, masterGain, {
+      const scheduled = schedulePartial(ctx, masterGain, voiceStart, {
         frequency: note.frequency * partial.harmonic,
         type: partial.type,
         startOffset: note.startOffset,
         duration: note.duration * partial.durationScale,
         peakGain: note.basePeakGain * partial.weight,
       });
+      oscillators.push(scheduled.oscillator);
       if (scheduled.stopAt >= maxStopAt) {
         maxStopAt = scheduled.stopAt;
         tailOsc = scheduled.oscillator;
@@ -388,15 +511,34 @@ export function playNewsChime(
     }
   }
 
+  let disconnected = false;
+  const disconnectOnce = () => {
+    if (disconnected) return;
+    disconnected = true;
+    try {
+      masterGain.disconnect?.();
+    } catch {
+      // Ignore disconnect errors on torn-down contexts.
+    }
+    const idx = state.voices.indexOf(voice);
+    if (idx !== -1) state.voices.splice(idx, 1);
+  };
+
+  const voice: ActiveChimeVoice = {
+    masterGain,
+    oscillators,
+    masterGainValue,
+    startTime: voiceStart,
+    endTime: maxStopAt,
+    fadeEndTime: maxStopAt,
+    fadingOut: false,
+    disconnectOnce,
+  };
+  state.voices.push(voice);
+
   if (tailOsc && typeof masterGain.disconnect === "function") {
     try {
-      tailOsc.onended = () => {
-        try {
-          masterGain.disconnect?.();
-        } catch {
-          // Ignore disconnect errors on torn-down contexts.
-        }
-      };
+      tailOsc.onended = disconnectOnce;
     } catch {
       // Minimal mocks may not allow writing oscillator.onended.
     }
@@ -474,7 +616,10 @@ export function createNewsAudioController({
     }
   };
 
-  const play = async (volume = NEWS_SOUND_DEFAULT_VOLUME): Promise<boolean> => {
+  const playWithKind = async (
+    volume: number,
+    kind: "chime" | "test",
+  ): Promise<boolean> => {
     if (!ctx) return false;
     if (ctx.state !== "running") {
       try {
@@ -490,16 +635,20 @@ export function createNewsAudioController({
     }
     try {
       setState("unlocked");
-      return playNewsChime(ctx, { volume });
+      return playNewsChime(ctx, { volume, kind });
     } catch {
       return false;
     }
   };
 
+  const play = async (volume = NEWS_SOUND_DEFAULT_VOLUME): Promise<boolean> => {
+    return playWithKind(volume, "chime");
+  };
+
   const testPlay = async (volume = NEWS_SOUND_DEFAULT_VOLUME): Promise<boolean> => {
     const ok = await unlock();
     if (!ok) return false;
-    return play(volume);
+    return playWithKind(volume, "test");
   };
 
   return {
@@ -512,7 +661,7 @@ export function createNewsAudioController({
       ctx.removeEventListener?.("statechange", handleCtxStateChange);
       const closing = ctx;
       ctx = null;
-      contextLimiters.delete(closing);
+      contextStates.delete(closing);
       try {
         void closing.close?.();
       } catch {

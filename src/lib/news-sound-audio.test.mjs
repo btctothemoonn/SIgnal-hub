@@ -80,6 +80,9 @@ function createFakeAudioContextCtor(
             gain.gain.value = v;
             calls.push(["exp", v, t]);
           },
+          cancelScheduledValues: (t) => {
+            calls.push(["cancel", t]);
+          },
         },
         connectedTo: null,
         connect: (dest) => {
@@ -191,7 +194,8 @@ test("playNewsChime synthesizes a brighter 0.68s harmonic ding-dong chime routed
     assert.equal(partialGain.connectedTo, masterGain);
   }
 
-  // Subsequent chime reuses the same shared limiter on the context
+  // Subsequent chime after previous finished reuses the same shared limiter on the context
+  ctx.currentTime = 3.0;
   playNewsChime(ctx, { volume: 50 });
   assert.equal(ctx.compressors.length, 1);
   const secondMasterGain = ctx.gains[7];
@@ -201,6 +205,50 @@ test("playNewsChime synthesizes a brighter 0.68s harmonic ding-dong chime routed
   // Tail oscillator cleans up per-chime masterGain on ended
   dongOsc.onended?.();
   assert.equal(masterGain.disconnected, true);
+});
+
+test("rapid overlapping chimes fade out prior voices cleanly before starting replacement, even when compressor creation throws", () => {
+  const { Ctor } = createFakeAudioContextCtor("running", { withCompressor: true });
+  const ctx = new Ctor();
+  ctx.createDynamicsCompressor = () => {
+    throw new Error("compressor unavailable");
+  };
+
+  // Trigger #1 at t = 1.0s (no compressor fallback -> connects directly to destination)
+  assert.equal(playNewsChime(ctx, { volume: 100, kind: "test" }), true);
+  const firstMaster = ctx.gains[0];
+  assert.equal(firstMaster.connectedTo, ctx.destination);
+  const firstStart = ctx.oscillators[0].startedAt;
+  assert.equal(firstStart, 1.0);
+
+  // Trigger #2 at t = 1.2s (200ms later while #1 is still sounding)
+  ctx.currentTime = 1.2;
+  assert.equal(playNewsChime(ctx, { volume: 100, kind: "chime" }), true);
+
+  // Prior voice ramps linearly down to 0 over 12ms and stops before new voice starts
+  const fadeRamp = firstMaster.calls.find(([kind, val]) => kind === "linear" && val === 0);
+  assert.ok(fadeRamp, "expected linear fade-out to 0 on prior masterGain");
+  const fadeEndTime = fadeRamp[2];
+  assert.ok(fadeEndTime > 1.2 && fadeEndTime <= 1.22);
+  const secondStart = ctx.oscillators[6].startedAt;
+  assert.ok(secondStart >= fadeEndTime - 1e-9, `expected replacement start ${secondStart} >= fadeEnd ${fadeEndTime}`);
+
+  // Same-instant retrigger (t = 1.2s again while #2 is queued at fadeEndTime) zeroes #2 immediately
+  assert.equal(playNewsChime(ctx, { volume: 80, kind: "test" }), true);
+  const secondMaster = ctx.gains[7];
+  assert.equal(secondMaster.gain.value, 0);
+  const thirdStart = ctx.oscillators[12].startedAt;
+  assert.ok(thirdStart >= fadeEndTime - 1e-9);
+
+  // Triggering volume 0 while a voice is active silences it cleanly without scheduling new oscillators
+  ctx.currentTime = 1.3;
+  assert.equal(playNewsChime(ctx, { volume: 0 }), false);
+  assert.equal(ctx.oscillators.length, 18);
+  const thirdMaster = ctx.gains[14];
+  assert.ok(
+    thirdMaster.calls.some(([kind, val]) => kind === "linear" && val === 0),
+    "expected active voice to fade out when muted to 0%",
+  );
 });
 
 test("playNewsChime gracefully falls back to destination when DynamicsCompressor is unavailable and stays silent at 0%", () => {

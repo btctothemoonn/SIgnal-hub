@@ -41,7 +41,7 @@ export function NewsSoundSettings({
   sources?: readonly NewsSourceSummary[];
   onClose?: () => void;
 }) {
-  const { prefs, audioState } = useNewsSoundState();
+  const { prefs, audioState, prefsSaveFailed } = useNewsSoundState();
   const volumeInputId = useId();
   const [fetchedSources, setFetchedSources] = useState<NewsSourceSummary[]>([]);
   const [sourceQuery, setSourceQuery] = useState("");
@@ -223,7 +223,7 @@ export function NewsSoundSettings({
           ) : (
             <Volume2 aria-hidden className="h-3.5 w-3.5 text-accent" />
           )}
-          <span>提示音量</span>
+          <span>提示音音量</span>
         </label>
         <div className="flex min-w-[10rem] flex-1 items-center gap-2.5">
           <input
@@ -233,7 +233,6 @@ export function NewsSoundSettings({
             max={NEWS_SOUND_MAX_VOLUME}
             step={1}
             value={prefs.volume}
-            aria-label="提示音音量"
             aria-valuemin={NEWS_SOUND_MIN_VOLUME}
             aria-valuemax={NEWS_SOUND_MAX_VOLUME}
             aria-valuenow={prefs.volume}
@@ -253,6 +252,15 @@ export function NewsSoundSettings({
             {prefs.volume}%
           </output>
         </div>
+        {prefsSaveFailed ? (
+          <p
+            role="alert"
+            data-news-sound-save-warning
+            className="w-full text-[11px] font-medium text-warning"
+          >
+            保存失败，仅本次有效
+          </p>
+        ) : null}
       </div>
 
       <div className="mt-3 space-y-3">

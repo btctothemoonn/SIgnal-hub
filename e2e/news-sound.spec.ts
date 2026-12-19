@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import ts from "typescript";
 import { normalizeApeWireMessage } from "../src/lib/apewire-news";
 import { normalizeEqnNews } from "../src/lib/eqn-news-core";
 import { openEqnNewsStore } from "../src/lib/eqn-news-store";
@@ -89,6 +91,7 @@ async function installAudioMock(page: Page) {
             exponentialRampToValueAtTime(v: number) {
               this.value = v;
             },
+            cancelScheduledValues() {},
           },
           connect(dest: unknown) {
             if (dest === destination || compressors.has(dest)) {
@@ -1044,6 +1047,294 @@ test("PM #81: volume slider defaults to 80%, drives test play, persists, syncs a
   await settingsPage.evaluate(() => document.documentElement.classList.remove("dark"));
   await settingsPage.waitForTimeout(250);
   await settingsPage.screenshot({ path: testInfo.outputPath("settings-volume-mobile-light.png") });
+
+  await leaderPage.close();
+  await settingsPage.close();
+});
+
+test("PM #81 R1: OfflineAudioContext rendering preserves peak headroom (< 0.85, 0 clipped samples) across 0/80/100%, 200ms double-click, rapid clicks, test+news overlap, and compressor failure", async ({ page }) => {
+  const compileTs = (relPath: string) =>
+    ts.transpileModule(readFileSync(join(process.cwd(), relPath), "utf8"), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText;
+
+  const configJs = compileTs("src/lib/news-sound-config.ts");
+  const audioJs = compileTs("src/lib/news-sound-audio.ts");
+
+  await page.goto("about:blank");
+  const results = await page.evaluate(
+    async ({ configSource, audioSource }) => {
+      const configExports: Record<string, unknown> = {};
+      const audioExports: Record<string, unknown> = {};
+      new Function("exports", configSource)(configExports);
+      new Function("exports", "require", audioSource)(audioExports, () => configExports);
+      const playNewsChime = audioExports.playNewsChime as (
+        ctx: OfflineAudioContext,
+        opts: { volume: number; kind?: "chime" | "test" },
+      ) => boolean;
+
+      type Trigger = { at: number; volume: number; kind?: "chime" | "test" };
+      async function renderCase({
+        label,
+        triggers,
+        sampleRate = 48_000,
+        disableCompressor = false,
+      }: {
+        label: string;
+        triggers: Trigger[];
+        sampleRate?: number;
+        disableCompressor?: boolean;
+      }) {
+        const lastAt = Math.max(...triggers.map((t) => t.at));
+        const ctx = new OfflineAudioContext(2, Math.ceil(sampleRate * (lastAt + 0.9)), sampleRate);
+        if (disableCompressor) {
+          ctx.createDynamicsCompressor = () => {
+            throw new Error("DynamicsCompressor unavailable");
+          };
+        }
+        const byTime = new Map<number, Trigger[]>();
+        for (const trig of triggers) {
+          const list = byTime.get(trig.at) ?? [];
+          list.push(trig);
+          byTime.set(trig.at, list);
+        }
+        const sortedTimes = [...byTime.keys()].sort((a, b) => a - b);
+        for (const t of sortedTimes) {
+          const batch = byTime.get(t)!;
+          if (t === 0) {
+            for (const trig of batch) playNewsChime(ctx, { volume: trig.volume, kind: trig.kind });
+          } else {
+            void ctx.suspend(t).then(() => {
+              for (const trig of batch) playNewsChime(ctx, { volume: trig.volume, kind: trig.kind });
+              void ctx.resume();
+            });
+          }
+        }
+        const buffer = await ctx.startRendering();
+        const data = buffer.getChannelData(0);
+        let peak = 0;
+        let over = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          const abs = Math.abs(data[i]);
+          if (abs > peak) peak = abs;
+          if (abs >= 1) over += 1;
+        }
+        return { label, sampleRate, disableCompressor, peak: Number(peak.toFixed(5)), over };
+      }
+
+      return Promise.all([
+        renderCase({ label: "0% single", triggers: [{ at: 0, volume: 0 }] }),
+        renderCase({ label: "80% single 48k", triggers: [{ at: 0, volume: 80 }], sampleRate: 48_000 }),
+        renderCase({ label: "80% single 44.1k", triggers: [{ at: 0, volume: 80 }], sampleRate: 44_100 }),
+        renderCase({ label: "100% single 48k", triggers: [{ at: 0, volume: 100 }], sampleRate: 48_000 }),
+        renderCase({ label: "100% single 44.1k", triggers: [{ at: 0, volume: 100 }], sampleRate: 44_100 }),
+        renderCase({
+          label: "100% 200ms double-click 48k",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.2, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+        }),
+        renderCase({
+          label: "100% 200ms double-click 44.1k",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.2, volume: 100, kind: "test" },
+          ],
+          sampleRate: 44_100,
+        }),
+        renderCase({
+          label: "100% 80ms x5 rapid clicks 48k",
+          triggers: [0, 0.08, 0.16, 0.24, 0.32].map((at) => ({ at, volume: 100, kind: "test" })),
+          sampleRate: 48_000,
+        }),
+        renderCase({
+          label: "80% 80ms x5 rapid clicks 48k",
+          triggers: [0, 0.08, 0.16, 0.24, 0.32].map((at) => ({ at, volume: 80, kind: "test" })),
+          sampleRate: 48_000,
+        }),
+        renderCase({
+          label: "100% same-tick x3",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+        }),
+        renderCase({
+          label: "100% test + live news overlap (200ms)",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.2, volume: 100, kind: "chime" },
+          ],
+          sampleRate: 48_000,
+        }),
+        renderCase({
+          label: "100% no-compressor 200ms double-click",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.2, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+          disableCompressor: true,
+        }),
+        renderCase({
+          label: "100% no-compressor 80ms x5 rapid clicks",
+          triggers: [0, 0.08, 0.16, 0.24, 0.32].map((at) => ({ at, volume: 100, kind: "test" })),
+          sampleRate: 48_000,
+          disableCompressor: true,
+        }),
+      ]);
+    },
+    { configSource: configJs, audioSource: audioJs },
+  );
+
+  for (const row of results) {
+    expect(row.over, `${row.label} clipped`).toBe(0);
+    if (row.label.startsWith("0%")) {
+      expect(row.peak).toBe(0);
+    } else {
+      expect(row.peak, `${row.label} peak`).toBeGreaterThan(0.35);
+      expect(row.peak, `${row.label} peak headroom`).toBeLessThan(0.85);
+    }
+  }
+});
+
+test("PM #81 R1: storage write failure (QuotaExceededError) preserves in-session volume for 10% test play, 0% live mute, and BroadcastChannel leader sync", async ({ context }) => {
+  const settingsPage = await context.newPage();
+  const leaderPage = await context.newPage();
+  await installAudioMock(settingsPage);
+  await installAudioMock(leaderPage);
+  await settingsPage.setViewportSize({ width: 1440, height: 900 });
+  await leaderPage.setViewportSize({ width: 1280, height: 800 });
+
+  await login(settingsPage, "/settings");
+  await settingsPage.evaluate(
+    ({ prefsKey, playedKey, stateKey }) => {
+      localStorage.setItem(
+        prefsKey,
+        JSON.stringify({ enabled: true, volume: 100, channels: ["main"], sources: [] }),
+      );
+      localStorage.removeItem(playedKey);
+      localStorage.removeItem(stateKey);
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
+  );
+
+  // 1) Same-tab 100% -> 10% test play under QuotaExceededError must play at 10% (never stale 100%)
+  await settingsPage.goto("/settings");
+  await settingsPage.getByRole("button", { name: "重要通知", exact: true }).click();
+  const card = settingsPage.locator('[data-news-sound-settings="card"]');
+  const slider = card.getByRole("slider", { name: "提示音音量" });
+  await expect(slider).toHaveValue("100");
+  await card.getByRole("button", { name: "试听提示音" }).click();
+  await expect.poll(async () => (await readTelemetry(settingsPage)).plays).toBe(1);
+  expect((await readTelemetry(settingsPage)).masterGains[0]).toBeCloseTo(1, 4);
+
+  // Inject QuotaExceededError on NEWS_SOUND_PREFS_KEY writes while keeping reads & other keys working
+  await settingsPage.evaluate((prefsKey) => {
+    const orig = Storage.prototype.setItem;
+    (window as unknown as { __origSetItem?: typeof orig }).__origSetItem = orig;
+    Storage.prototype.setItem = function patchedSetItem(key: string, value: string) {
+      if (key === prefsKey) {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      }
+      return orig.call(this, key, value);
+    };
+  }, NEWS_SOUND_PREFS_KEY);
+
+  await slider.fill("10");
+  await expect(slider).toHaveValue("10");
+  await expect(card.locator("[data-news-sound-save-warning]")).toHaveText("保存失败，仅本次有效");
+  await card.getByRole("button", { name: "试听提示音" }).click();
+  await expect.poll(async () => (await readTelemetry(settingsPage)).plays).toBe(2);
+  expect((await readTelemetry(settingsPage)).masterGains[1]).toBeCloseTo(newsSoundVolumeToGain(10), 4);
+
+  // 2) Same-tab 100% (in storage) -> 0% mute under QuotaExceededError must silence live SSE news
+  await slider.press("Home");
+  await expect(slider).toHaveValue("0");
+  await card.getByRole("button", { name: "试听提示音" }).click();
+  await expect(card).toContainText("0%（静音）");
+  expect((await readTelemetry(settingsPage)).plays).toBe(2);
+  await settingsPage.waitForTimeout(800);
+
+  const s1 = openTestNewsStore();
+  try {
+    const now = Date.now();
+    s1.upsert(
+      normalizeEqnNews(
+        { no: 98201, time: now, source: "BWENEWS", channels: ["main"], zh: "Quota 0% mute test 98201" },
+        "mcp",
+        now,
+      )!,
+    );
+  } finally {
+    s1.close();
+  }
+  await expect
+    .poll(async () => settingsPage.evaluate((k) => localStorage.getItem(k) || "", NEWS_SOUND_PLAYED_KEY), {
+      timeout: 10_000,
+    })
+    .toContain("98201");
+  await settingsPage.waitForTimeout(600);
+  expect((await readTelemetry(settingsPage)).plays).toBe(2);
+
+  // 3) Cross-tab BroadcastChannel volume carry when follower's storage write fails
+  await settingsPage.reload();
+  await leaderPage.goto("/alerts");
+  await expect(leaderPage.locator("[data-news-sound-unlock]")).toBeVisible();
+  await leaderPage.locator("[data-news-sound-unlock] button").click();
+  await expect(leaderPage.locator("[data-news-sound-unlock]")).toHaveCount(0);
+  await leaderPage.waitForTimeout(1_000);
+
+  await settingsPage.getByRole("button", { name: "重要通知", exact: true }).click();
+  await settingsPage.evaluate((prefsKey) => {
+    const orig = Storage.prototype.setItem;
+    (window as unknown as { __origSetItem?: typeof orig }).__origSetItem = orig;
+    Storage.prototype.setItem = function patchedSetItem(key: string, value: string) {
+      if (key === prefsKey) {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      }
+      return orig.call(this, key, value);
+    };
+  }, NEWS_SOUND_PREFS_KEY);
+
+  const followerSlider = settingsPage
+    .locator('[data-news-sound-settings="card"]')
+    .getByRole("slider", { name: "提示音音量" });
+  await followerSlider.fill("10");
+  await expect(
+    settingsPage.locator('[data-news-sound-settings="card"] [data-news-sound-save-warning]'),
+  ).toHaveText("保存失败，仅本次有效");
+  await leaderPage.waitForTimeout(300);
+
+  const s2 = openTestNewsStore();
+  try {
+    const now = Date.now();
+    s2.upsert(
+      normalizeEqnNews(
+        { no: 98202, time: now, source: "BWENEWS", channels: ["main"], zh: "Cross-tab BC quota 10% test 98202" },
+        "mcp",
+        now,
+      )!,
+    );
+  } finally {
+    s2.close();
+  }
+  await expect.poll(async () => (await readTelemetry(leaderPage)).plays, { timeout: 10_000 }).toBe(1);
+  expect((await readTelemetry(leaderPage)).masterGains[0]).toBeCloseTo(newsSoundVolumeToGain(10), 4);
+
+  // Restore storage writes and verify warning clears on next adjustment
+  await settingsPage.evaluate(() => {
+    const orig = (window as unknown as { __origSetItem?: typeof Storage.prototype.setItem }).__origSetItem;
+    if (orig) Storage.prototype.setItem = orig;
+  });
+  await followerSlider.fill("50");
+  await expect(
+    settingsPage.locator('[data-news-sound-settings="card"] [data-news-sound-save-warning]'),
+  ).toHaveCount(0);
 
   await leaderPage.close();
   await settingsPage.close();

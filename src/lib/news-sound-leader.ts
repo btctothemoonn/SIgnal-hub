@@ -31,7 +31,7 @@ export type NewsSoundBroadcastMessage =
   | { type: "leader-claim"; tabId: string; unlocked: boolean; expiresAt: number }
   | { type: "leader-release"; tabId: string }
   | { type: "played"; tabId: string; keys: string[] }
-  | { type: "prefs-changed"; tabId: string }
+  | { type: "prefs-changed"; tabId: string; volume?: number }
   | { type: "stream-update"; tabId: string; at: number };
 
 export const NEWS_SOUND_LEADER_LEASE_MS = 10_000;
@@ -67,7 +67,7 @@ export type NewsSoundCoordinator = {
   setUnlocked: (unlocked: boolean) => void;
   readPlayedKeys: () => string[];
   claimPlayedKeys: (keys: readonly string[]) => string[];
-  broadcastPrefsChanged: () => void;
+  broadcastPrefsChanged: (volume?: number) => void;
   broadcastStreamUpdate: () => void;
   handleStorageEvent: (key: string | null) => void;
   tick: () => boolean;
@@ -105,7 +105,7 @@ export function createNewsSoundCoordinator({
   onLeaderChange?: (leader: boolean) => void;
   onLeaseRenew?: () => void;
   onRemotePlayed?: (keys: string[]) => void;
-  onRemotePrefsChange?: () => void;
+  onRemotePrefsChange?: (volume?: number) => void;
   onRemoteStreamUpdate?: () => void;
 }): NewsSoundCoordinator {
   let active = false;
@@ -260,7 +260,11 @@ export function createNewsSoundCoordinator({
       const valid = message.keys.filter((k): k is string => typeof k === "string" && k.length > 0);
       if (valid.length) onRemotePlayed?.(valid);
     } else if (message.type === "prefs-changed") {
-      onRemotePrefsChange?.();
+      const remoteVolume =
+        typeof message.volume === "number" && Number.isFinite(message.volume)
+          ? message.volume
+          : undefined;
+      onRemotePrefsChange?.(remoteVolume);
     } else if (message.type === "stream-update") {
       onRemoteStreamUpdate?.();
     }
@@ -288,8 +292,12 @@ export function createNewsSoundCoordinator({
     },
     readPlayedKeys,
     claimPlayedKeys,
-    broadcastPrefsChanged() {
-      post({ type: "prefs-changed", tabId });
+    broadcastPrefsChanged(volume?: number) {
+      if (typeof volume === "number" && Number.isFinite(volume)) {
+        post({ type: "prefs-changed", tabId, volume });
+      } else {
+        post({ type: "prefs-changed", tabId });
+      }
     },
     broadcastStreamUpdate() {
       if (channel) {
