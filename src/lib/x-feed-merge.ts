@@ -54,6 +54,7 @@ export function isStaleXQuotedTranslationCache(input: XFeedWithTranslationBase, 
 
 export function xFeedObservationSource(item: TwitterFeedItem): string {
   if (/^985monitor\s*\//i.test(item.queryLabel)) return "monitor985";
+  if (/^owned-reader\s*\/\s*la$/i.test(item.queryLabel)) return "owned-reader-la";
   if (/^owned-reader\s*\//i.test(item.queryLabel)) return "owned-reader";
   if (/^Telegram trigger\s*\//i.test(item.queryLabel)) return "telegram";
   return item.contentSource || "6551";

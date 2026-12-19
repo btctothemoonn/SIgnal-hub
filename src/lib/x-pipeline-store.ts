@@ -988,7 +988,8 @@ function upsertFeedItem(
         order by first_seen_at, (source = ?) desc, source limit 1
       `).get(feedItem.id, firstSource === "x" ? "6551" : firstSource);
       if (earliest) {
-        firstSource = earliest.source === "monitor985" || earliest.source === "owned-reader" ? earliest.source : "x";
+        firstSource = earliest.source === "monitor985" || earliest.source === "owned-reader" ? earliest.source
+          : earliest.source === "owned-reader-la" ? "owned-reader" : "x";
       }
     }
     const involves6551Wss = firstSource === "6551" || incomingSource === "6551";
@@ -1233,6 +1234,32 @@ export function upsertXPipelineRealtimeUpdate(
       tags: [],
     }, db);
   }
+  upsertFeedItem(
+    update.feedItem,
+    update.eventType,
+    update.remark,
+    {
+      eventType: update.eventType,
+      account: update.account,
+      displayName: update.displayName,
+      createdAt: update.createdAt,
+      profileUrl: update.profileUrl,
+      remark: update.remark,
+      feedItem: update.feedItem,
+    },
+    db,
+  );
+}
+
+/**
+ * Feed and observation only: unlike upsertXPipelineRealtimeUpdate this never inserts, re-enables or rewrites the
+ * author row (note, tags, name stay as configured). Used by the LA signed push, which may only add tweets of
+ * authors that are already followed.
+ */
+export function upsertXPipelineFeedOnly(
+  update: TwitterRealtimeUpdate,
+  db = getXPipelineDb(),
+) {
   upsertFeedItem(
     update.feedItem,
     update.eventType,

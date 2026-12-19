@@ -11,8 +11,9 @@ const PUBLIC_PATHS = new Set([
   "/robots.txt",
 ]);
 
-// Machine-to-machine push from the Orca compute node; the route verifies its own HMAC signature (no cookie).
-export const SIGNED_INGEST_PATHS = new Set(["/api/onchain-scan/ingest"]);
+// Machine-to-machine pushes from the Orca node (链上扫描, 洛杉矶 X 读取器). Exact paths only, never a prefix; each route
+// verifies its own HMAC signature with its own secret (no cookie) and answers 503 while its switch is off.
+export const SIGNED_INGEST_PATHS = new Set(["/api/onchain-scan/ingest", "/api/x-reader-la/ingest"]);
 
 function isPublicPath(pathname: string): boolean {
   if (pathname === "/api/login") return true;

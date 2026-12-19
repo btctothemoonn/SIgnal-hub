@@ -5,14 +5,10 @@ import { findKnownHistoryGap, getXOwnedReaderConfig, normalizeXOwnedUsername, se
 import { get985Promotions, get985AuditSnapshot } from "./x-985-audit.ts";
 import { xOwnedReaderCheckRounds, xOwnedReaderStaleAfterForRounds } from "./x-owned-reader-activity.ts";
 import { get985FailoverStatus } from './x-985-failover.ts';
+import { isUnavailableReason, safeXOwnedReason, type UnavailableReason } from "./x-owned-reader-reasons.ts";
+export { isUnavailableReason, safeXOwnedReason, X_OWNED_SAFE_REASONS } from "./x-owned-reader-reasons.ts";
 
 type Row = Record<string, unknown>;
-const unavailableReasons = ["unknown", "protected", "suspended", "not_found", "deactivated"] as const;
-type UnavailableReason = typeof unavailableReasons[number];
-export function isUnavailableReason(value: unknown): value is UnavailableReason {
-  return unavailableReasons.some(reason => reason === value);
-}
-
 export type XOwnedReaderAccountState = {
   username: string;
   bootstrapFromAt: string | null;
@@ -38,17 +34,9 @@ export type XOwnedReaderAccountState = {
   subscriberExcludedTweetIds: string[];
 };
 
-export const X_OWNED_SAFE_REASONS = new Set([
-  "timeline_structure_unrecognized", "unknown_conversation_module", "unparsed_entry", "cursor_stalled", "page_limit_reached", "request_budget_reached", "cycle_deadline_reached", "rate_limited", "login_or_access_challenge", "unexpected_api_response", "network_error_paused", "unexpected_redirect", "unexpected_cross_origin_redirect", "unexpected_request_destination", "redirect_limit_reached", "session_unavailable", "session_cooldown", "sdk_unavailable", "protocol_invalid", "bridge_timeout", "bridge_failed", "bridge_output_limit", "bridge_line_limit", "bridge_missing_completion", "account_missing_completion", "feed_write_failed", "disabled", "never_checked", "invalid_check_timestamp", "backlog_limit_repeated", "in_progress", "configuration_missing", "network_error", "entry_quarantined", "reply_focal_unverified", "reply_page_budget_unavailable",
-  "account_unavailable", "protected_account", "author_mismatch", "invalid_cooldown", "library_or_network_error", "cooldown_write_failed", "rate_budget_soft_cooldown", "structural_isolated", "audit_request_budget_reached",
-  "failover_request_budget_reached",
-]);
 export const X_OWNED_STRUCTURAL_REASONS = new Set(["unknown_conversation_module", "timeline_structure_unrecognized"]);
 export const X_OWNED_RATE_LIMIT_LIKE_REASONS = new Set(["rate_limited", "session_cooldown", "rate_budget_soft_cooldown", "request_budget_reached", "cycle_deadline_reached"]);
 const COOLDOWN_FILE_REASONS = new Set(["session_cooldown", "rate_limited", "login_or_access_challenge", "network_error_paused", "unexpected_api_response", "unexpected_redirect", "unexpected_cross_origin_redirect", "unexpected_request_destination", "redirect_limit_reached", "cooldown_write_failed"]);
-export function safeXOwnedReason(value: unknown, fallback = "protocol_invalid"): string {
-  return typeof value === "string" && X_OWNED_SAFE_REASONS.has(value) ? value : fallback;
-}
 function text(value: unknown): string | null { return typeof value === "string" && value ? value : null; }
 function excludedTweetIds(value:unknown):string[] {
   if(typeof value!=="string" || value.length>24000)return [];

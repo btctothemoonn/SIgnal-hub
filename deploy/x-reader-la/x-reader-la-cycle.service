@@ -1,0 +1,35 @@
+# 洛杉矶 X 读取器定时采集（Orca 本机，root 安装，默认不启用）。安装与回退见 docs/x-reader-la-design.md。
+[Unit]
+Description=Signal Hub LA X reader cycle (xreader-la, signed push to HK)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/x-reader-la-cycle/cycle.json
+# 未配推送密钥时整个单元被条件跳过（systemctl status 显示 condition failed），不会在 Node 启动前报错。
+ConditionPathExists=/etc/x-reader-la-cycle/push.key
+
+[Service]
+Type=oneshot
+User=xreader-la
+Group=xreader-la
+SupplementaryGroups=
+UMask=0077
+WorkingDirectory=/var/lib/xreader-la
+Environment=PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC TWS_TELEMETRY=0
+ExecStart=/usr/local/libexec/x-reader-la-cycle/node --experimental-strip-types --experimental-transform-types /usr/local/libexec/x-reader-la-cycle/scripts/x-reader-la-cycle.mjs
+# 推送密钥：root:root 0600 文件，只交给本服务进程（$CREDENTIALS_DIRECTORY/push-key）。
+LoadCredential=push-key:/etc/x-reader-la-cycle/push.key
+# 整轮硬上限：doctor 10s + read 180s + 收尾与推送（每批至多 3 次 × 20s）。
+TimeoutStartSec=420
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/xreader-la
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
