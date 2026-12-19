@@ -26,6 +26,7 @@ import {
   pruneWatermarkStateForPrefs,
   selectAlertableNewsItems,
   setNewsSoundMasterEnabled,
+  setNewsSoundVolume,
   toggleNewsSoundChannel,
   toggleNewsSoundSource,
   type NewsSoundPrefs,
@@ -86,7 +87,7 @@ function createTabId(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function prefsEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
+function prefsRulesEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
   return (
     a.enabled === b.enabled &&
     a.channels.length === b.channels.length &&
@@ -94,6 +95,10 @@ function prefsEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
     a.channels.every((value, index) => value === b.channels[index]) &&
     a.sources.every((value, index) => value === b.sources[index])
   );
+}
+
+function prefsEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
+  return a.volume === b.volume && prefsRulesEqual(a, b);
 }
 
 function loadPrefsFromStorage(storage: StorageLike | null): NewsSoundPrefs {
@@ -206,7 +211,8 @@ class NewsSoundRuntime {
     this.coalescer = createSoundCoalescer({
       onPlay: () => {
         if (!hasActiveNewsSoundRules(this.prefs)) return;
-        void this.audio?.play().then((played) => {
+        const volume = this.readLatestVolume();
+        void this.audio?.play(volume).then((played) => {
           if (!played && this.audio?.getState() === "locked") {
             this.missedWhileLocked = true;
             this.emitSnapshot();
@@ -337,13 +343,28 @@ class NewsSoundRuntime {
     }
   }
 
+  private readLatestVolume(): number {
+    const storage = getBrowserStorage();
+    if (!storage) return this.prefs.volume;
+    try {
+      const raw = storage.getItem(NEWS_SOUND_PREFS_KEY);
+      if (!raw) return this.prefs.volume;
+      return parseNewsSoundPrefs(JSON.parse(raw)).volume;
+    } catch {
+      return this.prefs.volume;
+    }
+  }
+
   private reloadPrefsFromStorage() {
     const next = loadPrefsFromStorage(getBrowserStorage());
     if (prefsEqual(next, this.prefs)) return;
+    const rulesChanged = !prefsRulesEqual(next, this.prefs);
     this.prefs = next;
-    // Prune disabled rules from watermark while preserving existing armed rules' start times.
-    this.pruneWatermarkForCurrentPrefs(this.isLeader);
-    this.syncCoordinatorState();
+    if (rulesChanged) {
+      // Prune disabled rules from watermark while preserving existing armed rules' start times.
+      this.pruneWatermarkForCurrentPrefs(this.isLeader);
+      this.syncCoordinatorState();
+    }
     this.emitPrefs();
     this.emitSnapshot();
   }
@@ -731,6 +752,18 @@ class NewsSoundRuntime {
     this.commitPrefs(next, enabled);
   }
 
+  setVolume(volume: number) {
+    this.ensureInitialized();
+    const next = setNewsSoundVolume(this.prefs, volume);
+    if (next === this.prefs) return;
+    const normalized = prefsEqual(next, DEFAULT_NEWS_SOUND_PREFS) ? DEFAULT_NEWS_SOUND_PREFS : next;
+    this.prefs = normalized;
+    savePrefsToStorage(getBrowserStorage(), normalized);
+    this.coordinator?.broadcastPrefsChanged();
+    this.emitPrefs();
+    this.emitSnapshot();
+  }
+
   toggleChannel(channel: string) {
     this.ensureInitialized();
     const next = toggleNewsSoundChannel(this.prefs, channel);
@@ -759,9 +792,9 @@ class NewsSoundRuntime {
   async testPlay(): Promise<boolean> {
     this.ensureInitialized();
     if (!this.audio) return false;
-    const ok = await this.audio.testPlay();
+    const ok = await this.audio.testPlay(this.readLatestVolume());
     this.audioState = this.audio.getState();
-    if (ok) this.missedWhileLocked = false;
+    if (this.audioState === "unlocked") this.missedWhileLocked = false;
     this.syncCoordinatorPreference();
     this.emitSnapshot();
     return ok;
@@ -792,6 +825,10 @@ export function acquireNewsSoundMonitor(): () => void {
 
 export function setNewsSoundEnabled(enabled: boolean): void {
   getNewsSoundRuntime().setMasterEnabled(enabled);
+}
+
+export function setNewsSoundVolumeSetting(volume: number): void {
+  getNewsSoundRuntime().setVolume(volume);
 }
 
 export function toggleNewsSoundChannelSetting(channel: string): void {

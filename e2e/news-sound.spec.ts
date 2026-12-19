@@ -3,24 +3,59 @@ import { join } from "node:path";
 import { normalizeApeWireMessage } from "../src/lib/apewire-news";
 import { normalizeEqnNews } from "../src/lib/eqn-news-core";
 import { openEqnNewsStore } from "../src/lib/eqn-news-store";
-import { NEWS_SOUND_PLAYED_KEY, NEWS_SOUND_PREFS_KEY, NEWS_SOUND_STATE_KEY } from "../src/lib/news-sound-config";
+import { newsSoundVolumeToGain } from "../src/lib/news-sound-audio";
+import {
+  NEWS_SOUND_DEFAULT_VOLUME,
+  NEWS_SOUND_PLAYED_KEY,
+  NEWS_SOUND_PREFS_KEY,
+  NEWS_SOUND_STATE_KEY,
+} from "../src/lib/news-sound-config";
 
 type AudioTelemetry = {
   resumes: number;
   plays: number;
   frequencies: number[];
+  masterGains: number[];
+  compressors: number;
 };
 
 async function installAudioMock(page: Page) {
   await page.addInitScript(() => {
-    const telemetry = { resumes: 0, plays: 0, frequencies: [] as number[] };
+    const telemetry: AudioTelemetry = {
+      resumes: 0,
+      plays: 0,
+      frequencies: [],
+      masterGains: [],
+      compressors: 0,
+    };
     (window as unknown as { __newsSoundTelemetry?: typeof telemetry }).__newsSoundTelemetry = telemetry;
 
     class MockAudioContext {
       state = "suspended";
       currentTime = 0;
-      destination = {};
+      destination = { kind: "destination" };
+      private compressors = new Set<unknown>();
       private listeners = new Set<() => void>();
+
+      createDynamicsCompressor() {
+        const makeParam = () => ({
+          value: 0,
+          setValueAtTime(v: number) {
+            this.value = v;
+          },
+        });
+        const comp = {
+          threshold: makeParam(),
+          knee: makeParam(),
+          ratio: makeParam(),
+          attack: makeParam(),
+          release: makeParam(),
+          connect() {},
+        };
+        this.compressors.add(comp);
+        telemetry.compressors += 1;
+        return comp;
+      }
 
       createOscillator() {
         const osc = {
@@ -29,30 +64,41 @@ async function installAudioMock(page: Page) {
             value: 0,
             setValueAtTime(v: number) {
               this.value = v;
-              telemetry.frequencies.push(v);
+              telemetry.frequencies.push(Number(v.toFixed(2)));
             },
           },
           connect() {},
-          start() {
-            if (telemetry.frequencies.length % 2 === 1) {
-              telemetry.plays += 1;
-            }
-          },
+          start() {},
           stop() {},
+          onended: null as (() => void) | null,
         };
         return osc;
       }
 
       createGain() {
-        return {
+        const { destination, compressors } = this;
+        const gainNode = {
           gain: {
             value: 0,
-            setValueAtTime() {},
-            linearRampToValueAtTime() {},
-            exponentialRampToValueAtTime() {},
+            setValueAtTime(v: number) {
+              this.value = v;
+            },
+            linearRampToValueAtTime(v: number) {
+              this.value = v;
+            },
+            exponentialRampToValueAtTime(v: number) {
+              this.value = v;
+            },
           },
-          connect() {},
+          connect(dest: unknown) {
+            if (dest === destination || compressors.has(dest)) {
+              telemetry.plays += 1;
+              telemetry.masterGains.push(gainNode.gain.value);
+            }
+          },
+          disconnect() {},
         };
+        return gainNode;
       }
 
       async resume() {
@@ -89,6 +135,8 @@ async function readTelemetry(page: Page): Promise<AudioTelemetry> {
         resumes: 0,
         plays: 0,
         frequencies: [],
+        masterGains: [],
+        compressors: 0,
       },
   );
 }
@@ -330,7 +378,9 @@ test("non-news page shows unlock prompt, unlocks on click, plays chime on live m
 
   await expect.poll(async () => (await readTelemetry(page)).plays, { timeout: 10_000 }).toBe(1);
   const afterFirst = await readTelemetry(page);
-  expect(afterFirst.frequencies.slice(0, 2)).toEqual([880, 1174.66]);
+  expect(afterFirst.frequencies.slice(0, 6)).toEqual([880, 1760, 2640, 1174.66, 2349.32, 3523.98]);
+  expect(afterFirst.compressors).toBe(1);
+  expect(afterFirst.masterGains[0]).toBeCloseTo(newsSoundVolumeToGain(NEWS_SOUND_DEFAULT_VOLUME), 4);
 
   // 4) Live matching TradFi channel item after coalesce gap -> plays second chime.
   await page.waitForTimeout(1_700);
@@ -866,3 +916,135 @@ for (const mode of ["broadcast-channel", "localstorage-only"] as const) {
     await follower.close();
   });
 }
+
+test("PM #81: volume slider defaults to 80%, drives test play, persists, syncs across tabs to leader playback, and renders cleanly on desktop & mobile", async ({ context }, testInfo) => {
+  const settingsPage = await context.newPage();
+  const leaderPage = await context.newPage();
+  await installAudioMock(settingsPage);
+  await installAudioMock(leaderPage);
+  await settingsPage.setViewportSize({ width: 1440, height: 900 });
+  await leaderPage.setViewportSize({ width: 1280, height: 800 });
+
+  await login(settingsPage, "/settings");
+  await settingsPage.evaluate(
+    ({ prefsKey, playedKey, stateKey }) => {
+      localStorage.removeItem(prefsKey);
+      localStorage.removeItem(playedKey);
+      localStorage.removeItem(stateKey);
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
+  );
+
+  await settingsPage.goto("/settings");
+  await settingsPage.getByRole("button", { name: "重要通知", exact: true }).click();
+  const settingsCard = settingsPage.locator('[data-news-sound-settings="card"]');
+  await expect(settingsCard).toBeVisible();
+
+  const slider = settingsCard.getByRole("slider", { name: "提示音音量" });
+  const valueOutput = settingsCard.locator("[data-news-sound-volume-value]");
+  await expect(slider).toHaveValue(String(NEWS_SOUND_DEFAULT_VOLUME));
+  await expect(valueOutput).toHaveText(`${NEWS_SOUND_DEFAULT_VOLUME}%`);
+
+  // Default switches remain all off
+  await expect(settingsCard).toContainText("默认全部关闭");
+
+  // Capture desktop dark screenshot of settings card with volume slider
+  expect(await settingsPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await settingsPage.screenshot({ path: testInfo.outputPath("settings-volume-desktop-dark.png") });
+
+  // Switch to light theme and capture desktop light screenshot, then restore dark
+  await settingsPage.evaluate(() => document.documentElement.classList.remove("dark"));
+  await settingsPage.waitForTimeout(250);
+  await settingsPage.screenshot({ path: testInfo.outputPath("settings-volume-desktop-light.png") });
+  await settingsPage.evaluate(() => document.documentElement.classList.add("dark"));
+  await settingsPage.waitForTimeout(250);
+
+  // Test play at default 80%
+  await settingsCard.getByRole("button", { name: "试听提示音" }).click();
+  await expect.poll(async () => (await readTelemetry(settingsPage)).plays).toBe(1);
+  expect((await readTelemetry(settingsPage)).masterGains[0]).toBeCloseTo(newsSoundVolumeToGain(80), 4);
+  expect((await readTelemetry(settingsPage)).compressors).toBe(1);
+
+  // Adjust slider to 35% and verify test play uses 35%
+  await slider.fill("35");
+  await expect(valueOutput).toHaveText("35%");
+  await settingsCard.getByRole("button", { name: "试听提示音" }).click();
+  await expect.poll(async () => (await readTelemetry(settingsPage)).plays).toBe(2);
+  expect((await readTelemetry(settingsPage)).masterGains[1]).toBeCloseTo(newsSoundVolumeToGain(35), 4);
+
+  // Adjust slider to 0% -> test play emits no new chime and shows silent hint
+  await slider.fill("0");
+  await expect(valueOutput).toHaveText("0%");
+  await settingsCard.getByRole("button", { name: "试听提示音" }).click();
+  await expect(settingsCard).toContainText("0%（静音）");
+  expect((await readTelemetry(settingsPage)).plays).toBe(2);
+
+  // Adjust slider to 65%, enable ApeWire rule, and reload settingsPage (leaving it locked as follower)
+  await slider.fill("65");
+  await expect(valueOutput).toHaveText("65%");
+  await settingsCard.getByRole("button", { name: "来源 ApeWire 提示音", exact: true }).click();
+  await settingsPage.evaluate(
+    ({ playedKey, stateKey }) => {
+      localStorage.removeItem(playedKey);
+      localStorage.removeItem(stateKey);
+    },
+    { playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
+  );
+  await settingsPage.reload();
+
+  // Open leader tab (/alerts) and unlock audio there FIRST while settingsPage is still locked
+  // so leaderPage deterministically preempts settingsPage and holds the single SSE leader lease.
+  await leaderPage.goto("/alerts");
+  await expect(leaderPage.locator("[data-news-sound-unlock]")).toBeVisible();
+  await leaderPage.locator("[data-news-sound-unlock] button").click();
+  await expect(leaderPage.locator("[data-news-sound-unlock]")).toHaveCount(0);
+  await leaderPage.waitForTimeout(1_000);
+
+  // Now open 重要通知 on follower settingsPage, confirm 65% persisted, then change volume to 45%
+  await settingsPage.getByRole("button", { name: "重要通知", exact: true }).click();
+  const reloadedSlider = settingsPage.locator('[data-news-sound-settings="card"]').getByRole("slider", { name: "提示音音量" });
+  await expect(reloadedSlider).toHaveValue("65");
+  await expect(settingsPage.locator('[data-news-sound-settings="card"] [data-news-sound-volume-value]')).toHaveText("65%");
+
+  await reloadedSlider.fill("45");
+  await expect(settingsPage.locator('[data-news-sound-settings="card"] [data-news-sound-volume-value]')).toHaveText("45%");
+  await leaderPage.waitForTimeout(300);
+
+  const store = openTestNewsStore();
+  try {
+    const now = Date.now();
+    store.upsert(
+      normalizeApeWireMessage(
+        {
+          channelId: "2123456789",
+          username: "apewirenewsCN",
+          messageId: 98101,
+          text: "跨标签同步音量测试快讯\n\n$BTC\n\n@apewirenews",
+          date: now,
+        },
+        now,
+      )!,
+    );
+  } finally {
+    store.close();
+  }
+
+  await expect.poll(async () => (await readTelemetry(leaderPage)).plays, { timeout: 10_000 }).toBe(1);
+  const leaderTel = await readTelemetry(leaderPage);
+  expect(leaderTel.masterGains[0]).toBeCloseTo(newsSoundVolumeToGain(45), 4);
+  expect(leaderTel.compressors).toBe(1);
+  expect((await readTelemetry(settingsPage)).plays).toBe(0);
+
+  // Mobile viewport check (390x844, dark + light) with zero horizontal overflow
+  await settingsPage.setViewportSize({ width: 390, height: 844 });
+  await reloadedSlider.fill("80");
+  await expect(settingsPage.locator('[data-news-sound-settings="card"] [data-news-sound-volume-value]')).toHaveText("80%");
+  expect(await settingsPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await settingsPage.screenshot({ path: testInfo.outputPath("settings-volume-mobile-dark.png") });
+  await settingsPage.evaluate(() => document.documentElement.classList.remove("dark"));
+  await settingsPage.waitForTimeout(250);
+  await settingsPage.screenshot({ path: testInfo.outputPath("settings-volume-mobile-light.png") });
+
+  await leaderPage.close();
+  await settingsPage.close();
+});

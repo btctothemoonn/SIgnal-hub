@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  DEFAULT_NEWS_SOUND_PREFS,
+  NEWS_SOUND_PREFS_KEY,
+  parseNewsSoundPrefs,
+  setNewsSoundVolume,
+} from "./news-sound-config.ts";
 import { createNewsSoundCoordinator } from "./news-sound-leader.ts";
 
 function createMemoryStorage() {
@@ -184,4 +190,55 @@ test("leader broadcasts stream updates to follower tabs so only one SSE connecti
 
   tabA.dispose();
   tabB.dispose();
+});
+
+test("cross-tab prefs change (including volume) notifies leader tab to reload latest persisted volume", () => {
+  const storage = createMemoryStorage();
+  const bus = createChannelBus();
+  let leaderPrefs = DEFAULT_NEWS_SOUND_PREFS;
+  let remoteNotifications = 0;
+
+  const leaderTab = createNewsSoundCoordinator({
+    tabId: "leader-tab",
+    storage,
+    channel: bus.connect(),
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    onRemotePrefsChange: () => {
+      remoteNotifications += 1;
+      const raw = storage.getItem(NEWS_SOUND_PREFS_KEY);
+      leaderPrefs = raw ? parseNewsSoundPrefs(JSON.parse(raw)) : DEFAULT_NEWS_SOUND_PREFS;
+    },
+  });
+  const settingsTab = createNewsSoundCoordinator({
+    tabId: "settings-tab",
+    storage,
+    channel: bus.connect(),
+    setIntervalFn: () => 2,
+    clearIntervalFn: () => {},
+  });
+
+  leaderTab.setActive(true);
+  settingsTab.setActive(true);
+  assert.equal(leaderTab.isLeader(), true);
+  assert.equal(settingsTab.isLeader(), false);
+
+  // Settings follower tab updates volume to 35% and broadcasts prefs change
+  const updated = setNewsSoundVolume(DEFAULT_NEWS_SOUND_PREFS, 35);
+  storage.setItem(NEWS_SOUND_PREFS_KEY, JSON.stringify(updated));
+  settingsTab.broadcastPrefsChanged();
+
+  assert.equal(remoteNotifications, 1);
+  assert.equal(leaderPrefs.volume, 35);
+
+  // Updating again to 100% syncs immediately without changing leadership
+  storage.setItem(NEWS_SOUND_PREFS_KEY, JSON.stringify(setNewsSoundVolume(updated, 100)));
+  settingsTab.broadcastPrefsChanged();
+
+  assert.equal(remoteNotifications, 2);
+  assert.equal(leaderPrefs.volume, 100);
+  assert.equal(leaderTab.isLeader(), true);
+
+  leaderTab.dispose();
+  settingsTab.dispose();
 });

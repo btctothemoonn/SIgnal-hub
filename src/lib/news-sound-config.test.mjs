@@ -15,14 +15,17 @@ import {
   hasActiveNewsSoundRules,
   mergePlayedKeys,
   NEWS_SOUND_CHANNELS,
+  NEWS_SOUND_DEFAULT_VOLUME,
   newsSoundDedupKeys,
   newsStreamReconnectDelay,
+  normalizeNewsSoundVolume,
   parseNewsSoundPrefs,
   parseNewsSoundWatermarkState,
   parsePlayedKeys,
   pruneWatermarkStateForPrefs,
   selectAlertableNewsItems,
   setNewsSoundMasterEnabled,
+  setNewsSoundVolume,
   shouldPlayNewsSound,
   toggleNewsSoundChannel,
   toggleNewsSoundSource,
@@ -50,8 +53,10 @@ function makeItem(overrides = {}) {
   };
 }
 
-test("defaults have all channels and sources off (silent by default)", () => {
+test("defaults have all channels and sources off (silent by default) and default volume at 80%", () => {
   assert.equal(DEFAULT_NEWS_SOUND_PREFS.enabled, true);
+  assert.equal(DEFAULT_NEWS_SOUND_PREFS.volume, NEWS_SOUND_DEFAULT_VOLUME);
+  assert.equal(DEFAULT_NEWS_SOUND_PREFS.volume, 80);
   assert.deepEqual(DEFAULT_NEWS_SOUND_PREFS.channels, []);
   assert.deepEqual(DEFAULT_NEWS_SOUND_PREFS.sources, []);
   assert.equal(hasActiveNewsSoundRules(DEFAULT_NEWS_SOUND_PREFS), false);
@@ -60,20 +65,44 @@ test("defaults have all channels and sources off (silent by default)", () => {
   assert.equal(shouldPlayNewsSound(makeItem({ source: "EquationNews", channels: ["main", "binance"] }), DEFAULT_NEWS_SOUND_PREFS), false);
 });
 
-test("parseNewsSoundPrefs normalizes, deduplicates, and ignores unknown or 'all' channel", () => {
+test("parseNewsSoundPrefs normalizes, deduplicates, migrates legacy volume, and ignores unknown or 'all' channel", () => {
   const parsed = parseNewsSoundPrefs({
     enabled: true,
+    volume: 65.4,
     channels: ["all", "BINANCE", "tradfi", "tradfi", "unknown_ch", "cz"],
     sources: [" ApeWire ", "apewire", "Tradfin", "UPBIT LISTING", ""],
   });
   assert.deepEqual(parsed, {
     enabled: true,
+    volume: 65,
     channels: ["binance", "tradfi"],
     sources: ["apewire", "tradfin", "upbit listing"],
   });
-  assert.deepEqual(parseNewsSoundPrefs(null), { enabled: true, channels: [], sources: [] });
-  assert.deepEqual(parseNewsSoundPrefs("corrupt"), { enabled: true, channels: [], sources: [] });
+  // Legacy persisted prefs without `volume` fall back cleanly to 80%
+  assert.deepEqual(
+    parseNewsSoundPrefs({ enabled: true, channels: ["binance"], sources: ["apewire"] }),
+    { enabled: true, volume: 80, channels: ["binance"], sources: ["apewire"] },
+  );
+  // Out-of-bounds and invalid volume values normalize safely
+  assert.equal(parseNewsSoundPrefs({ volume: -10 }).volume, 0);
+  assert.equal(parseNewsSoundPrefs({ volume: 250 }).volume, 100);
+  assert.equal(parseNewsSoundPrefs({ volume: 0 }).volume, 0);
+  assert.equal(parseNewsSoundPrefs({ volume: "loud" }).volume, 80);
+  assert.equal(normalizeNewsSoundVolume(Number.NaN, 42), 42);
+
+  assert.deepEqual(parseNewsSoundPrefs(null), { enabled: true, volume: 80, channels: [], sources: [] });
+  assert.deepEqual(parseNewsSoundPrefs("corrupt"), { enabled: true, volume: 80, channels: [], sources: [] });
   assert.equal(NEWS_SOUND_CHANNELS.some((ch) => ch.key === "all"), false);
+
+  // setNewsSoundVolume updates volume without altering enabled/channels/sources or matching logic
+  const withVol = setNewsSoundVolume(parsed, 35);
+  assert.equal(withVol.volume, 35);
+  assert.deepEqual(withVol.channels, parsed.channels);
+  assert.deepEqual(withVol.sources, parsed.sources);
+  assert.equal(withVol.enabled, parsed.enabled);
+  assert.equal(setNewsSoundVolume(withVol, 35), withVol);
+  assert.equal(setNewsSoundVolume(withVol, 999).volume, 100);
+  assert.equal(setNewsSoundVolume(withVol, -5).volume, 0);
 });
 
 test("channel and source matching works case-insensitively and respects master mute", () => {
