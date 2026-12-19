@@ -16,6 +16,8 @@ const BINANCE_METADATA = [
   { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "GOOGLUSDT", baseAsset: "GOOGL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "AAPLUSDT", baseAsset: "AAPL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "BABAUSDT", baseAsset: "BABA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "METAUSDT", baseAsset: "META", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "BRKBUSDT", baseAsset: "BRKB", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "JNJUSDT", baseAsset: "JNJ", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
@@ -263,12 +265,44 @@ test("resolveSummaryTargetMarket isolates stocks (TradFi xyz:) from same-named c
   assert.deepEqual(resolveSummaryTargetMarket("NVDA（NVIDIA）", "stocks", both), { symbol: "xyz:NVDA", venue: "binance" });
   assert.deepEqual(resolveSummaryTargetMarket("NVIDIA（NVDA）", "stocks", both), { symbol: "xyz:NVDA", venue: "binance" });
 
-  // Non-share-class dotted exchange-suffix codes (e.g. GOOG.L, xyz:GOOG.L) never collapse into GOOGL.
-  for (const label of ["GOOG.L", "xyz:GOOG.L", "Alphabet（GOOG.L）", "ALPHABET（GOOG.L）", "GOOG.L（Alphabet）"]) {
+  // Standalone / prefix dotted exchange-suffix codes (e.g. GOOG.L, xyz:GOOG.L) stay plain text.
+  for (const label of ["GOOG.L", "xyz:GOOG.L", "GOOG.L（Alphabet）", "GOOG.L（ALPHABET）", "goog.l", "GOOG.O", "GOOG-A"]) {
     assert.deepEqual(extractSummaryTargetCandidates(label, "stocks"), [], label);
     assert.equal(resolveSummaryTargetMarket(label, "stocks", both), null, `${label} must stay plain text`);
     assert.equal(resolveSummaryTargetMarket(label, "stocks", withGoog), null, `${label} must stay plain text even with GOOG+GOOGL`);
   }
+
+  // Company name comes first when parentheses hold local exchange codes or ordinary words (not known codes).
+  for (const [label, expectedSymbol] of [
+    ["SK海力士（000660.KS）", "xyz:SKHYNIX"],
+    ["台积电（2330.TW）", "xyz:TSM"],
+    ["阿里巴巴（9988.HK）", "xyz:BABA"],
+    ["英伟达（nasdaq）", "xyz:NVDA"],
+    ["英伟达（NASDAQ）", "xyz:NVDA"],
+    ["台积电（adr）", "xyz:TSM"],
+    ["台积电（ADR）", "xyz:TSM"],
+    ["苹果（Earnings）", "xyz:AAPL"],
+    ["苹果（EARNINGS）", "xyz:AAPL"],
+    ["Alphabet（GOOG.L）", "xyz:GOOGL"],
+    ["ALPHABET（GOOG.L）", "xyz:GOOGL"],
+  ]) {
+    assert.deepEqual(resolveSummaryTargetMarket(label, "stocks", both), { symbol: expectedSymbol, venue: "binance" }, label);
+  }
+  assert.equal(resolveSummaryTargetMarket("泡泡玛特（9992.HK）", "stocks", both), null);
+  assert.deepEqual(resolveSummaryTargetMarket("比特币（spot）", "crypto", both), { symbol: "BTC", venue: "binance" });
+
+  // If a parenthetical code matches a live contract (even outside static watchlist), it overrides the prefix.
+  const withNewListing = {
+    binance: [
+      ...BINANCE_METADATA,
+      { symbol: "NEWIPOUSDT", baseAsset: "NEWIPO", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+    ],
+    hyperliquid: HYPERLIQUID_ALL,
+  };
+  assert.deepEqual(resolveSummaryTargetMarket("英伟达（newipo）", "stocks", withNewListing), { symbol: "xyz:NEWIPO", venue: "binance" });
+
+  // Existing crypto behavior for "希捷（stx）" stays untouched.
+  assert.deepEqual(resolveSummaryTargetMarket("希捷（stx）", "crypto", both), { symbol: "STX", venue: "binance" });
 
   // Dot/hyphen share-class tickers stay pinned to the specified class and never fall back to another share class.
   for (const label of [

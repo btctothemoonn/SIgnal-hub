@@ -15,6 +15,10 @@ const PAIR_SUFFIX = /(?:\s*[/／]\s*|-)?(?:USDT|USDC)$/;
 const ASCII_TICKER = /^[A-Z0-9]{1,20}$/;
 const ASCII_TICKER_CI = /^[A-Za-z0-9]{1,20}$/;
 const KNOWN_SHARE_CLASS_ROOTS = new Set(["BRK", "BF", "LEN", "HEI", "MOG", "CWEN", "UHAL"]);
+const KNOWN_SHARE_CLASS_TICKERS = new Set([
+  "GOOG",
+  ...[...KNOWN_SHARE_CLASS_ROOTS].flatMap((root) => [`${root}A`, `${root}B`]),
+]);
 const SHARE_CLASS_TICKER = /^([A-Za-z]{2,5})[.-]([ABab])$/;
 const DOTTED_LISTING_CODE = /^(?:xyz:)?[A-Za-z0-9]{1,10}\.[A-Za-z]{1,4}$/i;
 const HL_SCALED_TICKER = /^k[A-Z][A-Z0-9]{0,19}$/;
@@ -47,10 +51,23 @@ type SummaryTargetLinkOptions = {
 type TargetCandidateSpec = {
   candidates: string[];
   failOnAmbiguous: boolean;
+  /** Parenthetical code that is not statically known; overrides `candidates` only if it matches a live contract. */
+  softNoteCandidate?: string;
 };
 
 const EQUITY_WATCH_BASE_SYMBOLS = new Set(
   [...US_WATCH_SYMBOLS, ...ASIA_WATCH_SYMBOLS].map((pair) => pair.replace(/USDT$/, "")),
+);
+
+const KNOWN_TRADFI_STATIC_TICKERS = new Set([
+  ...EQUITY_WATCH_BASE_SYMBOLS,
+  ...KNOWN_SHARE_CLASS_TICKERS,
+  ...COMMODITIES.map((entry) => entry.binance),
+  ...TRADFI_MENTIONS.map(([symbol]) => symbol),
+]);
+
+const KNOWN_CRYPTO_STATIC_TICKERS = new Set(
+  KNOWN_BRIEF_TICKER_PATTERNS.map(([symbol]) => symbol).filter((symbol) => !EQUITY_WATCH_BASE_SYMBOLS.has(symbol)),
 );
 
 // Common English primary names (and concise Chinese aliases) for equities already on US_WATCHLIST / ASIA_AI_WATCHLIST
@@ -215,7 +232,11 @@ function isExactWatchlistName(text: string): boolean {
   return WATCHLIST_NAME_INDEX.has(lower) || WATCHLIST_NAME_INDEX.has(lower.replace(/\s+/g, ""));
 }
 
-function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCandidateSpec {
+function extractAliasSpec(
+  head: string,
+  section: SummaryTargetSection,
+  { allowSpeculativeHan = true }: { allowSpeculativeHan?: boolean } = {},
+): TargetCandidateSpec {
   const trimmed = head.trim();
   if (!trimmed || (MULTI_OR_SECTOR_HEADING.test(trimmed) && !(section === "stocks" && isExactWatchlistName(trimmed)))) {
     return { candidates: [], failOnAmbiguous: false };
@@ -261,7 +282,7 @@ function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCa
   }
   // Allow exact Han crypto contract names (e.g. "龙虾") to be verified strictly against crypto perpetual metadata,
   // excluding already-aliased names and known equity names so company names never turn into coins.
-  if (!out.length && HAN_ONLY.test(trimmed)) {
+  if (allowSpeculativeHan && !out.length && HAN_ONLY.test(trimmed)) {
     const lower = trimmed.toLowerCase();
     const isKnownEquityName =
       WATCHLIST_NAME_INDEX.has(lower) ||
@@ -278,6 +299,14 @@ function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCa
 function isAliasOnlyToken(text: string, ticker: string, section: SummaryTargetSection): boolean {
   const aliases = extractAliasSpec(text, section).candidates;
   return aliases.length > 0 && !aliases.includes(ticker);
+}
+
+function isKnownStaticTicker(rawNote: string, ticker: string, section: SummaryTargetSection): boolean {
+  if (/^\$?xyz:/i.test(rawNote.trim())) return true;
+  const bare = ticker.replace(/^xyz:/, "");
+  return section === "stocks"
+    ? KNOWN_TRADFI_STATIC_TICKERS.has(bare)
+    : KNOWN_CRYPTO_STATIC_TICKERS.has(bare);
 }
 
 function extractSummaryTargetSpec(target: string, section: SummaryTargetSection): TargetCandidateSpec {
@@ -299,29 +328,42 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
   };
 
   const headTicker = parseExplicitTicker(head, section);
-  const noteTicker = note ? parseExplicitTicker(note, section, { caseInsensitive: true }) : null;
+  // Standalone or prefix dotted exchange-suffix codes (e.g. "GOOG.L", "xyz:GOOG.L", "GOOG.L（Alphabet）") stay plain text.
+  if (!headTicker && DOTTED_LISTING_CODE.test(head)) {
+    return { candidates: [], failOnAmbiguous: false };
+  }
 
   // Reject multi-target / sector headings before inspecting parenthetical notes (e.g. "英伟达供应链（NVDA）").
   if (!headTicker && MULTI_OR_SECTOR_HEADING.test(head) && !(section === "stocks" && isExactWatchlistName(head))) {
     return { candidates: [], failOnAmbiguous: false };
   }
 
-  // Dotted exchange-suffix codes inside parentheses (e.g. "Alphabet（GOOG.L）", "泡泡玛特（9992.HK）")
-  // must stay plain text instead of falling back to a different listing via the prefix alias.
-  if (note && !noteTicker && DOTTED_LISTING_CODE.test(note) && (!headTicker || isAliasOnlyToken(head, headTicker, section))) {
-    return { candidates: [], failOnAmbiguous: false };
-  }
+  const noteTicker = note ? parseExplicitTicker(note, section, { caseInsensitive: true }) : null;
+  const noteIsConcreteCode = Boolean(noteTicker && !isAliasOnlyToken(note, noteTicker, section));
+  const headIsNameOrAlias = !headTicker || isAliasOnlyToken(head, headTicker, section);
 
-  // When parentheses carry a concrete ticker (case-insensitive, e.g. "ALPHABET（goog）", "Alphabet（GooG）",
-  // "Berkshire Hathaway（BRK.A）", "三星电子（SAMSUNGEM）"), honor that exact code whenever the prefix
-  // is a company name/alias instead of falling back to another share class or alias.
-  if (
-    noteTicker &&
-    !isAliasOnlyToken(note, noteTicker, section) &&
-    (!headTicker || isAliasOnlyToken(head, headTicker, section))
-  ) {
-    add(noteTicker);
-    return { candidates: out, failOnAmbiguous: false };
+  // Company name comes first; parenthetical codes override only when they are known codes
+  // (watchlist / known share-class / explicit xyz: / live contract), while local exchange codes
+  // (000660.KS, 2330.TW, 9988.HK, GOOG.L) and ordinary words (nasdaq, adr, Earnings) fall back to the company name.
+  if (noteIsConcreteCode && noteTicker && headIsNameOrAlias) {
+    if (isKnownStaticTicker(note, noteTicker, section)) {
+      add(noteTicker);
+      return { candidates: out, failOnAmbiguous: false };
+    }
+    const fallbackSpec: TargetCandidateSpec = headTicker
+      ? {
+          candidates: [
+            headTicker,
+            ...extractAliasSpec(head, section, { allowSpeculativeHan: false }).candidates.filter((s) => s !== headTicker),
+          ],
+          failOnAmbiguous: false,
+        }
+      : extractAliasSpec(head, section, { allowSpeculativeHan: false });
+    if (!fallbackSpec.candidates.length) {
+      add(noteTicker);
+      return { candidates: out, failOnAmbiguous: false };
+    }
+    return { ...fallbackSpec, softNoteCandidate: noteTicker };
   }
 
   if (headTicker) {
@@ -389,8 +431,17 @@ export function resolveSummaryTargetMarket(
   section: SummaryTargetSection,
   metadata: { binance?: readonly unknown[] | null; hyperliquid?: readonly unknown[] | null },
 ): ResolvedSummaryTargetMarket | null {
-  const { candidates, failOnAmbiguous } = extractSummaryTargetSpec(target, section);
-  if (!candidates.length) return null;
+  const { candidates, failOnAmbiguous, softNoteCandidate } = extractSummaryTargetSpec(target, section);
+  if (!candidates.length && !softNoteCandidate) return null;
+
+  if (softNoteCandidate) {
+    for (const venue of ["binance", "hyperliquid"] as const) {
+      const rows = metadata[venue];
+      if (!rows?.length) continue;
+      const matched = matchCandidateOnVenue(softNoteCandidate, section, venue, rows);
+      if (matched) return { symbol: matched, venue };
+    }
+  }
 
   for (const venue of ["binance", "hyperliquid"] as const) {
     const rows = metadata[venue];
