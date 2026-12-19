@@ -13,6 +13,14 @@ import { newsPositionSymbol, normalizeNewsSymbol, parseNewsMarketSymbol } from "
 
 const PAIR_SUFFIX = /(?:\s*[/／]\s*|-)?(?:USDT|USDC)$/;
 const ASCII_TICKER = /^[A-Z0-9]{1,20}$/;
+const ASCII_TICKER_CI = /^[A-Za-z0-9]{1,20}$/;
+const KNOWN_SHARE_CLASS_ROOTS = new Set(["BRK", "BF", "LEN", "HEI", "MOG", "CWEN", "UHAL"]);
+const KNOWN_SHARE_CLASS_TICKERS = new Set([
+  "GOOG",
+  ...[...KNOWN_SHARE_CLASS_ROOTS].flatMap((root) => [`${root}A`, `${root}B`]),
+]);
+const SHARE_CLASS_TICKER = /^([A-Za-z]{2,5})[.-]([ABab])$/;
+const DOTTED_LISTING_CODE = /^(?:xyz:)?[A-Za-z0-9]{1,10}\.[A-Za-z]{1,4}$/i;
 const HL_SCALED_TICKER = /^k[A-Z][A-Z0-9]{0,19}$/;
 const BINANCE_SCALED_TICKER = /^1000([A-Z][A-Z0-9]{0,15})$/;
 const HAN_ONLY = /^[\p{Script=Han}]{1,12}$/u;
@@ -43,11 +51,80 @@ type SummaryTargetLinkOptions = {
 type TargetCandidateSpec = {
   candidates: string[];
   failOnAmbiguous: boolean;
+  /** Parenthetical code that is not statically known; overrides `candidates` only if it matches a live contract. */
+  softNoteCandidate?: string;
 };
 
 const EQUITY_WATCH_BASE_SYMBOLS = new Set(
   [...US_WATCH_SYMBOLS, ...ASIA_WATCH_SYMBOLS].map((pair) => pair.replace(/USDT$/, "")),
 );
+
+const KNOWN_TRADFI_STATIC_TICKERS = new Set([
+  ...EQUITY_WATCH_BASE_SYMBOLS,
+  ...KNOWN_SHARE_CLASS_TICKERS,
+  ...COMMODITIES.map((entry) => entry.binance),
+  ...TRADFI_MENTIONS.map(([symbol]) => symbol),
+]);
+
+const KNOWN_CRYPTO_STATIC_TICKERS = new Set(
+  KNOWN_BRIEF_TICKER_PATTERNS.map(([symbol]) => symbol).filter((symbol) => !EQUITY_WATCH_BASE_SYMBOLS.has(symbol)),
+);
+
+// Common English primary names (and concise Chinese aliases) for equities already on US_WATCHLIST / ASIA_AI_WATCHLIST
+// whose board labels are Chinese-only or abbreviated (e.g. GOOGL labeled "谷歌" -> also match "Alphabet" / "Google").
+const EQUITY_PRIMARY_NAME_ALIASES: ReadonlyArray<readonly [ticker: string, aliases: readonly string[]]> = [
+  ["GOOGL", ["Alphabet", "Google"]],
+  ["META", ["Meta Platforms"]],
+  ["AMZN", ["Amazon"]],
+  ["ORCL", ["Oracle"]],
+  ["BABA", ["Alibaba"]],
+  ["BRKB", ["Berkshire", "Berkshire Hathaway", "伯克希尔", "伯克希尔哈撒韦"]],
+  ["LLY", ["Eli Lilly"]],
+  ["WMT", ["Walmart"]],
+  ["JPM", ["JPMorgan", "JPMorgan Chase", "JP Morgan"]],
+  ["XOM", ["ExxonMobil", "Exxon Mobil", "Exxon"]],
+  ["JNJ", ["Johnson & Johnson"]],
+  ["ABBV", ["AbbVie"]],
+  ["AVGO", ["Broadcom"]],
+  ["INTC", ["Intel"]],
+  ["QCOM", ["Qualcomm"]],
+  ["TXN", ["Texas Instruments"]],
+  ["STM", ["STMicroelectronics"]],
+  ["SNPS", ["Synopsys", "新思科技"]],
+  ["TSM", ["Taiwan Semiconductor"]],
+  ["AMAT", ["Applied Materials"]],
+  ["LRCX", ["Lam Research", "泛林集团"]],
+  ["KLAC", ["KLA", "KLA Corp"]],
+  ["TER", ["Teradyne"]],
+  ["MU", ["Micron", "Micron Technology"]],
+  ["SNDK", ["SanDisk"]],
+  ["WDC", ["Western Digital"]],
+  ["STX", ["Seagate", "Seagate Technology"]],
+  ["ANET", ["Arista Networks"]],
+  ["AAOI", ["Applied Optoelectronics"]],
+  ["GLW", ["Corning"]],
+  ["CSCO", ["Cisco", "Cisco Systems"]],
+  ["NOK", ["Nokia"]],
+  ["SMCI", ["Supermicro", "Super Micro", "Super Micro Computer"]],
+  ["DELL", ["Dell", "Dell Technologies"]],
+  ["HPE", ["Hewlett Packard Enterprise"]],
+  ["VRT", ["Vertiv"]],
+  ["ETN", ["Eaton"]],
+  ["CEG", ["Constellation Energy"]],
+  ["CCJ", ["Cameco"]],
+  ["FLNC", ["Fluence", "Fluence Energy"]],
+  ["ACN", ["Accenture"]],
+  ["PANW", ["Palo Alto Networks"]],
+  ["ASTS", ["AST SpaceMobile"]],
+  ["SKHYNIX", ["SK Hynix"]],
+  ["SAMSUNG", ["Samsung Electronics"]],
+  ["SAMSUNGEM", ["Samsung Electro-Mechanics"]],
+  ["MEDIATEK", ["MediaTek"]],
+  ["FOXCONN", ["Foxconn", "Hon Hai", "富士康"]],
+  ["MOONSHOT", ["Moonshot", "Moonshot AI"]],
+  ["ZHIPU", ["Zhipu", "Zhipu AI"]],
+];
+
 const WATCHLIST_NAME_INDEX = buildWatchlistNameIndex();
 const COMMODITY_NAME_INDEX = buildCommodityNameIndex();
 
@@ -67,6 +144,10 @@ function buildWatchlistNameIndex(): Map<string, string[]> {
     for (const [ticker, name] of US_WATCHLIST[category]) register(ticker, name);
   }
   for (const [ticker, name] of ASIA_AI_WATCHLIST) register(ticker, name);
+  for (const [ticker, aliases] of EQUITY_PRIMARY_NAME_ALIASES) {
+    if (!EQUITY_WATCH_BASE_SYMBOLS.has(ticker)) continue;
+    for (const alias of aliases) register(ticker, alias);
+  }
   return index;
 }
 
@@ -85,7 +166,19 @@ function fullMatch(text: string, pattern: RegExp): boolean {
   return Boolean(match && match[0].trim().length === text.length);
 }
 
-function parseExplicitTicker(raw: string, section: SummaryTargetSection): string | null {
+function parseShareClassTicker(raw: string): string | null {
+  const match = raw.match(SHARE_CLASS_TICKER);
+  if (!match) return null;
+  const prefix = match[1].toUpperCase();
+  if (!KNOWN_SHARE_CLASS_ROOTS.has(prefix) || TICKER_STOPWORDS.has(prefix)) return null;
+  return `${prefix}${match[2].toUpperCase()}`;
+}
+
+function parseExplicitTicker(
+  raw: string,
+  section: SummaryTargetSection,
+  { caseInsensitive = false }: { caseInsensitive?: boolean } = {},
+): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const noDollar = trimmed.startsWith("$") ? trimmed.slice(1).trim() : trimmed;
@@ -97,6 +190,8 @@ function parseExplicitTicker(raw: string, section: SummaryTargetSection): string
     const inner = normalized.slice(4);
     const commodity = COMMODITY_NAME_INDEX.get(inner.toLowerCase());
     if (commodity) return `xyz:${commodity}`;
+    const shareClass = parseShareClassTicker(inner);
+    if (shareClass) return `xyz:${shareClass}`;
     if (!ASCII_TICKER.test(inner) || !/[A-Z]/.test(inner) || TICKER_STOPWORDS.has(inner)) return null;
     return parseNewsMarketSymbol(normalized) ?? null;
   }
@@ -116,15 +211,34 @@ function parseExplicitTicker(raw: string, section: SummaryTargetSection): string
     return parseNewsMarketSymbol(base) ?? null;
   }
 
-  if (!ASCII_TICKER.test(base) || !/[A-Z]/.test(base)) return null;
-  const canonical = section === "crypto" ? base.replace(BINANCE_SCALED_TICKER, "$1") : base;
+  // Only known multi-class equity tickers (e.g. BRK.A, BRK-A, BRK.B) strip dot/hyphen separators;
+  // other dotted exchange-suffix codes (e.g. GOOG.L) stay unlinked without an exact match.
+  if (section === "stocks") {
+    const shareClass = parseShareClassTicker(base);
+    if (shareClass) return `xyz:${shareClass}`;
+  }
+
+  const normalizedBase = caseInsensitive ? base.toUpperCase() : base;
+  const pattern = caseInsensitive ? ASCII_TICKER_CI : ASCII_TICKER;
+  if (!pattern.test(base) || !/[A-Z]/.test(normalizedBase)) return null;
+  const canonical = section === "crypto" ? normalizedBase.replace(BINANCE_SCALED_TICKER, "$1") : normalizedBase;
   if (TICKER_STOPWORDS.has(canonical)) return null;
   return section === "stocks" ? `xyz:${canonical}` : canonical;
 }
 
-function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCandidateSpec {
+function isExactWatchlistName(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  if (!lower) return false;
+  return WATCHLIST_NAME_INDEX.has(lower) || WATCHLIST_NAME_INDEX.has(lower.replace(/\s+/g, ""));
+}
+
+function extractAliasSpec(
+  head: string,
+  section: SummaryTargetSection,
+  { allowSpeculativeHan = true }: { allowSpeculativeHan?: boolean } = {},
+): TargetCandidateSpec {
   const trimmed = head.trim();
-  if (!trimmed || MULTI_OR_SECTOR_HEADING.test(trimmed)) {
+  if (!trimmed || (MULTI_OR_SECTOR_HEADING.test(trimmed) && !(section === "stocks" && isExactWatchlistName(trimmed)))) {
     return { candidates: [], failOnAmbiguous: false };
   }
 
@@ -168,7 +282,7 @@ function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCa
   }
   // Allow exact Han crypto contract names (e.g. "龙虾") to be verified strictly against crypto perpetual metadata,
   // excluding already-aliased names and known equity names so company names never turn into coins.
-  if (!out.length && HAN_ONLY.test(trimmed)) {
+  if (allowSpeculativeHan && !out.length && HAN_ONLY.test(trimmed)) {
     const lower = trimmed.toLowerCase();
     const isKnownEquityName =
       WATCHLIST_NAME_INDEX.has(lower) ||
@@ -180,6 +294,19 @@ function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCa
     }
   }
   return { candidates: out, failOnAmbiguous: false };
+}
+
+function isAliasOnlyToken(text: string, ticker: string, section: SummaryTargetSection): boolean {
+  const aliases = extractAliasSpec(text, section).candidates;
+  return aliases.length > 0 && !aliases.includes(ticker);
+}
+
+function isKnownStaticTicker(rawNote: string, ticker: string, section: SummaryTargetSection): boolean {
+  if (/^\$?xyz:/i.test(rawNote.trim())) return true;
+  const bare = ticker.replace(/^xyz:/, "");
+  return section === "stocks"
+    ? KNOWN_TRADFI_STATIC_TICKERS.has(bare)
+    : KNOWN_CRYPTO_STATIC_TICKERS.has(bare);
 }
 
 function extractSummaryTargetSpec(target: string, section: SummaryTargetSection): TargetCandidateSpec {
@@ -201,24 +328,57 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
   };
 
   const headTicker = parseExplicitTicker(head, section);
+  // Standalone or prefix dotted exchange-suffix codes (e.g. "GOOG.L", "xyz:GOOG.L", "GOOG.L（Alphabet）") stay plain text.
+  if (!headTicker && DOTTED_LISTING_CODE.test(head)) {
+    return { candidates: [], failOnAmbiguous: false };
+  }
+
+  // Reject multi-target / sector headings before inspecting parenthetical notes (e.g. "英伟达供应链（NVDA）").
+  if (!headTicker && MULTI_OR_SECTOR_HEADING.test(head) && !(section === "stocks" && isExactWatchlistName(head))) {
+    return { candidates: [], failOnAmbiguous: false };
+  }
+
+  const strictNoteTicker = note ? parseExplicitTicker(note, section) : null;
+  const noteTicker = strictNoteTicker ?? (note ? parseExplicitTicker(note, section, { caseInsensitive: true }) : null);
+  const noteIsConcreteCode = Boolean(noteTicker && !isAliasOnlyToken(note, noteTicker, section));
+  const headIsNameOrAlias = !headTicker || isAliasOnlyToken(head, headTicker, section);
+
+  // Company name comes first; parenthetical codes override only when they are statically known
+  // (watchlist / known share-class / explicit xyz:, case-insensitive) or written in original uppercase
+  // (matching a live contract). Lowercase/mixed-case non-static words (meme, gas, people, on, nasdaq,
+  // adr, Earnings) and local exchange codes (000660.KS, 2330.TW, 9988.HK, GOOG.L) fall back to the company/coin name.
+  if (noteIsConcreteCode && noteTicker && headIsNameOrAlias) {
+    if (isKnownStaticTicker(note, noteTicker, section)) {
+      add(noteTicker);
+      return { candidates: out, failOnAmbiguous: false };
+    }
+    const fallbackSpec: TargetCandidateSpec = headTicker
+      ? {
+          candidates: [
+            headTicker,
+            ...extractAliasSpec(head, section, { allowSpeculativeHan: false }).candidates.filter((s) => s !== headTicker),
+          ],
+          failOnAmbiguous: false,
+        }
+      : extractAliasSpec(head, section, { allowSpeculativeHan: false });
+    if (!fallbackSpec.candidates.length) {
+      add(noteTicker);
+      return { candidates: out, failOnAmbiguous: false };
+    }
+    return strictNoteTicker ? { ...fallbackSpec, softNoteCandidate: strictNoteTicker } : fallbackSpec;
+  }
+
   if (headTicker) {
     add(headTicker);
-    // Keep alias fallbacks for all-caps company/coin names like "NVIDIA", "TSMC", "BITCOIN".
+    // Keep alias fallbacks for all-caps company/coin names like "NVIDIA", "TSMC", "BITCOIN", "ALPHABET".
     for (const alias of extractAliasSpec(head, section).candidates) add(alias);
     return { candidates: out, failOnAmbiguous: false };
   }
 
-  if (MULTI_OR_SECTOR_HEADING.test(head)) return { candidates: [], failOnAmbiguous: false };
-
-  // When parentheses carry an explicit ticker (e.g. "三星电子（SAMSUNGEM）", "英伟达（NVDA）"),
-  // honor that explicit code instead of falling back to a different stock under the same Chinese label.
-  if (note) {
-    const noteTicker = parseExplicitTicker(note, section);
-    if (noteTicker) {
-      add(noteTicker);
-      for (const alias of extractAliasSpec(note, section).candidates) add(alias);
-      return { candidates: out, failOnAmbiguous: false };
-    }
+  if (strictNoteTicker) {
+    add(strictNoteTicker);
+    for (const alias of extractAliasSpec(note, section).candidates) add(alias);
+    return { candidates: out, failOnAmbiguous: false };
   }
 
   return extractAliasSpec(head, section);
@@ -272,8 +432,17 @@ export function resolveSummaryTargetMarket(
   section: SummaryTargetSection,
   metadata: { binance?: readonly unknown[] | null; hyperliquid?: readonly unknown[] | null },
 ): ResolvedSummaryTargetMarket | null {
-  const { candidates, failOnAmbiguous } = extractSummaryTargetSpec(target, section);
-  if (!candidates.length) return null;
+  const { candidates, failOnAmbiguous, softNoteCandidate } = extractSummaryTargetSpec(target, section);
+  if (!candidates.length && !softNoteCandidate) return null;
+
+  if (softNoteCandidate) {
+    for (const venue of ["binance", "hyperliquid"] as const) {
+      const rows = metadata[venue];
+      if (!rows?.length) continue;
+      const matched = matchCandidateOnVenue(softNoteCandidate, section, venue, rows);
+      if (matched) return { symbol: matched, venue };
+    }
+  }
 
   for (const venue of ["binance", "hyperliquid"] as const) {
     const rows = metadata[venue];

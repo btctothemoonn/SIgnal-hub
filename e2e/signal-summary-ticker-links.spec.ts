@@ -39,6 +39,19 @@ const rawCachedSnapshot: AlphaSummarySnapshot = {
     watchlist: [],
     stocks: [
       { target: "NVDA（英伟达）", opinions: [{ author: "算力观察", view: "推理集群需求维持高位。" }] },
+      { target: "Alphabet（谷歌）", opinions: [{ author: "云厂商观察", view: "TPU 产能继续扩张。" }] },
+      { target: "Alphabet（Google）", opinions: [{ author: "AI 搜索笔记", view: "Gemini 商业化加速。" }] },
+      { target: "谷歌（Alphabet）", opinions: [{ author: "广告追踪", view: "搜索广告增速稳健。" }] },
+      { target: "Alphabet（GOOG.L）", opinions: [{ author: "本地后缀", view: "括号为本地后缀时按公司名链 GOOGL。" }] },
+      { target: "SK海力士（000660.KS）", opinions: [{ author: "存储追踪", view: "韩股本地代码按公司名链 SKHYNIX。" }] },
+      { target: "英伟达（nasdaq）", opinions: [{ author: "美股追踪", view: "括号为普通词时按公司名链 NVDA。" }] },
+      { target: "特斯拉（on）", opinions: [{ author: "电车观察", view: "小写普通词即使撞合约名也按公司名链 TSLA。" }] },
+      { target: "ALPHABET（GOOG）", opinions: [{ author: "股类核对", view: "C 类股无合约时不应跳 GOOGL。" }] },
+      { target: "ALPHABET（goog）", opinions: [{ author: "股类核对", view: "小写括号代码无合约时不应跳 GOOGL。" }] },
+      { target: "Alphabet（GooG）", opinions: [{ author: "股类核对", view: "混写括号代码无合约时不应跳 GOOGL。" }] },
+      { target: "GOOG.L", opinions: [{ author: "股类核对", view: "带交易所后缀代码不应折叠为 GOOGL。" }] },
+      { target: "xyz:GOOG.L", opinions: [{ author: "股类核对", view: "带前缀的未知带点代码不应折叠为 GOOGL。" }] },
+      { target: "Berkshire Hathaway（BRK.A）", opinions: [{ author: "股类核对", view: "A 类股无合约时不应跳 BRKB。" }] },
       { target: "COHR（Coherent）", opinions: [{ author: "光通信笔记", view: "800G/1.6T 交付节奏加快。" }] },
       { target: "希捷", opinions: [{ author: "存储追踪", view: "硬盘周期景气。" }] },
       { target: "三星电子（SAMSUNGEM）", opinions: [{ author: "元件观察", view: "MLCC 需求回升。" }] },
@@ -50,6 +63,8 @@ const rawCachedSnapshot: AlphaSummarySnapshot = {
     crypto: [
       { target: "STX", opinions: [{ author: "链上研究", view: "同名币应进币安永续。" }] },
       { target: "BTC（比特币）", opinions: [{ author: "链上风向", view: "现货 ETF 持续净流入。" }] },
+      { target: "狗狗币（meme）", opinions: [{ author: "迷因观察", view: "小写 meme 不应盖过狗狗币本体。" }] },
+      { target: "以太坊（gas）", opinions: [{ author: "链上观察", view: "小写 gas 不应盖过以太坊本体。" }] },
       { target: "龙虾", opinions: [{ author: "中文合约", view: "币安中文合约活跃。" }] },
       { target: "kPEPE", opinions: [{ author: "缩放合约", view: "HL 原名写法可识别。" }] },
       { target: "Bitget", opinions: [{ author: "行业快讯", view: "交易所公告上新活动。" }] },
@@ -59,10 +74,19 @@ const rawCachedSnapshot: AlphaSummarySnapshot = {
 
 const BINANCE_SYMBOLS = [
   { symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "ETHUSDT", baseAsset: "ETH", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "DOGEUSDT", baseAsset: "DOGE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "MEMEUSDT", baseAsset: "MEME", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "GASUSDT", baseAsset: "GAS", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "STXUSDT", baseAsset: "STX", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "1000PEPEUSDT", baseAsset: "1000PEPE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "TSLAUSDT", baseAsset: "TSLA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "ONUSDT", baseAsset: "ON", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "GOOGLUSDT", baseAsset: "GOOGL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "SKHYNIXUSDT", baseAsset: "SKHYNIX", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "BRKBUSDT", baseAsset: "BRKB", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SAMSUNGUSDT", baseAsset: "SAMSUNG", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SAMSUNGEMUSDT", baseAsset: "SAMSUNGEM", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
 ];
@@ -184,11 +208,20 @@ for (const viewport of [
     // Contract targets render with expected section-aware symbol & venue.
     for (const [section, label, href, title] of [
       [stocks, "NVDA（英伟达）", "/news?symbol=xyz%3ANVDA", "前往新闻交易查看 xyz:NVDA K 线与下单"],
+      [stocks, "Alphabet（谷歌）", "/news?symbol=xyz%3AGOOGL", "前往新闻交易查看 xyz:GOOGL K 线与下单"],
+      [stocks, "Alphabet（Google）", "/news?symbol=xyz%3AGOOGL", "前往新闻交易查看 xyz:GOOGL K 线与下单"],
+      [stocks, "谷歌（Alphabet）", "/news?symbol=xyz%3AGOOGL", "前往新闻交易查看 xyz:GOOGL K 线与下单"],
+      [stocks, "Alphabet（GOOG.L）", "/news?symbol=xyz%3AGOOGL", "前往新闻交易查看 xyz:GOOGL K 线与下单"],
+      [stocks, "SK海力士（000660.KS）", "/news?symbol=xyz%3ASKHYNIX", "前往新闻交易查看 xyz:SKHYNIX K 线与下单"],
+      [stocks, "英伟达（nasdaq）", "/news?symbol=xyz%3ANVDA", "前往新闻交易查看 xyz:NVDA K 线与下单"],
+      [stocks, "特斯拉（on）", "/news?symbol=xyz%3ATSLA", "前往新闻交易查看 xyz:TSLA K 线与下单"],
       [stocks, "COHR（Coherent）", "/news?symbol=xyz%3ACOHR&venue=hyperliquid", "前往新闻交易查看 xyz:COHR K 线与下单"],
       [stocks, "希捷", "/news?symbol=xyz%3ASTX&venue=hyperliquid", "前往新闻交易查看 xyz:STX K 线与下单"],
       [stocks, "三星电子（SAMSUNGEM）", "/news?symbol=xyz%3ASAMSUNGEM", "前往新闻交易查看 xyz:SAMSUNGEM K 线与下单"],
       [crypto, "STX", "/news?symbol=STX", "前往新闻交易查看 STX K 线与下单"],
       [crypto, "BTC（比特币）", "/news?symbol=BTC", "前往新闻交易查看 BTC K 线与下单"],
+      [crypto, "狗狗币（meme）", "/news?symbol=DOGE", "前往新闻交易查看 DOGE K 线与下单"],
+      [crypto, "以太坊（gas）", "/news?symbol=ETH", "前往新闻交易查看 ETH K 线与下单"],
       [crypto, "龙虾", "/news?symbol=%E9%BE%99%E8%99%BE", "前往新闻交易查看 龙虾 K 线与下单"],
       [crypto, "kPEPE", "/news?symbol=PEPE", "前往新闻交易查看 PEPE K 线与下单"],
     ] as const) {
@@ -200,6 +233,12 @@ for (const viewport of [
 
     // Non-contract targets and partial mentions remain plain text with 0 links.
     for (const [section, label] of [
+      [stocks, "ALPHABET（GOOG）"],
+      [stocks, "ALPHABET（goog）"],
+      [stocks, "Alphabet（GooG）"],
+      [stocks, "GOOG.L"],
+      [stocks, "xyz:GOOG.L"],
+      [stocks, "Berkshire Hathaway（BRK.A）"],
       [stocks, "英伟达供应商"],
       [stocks, "英伟达 2x"],
       [stocks, "HOYA"],
@@ -231,7 +270,7 @@ for (const viewport of [
     await expect(venueSelect).toHaveValue("hyperliquid");
     await expect(terminal).toContainText("xyz:STX");
     await expect(terminal).not.toContainText("币安暂无");
-    expect(candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:STX")).toBe(true);
+    await expect.poll(() => candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:STX")).toBe(true);
     expect(candleRequests.some((req) => req.venue === "binance" && req.pair === "STXUSDT")).toBe(false);
 
     // Manual venue switch must stick and never be overwritten back to URL venue.
@@ -248,7 +287,7 @@ for (const viewport of [
     await expect(page).toHaveURL(/\/news\?symbol=STX$/);
     await expect(venueSelect).toHaveValue("binance");
     await expect(terminal).toContainText("STXUSDT");
-    expect(candleRequests.some((req) => req.venue === "binance" && req.pair === "STXUSDT")).toBe(true);
+    await expect.poll(() => candleRequests.some((req) => req.venue === "binance" && req.pair === "STXUSDT")).toBe(true);
 
     // 3) Go back and click "COHR（Coherent）" (HL-only stock) -> must open Hyperliquid xyz:COHR!
     await page.goto("/");
@@ -261,7 +300,7 @@ for (const viewport of [
     await expect(venueSelect).toHaveValue("hyperliquid");
     await expect(terminal).toContainText("xyz:COHR");
     await expect(terminal).not.toContainText("币安暂无");
-    expect(candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:COHR")).toBe(true);
+    await expect.poll(() => candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:COHR")).toBe(true);
 
     expect(errors).toEqual([]);
   });
