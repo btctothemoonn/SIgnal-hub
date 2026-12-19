@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readlinkSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, symlinkSync, realpathSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 if (process.platform !== "linux") {
@@ -43,7 +43,7 @@ for (const [failure, pushEnabled, oldPush, wssEnabled = "0"] of [["none", "1", f
     if (oldPush) writeFileSync(join(old, "scripts/web-push-worker.mjs"), "// older worker");
     writeFileSync(join(app, ".signal-hub/marker"), "preserve runtime");
     const releases = join(root, "releases");
-    const stale = ["aaa0001-old", "aaa0002-old", "aaa0003-old", "aaa0004-old"];
+    const stale = ["stale-0001", "stale-0002", "stale-0003", "stale-0004"];
     stale.forEach((name, index) => {
       mkdirSync(join(releases, name), { recursive: true });
       const at = new Date(Date.UTC(2026, 0, 1 + index));
@@ -201,10 +201,11 @@ esac`);
       assert.equal(readFileSync(join(root, 'enabled/signal-hub-web-push'), 'utf8'), pushEnabled);
       assert.equal(/^restart .*signal-hub-x-pipeline/m.test(services), wssEnabled === "1");
       assert.equal(readFileSync(join(root, 'enabled/signal-hub-x-pipeline'), 'utf8'), wssEnabled);
+      const activeRelease = basename(realpathSync(current));
       const left = readdirSync(releases).sort();
       assert.equal(left.length, 3, `keeps the new release plus the two newest older ones: ${left}`);
-      assert.ok(left.includes("aaa0004-old") && left.includes("aaa0003-old"), `${left}`);
-      assert.ok(left.some(name => !name.startsWith("aaa")), "the new release survives rotation");
+      assert.ok(left.includes("stale-0004") && left.includes("stale-0003"), `${left}`);
+      assert.ok(left.includes(activeRelease) && !stale.includes(activeRelease), `the new release survives rotation: ${left}`);
     } else {
       assert.equal(realpathSync(current), old, "a failed build or startup must keep/restore the old release");
       if (failure !== "build") {
