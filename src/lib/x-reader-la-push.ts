@@ -55,13 +55,14 @@ export type LaPayload = {
   generatedAt: string; accounts: LaCoverage[]; tweets: LaTweet[]; status: LaStatus;
 };
 
-export const sha256Hex = (body: string) => createHash("sha256").update(body).digest("hex");
+export const sha256Hex = (body: string | Uint8Array) => createHash("sha256").update(body).digest("hex");
 
-export function laSigningString(timestampMs: number | string, nonce: string, body: string) {
+/** 摘要按原始字节计算：字符串按 UTF-8 编码，香港对收到的字节直接验签。 */
+export function laSigningString(timestampMs: number | string, nonce: string, body: string | Uint8Array) {
   return `${LA_SIGNING_DOMAIN}\nPOST\n${LA_INGEST_PATH}\n${timestampMs}\n${nonce}\n${sha256Hex(body)}`;
 }
 
-export function signLaPush(secret: string, timestampMs: number | string, nonce: string, body: string) {
+export function signLaPush(secret: string, timestampMs: number | string, nonce: string, body: string | Uint8Array) {
   return `v1=${createHmac("sha256", secret).update(laSigningString(timestampMs, nonce, body)).digest("hex")}`;
 }
 
@@ -71,7 +72,7 @@ export function laSecret(value: string | null | undefined) {
   return secret && secret.length >= 32 ? secret : null;
 }
 
-export function verifyLaSignature(secret: string, timestamp: string, nonce: string, body: string, signature: string) {
+export function verifyLaSignature(secret: string, timestamp: string, nonce: string, body: string | Uint8Array, signature: string) {
   const expected = Buffer.from(signLaPush(secret, timestamp, nonce, body));
   const given = Buffer.from(signature.trim());
   return expected.length === given.length && timingSafeEqual(expected, given);

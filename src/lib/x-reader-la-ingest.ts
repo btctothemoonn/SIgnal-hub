@@ -1,32 +1,47 @@
 // 香港：洛杉矶 X 读取器签名推送的收件与入库（默认关闭）。
 //
-// 开关：X_READER_LA_INGEST_ENABLED=true 且 X_READER_LA_PUSH_SECRET（≥32 字符，与链上推送密钥无关）都设置才收；
-// 否则接口回 503，且不读正文、不打开数据库、不建表 —— 与未接入时完全一致。
-// 检查顺序（便宜的在前，拒收的请求不读库）：开关/密钥 → 三个签名头齐全且时间戳在 ±5 分钟内 → 声明长度 ≤1 MiB →
-// 流式读正文硬上限 1 MiB → HMAC → JSON 与字段白名单 → 事务内：nonce 未用过 → batchId 幂等 → 入库。
-// 入库：只写已在关注列表且启用的作者；同一推文按 x_feed.id 与自有读者、985 合并，保留首次入库时间与首采来源，
-// 观测来源记为 owned-reader-la。不推进香港自有读者的覆盖/检查点，不影响 readiness。
-// 收件表 x_reader_la_inbox、nonce 表与状态行在第一次通过验签的推送时建立（CREATE IF NOT EXISTS，不改已有表）。
-// 回退：关开关即 503；需要时在一个事务里 DROP 三张 x_reader_la_* 表（docs/x-reader-la-design.md）。
+// 开关：Web 槽位的 systemd drop-in 设 X_READER_LA_INGEST_ENABLED=true，并用 LoadCredential 把密钥文件交给这两个
+// Web 进程（$CREDENTIALS_DIRECTORY/x-reader-la-push-key，≥32 字符）。密钥不放共享 .env.local，环境变量里的
+// X_READER_LA_PUSH_SECRET 一律不用。缺任一项接口回 503，不读正文、不打开数据库、不建表 —— 与未接入时完全一致。
+// 检查顺序（拒收的请求不开库）：开关/密钥 → 签名头齐全且时间戳在 ±5 分钟内 → 声明长度 ≤1 MiB → 流式读原始字节
+// 硬上限 1 MiB → 对原始字节验 HMAC → 读完正文后按当前时间再核一次 ±5 分钟 → 严格 UTF-8 解码 → JSON 与字段白名单、
+// 嵌套对象只从已验证字段重建（纯函数，不开库）→ 开库 → 事务内：nonce 未用过 → batchId 幂等 → 已有推文作者核对 → 入库。
+// 入库：只写推文与观测（不新增、不启用、不改写作者行），只写已关注且启用的作者；同一推文 ID 已属于别的作者时
+// 该条不写、计入冲突。按 x_feed.id 与自有读者、985 合并，保留首次入库时间与首采来源，观测来源记为 owned-reader-la。
+// 不推进香港自有读者的覆盖/检查点，不影响 readiness。
+// 收件表 x_reader_la_inbox、nonce 表与状态行在第一次通过全部校验的推送时建立（CREATE IF NOT EXISTS，不改已有表）。
+// 回退：先去掉 Web 槽位 drop-in 并重启/切换 Web，确认接口 503、健康卡片消失，再撤密钥；需要时一个事务里
+// DROP 三张 x_reader_la_* 表（docs/x-reader-la-design.md）。
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { TwitterFeedItem } from "./6551-twitter.ts";
+import type { TwitterFeedItem, TwitterMediaItem, TwitterQuotedTweet } from "./6551-twitter.ts";
 import { normalizeXOwnedUsername } from "./x-owned-reader-config.ts";
 import { validateXOwnedReaderEvent, type XOwnedReaderTask } from "./x-owned-reader-protocol.ts";
 import { safeXOwnedReason } from "./x-owned-reader-reasons.ts";
-import { upsertXPipelineRealtimeUpdate } from "./x-pipeline-store.ts";
+import { upsertXPipelineFeedOnly } from "./x-pipeline-store.ts";
+import { LA_LOCAL_REASONS } from "./x-reader-la-cycle.ts";
 import { LA_HEADERS, LA_LIMITS, laSecret, sha256Hex, verifyLaSignature, type LaPayload, type LaStatus } from "./x-reader-la-push.ts";
 
 export { LA_HEADERS };
 export const LA_QUERY_LABEL = "owned-reader / la";
 export const LA_TABLES = ["x_reader_la_inbox", "x_reader_la_nonces", "x_reader_la_status"] as const;
+export const LA_CREDENTIAL_NAME = "x-reader-la-push-key";
 const INBOX_RETENTION_MS = 14 * 24 * 3600_000;
 
 type Env = Record<string, string | undefined>;
-export function laIngestConfig(env: Env = process.env) {
-  const enabled = ["1", "true", "yes", "on"].includes(env.X_READER_LA_INGEST_ENABLED?.trim().toLowerCase() ?? "");
-  const secret = enabled ? laSecret(env.X_READER_LA_PUSH_SECRET) : null;
+/**
+ * 开关在环境里，密钥只从 systemd 凭据目录读（只有装了 drop-in 的两个 Web 槽位有）。
+ * envSecretPresent：有人把密钥放进了环境（例如共享 .env.local），健康页会提示移除；代码不会使用它。
+ */
+export function laIngestConfig(env: Env = process.env, readSecret: (path: string) => string = path => readFileSync(path, "utf8")) {
+  const flag = ["1", "true", "yes", "on"].includes(env.X_READER_LA_INGEST_ENABLED?.trim().toLowerCase() ?? "");
+  let secret: string | null = null;
+  if (flag && env.CREDENTIALS_DIRECTORY?.startsWith("/")) {
+    try { secret = laSecret(readSecret(join(env.CREDENTIALS_DIRECTORY, LA_CREDENTIAL_NAME))); } catch { secret = null; }
+  }
   const node = env.X_READER_LA_NODE?.trim() || "la-1";
-  return { enabled: enabled && !!secret, secret, node };
+  return { enabled: flag && !!secret, flag, secret, node, envSecretPresent: !!env.X_READER_LA_PUSH_SECRET };
 }
 
 export type LaCheck = { ok: true } | { ok: false; status: 401 | 413 | 503; reason: string };
@@ -43,7 +58,7 @@ export function precheckLaPush(input: { enabled: boolean; secret: string | null;
 export function ensureLaTables(db: DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS x_reader_la_inbox (batch_id TEXT PRIMARY KEY, node TEXT NOT NULL, digest TEXT NOT NULL, run_id TEXT,
       generated_at TEXT NOT NULL, received_at TEXT NOT NULL, bytes INTEGER NOT NULL, tweets INTEGER NOT NULL, applied INTEGER NOT NULL,
-      skipped INTEGER NOT NULL, coverage_json TEXT NOT NULL);
+      skipped INTEGER NOT NULL, conflicts INTEGER NOT NULL, conflict_ids_json TEXT NOT NULL, coverage_json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS x_reader_la_inbox_received ON x_reader_la_inbox(received_at);
     CREATE TABLE IF NOT EXISTS x_reader_la_nonces (nonce TEXT PRIMARY KEY, seen_ms INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS x_reader_la_status (node TEXT PRIMARY KEY, status_json TEXT NOT NULL, generated_at TEXT NOT NULL, received_at TEXT NOT NULL);`);
@@ -52,27 +67,66 @@ export function ensureLaTables(db: DatabaseSync) {
 const utc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const isIso = (v: unknown): v is string => typeof v === "string" && utc.test(v) && Number.isFinite(Date.parse(v));
 const isId = (v: unknown): v is string => typeof v === "string" && /^[1-9]\d{0,19}$/.test(v) && BigInt(v) <= BigInt("18446744073709551615");
-const exactKeys = (v: unknown, keys: string[]) => !!v && typeof v === "object" && !Array.isArray(v) &&
-  Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v as object, k));
+const exactKeys = (v: unknown, keys: string[], optional: string[] = []) => !!v && typeof v === "object" && !Array.isArray(v) &&
+  keys.every(k => Object.hasOwn(v as object, k)) && Object.keys(v).every(k => keys.includes(k) || optional.includes(k));
 const smallInt = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0;
+const localReasons = new Set<string>(LA_LOCAL_REASONS);
+const knownReason = (v: unknown) => typeof v === "string" && (safeXOwnedReason(v, "") === v || localReasons.has(v));
+const httpsUrl = (v: unknown) => typeof v === "string" && v.length <= 4096 && URL.parse(v)?.protocol === "https:";
 
 function statusProblem(s: unknown): string | null {
   if (!exactKeys(s, ["lastReadAt", "lastReason", "requests", "pause", "outboxDepth", "intervalMs", "authors"])) return "bad status";
   const st = s as LaStatus;
   if (!(st.lastReadAt === null || isIso(st.lastReadAt))) return "bad status";
-  if (!(st.lastReason === null || safeXOwnedReason(st.lastReason, "") === st.lastReason || ["outbox_full", "no_authors", "not_due"].includes(st.lastReason))) return "bad status";
+  if (!(st.lastReason === null || knownReason(st.lastReason))) return "bad status";
   if (!(st.requests === null || smallInt(st.requests)) || !smallInt(st.outboxDepth) || !smallInt(st.intervalMs)) return "bad status";
-  if (!Array.isArray(st.authors) || st.authors.length > 100 || st.authors.some(a => normalizeXOwnedUsername(a) !== a)) return "bad status";
+  if (!Array.isArray(st.authors) || st.authors.length > 100 || st.authors.some(a => normalizeXOwnedUsername(a) !== a) || new Set(st.authors).size !== st.authors.length) return "bad status";
   if (st.pause !== null) {
     if (!exactKeys(st.pause, ["reason", "nextRetryAt", "since"])) return "bad status";
-    const reasonOk = safeXOwnedReason(st.pause.reason, "") === st.pause.reason || st.pause.reason === "outbox_full";
-    if (!reasonOk || !(st.pause.nextRetryAt === null || isIso(st.pause.nextRetryAt)) || !isIso(st.pause.since)) return "bad status";
+    if (!knownReason(st.pause.reason) || !(st.pause.nextRetryAt === null || isIso(st.pause.nextRetryAt)) || !isIso(st.pause.since)) return "bad status";
   }
   return null;
 }
 
-/** 结构白名单 + 逐条推文复用自有读者 v1 校验器（重建 feedItem，丢弃未知字段）。返回规范化载荷或错误。 */
-export function parseLaPayload(body: string, expectedNode: string, nowMs: number): { ok: true; payload: LaPayload; feed: { username: string; item: TwitterFeedItem }[] } | { ok: false; error: string } {
+/** 媒体项只保留读者协议校验过的字段；playbackUrl 可选且必须是 https。多余字段整批拒收。 */
+function rebuildMedia(list: unknown): TwitterMediaItem[] {
+  return (list as Record<string, unknown>[]).map(m => {
+    if (!exactKeys(m, ["kind", "mimeType", "label", "previewUrl", "width", "height"], ["playbackUrl"])) throw new Error("bad media");
+    if (m.playbackUrl !== undefined && !httpsUrl(m.playbackUrl)) throw new Error("bad media");
+    return { kind: m.kind as TwitterMediaItem["kind"], mimeType: String(m.mimeType), label: String(m.label), previewUrl: String(m.previewUrl),
+      width: m.width as number | null, height: m.height as number | null, ...(m.playbackUrl === undefined ? {} : { playbackUrl: String(m.playbackUrl) }) };
+  });
+}
+
+function rebuildQuote(q: unknown): TwitterQuotedTweet | null {
+  if (q === null) return null;
+  const quoteKeys = ["id", "text", "createdAt", "username", "displayName", "profileUrl", "userAvatar", "tweetUrl", "media"];
+  if (!exactKeys(q, quoteKeys, ["translation", "relation", "contentSource", "contentComplete", "contentVersion"])) throw new Error("bad quote");
+  const r = q as Record<string, unknown>;
+  if (r.translation !== undefined && r.translation !== null) throw new Error("bad quote");
+  return {
+    id: String(r.id), text: String(r.text), createdAt: String(r.createdAt), username: String(r.username), displayName: String(r.displayName),
+    profileUrl: String(r.profileUrl), userAvatar: String(r.userAvatar), tweetUrl: String(r.tweetUrl), media: rebuildMedia(r.media), translation: null,
+    ...(r.relation === undefined ? {} : { relation: r.relation as "quote" | "reply" }),
+    ...(r.contentSource === undefined ? {} : { contentSource: String(r.contentSource) }),
+    ...(r.contentComplete === undefined ? {} : { contentComplete: r.contentComplete as boolean }),
+    ...(r.contentVersion === undefined ? {} : { contentVersion: String(r.contentVersion) }),
+  };
+}
+
+const FEED_KEYS = ["id", "text", "createdAt", "username", "displayName", "profileUrl", "userAvatar", "tweetUrl", "hashtags", "likes", "retweets", "replies",
+  "quotes", "views", "media", "quotedTweet", "origin", "queryLabel", "contentSource", "contentComplete"];
+const FEED_OPTIONAL = ["translation", "eventType", "contentVersion", "userId"];
+const EVIDENCE_KEYS = ["entryId", "entryType", "selection", "tweetId", "userId", "pinned"];
+const EVIDENCE_OPTIONAL = ["requestKind", "requestedTweetId", "sourceEntryId"];
+
+export type LaParsed = { payload: LaPayload; feed: { username: string; item: TwitterFeedItem }[] };
+
+/**
+ * 纯函数（不开库）：结构白名单，逐条推文复用自有读者 v1 校验器，再从已验证字段重建 feedItem 与嵌套对象（media、
+ * quotedTweet），任何未知字段整批拒收。窗口作者必须与自报名单一致、推文作者必须在本批窗口内。
+ */
+export function parseLaPayload(body: string, expectedNode: string, nowMs: number): { ok: true; value: LaParsed } | { ok: false; error: string } {
   let raw: unknown;
   try { raw = JSON.parse(body); } catch { return { ok: false, error: "invalid json" }; }
   if (!exactKeys(raw, ["kind", "version", "node", "batchId", "runId", "generatedAt", "accounts", "tweets", "status"])) return { ok: false, error: "bad payload" };
@@ -87,45 +141,56 @@ export function parseLaPayload(body: string, expectedNode: string, nowMs: number
   if ((p.accounts.length || p.tweets.length) && p.runId === null) return { ok: false, error: "bad payload" };
   const statusError = statusProblem(p.status);
   if (statusError) return { ok: false, error: statusError };
+  const declared = new Set(p.status.authors);
   const seen = new Set<string>();
+  const accounts = [];
   for (const a of p.accounts) {
     if (!exactKeys(a, ["username", "userId", "fromAt", "throughAt", "complete", "replyCoverageComplete"])) return { ok: false, error: "bad account" };
     const name = normalizeXOwnedUsername(a.username);
-    if (!name || name !== a.username || seen.has(name) || !isId(a.userId) || !isIso(a.fromAt) || !isIso(a.throughAt) ||
+    if (!name || name !== a.username || seen.has(name) || !declared.has(name) || !isId(a.userId) || !isIso(a.fromAt) || !isIso(a.throughAt) ||
       typeof a.complete !== "boolean" || typeof a.replyCoverageComplete !== "boolean") return { ok: false, error: "bad account" };
     const span = Date.parse(a.throughAt) - Date.parse(a.fromAt);
     if (span <= 0 || span > LA_LIMITS.maxWindowMs || Date.parse(a.throughAt) > nowMs + LA_LIMITS.maxSkewMs) return { ok: false, error: "bad account" };
     seen.add(name);
+    accounts.push({ username: name, userId: a.userId, fromAt: a.fromAt, throughAt: a.throughAt, complete: a.complete, replyCoverageComplete: a.replyCoverageComplete });
   }
-  const task: XOwnedReaderTask = { version: 1, runId: p.runId ?? "", sessionDbPath: "", cooldownFilePath: "", maxRequests: 80, deadlineMs: 180_000, minIntervalMs: 2000, maxPages: 5,
-    accounts: p.accounts.map(a => ({ username: a.username, userId: a.userId, fromAt: a.fromAt, throughAt: a.throughAt })) };
-  const feed: { username: string; item: TwitterFeedItem }[] = [];
+  const runId = p.runId ?? "";
+  const task: XOwnedReaderTask = { version: 1, runId, sessionDbPath: "", cooldownFilePath: "", maxRequests: 80, deadlineMs: 180_000, minIntervalMs: 2000, maxPages: 5,
+    accounts: accounts.map(a => ({ username: a.username, userId: a.userId, fromAt: a.fromAt, throughAt: a.throughAt })) };
+  const feed: LaParsed["feed"] = [];
   const ids = new Set<string>();
   try {
     for (const t of p.tweets) {
-      if (!exactKeys(t, ["account", "feedItem", "evidence"])) return { ok: false, error: "bad tweet" };
-      const event = validateXOwnedReaderEvent({ version: 1, runId: task.runId, type: "tweet", account: t.account, feedItem: t.feedItem, evidence: t.evidence }, task);
-      if (ids.has(event.feedItem!.id)) return { ok: false, error: "bad tweet" };
-      ids.add(event.feedItem!.id);
-      feed.push({ username: event.account!.username, item: { ...event.feedItem!, queryLabel: LA_QUERY_LABEL } });
+      if (!exactKeys(t, ["account", "feedItem", "evidence"]) || !exactKeys(t.account, ["username", "userId"]) ||
+        !exactKeys(t.feedItem, FEED_KEYS, FEED_OPTIONAL) || !exactKeys(t.evidence, EVIDENCE_KEYS, EVIDENCE_OPTIONAL)) return { ok: false, error: "bad tweet" };
+      if (t.feedItem.translation !== undefined && t.feedItem.translation !== null) return { ok: false, error: "bad tweet" };
+      const event = validateXOwnedReaderEvent({ version: 1, runId, type: "tweet", account: t.account, feedItem: t.feedItem, evidence: t.evidence }, task);
+      const v = event.feedItem!;
+      if (ids.has(v.id)) return { ok: false, error: "bad tweet" };
+      ids.add(v.id);
+      const item: TwitterFeedItem = {
+        id: v.id, text: v.text, createdAt: v.createdAt, username: v.username, displayName: v.displayName, profileUrl: v.profileUrl, userAvatar: v.userAvatar,
+        tweetUrl: v.tweetUrl, hashtags: [...v.hashtags], likes: v.likes, retweets: v.retweets, replies: v.replies, quotes: v.quotes, views: v.views,
+        media: rebuildMedia(v.media), quotedTweet: rebuildQuote(v.quotedTweet), origin: "watch", queryLabel: LA_QUERY_LABEL, translation: null,
+        contentSource: "owned-reader", contentComplete: true,
+        ...(v.eventType === undefined ? {} : { eventType: v.eventType }), ...(v.contentVersion === undefined ? {} : { contentVersion: v.contentVersion }),
+      };
+      feed.push({ username: event.account!.username, item });
     }
   } catch {
     return { ok: false, error: "bad tweet" };
   }
-  return { ok: true, payload: p, feed };
+  return { ok: true, value: { payload: { ...p, accounts }, feed } };
 }
 
-export type LaIngestOutcome = { status: 200 | 400 | 401 | 409; body: { ok: boolean; batchId?: string; duplicate?: boolean; applied?: number; skipped?: number; error?: string } };
+export type LaIngestOutcome = { status: 200 | 400 | 401 | 409; body: { ok: boolean; batchId?: string; duplicate?: boolean; applied?: number; skipped?: number; conflicts?: number; error?: string } };
 
 /**
- * 验签之后、在一个 BEGIN IMMEDIATE 事务里：消费 nonce（重放 → 401）、batchId 幂等（同号同摘要 → duplicate，
- * 同号异文 → 409）、逐条写推文、写收件行与状态。任何写入异常整体回滚并抛出（接口回 500，洛杉矶下轮重送）。
+ * 已通过全部纯校验的批次，在一个 BEGIN IMMEDIATE 事务里：消费 nonce（重放 → 401）、batchId 幂等（同号同摘要 →
+ * duplicate，同号异文 → 409）、核对已有推文的作者、逐条写推文与观测、写收件行与状态。写入异常整体回滚并抛出。
  */
-export function applyLaIngest(db: DatabaseSync, input: { body: string; nonce: string; node: string; nowMs: number }): LaIngestOutcome {
-  const parsed = parseLaPayload(input.body, input.node, input.nowMs);
-  if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } };
+export function applyParsedLaIngest(db: DatabaseSync, parsed: LaParsed, input: { digest: string; bytes: number; nonce: string; nowMs: number }): LaIngestOutcome {
   const { payload, feed } = parsed;
-  const digest = sha256Hex(input.body);
   const receivedAt = new Date(input.nowMs).toISOString();
   ensureLaTables(db);
   db.exec("BEGIN IMMEDIATE");
@@ -136,28 +201,33 @@ export function applyLaIngest(db: DatabaseSync, input: { body: string; nonce: st
       return { status: 401, body: { ok: false, error: "replayed nonce" } };
     }
     db.prepare("INSERT INTO x_reader_la_nonces (nonce, seen_ms) VALUES (?, ?)").run(input.nonce, input.nowMs);
-    const prior = db.prepare("SELECT digest, applied, skipped FROM x_reader_la_inbox WHERE batch_id = ?").get(payload.batchId) as { digest: string; applied: number; skipped: number } | undefined;
+    const prior = db.prepare("SELECT digest, applied, skipped, conflicts FROM x_reader_la_inbox WHERE batch_id = ?").get(payload.batchId) as { digest: string; applied: number; skipped: number; conflicts: number } | undefined;
     if (prior) {
-      if (prior.digest !== digest) { db.exec("COMMIT"); return { status: 409, body: { ok: false, batchId: payload.batchId, error: "batch conflict" } }; }
       db.exec("COMMIT");
-      return { status: 200, body: { ok: true, batchId: payload.batchId, duplicate: true, applied: Number(prior.applied), skipped: Number(prior.skipped) } };
+      if (prior.digest !== input.digest) return { status: 409, body: { ok: false, batchId: payload.batchId, error: "batch conflict" } };
+      return { status: 200, body: { ok: true, batchId: payload.batchId, duplicate: true, applied: Number(prior.applied), skipped: Number(prior.skipped), conflicts: Number(prior.conflicts) } };
     }
     const tracked = db.prepare("SELECT enabled FROM x_accounts WHERE username_key = ?");
+    const owner = db.prepare("SELECT lower(username) AS u FROM x_feed WHERE id = ?");
     let applied = 0;
     let skipped = 0;
+    const conflictIds: string[] = [];
     for (const { username, item } of feed) {
       // 只写已关注且启用的作者：不借推送新增或重新启用账号。
       const row = tracked.get(username) as { enabled: number } | undefined;
       if (!row || Number(row.enabled) !== 1) { skipped++; continue; }
-      upsertXPipelineRealtimeUpdate({
+      // 已有同 ID 推文属于别的作者：不改写历史归属，该条隔离计数。
+      const existing = owner.get(item.id) as { u: string } | undefined;
+      if (existing && existing.u.replace(/^@+/, "") !== username) { conflictIds.push(item.id); continue; }
+      upsertXPipelineFeedOnly({
         eventType: item.eventType || (item.quotedTweet?.relation === "reply" ? "NEW_TWEET_REPLY" : item.quotedTweet ? "NEW_TWEET_QUOTE" : "NEW_TWEET"),
         account: username, displayName: item.displayName, createdAt: item.createdAt, profileUrl: item.profileUrl, remark: "owned-reader", feedItem: item,
       }, db);
       applied++;
     }
-    db.prepare(`INSERT INTO x_reader_la_inbox (batch_id, node, digest, run_id, generated_at, received_at, bytes, tweets, applied, skipped, coverage_json)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(payload.batchId, payload.node, digest, payload.runId, payload.generatedAt, receivedAt,
-      Buffer.byteLength(input.body), payload.tweets.length, applied, skipped, JSON.stringify(payload.accounts));
+    db.prepare(`INSERT INTO x_reader_la_inbox (batch_id, node, digest, run_id, generated_at, received_at, bytes, tweets, applied, skipped, conflicts, conflict_ids_json, coverage_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(payload.batchId, payload.node, input.digest, payload.runId, payload.generatedAt, receivedAt,
+      input.bytes, payload.tweets.length, applied, skipped, conflictIds.length, JSON.stringify(conflictIds), JSON.stringify(payload.accounts));
     const last = db.prepare("SELECT generated_at FROM x_reader_la_status WHERE node = ?").get(payload.node) as { generated_at: string } | undefined;
     // 乱序到达的旧批次不覆盖较新的状态。
     if (!last || Date.parse(last.generated_at) <= Date.parse(payload.generatedAt)) {
@@ -168,15 +238,22 @@ export function applyLaIngest(db: DatabaseSync, input: { body: string; nonce: st
     }
     db.prepare("DELETE FROM x_reader_la_inbox WHERE received_at < ?").run(new Date(input.nowMs - INBOX_RETENTION_MS).toISOString());
     db.exec("COMMIT");
-    return { status: 200, body: { ok: true, batchId: payload.batchId, applied, skipped } };
+    return { status: 200, body: { ok: true, batchId: payload.batchId, applied, skipped, conflicts: conflictIds.length } };
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch { /* already closed */ }
     throw error;
   }
 }
 
-async function readLimited(body: ReadableStream<Uint8Array> | null, max: number): Promise<string | null> {
-  if (!body) return "";
+/** 已持有正文的调用方（测试、工具）：先纯校验，坏包不建表。 */
+export function applyLaIngest(db: DatabaseSync, input: { body: string; nonce: string; node: string; nowMs: number }): LaIngestOutcome {
+  const parsed = parseLaPayload(input.body, input.node, input.nowMs);
+  if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } };
+  return applyParsedLaIngest(db, parsed.value, { digest: sha256Hex(input.body), bytes: Buffer.byteLength(input.body), nonce: input.nonce, nowMs: input.nowMs });
+}
+
+async function readLimited(body: ReadableStream<Uint8Array> | null, max: number): Promise<Buffer | null> {
+  if (!body) return Buffer.alloc(0);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -187,12 +264,12 @@ async function readLimited(body: ReadableStream<Uint8Array> | null, max: number)
     if (size > max) { await reader.cancel().catch(() => undefined); return null; }
     chunks.push(value);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 }
 
-/** 接口主体（路由只做包装；测试注入 env、时钟和数据库）。开关关闭时不读正文、不调用 openDb。 */
-export async function handleLaIngest(request: Request, options: { env?: Env; nowMs?: () => number; openDb: () => DatabaseSync }): Promise<{ status: number; body: Record<string, unknown> }> {
-  const config = laIngestConfig(options.env ?? process.env);
+/** 接口主体（路由只做包装；测试注入 env、时钟、凭据读取和数据库）。拒收的请求一律不调用 openDb。 */
+export async function handleLaIngest(request: Request, options: { env?: Env; nowMs?: () => number; openDb: () => DatabaseSync; readSecret?: (path: string) => string }): Promise<{ status: number; body: Record<string, unknown> }> {
+  const config = laIngestConfig(options.env ?? process.env, options.readSecret);
   const now = options.nowMs ?? Date.now;
   const timestamp = request.headers.get(LA_HEADERS.timestamp);
   const nonce = request.headers.get(LA_HEADERS.nonce);
@@ -202,30 +279,37 @@ export async function handleLaIngest(request: Request, options: { env?: Env; now
     await request.body?.cancel().catch(() => undefined);
     return { status: pre.status, body: { ok: false, error: pre.reason } };
   }
-  const body = await readLimited(request.body, LA_LIMITS.maxBytes);
-  if (body === null) return { status: 413, body: { ok: false, error: "too large" } };
-  if (!verifyLaSignature(config.secret!, timestamp!, nonce!, body, signature!)) return { status: 401, body: { ok: false, error: "bad signature" } };
+  const bytes = await readLimited(request.body, LA_LIMITS.maxBytes);
+  if (bytes === null) return { status: 413, body: { ok: false, error: "too large" } };
+  if (!verifyLaSignature(config.secret!, timestamp!, nonce!, bytes, signature!)) return { status: 401, body: { ok: false, error: "bad signature" } };
+  // 读正文可能很慢：进库前按当前时间再核一次时间窗。
+  const nowMs = now();
+  if (Math.abs(nowMs - Number(timestamp)) > LA_LIMITS.maxSkewMs) return { status: 401, body: { ok: false, error: "stale timestamp" } };
+  let body: string;
+  try { body = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return { status: 400, body: { ok: false, error: "invalid utf-8" } }; }
+  const parsed = parseLaPayload(body, config.node, nowMs);
+  if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } };
   try {
-    return applyLaIngest(options.openDb(), { body, nonce: nonce!, node: config.node, nowMs: now() });
+    return applyParsedLaIngest(options.openDb(), parsed.value, { digest: sha256Hex(bytes), bytes: bytes.length, nonce: nonce!, nowMs });
   } catch {
     return { status: 500, body: { ok: false, error: "store failed" } };
   }
 }
 
 export type LaHealthView = {
-  node: string; receivedAt: string | null; status: LaStatus | null; batches24h: number; tweets24h: number; skipped24h: number;
+  node: string; receivedAt: string | null; status: LaStatus | null; batches24h: number; tweets24h: number; skipped24h: number; conflicts24h: number;
 };
 
 /** 健康页数据：表不存在（从未收到过）时返回 receivedAt=null。只读。 */
 export function readLaHealth(db: DatabaseSync, node: string, nowMs: number): LaHealthView {
-  const view: LaHealthView = { node, receivedAt: null, status: null, batches24h: 0, tweets24h: 0, skipped24h: 0 };
+  const view: LaHealthView = { node, receivedAt: null, status: null, batches24h: 0, tweets24h: 0, skipped24h: 0, conflicts24h: 0 };
   const n = db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN (${LA_TABLES.map(() => "?").join(",")})`).get(...LA_TABLES) as { n: number };
   if (Number(n.n) !== LA_TABLES.length) return view;
   const row = db.prepare("SELECT status_json, received_at FROM x_reader_la_status WHERE node = ?").get(node) as { status_json: string; received_at: string } | undefined;
   if (row) { view.receivedAt = row.received_at; view.status = JSON.parse(row.status_json) as LaStatus; }
   const since = new Date(nowMs - 24 * 3600_000).toISOString();
-  const agg = db.prepare("SELECT COUNT(*) AS b, COALESCE(SUM(applied),0) AS t, COALESCE(SUM(skipped),0) AS s FROM x_reader_la_inbox WHERE node = ? AND received_at >= ? AND tweets > 0")
-    .get(node, since) as { b: number; t: number; s: number };
-  view.batches24h = Number(agg.b); view.tweets24h = Number(agg.t); view.skipped24h = Number(agg.s);
+  const agg = db.prepare("SELECT COUNT(*) AS b, COALESCE(SUM(applied),0) AS t, COALESCE(SUM(skipped),0) AS s, COALESCE(SUM(conflicts),0) AS c FROM x_reader_la_inbox WHERE node = ? AND received_at >= ? AND tweets > 0")
+    .get(node, since) as { b: number; t: number; s: number; c: number };
+  view.batches24h = Number(agg.b); view.tweets24h = Number(agg.t); view.skipped24h = Number(agg.s); view.conflicts24h = Number(agg.c);
   return view;
 }

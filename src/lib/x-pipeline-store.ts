@@ -1251,6 +1251,32 @@ export function upsertXPipelineRealtimeUpdate(
   );
 }
 
+/**
+ * Feed and observation only: unlike upsertXPipelineRealtimeUpdate this never inserts, re-enables or rewrites the
+ * author row (note, tags, name stay as configured). Used by the LA signed push, which may only add tweets of
+ * authors that are already followed.
+ */
+export function upsertXPipelineFeedOnly(
+  update: TwitterRealtimeUpdate,
+  db = getXPipelineDb(),
+) {
+  upsertFeedItem(
+    update.feedItem,
+    update.eventType,
+    update.remark,
+    {
+      eventType: update.eventType,
+      account: update.account,
+      displayName: update.displayName,
+      createdAt: update.createdAt,
+      profileUrl: update.profileUrl,
+      remark: update.remark,
+      feedItem: update.feedItem,
+    },
+    db,
+  );
+}
+
 export function listXPipelineTranslationCandidates(
   limit = 20,
   db = getXPipelineDb(),

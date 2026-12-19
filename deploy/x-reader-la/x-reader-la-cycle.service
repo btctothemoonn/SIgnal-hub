@@ -4,6 +4,8 @@ Description=Signal Hub LA X reader cycle (xreader-la, signed push to HK)
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/x-reader-la-cycle/cycle.json
+# 未配推送密钥时整个单元被条件跳过（systemctl status 显示 condition failed），不会在 Node 启动前报错。
+ConditionPathExists=/etc/x-reader-la-cycle/push.key
 
 [Service]
 Type=oneshot

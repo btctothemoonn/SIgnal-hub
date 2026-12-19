@@ -1,7 +1,7 @@
 {
   "enabled": false,
   "node": "la-1",
-  "pushUrl": "https://<香港站点域名>/api/x-reader-la/ingest",
+  "pushUrl": "",
   "authors": [],
   "intervalMs": 1800000,
   "maxRequests": 30,

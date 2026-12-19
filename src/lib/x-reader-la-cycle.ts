@@ -5,7 +5,9 @@
 //   认证类暂停在运维清除前，后续轮次都不读 X，只尝试把已有待推批次送出并上报状态。
 // - 推送失败不会触发重读：批次先落盘到待推队列，再推送；香港不可用时留到下一轮。
 // - 读取结果与香港自有读者一致：经 v1 校验的推文都上送（按推文 ID 在香港去重），只有 complete=true 的作者
-//   推进本地检查点。超时、中断、协议错误、缺少终止事件时整轮作废，不推进任何检查点。
+//   推进本地检查点。只有预算用完和限流可保留本轮已校验结果；超时、中断、协议错误、缺少终止事件、bridge 报
+//   未知异常或认证类停止时整轮作废，不推进任何检查点、不入队。
+// - 落盘：整轮批次先全部写满并 fsync（文件与目录）成功，才推进检查点；队列、隔离区与临时文件合计到水位即停读。
 // 本模块不碰文件系统：状态、队列、bridge 和网络都由调用方注入（入口 scripts/x-reader-la-cycle.mjs）。
 import { randomUUID } from "node:crypto";
 import { normalizeXOwnedUsername } from "./x-owned-reader-config.ts";
@@ -30,12 +32,19 @@ export const LA_CYCLE_DEFAULTS = {
   unknownStopMs: 60 * 60_000,
   outboxMaxBatches: 48,
   outboxMaxBytes: 16 * 1024 * 1024,
+  /** 本地磁盘水位：待推 + 隔离 + 临时文件合计；隔离批次数另设上限。到水位即停读并上报。 */
+  storageMaxBytes: 32 * 1024 * 1024,
+  quarantineMaxBatches: 96,
 } as const;
 
 const HARD = { maxRequests: 80, maxPages: 5, deadlineMs: 180_000, authors: 40 } as const;
 /** 运维清除前一直停着的原因：认证挑战、会话或 SDK 异常。 */
 const MANUAL_REASONS = new Set(["login_or_access_challenge", "session_unavailable", "sdk_unavailable"]);
 const BUDGET_REASONS = new Set(["request_budget_reached", "cycle_deadline_reached"]);
+/** 可保留本轮已校验结果的暂停：只有限流（到期由 bridge 给出）。其余暂停与 error 事件一律整轮作废。 */
+const KEEP_PARTIAL_PAUSES = new Set(["rate_limited"]);
+/** 本模块自己产生、香港状态校验也接受的原因码（不在读者协议原因表里）。 */
+export const LA_LOCAL_REASONS = ["outbox_full", "disk_watermark", "outbox_write_failed", "round_interrupted", "no_authors", "not_due"] as const;
 
 export type LaAuthor = { username: string; userId: string };
 export type LaCycleConfig = {
@@ -101,8 +110,11 @@ export type LaState = {
   lastReason: string | null;
   lastRequests: number | null;
   lastPush: { at: string; result: string; status: number | null; delivered: number; pending: number } | null;
+  /** 读取开始前落盘；正常结束清空。下一轮看到它说明上一轮在读取中被中断。 */
+  inFlight: { startedAt: string } | null;
 };
-export const emptyLaState = (): LaState => ({ checkpoints: {}, pause: null, lastRunAt: null, lastReadAt: null, lastReason: null, lastRequests: null, lastPush: null });
+export const emptyLaState = (): LaState => ({ checkpoints: {}, pause: null, lastRunAt: null, lastReadAt: null, lastReason: null, lastRequests: null, lastPush: null, inFlight: null });
+export type LaStoreUsage = { outboxBatches: number; outboxBytes: number; quarantineBatches: number; quarantineBytes: number; tmpBytes: number };
 
 /** 待推队列与状态的持久化（入口用文件实现，测试用内存实现）。list() 按入队先后返回。 */
 export interface LaStore {
@@ -112,6 +124,7 @@ export interface LaStore {
   enqueue(id: string, body: string): void;
   remove(id: string): void;
   quarantine(id: string, reason: string): void;
+  usage(): LaStoreUsage;
 }
 
 export type LaBridge = (task: XOwnedReaderTask, onEvent: (event: XOwnedReaderEvent) => void | Promise<void>) => Promise<void>;
@@ -126,12 +139,16 @@ export type LaCycleResult = {
   incompleteAuthors: string[];
   queued: number;
   oversizeDropped: number;
+  /** configuration_missing 时缺哪几项（只在本机日志里，不上送）：push_key / push_url / session_paths。 */
+  missing?: string[];
   push: { delivered: number; quarantined: number; pending: number; stoppedBy: string | null; heartbeat: string | null };
 };
 
 const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+const isoMs = (ms: number) => new Date(ms).toISOString();
 const activePause = (pause: LaPause | null, now: number) =>
   !!pause && (pause.nextRetryAt === null || !(Date.parse(pause.nextRetryAt) <= now));
+const laterOf = (a: string | null, b: string | null) => a === null || b === null ? null : Date.parse(a) >= Date.parse(b) ? a : b;
 
 /** 按检查点最旧优先挑本轮作者，并给每人一个 [上次上界-重叠, 现在] 的窗口（最远 24 小时）。 */
 export function planLaRound(config: LaCycleConfig, state: LaState, nowMs: number) {
@@ -146,6 +163,13 @@ export function planLaRound(config: LaCycleConfig, state: LaState, nowMs: number
   });
 }
 
+function storageFull(u: LaStoreUsage, extraBatches = 0, extraBytes = 0) {
+  if (u.outboxBatches + extraBatches > LA_CYCLE_DEFAULTS.outboxMaxBatches || u.outboxBytes + extraBytes > LA_CYCLE_DEFAULTS.outboxMaxBytes) return "outbox_full";
+  if (u.quarantineBatches >= LA_CYCLE_DEFAULTS.quarantineMaxBatches ||
+    u.outboxBytes + u.quarantineBytes + u.tmpBytes + extraBytes > LA_CYCLE_DEFAULTS.storageMaxBytes) return "disk_watermark";
+  return null;
+}
+
 export async function runLaCycle(input: {
   config: LaCycleConfig; store: LaStore; secret: string | null | undefined; bridge: LaBridge; fetchImpl: FetchLike;
   clock?: () => number; sleep?: (ms: number) => Promise<void>; newId?: () => string;
@@ -157,85 +181,106 @@ export async function runLaCycle(input: {
   // 关闭时什么都不碰：不读状态、不跑 bridge、不联网。
   if (!config.enabled) return result;
   const nowMs = clock();
-  const state = store.load();
-  if (state.lastRunAt && nowMs - Date.parse(state.lastRunAt) < LA_CYCLE_DEFAULTS.minIntervalMs - 30_000) {
+  const state = { ...emptyLaState(), ...store.load() };
+  // 严格 ≥ 15 分钟（按精确到毫秒的上一轮起点），不留余量。
+  if (state.lastRunAt && nowMs - Date.parse(state.lastRunAt) < LA_CYCLE_DEFAULTS.minIntervalMs) {
     return { ...result, status: "not_due", reason: "not_due" };
   }
-  state.lastRunAt = iso(nowMs);
-  const secret = laSecret(input.secret);
-  const queue = store.list();
-  const outboxFull = queue.length >= LA_CYCLE_DEFAULTS.outboxMaxBatches ||
-    queue.reduce((sum, item) => sum + Buffer.byteLength(item.body), 0) >= LA_CYCLE_DEFAULTS.outboxMaxBytes;
-
+  /** 新暂停与已有暂停取更长者（无期限 > 更晚到期 > 更早到期）。 */
   const pauseFor = (reason: string, nextRetryAt: string | null) => {
-    state.pause = { reason, nextRetryAt: MANUAL_REASONS.has(reason) ? null : nextRetryAt, since: iso(nowMs) };
+    const next = MANUAL_REASONS.has(reason) ? null : nextRetryAt;
+    if (state.pause && activePause(state.pause, nowMs) && laterOf(state.pause.nextRetryAt, next) === state.pause.nextRetryAt) return;
+    state.pause = { reason, nextRetryAt: next, since: iso(nowMs) };
   };
+  if (state.inFlight) {
+    // 上一轮在读取中被杀（超时、断电、OOM）：按未知异常处理，从它的起点算停一小时。
+    const started = Date.parse(state.inFlight.startedAt);
+    pauseFor("round_interrupted", iso((Number.isFinite(started) ? started : nowMs) + LA_CYCLE_DEFAULTS.unknownStopMs));
+    state.inFlight = null;
+  }
+  state.lastRunAt = isoMs(nowMs);
   if (state.pause && !activePause(state.pause, nowMs)) state.pause = null;
+  const secret = laSecret(input.secret);
+  const full = storageFull(store.usage());
 
-  let coverage: LaCoverage[] = [];
-  let tweets: LaTweet[] = [];
   let runId: string | null = null;
   if (activePause(state.pause, nowMs)) {
     result.status = "paused"; result.reason = state.pause!.reason;
-  } else if (outboxFull) {
-    // 积压满了说明香港长期收不到：停读，先把旧批次送出去，避免丢数据或无限堆积。
-    result.status = "paused"; result.reason = "outbox_full";
+  } else if (full) {
+    // 积压或磁盘到水位：停读，只推送已有批次，避免丢数据或写满磁盘。
+    result.status = "paused"; result.reason = full;
   } else if (!secret || !config.pushUrl || !config.sessionDbPath || !config.cooldownFilePath) {
-    // 每轮重新检查，补齐配置或密钥后下一轮自动恢复；不写持久暂停。
+    // 每轮重新检查，补齐配置或密钥后下一轮自动恢复；不写持久暂停。日志里区分缺密钥还是缺配置。
     result.status = "paused"; result.reason = "configuration_missing";
+    result.missing = [!secret ? "push_key" : "", !config.pushUrl ? "push_url" : "", !config.sessionDbPath || !config.cooldownFilePath ? "session_paths" : ""].filter(Boolean);
   } else if (!config.authors.length) {
     result.status = "no_authors"; result.reason = "no_authors";
   } else {
+    state.inFlight = { startedAt: isoMs(nowMs) };
+    store.save(state);
     const read = await readRound(config, state, nowMs, input.bridge, clock);
     result.requests = read.requests;
     result.reason = read.reason;
     runId = read.runId;
     if (read.pause) pauseFor(read.pause.reason, read.pause.nextRetryAt);
-    if (read.discard) {
-      result.status = "read_failed";
-    } else {
-      result.status = "read";
-      coverage = read.coverage;
-      tweets = read.tweets;
-      result.tweets = tweets.length;
-      for (const c of coverage) {
-        if (c.complete) { state.checkpoints[c.username] = { throughAt: c.throughAt }; result.completedAuthors.push(c.username); }
-        else result.incompleteAuthors.push(c.username);
+    if (read.doctorPassed) state.lastReadAt = iso(nowMs);
+    state.lastRequests = read.requests;
+    result.status = read.discard ? "read_failed" : "read";
+    if (!read.discard && read.coverage.length) {
+      const before = store.usage();
+      const built = buildLaBatches({ node: config.node, runId, generatedAt: iso(nowMs), accounts: read.coverage, tweets: read.tweets,
+        status: statusOf(state, config, before.outboxBatches), newId: input.newId });
+      const bodies = built.batches.map(batch => ({ id: batch.batchId, body: JSON.stringify(batch) }));
+      const overflow = storageFull(before, bodies.length, bodies.reduce((n, b) => n + Buffer.byteLength(b.body), 0));
+      let saved = 0;
+      let writeFailed = false;
+      if (!overflow) {
+        for (const b of bodies) {
+          try { store.enqueue(b.id, b.body); saved++; } catch { writeFailed = true; break; }
+        }
+      }
+      if (overflow || writeFailed) {
+        // 整轮放不下或写盘失败：不推进任何检查点（下次重读，香港按推文 ID 去重），已写入的批次照常推送。
+        result.status = "read_failed";
+        result.reason = overflow ?? "outbox_write_failed";
+        if (writeFailed) pauseFor("outbox_write_failed", iso(nowMs + LA_CYCLE_DEFAULTS.unknownStopMs));
+        result.queued = saved;
+      } else {
+        result.queued = saved;
+        result.oversizeDropped = built.oversizeDropped;
+        result.tweets = read.tweets.length;
+        for (const c of read.coverage) {
+          if (c.complete) { state.checkpoints[c.username] = { throughAt: c.throughAt }; result.completedAuthors.push(c.username); }
+          else result.incompleteAuthors.push(c.username);
+        }
       }
     }
-    if (read.doctorPassed) { state.lastReadAt = iso(nowMs); }
-    state.lastRequests = read.requests;
+    state.inFlight = null;
   }
   state.lastReason = result.reason;
-
-  const status = (): LaStatus => ({
-    lastReadAt: state.lastReadAt, lastReason: state.lastReason, requests: state.lastRequests, pause: state.pause,
-    outboxDepth: store.list().length, intervalMs: config.intervalMs, authors: config.authors.map(a => a.username),
-  });
-  if (coverage.length) {
-    const built = buildLaBatches({ node: config.node, runId, generatedAt: iso(nowMs), accounts: coverage, tweets, status: { ...status(), outboxDepth: queue.length }, newId: input.newId });
-    result.oversizeDropped = built.oversizeDropped;
-    // 先落盘再推进检查点：崩在中间最多重读一次，香港按推文 ID 去重。
-    for (const batch of built.batches) store.enqueue(batch.batchId, JSON.stringify(batch));
-    result.queued = built.batches.length;
-  }
+  // 推送前保存：检查点只在全部批次落盘之后才写进 state。
   store.save(state);
 
   if (secret && config.pushUrl) {
     const pushed = await pushOutbox({ store, secret, url: config.pushUrl, fetchImpl: input.fetchImpl, clock, sleep: input.sleep });
     result.push = { ...pushed, heartbeat: null };
-    if (!pushed.stoppedBy && pushed.pending === 0 && result.queued === 0) {
-      // 没有新批次时发一次状态心跳（不入队、不重试），让香港健康页看到冷却与最后一轮时间。
+    if (!pushed.stoppedBy) {
+      // 每轮推送后发一次最新状态（不入队、不重试）：送完积压后待推数立即刷新，冷却与最后一轮时间可见。
+      const generatedAt = isoMs(Math.max(clock(), nowMs + 1));
       const beat: LaPayload = { kind: "x-reader-la", version: 1, node: config.node, batchId: (input.newId ?? randomUUID)(), runId: null,
-        generatedAt: iso(nowMs), accounts: [], tweets: [], status: status() };
+        generatedAt, accounts: [], tweets: [], status: statusOf(state, config, store.usage().outboxBatches) };
       const sent = await deliverLaBody({ url: config.pushUrl, secret, body: JSON.stringify(beat), fetchImpl: input.fetchImpl, clock, sleep: input.sleep, attempts: 1 });
       result.push.heartbeat = sent.outcome.kind === "accepted" ? "sent" : sent.outcome.reason;
-      if (sent.outcome.kind === "accepted") result.push.delivered++;
     }
     state.lastPush = { at: iso(clock()), result: result.push.stoppedBy ?? result.push.heartbeat ?? "ok", status: null, delivered: result.push.delivered, pending: result.push.pending };
     store.save(state);
   }
   return result;
+}
+
+function statusOf(state: LaState, config: LaCycleConfig, outboxDepth: number): LaStatus {
+  return { lastReadAt: state.lastReadAt, lastReason: state.lastReason, requests: state.lastRequests, pause: state.pause,
+    outboxDepth, intervalMs: config.intervalMs, authors: config.authors.map(a => a.username) };
 }
 
 async function pushOutbox(input: { store: LaStore; secret: string; url: string; fetchImpl: FetchLike; clock: () => number; sleep?: (ms: number) => Promise<void> }) {
@@ -346,13 +391,19 @@ async function readRound(config: LaCycleConfig, state: LaState, nowMs: number, b
     return out;
   }
   const p = paused as { reason: string; nextRetryAt: string | null } | null;
-  if (p && !BUDGET_REASONS.has(p.reason)) {
-    out.reason = safeXOwnedReason(p.reason, "bridge_failed");
-    // 限流按 bridge 给的到期时间（bridge 自己也写冷却文件）；认证挑战没有到期，等运维清除。
-    out.pause = { reason: out.reason, nextRetryAt: p.nextRetryAt ?? (MANUAL_REASONS.has(out.reason) ? null : later(LA_CYCLE_DEFAULTS.unknownStopMs)) };
-  } else if (errored) {
-    out.reason = safeXOwnedReason(errored, "bridge_failed");
-    out.pause = { reason: out.reason, nextRetryAt: later(LA_CYCLE_DEFAULTS.unknownStopMs) };
+  const unknownStop = (reason: string, nextRetryAt: string | null) => {
+    out.reason = safeXOwnedReason(reason, "bridge_failed");
+    const hour = later(LA_CYCLE_DEFAULTS.unknownStopMs);
+    out.pause = { reason: out.reason, nextRetryAt: MANUAL_REASONS.has(out.reason) ? null : laterOf(hour, nextRetryAt ?? hour) };
+    return out;
+  };
+  // error 事件、认证类和其他未知暂停：整轮作废（不推进检查点、不推送），至少停一小时，保留更长的冷却。
+  if (errored) return unknownStop(p && !BUDGET_REASONS.has(p.reason) && !KEEP_PARTIAL_PAUSES.has(p.reason) ? p.reason : errored, p?.nextRetryAt ?? null);
+  if (p && !BUDGET_REASONS.has(p.reason) && !KEEP_PARTIAL_PAUSES.has(p.reason)) return unknownStop(p.reason, p.nextRetryAt);
+  if (p && KEEP_PARTIAL_PAUSES.has(p.reason)) {
+    // 限流：已校验推文保留，按 bridge 给的到期时间停（bridge 自己也写冷却文件）。
+    out.reason = p.reason;
+    out.pause = { reason: p.reason, nextRetryAt: p.nextRetryAt ?? later(LA_CYCLE_DEFAULTS.unknownStopMs) };
   } else if (p) {
     out.reason = p.reason;
   }

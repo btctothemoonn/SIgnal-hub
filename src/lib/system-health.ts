@@ -375,10 +375,10 @@ export function summarizeXOwnedReaderCoverage({
 }
 
 /**
- * 洛杉矶 X 读取器（签名推送）。仅在香港开启 X_READER_LA_INGEST_ENABLED 时出现；关闭时健康页与现在完全一样。
+ * 洛杉矶 X 读取器（签名推送）。仅在 Web 槽位同时有开关和凭据时出现；关闭时健康页与现在完全一样。
  * 显示香港最后一次收到推送的时间、洛杉矶自报的冷却/暂停、待推积压和 24 小时入库量；作者与香港自有读者重叠时提示。
  */
-export function summarizeLaReader(view: LaHealthView, now: Date, ownedAllowlist: readonly string[] = []): SystemHealthItem {
+export function summarizeLaReader(view: LaHealthView, now: Date, ownedAllowlist: readonly string[] = [], envSecretPresent = false): SystemHealthItem {
   const id = "x-reader-la";
   const label = "X 洛杉矶采集";
   if (!view.receivedAt || !view.status) {
@@ -392,19 +392,25 @@ export function summarizeLaReader(view: LaHealthView, now: Date, ownedAllowlist:
   const cooling = !!pause && !!pause.nextRetryAt && Date.parse(pause.nextRetryAt) > now.getTime();
   const owned = new Set(ownedAllowlist);
   const overlap = st.authors.filter(name => owned.has(name)).length;
+  const noAuthors = st.authors.length === 0;
   const parts = [
+    noAuthors ? "洛杉矶未配置作者" : null,
     `最后推送 ${ageLabel(view.receivedAt, now)}`,
     manual ? `已停：${pause!.reason}，需运维处理` : cooling ? `冷却中（${pause!.reason}）至 ${shanghaiClock(pause!.nextRetryAt)}` : null,
     `24h ${view.batches24h} 批 ${view.tweets24h} 条${view.skipped24h ? `（未关注跳过 ${view.skipped24h}）` : ""}`,
+    view.conflicts24h ? `作者冲突隔离 ${view.conflicts24h} 条` : null,
+    st.lastReason && ["outbox_full", "disk_watermark", "outbox_write_failed"].includes(st.lastReason) ? `洛杉矶本地存储告警：${st.lastReason}` : null,
+    envSecretPresent ? "共享环境里有 X_READER_LA_PUSH_SECRET，应移除（只用 Web 凭据）" : null,
     st.outboxDepth ? `待推 ${st.outboxDepth}` : null,
     overlap ? `与香港自有读者重叠 ${overlap} 位` : null,
     stale ? "stale" : null,
   ].filter(Boolean);
   return {
     id, label,
-    status: manual ? "error" : stale || cooling || overlap > 0 || st.outboxDepth > 0 ? "warning" : "ok",
+    status: manual ? "error" : stale || cooling || noAuthors || overlap > 0 || st.outboxDepth > 0 || view.conflicts24h > 0 || envSecretPresent ||
+      ["outbox_full", "disk_watermark", "outbox_write_failed"].includes(st.lastReason ?? "") ? "warning" : "ok",
     detail: parts.join(" · "), updatedAt: view.receivedAt, stale,
-    meta: { lastReadAt: st.lastReadAt, pauseReason: pause?.reason ?? null, nextRetryAt: pause?.nextRetryAt ?? null, outboxDepth: st.outboxDepth, authors: st.authors.length, overlap },
+    meta: { lastReadAt: st.lastReadAt, pauseReason: pause?.reason ?? null, nextRetryAt: pause?.nextRetryAt ?? null, outboxDepth: st.outboxDepth, authors: st.authors.length, overlap, conflicts24h: view.conflicts24h },
   };
 }
 
@@ -412,7 +418,7 @@ function laReaderHealthItem(env: EnvLike, now: Date): SystemHealthItem | null {
   const config = laIngestConfig(env);
   if (!config.enabled) return null;
   try {
-    return summarizeLaReader(readLaHealth(getXPipelineDb(), config.node, now.getTime()), now, getXOwnedReaderConfig(env).allowlist);
+    return summarizeLaReader(readLaHealth(getXPipelineDb(), config.node, now.getTime()), now, getXOwnedReaderConfig(env).allowlist, config.envSecretPresent);
   } catch {
     return healthErrorItem("x-reader-la", "X 洛杉矶采集", "无法读取洛杉矶推送状态");
   }

@@ -34,6 +34,10 @@ id -u xreader-la >/dev/null
 [[ ! -e $bundle && ! -L $bundle ]]
 if [[ ! -e /usr/local/libexec ]]; then mkdir /usr/local/libexec; fi
 [[ -d /usr/local/libexec && ! -L /usr/local/libexec && -O /usr/local/libexec ]]
+bad=$(find /usr/local/libexec -maxdepth 0 \( ! -group root -o -perm /022 \) -print)
+[[ -z $bad ]]
+bad=$(getfacl -s -p /usr/local/libexec)
+[[ -z $bad ]]
 # 独立配置目录（不动一次性入口的 /etc/x-reader-la）：root:xreader-la 0750，xreader-la 只能读。
 if [[ ! -e /etc/x-reader-la-cycle ]]; then install -d -m 0750 -o root -g xreader-la /etc/x-reader-la-cycle; fi
 [[ ! -L /etc/x-reader-la-cycle && -d /etc/x-reader-la-cycle && -O /etc/x-reader-la-cycle ]]
@@ -41,6 +45,10 @@ if [[ ! -e /etc/x-reader-la-cycle ]]; then install -d -m 0750 -o root -g xreader
 for unit in x-reader-la-cycle.service x-reader-la-cycle.timer; do
   [[ ! -e /etc/systemd/system/$unit && ! -L /etc/systemd/system/$unit ]]
 done
+bad=$(find /etc/systemd /etc/systemd/system -maxdepth 0 \( ! -user root -o ! -group root -o -perm /022 \) -print)
+[[ -z $bad ]]
+bad=$(getfacl -s -p /etc/systemd /etc/systemd/system)
+[[ -z $bad ]]
 
 mkdir -m 0700 "$bundle"
 mkdir -p "$bundle/scripts" "$bundle/src/lib"
@@ -66,10 +74,27 @@ trusted .
 sha256sum --check --strict --status SHA256SUMS
 chmod 0755 .
 
-# 单元只安装不启用。cycle.json 已存在时不覆盖（保留运维的开关与作者名单）。
+# 单元只安装不启用。cycle.json 已存在时只在核验通过后复用（保留运维的开关与作者名单），否则停止。
 install -m 0644 "$stage/deploy/x-reader-la/x-reader-la-cycle.service" "$stage/deploy/x-reader-la/x-reader-la-cycle.timer" /etc/systemd/system/
-if [[ ! -e /etc/x-reader-la-cycle/cycle.json ]]; then
-  install -m 0640 -g xreader-la "$stage/deploy/x-reader-la/cycle.example.json" /etc/x-reader-la-cycle/cycle.json
+config=/etc/x-reader-la-cycle/cycle.json
+if [[ -e $config || -L $config ]]; then
+  [[ ! -L $config && -f $config ]]
+  [[ $(stat -c '%U:%G %a %h' "$config") == 'root:xreader-la 640 1' ]]
+  bad=$(getfacl -s -p "$config")
+  [[ -z $bad ]]
+else
+  install -m 0640 -o root -g xreader-la "$stage/deploy/x-reader-la/cycle.example.json" "$config"
+fi
+# 用制品自己的解析器严格核验（未知字段、越界预算、非 https 都拒），并打印当前开关。
+"$bundle/node" --experimental-strip-types --experimental-transform-types --input-type=module -e '
+import { readFileSync } from "node:fs";
+import { parseLaCycleConfig } from "/usr/local/libexec/x-reader-la-cycle/src/lib/x-reader-la-cycle.ts";
+const c = parseLaCycleConfig(JSON.parse(readFileSync("/etc/x-reader-la-cycle/cycle.json", "utf8")));
+console.log(`cycle.json enabled=${c.enabled} authors=${c.authors.length}`);'
+key=/etc/x-reader-la-cycle/push.key
+if [[ -e $key || -L $key ]]; then
+  [[ ! -L $key && -f $key ]]
+  [[ $(stat -c '%U:%G %a %h' "$key") == 'root:root 600 1' ]]
 fi
 systemctl daemon-reload
 sha256sum SHA256SUMS

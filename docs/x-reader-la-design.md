@@ -1,68 +1,85 @@
 # 洛杉矶 X 读取器接入方案
 
-**本期（2026-12-19 主人批准）**：洛杉矶本机定时低频采集，签名推到香港入库，两端默认关闭。本期只交方案、代码和模拟测试；未安装、未启用、未请求 X、未读 `xreader-la` 目录、未动香港、未合 main。Claude 写，小三审，PM 点头才开。
+**本期（2026-12-19 主人批准）**：洛杉矶本机定时低频采集，签名推到香港入库，两端默认关闭。本期只交方案、代码和模拟测试；未安装、未启用、未请求 X、未读 `xreader-la` 目录、未动香港、未合 main。Claude 写，小三审，PM 点头才开。第 1 轮审查（`pm-84-review-r1.md`）的 6 个阻塞项已在本分支修复，见文末「第 1 轮修复记录」。
 
-分支 `claude/xreader-la-push`，基于 `codex/xreader-la-once`（b98023f）并合入 origin/main（9256c70）。PM #78/#80 的原方案和一次性实测操作单保留在文末附录。12-19 的一次性实测里，直连出网、会话、doctor、读取都正常，5 页预算内翻完了 2 小时窗口，共 6 次请求，没有冷却。
+分支 `claude/xreader-la-push`，基于 `codex/xreader-la-once`（b98023f），已合入 origin/main（4c37695）。PM #78/#80 的原方案和一次性实测操作单保留在文末附录。12-19 的一次性实测里，直连出网、会话、doctor、读取都正常，5 页预算内翻完了 2 小时窗口，共 6 次请求，没有冷却。
 
 ## 需要主人定的
 
 | 事项 | 建议 | 说明 |
 | --- | --- | --- |
-| 洛杉矶读哪些作者 | 只读**香港自有读者名单之外**的关注作者（现在只有 985 一路，或新作者靠回补）。首批 10 位，按价值挑 | 同一作者不两边读。香港名单 = `X_OWNED_READER_USERNAMES`。健康页会提示重叠人数 |
-| 多久一轮 | 30 分钟（定时器 30 分钟加最多 2 分钟随机延迟；代码下限 15 分钟） | X 的 UserTweets 额度约每 15 分钟 50 次；按下一行的上限，最多用到 30 次/30 分钟 |
+| 洛杉矶读哪些作者 | 只读**香港自有读者名单之外**的关注作者（现在只有 985 一路，或新作者靠回补）。首批 10 位，按价值挑 | 同一作者不两边读。香港名单 = `X_OWNED_READER_USERNAMES`。健康页会提示重叠人数。名单重叠时，香港自有读者的活跃度分档会把洛杉矶入库的推文也算进去，间接改变香港的检查节奏，所以运维必须保证名单不重叠 |
+| 多久一轮 | 30 分钟（定时器在上一轮结束 30 分钟后触发，加最多 2 分钟随机延迟；代码硬下限为距上一轮起点 ≥900 秒） | X 的 UserTweets 额度约每 15 分钟 50 次；按下一行的上限，最多用到 30 次/30 分钟。`intervalMs` 只用于状态与健康页的 stale 判断，节奏由 timer 决定 |
 | 每轮预算 | 30 次请求，每作者至多 3 页，每轮至多 10 位作者，首轮回看 2 小时 | bridge 硬上限仍是 80 次、180 秒、5 页 |
-| 何时开 | 先装好但不开（`enabled=false`，香港不设开关）。主人点头后，**先开香港，再开洛杉矶** | 回退顺序相反 |
-| 密钥 | 新建专用 HMAC 密钥，**不与链上推送共用** | 香港 `.env.local` 和洛杉矶 `/etc/x-reader-la-cycle/push.key` 各放一份 |
+| 何时开 | 先装好但不开（洛杉矶 `enabled=false`、timer 不启用；香港不装 drop-in）。主人点头后，**先开香港，再开洛杉矶** | 回退顺序相反 |
+| 密钥 | 新建专用 HMAC 密钥，**不与链上推送共用** | 香港只给两个 Web 槽位（systemd 凭据，不进 `.env.local`）；洛杉矶在 `/etc/x-reader-la-cycle/push.key` |
 
 ## 分工
 
-- **作者不重叠**：洛杉矶名单写在 root 持有的 `/etc/x-reader-la-cycle/cycle.json`，用户名和用户 ID 成对写死。香港自有读者的名单不动。香港只给洛杉矶名单里**已关注且启用**的作者入库，不会因推送新增或重新启用作者。
+- **作者不重叠**：洛杉矶名单写在 root 持有的 `/etc/x-reader-la-cycle/cycle.json`，用户名和用户 ID 成对写死。香港自有读者的名单不动。香港只给**已关注且启用**的作者写推文，不会因推送新增、重新启用或改写作者（备注、标签、名称都不动）。
 - **香港不调度洛杉矶**：没有计划拉取，也没有远程命令。名单和频率改动由运维改 `cycle.json`。
 - **与 985 的关系**：洛杉矶是 985 作者的第二来源，按推文 ID 合并。香港的 985 稽核和 985 断线时的故障切换照旧，可能偶尔读到同一作者，但频率很低，额度在两个账号上分开算。
 - 香港的自有读者覆盖、检查点和 readiness **不受洛杉矶数据影响**，洛杉矶的覆盖只记在自己的收件表里。
 
 ## 洛杉矶：定时采集
 
-入口 `scripts/x-reader-la-cycle.mjs`，逻辑 `src/lib/x-reader-la-cycle.ts`，状态 `src/lib/x-reader-la-store.ts`。由 root 持有的 `x-reader-la-cycle.timer` 和 `.service`（见 `deploy/x-reader-la/`）以 `User=xreader-la` 运行。服务不带附属组，`NoNewPrivileges`，`ProtectSystem=strict`，只有 `/var/lib/xreader-la` 可写，整轮限时 420 秒。入口路径固定，不接受参数，拒绝以 root 运行。
+入口 `scripts/x-reader-la-cycle.mjs`，逻辑 `src/lib/x-reader-la-cycle.ts`，状态 `src/lib/x-reader-la-store.ts`。由 root 持有的 `x-reader-la-cycle.timer` 和 `.service`（见 `deploy/x-reader-la/`）以 `User=xreader-la` 运行。服务不带附属组，`NoNewPrivileges`，空能力集，`ProtectSystem=strict`，只有 `/var/lib/xreader-la` 可写，整轮限时 420 秒。入口路径固定，不接受参数，拒绝以 root 运行。
+
+「不跑」有三种，可以分辨：
+- timer 未启用：没有任何日志。
+- `push.key` 不存在：单元被 `ConditionPathExists` 跳过，`systemctl status` 显示条件未满足，不会在 Node 启动前失败。
+- `cycle.json` 的 `enabled=false`：日志 `la.cycle.disabled`，不读状态、不联网。
+
+开启后缺推送地址或会话路径时，日志 `la.cycle.done` 带 `reason=configuration_missing` 和 `missing=[push_url|session_paths|push_key]`，每轮重查，补齐后自动恢复。
 
 一轮的步骤：
 
-1. **开关**：`cycle.json` 里 `enabled` 不是 `true` 时立即退出。不读状态、不跑 bridge、不联网。
-2. **间隔**：距上一轮不足 15 分钟就跳过（防止误配的定时器）。
-3. **停在原地**：遇到下表的暂停、待推积压满（48 批或 16 MiB）、或缺配置和密钥时，本轮**不读 X**，只推送已有批次并上报状态。
-4. **doctor**：无网络任务，要求 SDK 为 0.20.1、会话唯一且活跃、未冷却。
-5. **read**：作者按检查点从旧到新，每轮至多 `maxAuthorsPerRound` 位。窗口是「上次完成时间减 15 分钟」到现在，首轮回看 2 小时，最远 24 小时。超出 24 小时的部分作为缺口接受，不补读。正式 bridge（`x-owned-reader-bridge.py`）照旧执行预算、请求间隔 2 秒、SDK 锁和冷却文件。
-6. **落盘再推进**：每条推文都按 v1 校验，然后分批写入本地待推队列，再推进 `complete=true` 作者的检查点。如果在这两步之间崩溃，下一轮最多重读一次，香港按推文 ID 去重。
-7. **推送**：按入队顺序发送，规则见下节。本轮没有新批次时，发一次状态心跳（不入队，不重试）。
+1. **开关**：同上。
+2. **间隔**：上一轮起点按毫秒保存，距今不足 900 秒就跳过，没有余量。
+3. **上一轮被杀**：读取前会先把 `inFlight` 落盘，正常结束时清掉。下一轮看到它，说明上一轮死在读取中（超时被杀、断电、OOM），按未知异常处理：从它的起点算停 1 小时，本轮不读，只推送已有批次。
+4. **停在原地**：下表的暂停、待推积压满（48 批或 16 MiB）、本地磁盘水位到（待推 + 隔离 + 临时文件合计 32 MiB，或隔离批次达 96 个）时，本轮**不读 X**，只推送已有批次并上报状态。水位告警会显示在香港健康页。
+5. **doctor**：无网络任务，要求 SDK 为 0.20.1、会话唯一且活跃、未冷却。
+6. **read**：作者按检查点从旧到新，每轮至多 `maxAuthorsPerRound` 位。窗口是「上次完成时间减 15 分钟」到现在，首轮回看 2 小时，最远 24 小时，超出部分作为缺口接受，不补读。正式 bridge 照旧执行预算、请求间隔 2 秒、SDK 锁和冷却文件。
+7. **落盘再推进**：
+   - 先算整轮批次能否放进队列和磁盘水位，放不下就整轮作废（`outbox_full`），不推进任何检查点。
+   - 每个批次文件写到全部字节写完，文件 fsync，原子改名，再 fsync 目录。短写会继续写，写 0 字节、磁盘满或 fsync 失败都会报错并清理临时文件。
+   - 任一批写失败：本轮作废，检查点不动，停 1 小时（`outbox_write_failed`）。
+   - 全部写成功后，才推进 `complete=true` 作者的检查点。保存状态之后才开始推送。
+8. **推送**：按入队顺序发送，规则见下节。没有被香港叫停时，最后再发一次最新状态心跳（不入队、不重试），所以送完积压后健康页的待推数会立即归零。
 
 | 情况 | 洛杉矶怎么做 | 何时再读 |
 | --- | --- | --- |
 | 正常 | 推文上送，完成的作者推进检查点 | 下一轮 |
 | 预算或时限用完 | 已读推文上送；完成的作者推进，没完成的不推进，下轮排在前面 | 下一轮 |
-| 限流 `rate_limited` | 已校验推文上送，记下暂停，到期时间取 bridge 给的 `nextRetryAt` | 到期后 |
-| doctor 报冷却 | 不发 read 任务，到期时间取 doctor 的 `nextRetryAt` | 到期后 |
-| 认证挑战 `login_or_access_challenge`、会话不可用、SDK 版本不对 | 无限期暂停，健康页显示红色 | **运维清除后**（删除 `state.json` 里的 `pause`） |
-| 超时、中断、协议错误、缺终止事件、未知错误 | 整轮作废，不推进检查点，不入队；保守暂停 1 小时 | 1 小时后 |
+| 限流 `rate_limited` | 已校验推文上送，完成的作者推进；暂停到 bridge 给的 `nextRetryAt` | 到期后 |
+| doctor 报冷却 | 不发 read 任务，暂停到 doctor 的 `nextRetryAt` | 到期后 |
+| 认证挑战 `login_or_access_challenge`、会话不可用、SDK 版本不对 | **整轮作废**，无限期暂停，健康页红色 | 运维按下文「恢复」处理后 |
+| bridge 报 `error`、其他暂停（如 `network_error_paused`）、超时、中断、协议错误、缺终止事件、上一轮被杀 | **整轮作废**，不推进检查点，不入队，不推送本轮数据；停 1 小时，bridge 给的到期时间更晚就用更晚的 | 1 小时或更晚 |
+| 写盘失败 | 整轮作废，检查点不动，停 1 小时 | 1 小时后 |
 | 推送失败 | 批次留在队列，**不重读 X** | 下一轮照常读，同时先推旧批次 |
 
-任何情况都不重试读取、不换号，也不清除或缩短冷却。
+新暂停与已有暂停取更长的一个（无期限 > 更晚到期 > 更早到期）。任何情况都不重试读取、不换号，也不清除或缩短冷却。
 
 ## 签名推送
 
 协议在 `src/lib/x-reader-la-push.ts`，两端共用。
 
-- **路径**：`POST https://<香港站点>/api/x-reader-la/ingest`。`src/proxy.ts` 的 `SIGNED_INGEST_PATHS` 只加了这一条精确路径，不按前缀放行。链上推送的路径、密钥和处理器都不变。
-- **签名**：签名串是 `x-reader-la/v1\nPOST\n/api/x-reader-la/ingest\n<毫秒时间戳>\n<32 位十六进制 nonce>\n<sha256(正文)>`，用 HMAC-SHA256 计算，放在三个请求头里：`x-xreader-la-{timestamp,nonce,signature}`。香港用恒定时间比较。
-- **密钥**：专用、至少 32 字符。洛杉矶的放在 `/etc/x-reader-la-cycle/push.key`（root:root 0600），由 systemd `LoadCredential` 只交给服务进程。入口读完密钥就从环境里去掉凭据目录，bridge 子进程拿不到。orca 不在 `xreader-la` 组里，也读不到 0600 的文件。香港的放在 `.env.local` 的 `X_READER_LA_PUSH_SECRET`。
-- **防重放**：时间戳与香港时钟相差超过 5 分钟就回 401。nonce 在事务里检查并登记，保留 15 分钟，重复使用回 401 `replayed nonce`。每次重试都换新的时间戳和 nonce，正文不变。
-- **限大小**：一次请求最多 1 MiB、400 条推文、40 个作者。香港先看声明的长度，再流式读取，超过 1 MiB 立即回 413，**不打开数据库**。洛杉矶构包时按作者装箱，单个作者放不下就按推文切片，每片都带该作者的窗口。单条推文本身超过上限就丢弃并计数，不阻塞后续轮次。
-- **幂等**：`batchId` 是 UUID。同号同摘要回 `duplicate`，不重复入库；同号异文回 409。批次生成超过 48 小时，香港回 400 `batch_expired`。
+- **路径**：`POST https://<香港站点>/api/x-reader-la/ingest`。`src/proxy.ts` 的 `SIGNED_INGEST_PATHS` 只加了这一条精确路径。真实代理测试确认：尾斜杠、子路径、`.json`、相似后缀和上级路径都需要登录。链上推送的路径、密钥和处理器都不变。
+- **签名**：签名串是 `x-reader-la/v1\nPOST\n/api/x-reader-la/ingest\n<毫秒时间戳>\n<32 位十六进制 nonce>\n<sha256(原始正文字节)>`，用 HMAC-SHA256 计算，放在三个请求头里：`x-xreader-la-{timestamp,nonce,signature}`。香港对收到的原始字节验签并用恒定时间比较，之后才严格按 UTF-8 解码，无效 UTF-8 回 400。
+- **洛杉矶密钥**：放在 `/etc/x-reader-la-cycle/push.key`（root:root 0600），由 systemd `LoadCredential` 交给服务。orca 不在 `xreader-la` 组，也读不到 0600 文件。入口读完后从环境里删掉 `CREDENTIALS_DIRECTORY`，只是为了避免路径被无意继承。同一服务、同一 UID 的 bridge 子进程**仍能访问**凭据目录。这是接受的风险：bridge 是同一份 root 审定的只读制品。
+- **香港密钥**：只给两个 Web 槽位（`signal-hub-web`、`signal-hub-web-green`）。drop-in `deploy/systemd/web-x-reader-la.conf` 设开关，并用 `LoadCredential=x-reader-la-push-key:/etc/signal-hub/x-reader-la-push.key` 交付密钥（root:root 0600）。
+  - **不放进共享 `.env.local`**：发布脚本把 `.env.local` 链接进 release，并作为 `EnvironmentFile` 交给所有 worker。香港自有读者的 Python 子进程也会继承它。
+  - 代码只从 `$CREDENTIALS_DIRECTORY/x-reader-la-push-key` 读密钥。环境变量 `X_READER_LA_PUSH_SECRET` 即使存在也不用，健康页会提示移除。
+  - 安装后必须核验其他进程拿不到，步骤见下文。
+- **防重放**：时间戳与香港时钟相差超过 5 分钟就回 401。正文读完、开库之前，再按当前时间核一次，防止慢速上传拖过时间窗。nonce 在入库事务里检查并登记，保留 15 分钟，重复使用回 401 `replayed nonce`。每次重试都换新的时间戳和 nonce，正文不变。
+- **限大小**：一次请求最多 1 MiB、400 条推文、40 个作者。香港先看声明的长度，再流式读取，超过 1 MiB 立即回 413，**不开库**。洛杉矶构包时按作者装箱，单个作者放不下就按推文切片，每片都带该作者的窗口。单条推文本身超过上限就丢弃并计数。
+- **幂等**：`batchId` 是 UUID。同号同摘要回 `duplicate`，同号异文回 409。批次生成超过 48 小时，香港回 400 `batch_expired`。
 - **不跟随重定向**，单次请求 20 秒超时。
 
 | 香港回应 | 洛杉矶处理 |
 | --- | --- |
 | 200（`applied` 或 `duplicate`） | 从队列删除 |
-| 400、409、413 | 移入 `quarantine/`，附上原因，永不重发 |
+| 400、409、413 | 移入 `quarantine/`，附上原因，永不重发。隔离区计入磁盘水位 |
 | 401、403、404、405、429、503 | 留在队列，停止本轮推送（多半是密钥、时钟或开关问题，重试没用） |
 | 5xx、网络错误、超时 | 同一批最多试 3 次，间隔 5 秒、15 秒；仍失败就留在队列，等下一轮 |
 
@@ -70,85 +87,188 @@
 
 接口 `src/app/api/x-reader-la/ingest/route.ts`，逻辑 `src/lib/x-reader-la-ingest.ts`。
 
-- **检查顺序**（开销小的在前）：开关和密钥 → 签名头齐全且时间戳在窗口内 → 声明长度 → 流式读正文 → HMAC → JSON 字段白名单（多一个字段就拒） → 节点名 → 批次年龄 → 每个作者的窗口（≤48 小时，不晚于香港当前时间） → 每条推文用自有读者的 v1 校验器重建（作者必须在本批窗口内，`feedItem` 的未知字段丢弃）。任一项不过都**只拒收这一请求**，不读库、不建表，也不影响现有采集。
-- **入库**：在一个 `BEGIN IMMEDIATE` 事务里依次登记 nonce、检查 batchId，写推文、收件行和状态行。写入出错就整批回滚，回 500，洛杉矶下轮重送。
-- **去重与来源**：调用 `upsertXPipelineRealtimeUpdate`，与自有读者、985 按 `x_feed.id` 合并。保留首次入库时间 `inserted_at` 和首采来源 `first_source`。洛杉矶首采的推文归入 `owned-reader` 分类，展示与现有 X 相同。来源标在 `x_feed_observations.source = owned-reader-la` 和 `queryLabel = "owned-reader / la"`，后者在作者副标题里可见。
-- **新表**（第一次通过验签的推送时才建，`CREATE IF NOT EXISTS`，不改已有表）：
-  - `x_reader_la_inbox`：batch、摘要、runId、条数、入库数、跳过数、覆盖窗口，保留 14 天。
-  - `x_reader_la_nonces`：保留 15 分钟。
-  - `x_reader_la_status`：每个节点存一行最新状态，乱序到达的旧批次不覆盖新状态。
-- **不碰**：香港自有读者的状态、检查点和 readiness，985 迁移判定，`x_accounts` 的增加和启用。
+**检查顺序**：
 
-接口跑在网站进程里，直接写 X 采集库（WAL，busy_timeout 5 秒）。原方案是「收件表加 worker 轮询消费」。本期改为在同一事务里收件并入库，少一个常驻循环，失败一起回滚，幂等性不变。
+1. 开关和凭据。
+2. 签名头齐全，时间戳在窗口内。
+3. 声明长度，然后流式读取原始字节。
+4. 对原始字节验 HMAC。
+5. 按当前时间再核一次时间窗。
+6. 严格 UTF-8 解码。
+7. **纯解析与规范化**（不开库）：
+   - 顶层、账号、推文、`feedItem`、`evidence`、媒体项和引用帖都按白名单校验，多一个字段就整批拒收。
+   - 每条推文先过自有读者的 v1 校验器，再**只从已验证字段重建** `feedItem`、`media`（`playbackUrl` 可选，必须是 https）和 `quotedTweet`。
+   - 每个窗口的作者必须在状态自报的 `authors` 名单里，每条推文的作者必须在本批窗口内。
+8. 以上全部通过才开库。
+
+任一项不过都**只拒收这一请求**：不开库、不建表、不影响现有采集。
+
+**入库**：在一个 `BEGIN IMMEDIATE` 事务里，依次：
+- 登记 nonce。
+- 检查 batchId。
+- **核对已有推文的作者**：同一 ID 已属于别的作者时，该条不写，计入冲突（`conflicts`、`conflict_ids_json`），健康页提示。不会改写历史归属。
+- 用 `upsertXPipelineFeedOnly` 写推文与观测。
+- 写收件行和状态行。
+
+写入出错就整批回滚，回 500，洛杉矶下轮重送。
+
+**去重与来源**：
+- 按 `x_feed.id` 与自有读者、985 合并。两种顺序都保留首次入库时间 `inserted_at` 和首采来源 `first_source`：985 或自有读者先到就保持原样，洛杉矶先到则记为 `owned-reader`。
+- 来源标在 `x_feed_observations.source = owned-reader-la` 和 `queryLabel = "owned-reader / la"`，后者在作者副标题里可见。
+- 展示与现有 X 相同。
+
+**不写账号行**：`upsertXPipelineFeedOnly` 只写推文、观测，以及作者的 `last_event_at`。不新增、不启用、不改写作者的备注、标签和名称。原来复用的 realtime 入口会顺带 upsert 账号，测试证明那样会把备注改成 `owned-reader`、清空标签，所以改用这个入口。
+
+**新表**（第一次通过全部校验的推送时才建，`CREATE IF NOT EXISTS`，不改已有表）：
+- `x_reader_la_inbox`：batch、摘要、runId、条数、入库数、跳过数、冲突数及 ID、覆盖窗口，保留 14 天。
+- `x_reader_la_nonces`：保留 15 分钟。
+- `x_reader_la_status`：每个节点存一行最新状态，乱序到达的旧批次不覆盖新状态。
+
+接口跑在 Web 进程里，直接写 X 采集库（WAL，busy_timeout 5 秒），收件与入库在同一事务。
 
 ## 开关与健康页
 
 | 端 | 开关 | 默认 | 关闭时 |
 | --- | --- | --- | --- |
-| 洛杉矶 | `/etc/x-reader-la-cycle/cycle.json` 的 `"enabled": true`，并启用 `x-reader-la-cycle.timer` | 关（样例为 `false`，定时器只装不启用） | 不读状态、不联网、不跑 bridge |
-| 香港 | `X_READER_LA_INGEST_ENABLED=true` 且 `X_READER_LA_PUSH_SECRET`（≥32 字符）；可选 `X_READER_LA_NODE`（默认 `la-1`） | 关 | 接口回 503，不读正文、不开库、不建表；健康页不出现这一项，与现在完全一样 |
+| 洛杉矶 | `cycle.json` 的 `"enabled": true`，`push.key` 存在，并启用 `x-reader-la-cycle.timer` | 关（样例 `enabled=false`、`pushUrl=""`，timer 只装不启用） | 不读状态、不联网、不跑 bridge |
+| 香港 | 两个 Web 槽位装 `zz-x-reader-la.conf` drop-in（`X_READER_LA_INGEST_ENABLED=true` + 凭据），可选 `X_READER_LA_NODE`（默认 `la-1`） | 关（不装 drop-in） | 接口回 503，不读正文、不开库、不建表；健康页没有这一项，与现在完全一样 |
 
-香港开启后，健康页会多一项「X 洛杉矶采集」（`src/lib/system-health.ts`）：
+香港开启后，健康页多一项「X 洛杉矶采集」（`src/lib/system-health.ts`）。
 
+正常时显示：
 - 最后一次收到推送的时间。超过 max(3 轮，90 分钟) 没收到就标 stale。
-- 洛杉矶自报的状态：冷却中（原因和到期时间，黄色），或认证/会话类停止（红色，需运维处理）。
 - 近 24 小时的批次数、入库条数和未关注跳过数。
-- 洛杉矶的待推积压（黄色）。
-- 与香港自有读者名单重叠的作者数（黄色）。
 - 收件表还没有数据时显示「已开启接收，尚未收到洛杉矶推送」（黄色）。
+
+以下情况变黄：
+- 冷却中（显示原因和到期时间）。
+- 待推积压（心跳在送完后刷新）。
+- 作者冲突隔离。
+- 本地存储告警（`outbox_full`、`disk_watermark`、`outbox_write_failed`）。
+- 与香港自有读者名单重叠。
+- 洛杉矶未配置作者。
+- 共享环境里有 `X_READER_LA_PUSH_SECRET`。
+
+认证或会话类停止时变红，需运维处理。
 
 ## 权限缺口与 root 手动安装步骤
 
-orca 不能读会话，也不能提权到 `xreader-la`。所以以下步骤**都要由 root 或授权运维在本机受信任的控制台执行**，agent 不代跑，也不给 orca 加 sudo。本机防火墙只拦 orca 的直连，`xreader-la` 可以直连香港，不需要代理，也不改防火墙或全局网络。
+orca 不能读会话，也不能提权到 `xreader-la`。所以以下步骤**都要由 root 或授权运维在受信任的控制台执行**，agent 不代跑，也不给 orca 加 sudo。本机防火墙只拦 orca 的直连，`xreader-la` 可以直连香港，不需要代理，也不改防火墙或全局网络。
+
+**洛杉矶安装**
 
 1. **发行材料**：由可信发布方从审定提交制作离线目录 `/root/x-reader-la-cycle-release`，做法同附录第 1 步。内容包括：
    - `scripts/`：`install-x-reader-la-cycle.sh`、`x-reader-la-cycle.mjs`、`x-owned-reader-bridge{,-core}.py`、`requirements-x-owned-reader.txt`
    - `src/lib/`：`x-owned-reader-{config,protocol,reasons}.ts`、`x-reader-la-{cycle,push,store}.ts`
    - `deploy/x-reader-la/` 下的三个文件
    - Node v24.22.3 二进制、`wheels/`、`SHA256SUMS`
-
-   核对独立记录的清单哈希后，执行 `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash ./scripts/install-x-reader-la-cycle.sh`。安装器做这些事：
+2. **运行安装器**：核对独立记录的清单哈希后，执行 `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash ./scripts/install-x-reader-la-cycle.sh`。安装器：
    - 拒绝覆盖已有的制品或单元。
-   - 建 root 持有的只读制品 `/usr/local/libexec/x-reader-la-cycle`。
-   - 建 `/etc/x-reader-la-cycle`（root:xreader-la 0750）。
-   - 写入 `enabled=false` 的 `cycle.json`（0640）。
-   - 安装两个 systemd 单元但**不启用**。
+   - 核验 `/usr/local/libexec`、`/etc/systemd`、`/etc/systemd/system` 均为 root:root、无组写和他写、无扩展 ACL。
+   - 建 root 持有的只读制品 `/usr/local/libexec/x-reader-la-cycle`，以及 `/etc/x-reader-la-cycle`（root:xreader-la 0750）。
+   - **已有 `cycle.json` 时**：先核验它是普通文件、不是链接、`root:xreader-la 0640`、单链接、无 ACL，再用制品自带的解析器严格解析，并打印当前开关和作者数。任一项不符就停止。
+   - **没有时**：写入 `enabled=false` 的样例。
+   - 已有 `push.key` 时核验 `root:root 0600`。
+   - 安装两个 systemd 单元，执行 `daemon-reload`，**不启用**。
    - 最后打印安装清单的 SHA256，另存到发布记录。
+   - 不碰一次性入口的 `/etc/x-reader-la`、`pm80.used`、会话、锁或冷却。
+3. **密钥**：先在香港生成 `openssl rand -hex 32`，通过安全渠道交给本机 root，用 `install -m 0600 -o root -g root` 写入 `/etc/x-reader-la-cycle/push.key`。不入仓库，不进日志。
+4. **名单**：root 编辑 `cycle.json`，填 `pushUrl`（https，路径固定）和 `authors`（用户名和用户 ID 成对写死，取自香港已关注的账号）。预算按「需要主人定的」一节。
 
-   安装器不碰一次性入口的 `/etc/x-reader-la`、`pm80.used`、会话、锁或冷却。
-2. **密钥**：先在香港生成 `openssl rand -hex 32`，通过安全渠道交给本机 root，写入 `/etc/x-reader-la-cycle/push.key`（`install -m 0600 -o root -g root`）。不入仓库，不进日志。
-3. **名单**：root 编辑 `cycle.json`，填 `pushUrl`（https，路径固定）和 `authors`（用户名和用户 ID 成对写死，取自香港已关注的账号）。预算按「需要主人定的」一节。路径固定为 `/var/lib/xreader-la/accounts.db` 和 `cooldown.json`。
-4. **香港先开**：在 `.env.local` 设 `X_READER_LA_PUSH_SECRET` 和 `X_READER_LA_INGEST_ENABLED=true`，按发布流程重启网站，确认健康页出现黄色的「尚未收到」。
-5. **洛杉矶再开**：
-   - 确认没有一次性入口或其他读者在跑（`pgrep -u xreader-la` 返回 1）。
-   - 把 `cycle.json` 改成 `"enabled": true`。
-   - `systemctl start x-reader-la-cycle.service` 先跑一轮，用 `journalctl -u x-reader-la-cycle -n 5` 看 `la.cycle.done`。日志只有原因码和计数。
-   - 再 `systemctl enable --now x-reader-la-cycle.timer`。
-6. **清除认证暂停**（仅在运维处理完会话之后）：`systemctl stop x-reader-la-cycle.timer`，root 删除 `/var/lib/xreader-la/la-cycle/state.json` 里 `pause` 字段的值，或整个删掉 `state.json`（检查点会回到首轮回看 2 小时），再启用定时器。
+**香港先开**
+
+5. 写入密钥：`sudo install -m 0600 -o root -g root <密钥文件> /etc/signal-hub/x-reader-la-push.key`，确认 `.env*` 里**没有** `X_READER_LA_PUSH_SECRET`。
+6. 为两个槽位安装 drop-in：
+   `for u in signal-hub-web signal-hub-web-green; do sudo install -D -m 0644 deploy/systemd/web-x-reader-la.conf /etc/systemd/system/$u.service.d/zz-x-reader-la.conf; done`
+7. `sudo systemctl daemon-reload`，按 `docs/web-cutover.md` 的正常切换流程让两个槽位都以新配置启动，旧进程退出。
+8. 核验只有 Web 拿到了密钥：
+   - `systemctl show <unit> -p LoadCredential` 只有两个 Web 槽位列出 `x-reader-la-push-key`，所有其他 `signal-hub-*` 单元（含自有读者、985、Telegram、行情 worker）为空。
+   - `sudo grep -l X_READER_LA_PUSH_SECRET /proc/[0-9]*/environ` 无输出。
+   - `sudo grep -c X_READER_LA_INGEST_ENABLED /proc/<自有读者 PID>/environ` 为 0。
+9. 健康页出现黄色的「尚未收到」，用错误签名 POST 一次，应得到 401。
+
+**洛杉矶再开**
+
+10. 确认没有一次性入口或其他读者在跑（`pgrep -u xreader-la` 返回 1）。
+11. 把 `cycle.json` 改成 `"enabled": true`。
+12. `systemctl start x-reader-la-cycle.service` 先跑一轮，用 `journalctl -u x-reader-la-cycle -n 5` 看 `la.cycle.done`。日志只有原因码和计数。
+13. 再 `systemctl enable --now x-reader-la-cycle.timer`。
+
+### 恢复（认证挑战、会话不可用、停在原地之后）
+
+1. `systemctl disable --now x-reader-la-cycle.timer`，然后等 `systemctl is-active x-reader-la-cycle.service` 显示 `inactive`。不在一轮进行中改状态。
+2. 运维处理会话。核对 bridge 自己的 `cooldown.json` 和本地 `state.json` 里的 `pause`：bridge 冷却未到期就不清本地暂停，两边都到期或已处理才继续。
+3. 只清 `pause`，**保留检查点**。root 用 `python3 -I` 读出 `/var/lib/xreader-la/la-cycle/state.json`，把 `pause` 设为 `null`，写临时文件，`chown xreader-la:xreader-la`，`chmod 600`，再原子改名。不要删除整个 `state.json`：那样检查点会回到首轮回看 2 小时。
+4. `systemctl start x-reader-la-cycle.service` 跑一轮看日志，正常后再 `systemctl enable --now x-reader-la-cycle.timer`。
 
 ## 回退
 
-1. 洛杉矶：`systemctl disable --now x-reader-la-cycle.timer`，等在途的一轮结束（`systemctl is-active x-reader-la-cycle.service` 显示 inactive），然后把 `cycle.json` 改成 `enabled=false`。
-2. 香港：删掉 `X_READER_LA_INGEST_ENABLED`，接口回到 503，健康页这一项消失。需要撤销密钥时同时删掉 `X_READER_LA_PUSH_SECRET`，洛杉矶删掉 `push.key`。
-3. 要完全移除时：
-   - 删除这两个单元和 `/usr/local/libexec/x-reader-la-cycle`。
-   - 回退代码：`proxy.ts` 的那一条路径和 `/api/x-reader-la/ingest`。
-   - 在一个事务里 DROP 三张 `x_reader_la_*` 表。
+1. **洛杉矶**：
+   - `systemctl disable --now x-reader-la-cycle.timer`，等 `x-reader-la-cycle.service` 显示 `inactive`。
+   - 把 `cycle.json` 改成 `enabled=false`。
+2. **香港**：
+   - 删掉两个槽位的 `zz-x-reader-la.conf`，执行 `sudo systemctl daemon-reload`。
+   - 按 `docs/web-cutover.md` **重启或切换两个 Web 槽位**，确认旧进程已退出：只删配置不会改变运行中进程的环境，旧进程仍会收件并可能重建表。
+   - 核验：错误签名或任意 POST 得到 **503**，健康页「X 洛杉矶采集」**消失**。
+   - 之后才删 `/etc/signal-hub/x-reader-la-push.key`，洛杉矶同时删 `push.key`。
+3. **完全移除**：
+   - 删除洛杉矶两个单元和 `/usr/local/libexec/x-reader-la-cycle`，执行 `systemctl daemon-reload`。
+   - 回退代码：`proxy.ts` 的那一条路径、`/api/x-reader-la/ingest`、`web-x-reader-la.conf`。
+   - 确认接口已不存在后，在一个事务里 DROP 三张 `x_reader_la_*` 表。
    - 已入库的推文、观测记录、会话、锁、冷却和 `pm80.used` 全部**保留**。
 4. 核验链上推送、香港自有读者和 985 不受影响。
 
 ## 模拟测试
 
-`src/lib/x-reader-la-cycle.test.mjs`（24 项）用按 v1 协议吐事件的假 bridge，加同进程的香港 `handleLaIngest` 和内存 SQLite。不请求 X，不用会话。另有 `scripts/x-reader-la-cycle.test.mjs`：入口在读任何文件前就拒绝参数。
+两个测试文件都不请求 X，不用会话：
+- `src/lib/x-reader-la-cycle.test.mjs`（34 项）：用按 v1 协议吐事件的假 bridge，加同进程的香港 `handleLaIngest`、内存 SQLite 和可注入故障的真实文件存储。
+- `src/lib/x-reader-la-route.test.mjs`（3 项）：用临时运行目录、临时 X 采集库和临时凭据目录，调用真实路由 `POST`、真实 `proxy` 和完整 `getSystemHealthSnapshot`。
+
+另有 `scripts/x-reader-la-cycle.test.mjs`：入口在读任何文件前就拒绝参数。
 
 | 场景 | 覆盖 |
 | --- | --- |
-| 采集 | 正常一轮（预算、窗口、检查点、入库来源）、超时、限流冷却（停在原地、同会话恢复）、doctor 冷却、认证失败和会话不可用（无限期，几天后仍不读）、只读到部分作者、协议错误或缺终止事件、24 小时缺口上限 |
-| 推送 | 5xx 和网络错误重试成功（每次换 nonce、正文不变）、3 次失败留队下轮补送、503 不重试、重复推送 duplicate 和同号异文 409、签名错误和篡改 401、时间戳过期和 nonce 重放 401、批次超 48 小时被隔离、超大包（声明或流式）413 且不开库、构包拆分和单条超限丢弃 |
-| 香港 | 不可用时留队，积压满后停读但继续推送；与 985、自有读者重复时只留一行（首采来源和首次入库时间不变，观测加 `owned-reader-la`）；未关注或停用的作者跳过，不被启用；格式错误、错节点、计划外作者、窗口外推文、多余字段都 400 且不建表；写入失败整体回滚 500，之后可重送 |
-| 关闭 | 洛杉矶缺省关闭时不读状态、不跑 bridge、不联网；香港四种未开状态都 503、不开库、不建表；代理白名单只多一条精确路径；健康页各种状态 |
+| 采集 | 正常一轮（预算、窗口、检查点、入库来源、毫秒起点）；严格 ≥900 秒（870 秒、899.999 秒不读）；超时；bridge 未知异常序列（作废、停 1 小时、保留更长冷却）；限流冷却（保留成果、同会话恢复）；doctor 冷却；认证失败与会话不可用（作废、无限期）；部分作者；协议错误；上一轮读取中被杀；24 小时缺口 |
+| 落盘 | 短写写满；写 0 字节、磁盘满、fsync 失败（作废、检查点不动、无临时残留）；入队后保存前中断再重启（批次仍在且照常推送，检查点未越过）；推送前已保存（第一次发请求时检查点已持久）；整轮放不下（47+2 批）；隔离区水位停读并告警；文件存储用量含隔离与临时文件 |
+| 推送 | 5xx 和网络错误重试成功（每次换 nonce、正文不变）；3 次失败留队，下轮补送；送完后待推数归零；503 不重试；重复 duplicate 和异文 409；错签与篡改 401 且不开库；时间戳过期、nonce 重放、读体过慢 401；48 小时隔离；无效 UTF-8 400；超大包 413 且不开库；构包拆分 |
+| 香港 | 不可用时留队，积压满停读；去重两种顺序（985 或自有读者先到、洛杉矶先到）；冲突归属不改写；备注与标签保留；未关注或停用跳过且不被启用；顶层和嵌套多余字段、错节点、计划外作者、窗口外推文、自报名单不一致都 400，开库 0 次；合法媒体和引用只含已验证字段；写入失败回滚 500 |
+| 关闭 | 洛杉矶缺省关闭时不读状态、不跑 bridge、不联网；缺密钥与缺配置可区分；样例配置可直接解析；香港 6 种未开状态都 503、开库 0 次；环境变量里的密钥不被使用；真实路由在关闭、错签、坏包时都不建库；真实健康快照在三种未齐全配置下都没有卡片；真实代理只放行精确路径 |
 
 全量回归结果见本分支的 COLLAB 行和交卷说明。
+
+## 第 1 轮修复记录（对应 `pm-84-review-r1.md`）
+
+1. **密钥与回退**：
+   - 香港密钥改为两个 Web 槽位的 systemd 凭据，代码不读环境变量。
+   - 补了核验无关进程拿不到密钥的步骤。
+   - 回退改为：先移除 drop-in、`daemon-reload`、重启或切换 Web，确认 503 和卡片消失，再撤密钥；卸载后 `daemon-reload`。
+   - 文档不再承诺 bridge 读不到洛杉矶密钥。
+   - 安装器补了 libexec 和 systemd 目录的组写、他写、ACL 检查，以及复用 `cycle.json` 前的类型、所有者、模式、链接、ACL 和严格解析。
+2. **收件**：
+   - 纯解析与规范化在开库之前。
+   - 读完正文后再核时间窗。
+   - 对原始字节验签，严格 UTF-8。
+   - 嵌套对象只从已验证字段重建。
+   - 窗口作者须在自报名单内。
+3. **归属**：同一事务核对已有推文的作者，冲突的条目隔离计数。改用只写推文与观测的入口，账号的备注和标签保留。
+4. **落盘**：
+   - 写满全部字节，文件和目录都 fsync 后才推进检查点。
+   - 隔离和临时文件计入磁盘水位，到水位停读并告警。
+   - 整轮放不下时整轮作废。
+   - 写盘失败时停 1 小时。
+5. **调度**：
+   - 起点按毫秒保存，严格 ≥900 秒。
+   - bridge 报 `error` 或非限流、非预算的暂停时，整轮作废、停 1 小时，保留更长的冷却。
+   - 读取前落盘 `inFlight`，被杀后下一轮按中断处理。
+   - 恢复单改为先停 timer、等 service 退出。
+6. **合并**：已合入 main 4c37695，协作表两边的记录都保留。
+
+另外修复的非阻塞项：
+- 样例配置改为可直接解析。
+- 「缺密钥」改为单元条件跳过，缺配置时在日志里分项列出。
+- 无作者的心跳不再显示绿色。
+- 心跳改为在送完积压后发送，待推数会刷新。
+- 补了真实代理、完整健康快照、临时库和故障落盘测试。
 
 ---
 
