@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 export const X_OWNED_READER_DEFAULT_USERNAMES = [
@@ -31,6 +32,52 @@ export function normalizeXOwnedUsername(value: unknown): string {
   if (typeof value !== "string") return "";
   const username = value.trim().replace(/^@+/, "");
   return /^[A-Za-z0-9_]{1,15}$/.test(username) ? username.toLowerCase() : "";
+}
+
+type KnownHistoryGap = {
+  username: string;
+  historyGapFromAt: string;
+  historyGapThroughAt: string;
+  acknowledgedOn: string;
+  reason: string;
+};
+
+function isUtcTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 24) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+function parseKnownHistoryGaps(value: unknown): KnownHistoryGap[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((gap): gap is KnownHistoryGap => {
+    if (!gap || typeof gap !== "object" || Array.isArray(gap)) return false;
+    const { username, historyGapFromAt, historyGapThroughAt, acknowledgedOn, reason } = gap;
+    return username !== "" && normalizeXOwnedUsername(username) === username &&
+      isUtcTimestamp(historyGapFromAt) && isUtcTimestamp(historyGapThroughAt) &&
+      historyGapFromAt < historyGapThroughAt &&
+      typeof acknowledgedOn === "string" && isUtcTimestamp(`${acknowledgedOn}T00:00:00.000Z`) &&
+      typeof reason === "string" && reason.trim().length > 0;
+  });
+}
+
+export function loadKnownHistoryGaps(path: string): KnownHistoryGap[] {
+  try {
+    return parseKnownHistoryGaps(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    // An unreadable acknowledgement list must leave every gap eligible for alerts.
+    return [];
+  }
+}
+
+const knownGaps = loadKnownHistoryGaps(resolve(process.cwd(), "config", "x-owned-reader-known-gaps.json"));
+
+export function findKnownHistoryGap(username: string, fromAt?: string | null, throughAt?: string | null) {
+  if (!fromAt || !throughAt) return;
+  const key = normalizeXOwnedUsername(username);
+  if (!key) return;
+  return knownGaps.find(gap => gap.username === key &&
+    gap.historyGapFromAt === fromAt && gap.historyGapThroughAt === throughAt);
 }
 
 function positive(raw: string | undefined, fallback: number) {

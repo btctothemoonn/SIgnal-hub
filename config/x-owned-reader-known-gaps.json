@@ -1,0 +1,30 @@
+[
+  {
+    "username": "semianalysis_",
+    "historyGapFromAt": "2026-10-27T15:10:00.003Z",
+    "historyGapThroughAt": "2026-11-09T12:33:27.177Z",
+    "acknowledgedOn": "2026-12-18",
+    "reason": "已超出 48 小时自动回补范围，确认不补。"
+  },
+  {
+    "username": "ai_9684xtpa",
+    "historyGapFromAt": "2026-10-30T00:51:04.234Z",
+    "historyGapThroughAt": "2026-11-09T12:33:27.177Z",
+    "acknowledgedOn": "2026-12-18",
+    "reason": "已超出 48 小时自动回补范围，确认不补。"
+  },
+  {
+    "username": "kovainvest",
+    "historyGapFromAt": "2026-11-28T06:31:42.236Z",
+    "historyGapThroughAt": "2026-11-28T06:32:49.059Z",
+    "acknowledgedOn": "2026-12-18",
+    "reason": "父帖已删除，且已超出 48 小时自动回补范围，确认不补。"
+  },
+  {
+    "username": "super4defi",
+    "historyGapFromAt": "2026-12-06T06:34:43.322Z",
+    "historyGapThroughAt": "2026-12-06T06:48:18.889Z",
+    "acknowledgedOn": "2026-12-18",
+    "reason": "已超出 48 小时自动回补范围，确认不补。"
+  }
+]
