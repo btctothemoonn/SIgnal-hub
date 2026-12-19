@@ -197,14 +197,17 @@ function TargetHeading({ target }: { target: AlphaSummaryTarget }) {
       </h4>
     );
   }
+  const params = new URLSearchParams({ symbol: target.symbol });
+  if (target.venue === "hyperliquid") params.set("venue", "hyperliquid");
   return (
     <h4 className="break-words text-sm font-semibold text-accent">
       <Link
-        href={`/news?symbol=${encodeURIComponent(target.symbol)}`}
+        href={`/news?${params.toString()}`}
         prefetch={false}
         title={`前往新闻交易查看 ${target.symbol} K 线与下单`}
         data-summary-target-link
         data-summary-target-symbol={target.symbol}
+        data-summary-target-venue={target.venue || undefined}
         className="group inline rounded-sm text-accent underline decoration-accent/55 decoration-dotted underline-offset-4 transition-colors hover:decoration-accent hover:decoration-solid focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-2 focus-visible:ring-offset-panel-strong"
       >
         {target.target}

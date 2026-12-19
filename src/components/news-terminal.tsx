@@ -282,11 +282,13 @@ export type NewsAlertContext = {
 
 export function NewsTerminal({
   initialSymbol,
+  initialVenue,
   initialAlertContext,
   initialStory,
   initialSource,
 }: {
   initialSymbol?: string;
+  initialVenue?: TradeVenue;
   initialAlertContext?: NewsAlertContext;
   /** News id from a push notification (for example an ApeWire flash): opened once on load. */
   initialStory?: string;
@@ -311,9 +313,9 @@ export function NewsTerminal({
   const [sourceSaving, setSourceSaving] = useState(false);
   const [symbol, setSymbol] = useState(initialSymbol ?? "BTC");
   const [symbolDraft, setSymbolDraft] = useState(initialSymbol ?? "BTC");
-  const [venue, setVenue] = useState<TradeVenue>("binance");
+  const [venue, setVenue] = useState<TradeVenue>(initialVenue ?? "binance");
   const [preHydrationVenue] = useState<TradeVenue | null>(() => {
-    if (initialSymbol || typeof document === "undefined") return null;
+    if (initialSymbol || initialVenue || typeof document === "undefined") return null;
     const select = document.querySelector<HTMLSelectElement>(
       '[data-news-terminal] select[aria-label="交易账户"]',
     );
@@ -382,7 +384,7 @@ export function NewsTerminal({
           setSymbol(normalizeNewsSymbol(prefs.symbol));
           setSymbolDraft(normalizeNewsSymbol(prefs.symbol));
         }
-        if (!initialSymbol && (prefs.venue === "binance" || prefs.venue === "hyperliquid"))
+        if (!initialSymbol && !initialVenue && (prefs.venue === "binance" || prefs.venue === "hyperliquid"))
           setVenue(prefs.venue);
         if (typeof prefs.compact === "boolean") setCompact(prefs.compact);
         if (typeof prefs.original === "boolean") setOriginal(prefs.original);
@@ -421,7 +423,7 @@ export function NewsTerminal({
     return () => {
       window.removeEventListener("keydown", focusSearch);
     };
-  }, [initialSymbol]);
+  }, [initialSymbol, initialVenue]);
 
   function savePrefs(patch: Record<string, unknown>) {
     try {

@@ -99,6 +99,12 @@ export function parseNewsMarketSymbol(value: unknown): string | undefined {
   return NEWS_SYMBOL_INPUT.test(symbol) ? symbol : undefined;
 }
 
+export function parseNewsMarketVenue(value: unknown): TradeVenue | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "binance" || normalized === "hyperliquid" ? normalized : undefined;
+}
+
 /** Chart symbol for a position's contract. Keeps the xyz: dex so the stock never turns into a same-named coin. */
 export function newsPositionSymbol(contract: string, venue: TradeVenue): string {
   if (venue === "hyperliquid" && /^xyz:/i.test(contract)) return normalizeNewsSymbol(contract);

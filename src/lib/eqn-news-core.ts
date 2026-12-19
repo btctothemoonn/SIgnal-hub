@@ -44,7 +44,7 @@ export function extractEqnTextCoins(...texts: string[]): string[] {
 }
 
 // Ordinary words (coin, strategy, apple, gold) need instrument or company context.
-const TRADFI_MENTIONS: ReadonlyArray<readonly [string, RegExp]> = [
+export const TRADFI_MENTIONS: ReadonlyArray<readonly [string, RegExp]> = [
   ["NVDA", /英伟达|英偉達|辉达|輝達|\b(?:NVIDIA|NVDA)\b/i],
   ["TSLA", /特斯拉|\b(?:TSLA|Tesla)\b/i],
   ["AAPL", /\bAAPL\b|\bApple\s+(?:Inc\b|shares?\b|stock\b|earnings\b)|(?:苹果|蘋果)(?:公司|股价|股價|股票|财报|財報)/i],
