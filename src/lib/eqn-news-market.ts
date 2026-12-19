@@ -187,6 +187,7 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
   const cache = new Map<string, { expires: number; value: unknown }>();
   const flights = new Map<string, Promise<unknown>>();
   const stale = new Map<string, unknown>();
+  const metadataLoadedAt = new Map<string, number>();
   const recentCandles = new Map<string, NewsCandle[]>();
   const cooldown = { binance: 0, hyperliquid: 0 };
   let queue = Promise.resolve();
@@ -198,7 +199,10 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     if (flights.size >= 24) throw new EqnUpstreamError("Market request capacity reached", 503);
     const flight = fn().then((value) => {
       cache.delete(key); cache.set(key, { expires: now() + ttl, value });
-      if (key.startsWith("metadata:")) stale.set(key, value);
+      if (key.startsWith("metadata:")) {
+        stale.set(key, value);
+        metadataLoadedAt.set(key, now());
+      }
       while (cache.size > 128) cache.delete(cache.keys().next().value!);
       return value;
     }).finally(() => flights.delete(key));
@@ -383,8 +387,22 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     result.fetchedAt = now();
     return result;
   }
+  async function metadataRows(
+    venue: EqnMarketRequest["venue"],
+    { maxAgeMs = 300000, skipColdFetch = false }: { maxAgeMs?: number; skipColdFetch?: boolean } = {},
+  ): Promise<unknown[] | null> {
+    const key = `metadata:${venue}`;
+    const previous = stale.get(key) as { rows: unknown[] } | undefined;
+    if (previous) {
+      if (now() - (metadataLoadedAt.get(key) ?? 0) >= maxAgeMs) metadata(venue).catch(() => {});
+      return previous.rows;
+    }
+    if (skipColdFetch) return null;
+    return (await metadata(venue)).rows;
+  }
   return {
     resolve: async (request: EqnMarketRequest) => (await asset(request)).mapping,
+    metadataRows,
     getCandles,
     async getMarket(request: EqnMarketRequest, view: EqnMarketView = "full"): Promise<NewsMarket> {
       const key = `market:${view}:${request.venue}:${request.symbol}:${request.interval}:${request.assetId ?? ""}:${sgtDayStartMs(now())}`;

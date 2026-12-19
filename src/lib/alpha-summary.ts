@@ -119,6 +119,8 @@ export type AlphaSummaryOpinion = {
 
 export type AlphaSummaryTarget = {
   target: string;
+  /** Resolved market symbol when Binance or Hyperliquid has an active contract (display-only). */
+  symbol?: string;
   opinions: AlphaSummaryOpinion[];
 };
 

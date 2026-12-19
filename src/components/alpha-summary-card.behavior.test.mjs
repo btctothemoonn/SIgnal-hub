@@ -389,3 +389,44 @@ test("clicking an author asks the feed to locate the posts and only opens the li
     globalThis.window = priorWindow;
   }
 });
+
+test("targets with resolved contracts link to /news?symbol= while non-contract targets stay plain text", () => {
+  const value = snapshot();
+  value.summary.stocks = [
+    { target: "NVDA（英伟达）", symbol: "NVDA", opinions: [{ author: "Alice", view: "看好算力需求。" }] },
+    { target: "COHR（Coherent）", symbol: "COHR", opinions: [{ author: "Alice", view: "光模块扩产。" }] },
+    { target: "HOYA", opinions: [{ author: "Bob", view: "日股无合约。" }] },
+    { target: "泡泡玛特", opinions: [{ author: "Bob", view: "港股无合约。" }] },
+  ];
+  value.summary.crypto = [
+    { target: "BTC（比特币）", symbol: "BTC", opinions: [{ author: "Carol", view: "资金流入。" }] },
+    { target: "WLD", symbol: "WLD", opinions: [{ author: "Carol", view: "生态观察。" }] },
+    { target: "Bitget", opinions: [{ author: "Carol", view: "交易所动态。" }] },
+  ];
+
+  const html = markup(value);
+  const stocks = html.match(/<section[^>]*aria-label="股票"[^>]*>([\s\S]*?)<\/section>/)?.[1] ?? "";
+  const crypto = html.match(/<section[^>]*aria-label="币圈"[^>]*>([\s\S]*?)<\/section>/)?.[1] ?? "";
+
+  const assertTargetLink = (section, label, symbol) => {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = section.match(new RegExp(`<h4[^>]*text-accent[^>]*><a([^>]*)>${escaped}`));
+    assert.ok(match, `expected ${label} to render as an accent link`);
+    const attrs = match[1];
+    assert.match(attrs, new RegExp(`href="/news\\?symbol=${symbol}"`));
+    assert.match(attrs, new RegExp(`title="前往新闻交易查看 ${symbol} K 线与下单"`));
+    assert.match(attrs, /data-summary-target-link="true"/);
+    assert.match(attrs, new RegExp(`data-summary-target-symbol="${symbol}"`));
+  };
+
+  assertTargetLink(stocks, "NVDA（英伟达）", "NVDA");
+  assertTargetLink(stocks, "COHR（Coherent）", "COHR");
+  assert.match(stocks, /<h4[^>]*text-accent[^>]*>HOYA<\/h4>/);
+  assert.match(stocks, /<h4[^>]*text-accent[^>]*>泡泡玛特<\/h4>/);
+  assert.doesNotMatch(stocks, /href="\/news\?symbol=HOYA"/);
+
+  assertTargetLink(crypto, "BTC（比特币）", "BTC");
+  assertTargetLink(crypto, "WLD", "WLD");
+  assert.match(crypto, /<h4[^>]*text-accent[^>]*>Bitget<\/h4>/);
+  assert.equal((html.match(/data-summary-target-link="true"/g) ?? []).length, 4);
+});
