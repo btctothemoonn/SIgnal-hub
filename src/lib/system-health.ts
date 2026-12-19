@@ -13,6 +13,7 @@ import {
   getTelegramPipelineSnapshot,
 } from "./telegram-pipeline-store.ts";
 import {
+  getXPipelineDb,
   getXPipelineHealth,
   getXPipelineLatestUpdatedAt,
   getXPipelineSnapshot,
@@ -30,7 +31,8 @@ import { readHoldingMonitorHealth } from "./holding-monitor-store.ts";
 import { HOLDING_NEWS_STALE_MS, holdingNewsSourceError } from "./holding-news-health.ts";
 import { AUTO_UPDATE_UNIT, EQN_NEWS_UNIT } from "./system-health-systemd.ts";
 import { summarizeOpsHealth } from "./system-health-ops.ts";
-import { findKnownHistoryGap, ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
+import { findKnownHistoryGap, getXOwnedReaderConfig, ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
+import { laIngestConfig, readLaHealth, type LaHealthView } from "./x-reader-la-ingest.ts";
 
 type EnvLike = Record<string, string | undefined>;
 type AlphaSummaryAudience = "signals";
@@ -372,6 +374,50 @@ export function summarizeXOwnedReaderCoverage({
   };
 }
 
+/**
+ * 洛杉矶 X 读取器（签名推送）。仅在香港开启 X_READER_LA_INGEST_ENABLED 时出现；关闭时健康页与现在完全一样。
+ * 显示香港最后一次收到推送的时间、洛杉矶自报的冷却/暂停、待推积压和 24 小时入库量；作者与香港自有读者重叠时提示。
+ */
+export function summarizeLaReader(view: LaHealthView, now: Date, ownedAllowlist: readonly string[] = []): SystemHealthItem {
+  const id = "x-reader-la";
+  const label = "X 洛杉矶采集";
+  if (!view.receivedAt || !view.status) {
+    return { id, label, status: "warning", detail: "已开启接收，尚未收到洛杉矶推送", updatedAt: null, stale: true };
+  }
+  const st = view.status;
+  const staleMs = Math.max(3 * st.intervalMs, 90 * 60_000);
+  const stale = isStale(view.receivedAt, now, staleMs);
+  const pause = st.pause;
+  const manual = !!pause && pause.nextRetryAt === null;
+  const cooling = !!pause && !!pause.nextRetryAt && Date.parse(pause.nextRetryAt) > now.getTime();
+  const owned = new Set(ownedAllowlist);
+  const overlap = st.authors.filter(name => owned.has(name)).length;
+  const parts = [
+    `最后推送 ${ageLabel(view.receivedAt, now)}`,
+    manual ? `已停：${pause!.reason}，需运维处理` : cooling ? `冷却中（${pause!.reason}）至 ${shanghaiClock(pause!.nextRetryAt)}` : null,
+    `24h ${view.batches24h} 批 ${view.tweets24h} 条${view.skipped24h ? `（未关注跳过 ${view.skipped24h}）` : ""}`,
+    st.outboxDepth ? `待推 ${st.outboxDepth}` : null,
+    overlap ? `与香港自有读者重叠 ${overlap} 位` : null,
+    stale ? "stale" : null,
+  ].filter(Boolean);
+  return {
+    id, label,
+    status: manual ? "error" : stale || cooling || overlap > 0 || st.outboxDepth > 0 ? "warning" : "ok",
+    detail: parts.join(" · "), updatedAt: view.receivedAt, stale,
+    meta: { lastReadAt: st.lastReadAt, pauseReason: pause?.reason ?? null, nextRetryAt: pause?.nextRetryAt ?? null, outboxDepth: st.outboxDepth, authors: st.authors.length, overlap },
+  };
+}
+
+function laReaderHealthItem(env: EnvLike, now: Date): SystemHealthItem | null {
+  const config = laIngestConfig(env);
+  if (!config.enabled) return null;
+  try {
+    return summarizeLaReader(readLaHealth(getXPipelineDb(), config.node, now.getTime()), now, getXOwnedReaderConfig(env).allowlist);
+  } catch {
+    return healthErrorItem("x-reader-la", "X 洛杉矶采集", "无法读取洛杉矶推送状态");
+  }
+}
+
 async function ownedReaderHealthItem(env: EnvLike, now: Date) {
   if (!isSignalHubServiceEnabled("signal-hub-x-owned-reader", env)) return null;
   try {
@@ -628,6 +674,7 @@ export async function getSystemHealthSnapshot({
   serviceStates?: SystemdServiceState[];
 } = {}): Promise<SystemHealthSnapshot> {
   const ownedReader = await ownedReaderHealthItem(env, now);
+  const laReader = laReaderHealthItem(env, now);
   let marketAlertItems: SystemHealthItem[];
   try {
     const marketHealth = getMarketAlertsStore().readMarketHealth();
@@ -664,6 +711,7 @@ export async function getSystemHealthSnapshot({
     xHealthItem(now, realtime),
     ...(realtime ? [realtime] : []),
     ...(ownedReader ? [ownedReader] : []),
+    ...(laReader ? [laReader] : []),
     summaryHealthItem({ audience: "signals", label: "AI 总结(信号)", env, now }),
     tigerHealthItem(env, now),
     ...marketAlertItems,

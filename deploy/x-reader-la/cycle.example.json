@@ -1,0 +1,13 @@
+{
+  "enabled": false,
+  "node": "la-1",
+  "pushUrl": "https://<香港站点域名>/api/x-reader-la/ingest",
+  "authors": [],
+  "intervalMs": 1800000,
+  "maxRequests": 30,
+  "maxPages": 3,
+  "maxAuthorsPerRound": 10,
+  "initialLookbackMs": 7200000,
+  "sessionDbPath": "/var/lib/xreader-la/accounts.db",
+  "cooldownFilePath": "/var/lib/xreader-la/cooldown.json"
+}

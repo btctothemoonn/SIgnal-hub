@@ -1,0 +1,12 @@
+# 低频：默认每 30 分钟一轮（需与 cycle.json 的 intervalMs 一致；代码另有 15 分钟硬下限）。
+[Unit]
+Description=Signal Hub LA X reader cycle timer
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=30min
+RandomizedDelaySec=120
+Persistent=false
+
+[Install]
+WantedBy=timers.target
