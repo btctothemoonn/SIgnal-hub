@@ -1608,3 +1608,181 @@ test("PM #81 R2: live SSE news chime is never cancelled by a same-tick preview c
   const previewStart = Number(preview.entries[0]?.[2]);
   expect(previewStart).toBeGreaterThanOrEqual(liveStart + 0.68);
 });
+
+for (const sequence of [
+  { label: "100%->0%", steps: [{ delayMs: 70, volume: 100 }, { delayMs: 350, volume: 0 }], newsNo: 98311 },
+  {
+    label: "100%->75%->0%",
+    steps: [
+      { delayMs: 70, volume: 100 },
+      { delayMs: 200, volume: 75 },
+      { delayMs: 350, volume: 0 },
+    ],
+    newsNo: 98312,
+  },
+]) {
+  test(`PM #81 R2 follow-up (${sequence.label}): 0% preview click cancels deferred preview while preserving full news chime`, async ({ page }) => {
+    await page.addInitScript((steps) => {
+      type CaptureRec = {
+        id: number;
+        entries: Array<unknown[]>;
+        sr: number;
+        n: number;
+        first: number;
+        last: number;
+        pk: number;
+        span: number;
+      };
+      const captures: CaptureRec[] = [];
+      const processors: ScriptProcessorNode[] = [];
+      let armed = false;
+      let masters = 0;
+      (window as unknown as { __zeroCancelCaptures?: CaptureRec[] }).__zeroCancelCaptures = captures;
+      (window as unknown as { __zeroCancelProcessors?: ScriptProcessorNode[] }).__zeroCancelProcessors = processors;
+      (window as unknown as { __armZeroCancelTest?: () => void }).__armZeroCancelTest = () => {
+        armed = true;
+      };
+
+      const NativeCtx = window.AudioContext;
+      class CaptureAudioContext extends NativeCtx {
+        createGain(): GainNode {
+          const gain = super.createGain();
+          const origConnect = gain.connect.bind(gain);
+          const entries: Array<unknown[]> = [];
+          const origSet = gain.gain.setValueAtTime.bind(gain.gain);
+          gain.gain.setValueAtTime = (value: number, startTime: number) => {
+            entries.push(["setValueAtTime", value, startTime]);
+            return origSet(value, startTime);
+          };
+          const origLinear = gain.gain.linearRampToValueAtTime.bind(gain.gain);
+          gain.gain.linearRampToValueAtTime = (value: number, endTime: number) => {
+            entries.push(["linearRampToValueAtTime", value, endTime]);
+            return origLinear(value, endTime);
+          };
+          const origCancel = gain.gain.cancelScheduledValues.bind(gain.gain);
+          gain.gain.cancelScheduledValues = (cancelTime: number) => {
+            entries.push(["cancelScheduledValues", cancelTime]);
+            return origCancel(cancelTime);
+          };
+
+          gain.connect = ((dest: unknown) => {
+            const res = (origConnect as (d: unknown) => unknown)(dest);
+            if (armed && dest instanceof DynamicsCompressorNode) {
+              const id = ++masters;
+              const rec: CaptureRec = { id, entries, sr: this.sampleRate, n: 0, first: -1, last: -1, pk: 0, span: 0 };
+              captures.push(rec);
+              const monitor = this.createScriptProcessor(2048, 1, 1);
+              processors.push(monitor);
+              monitor.onaudioprocess = (ev) => {
+                const data = ev.inputBuffer.getChannelData(0);
+                for (let i = 0; i < data.length; i += 1) {
+                  const mag = Math.abs(data[i]);
+                  if (mag > rec.pk) rec.pk = mag;
+                  if (mag > 0.0001) {
+                    if (rec.first === -1) rec.first = rec.n;
+                    rec.last = rec.n;
+                  }
+                  rec.n += 1;
+                }
+                rec.span = rec.first >= 0 ? (rec.last - rec.first) / rec.sr : 0;
+              };
+              origConnect(monitor);
+              monitor.connect(this.destination);
+
+              if (id === 1) {
+                const btn = Array.from(document.querySelectorAll("button")).find(
+                  (el) => el.textContent?.trim() === "试听提示音",
+                );
+                const slider = document.querySelector<HTMLInputElement>("input.news-sound-volume-slider");
+                const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+                for (const step of steps) {
+                  setTimeout(() => {
+                    if (slider && setVal) {
+                      setVal.call(slider, String(step.volume));
+                      slider.dispatchEvent(new Event("input", { bubbles: true }));
+                      slider.dispatchEvent(new Event("change", { bubbles: true }));
+                    }
+                    queueMicrotask(() => btn?.click());
+                  }, step.delayMs);
+                }
+              }
+            }
+            return res;
+          }) as typeof gain.connect;
+          return gain;
+        }
+      }
+      Object.defineProperty(window, "AudioContext", {
+        configurable: true,
+        writable: true,
+        value: CaptureAudioContext,
+      });
+    }, sequence.steps);
+
+    await login(page, "/settings");
+    await page.evaluate(
+      ({ prefsKey, playedKey, stateKey }) => {
+        localStorage.setItem(
+          prefsKey,
+          JSON.stringify({ enabled: true, volume: 100, channels: ["main"], sources: [] }),
+        );
+        localStorage.removeItem(playedKey);
+        localStorage.removeItem(stateKey);
+      },
+      { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
+    );
+
+    await page.goto("/settings");
+    await page.getByRole("button", { name: "重要通知", exact: true }).click();
+    const card = page.locator('[data-news-sound-settings="card"]');
+    await card.getByRole("button", { name: "试听提示音" }).click();
+    await page.waitForTimeout(900);
+
+    await page.evaluate(() => {
+      (window as unknown as { __armZeroCancelTest?: () => void }).__armZeroCancelTest?.();
+    });
+
+    const store = openTestNewsStore();
+    try {
+      const now = Date.now();
+      store.upsert(
+        normalizeEqnNews(
+          {
+            no: sequence.newsNo,
+            time: now,
+            source: "BWENEWS",
+            channels: ["main"],
+            zh: `Deferred preview zero-cancel ${sequence.newsNo}`,
+          },
+          "mcp",
+          now,
+        )!,
+      );
+    } finally {
+      store.close();
+    }
+
+    await expect
+      .poll(async () => page.evaluate((k) => localStorage.getItem(k) || "", NEWS_SOUND_PLAYED_KEY), {
+        timeout: 10_000,
+      })
+      .toContain(String(sequence.newsNo));
+    await page.waitForTimeout(1_500);
+
+    await expect(card.getByRole("slider", { name: "提示音音量" })).toHaveValue("0");
+    await expect(card).toContainText("当前音量为 0%（静音）");
+
+    const captures = await page.evaluate(
+      () =>
+        (window as unknown as {
+          __zeroCancelCaptures?: Array<{ id: number; entries: Array<unknown[]>; pk: number; span: number }>;
+        }).__zeroCancelCaptures ?? [],
+    );
+    expect(captures.length).toBe(2);
+    const [live, deferredPreview] = captures;
+    expect(live.entries.length).toBe(1);
+    expect(live.pk).toBeGreaterThan(0.4);
+    expect(live.span).toBeGreaterThan(0.65);
+    expect(deferredPreview.pk).toBe(0);
+  });
+}

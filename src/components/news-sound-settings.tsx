@@ -1,6 +1,6 @@
 "use client";
 
-import { type CSSProperties, useEffect, useId, useMemo, useState } from "react";
+import { type CSSProperties, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Bell, BellOff, Search, Volume1, Volume2, VolumeX, X } from "lucide-react";
 import {
   countSelectedNewsSoundRules,
@@ -46,6 +46,16 @@ export function NewsSoundSettings({
   const [fetchedSources, setFetchedSources] = useState<NewsSourceSummary[]>([]);
   const [sourceQuery, setSourceQuery] = useState("");
   const [testNotice, setTestNotice] = useState<string | null>(null);
+  const testNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (testNoticeTimerRef.current !== null) {
+        window.clearTimeout(testNoticeTimerRef.current);
+        testNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (suppliedSources) return;
@@ -118,15 +128,19 @@ export function NewsSoundSettings({
   const active = hasActiveNewsSoundRules(prefs);
 
   const handleTest = async () => {
-    if (prefs.volume <= 0) {
-      await unlockNewsSoundAudio();
-      setTestNotice("当前音量为 0%（静音），调高滑块即可试听");
-      window.setTimeout(() => setTestNotice(null), 2_000);
-      return;
-    }
     const ok = await testPlayNewsSound();
-    setTestNotice(ok ? `已按 ${prefs.volume}% 音量播放提示音` : "当前浏览器未能播放提示音");
-    window.setTimeout(() => setTestNotice(null), 2_000);
+    if (prefs.volume <= 0) {
+      setTestNotice("当前音量为 0%（静音），调高滑块即可试听");
+    } else {
+      setTestNotice(ok ? `已按 ${prefs.volume}% 音量播放提示音` : "当前浏览器未能播放提示音");
+    }
+    if (testNoticeTimerRef.current !== null) {
+      window.clearTimeout(testNoticeTimerRef.current);
+    }
+    testNoticeTimerRef.current = window.setTimeout(() => {
+      testNoticeTimerRef.current = null;
+      setTestNotice(null);
+    }, 2_000);
   };
 
   const containerClass =
