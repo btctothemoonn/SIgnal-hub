@@ -225,10 +225,64 @@ test("resolveSummaryTargetMarket isolates stocks (TradFi xyz:) from same-named c
   assert.deepEqual(resolveSummaryTargetMarket("STX", "crypto", coinOnly), { symbol: "STX", venue: "binance" });
 
   // English primary names resolve cleanly on Binance TradFi without leaking into crypto.
-  for (const label of ["Alphabet（谷歌）", "Alphabet（Google）", "谷歌（Alphabet）", "Google（Alphabet）", "Alphabet", "ALPHABET"]) {
+  for (const label of ["Alphabet（谷歌）", "Alphabet（Google）", "谷歌（Alphabet）", "Google（Alphabet）", "Alphabet", "ALPHABET", "ALPHABET（谷歌）", "ALPHABET（Google）", "ALPHABET（GOOGL）"]) {
     assert.deepEqual(resolveSummaryTargetMarket(label, "stocks", both), { symbol: "xyz:GOOGL", venue: "binance" }, label);
   }
   assert.equal(resolveSummaryTargetMarket("Alphabet（谷歌）", "crypto", both), null);
+
+  // Explicit parenthetical code takes precedence over all-caps/mixed-case company aliases and never falls back across share classes.
+  for (const label of ["ALPHABET（GOOG）", "Alphabet（GOOG）", "alphabet（GOOG）", "GOOGLE（GOOG）", "GOOG（ALPHABET）", "ALPHABET（xyz:goog）"]) {
+    assert.deepEqual(extractSummaryTargetCandidates(label, "stocks"), ["xyz:GOOG"], label);
+    assert.equal(resolveSummaryTargetMarket(label, "stocks", both), null, `${label} must stay plain text when GOOG has no contract`);
+  }
+  const withGoog = {
+    binance: [
+      ...BINANCE_METADATA,
+      { symbol: "GOOGUSDT", baseAsset: "GOOG", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+    ],
+    hyperliquid: HYPERLIQUID_ALL,
+  };
+  for (const label of ["ALPHABET（GOOG）", "Alphabet（GOOG）", "alphabet（GOOG）", "GOOGLE（GOOG）", "GOOG（ALPHABET）"]) {
+    assert.deepEqual(resolveSummaryTargetMarket(label, "stocks", withGoog), { symbol: "xyz:GOOG", venue: "binance" }, label);
+  }
+  assert.deepEqual(resolveSummaryTargetMarket("NVDA（NVIDIA）", "stocks", both), { symbol: "xyz:NVDA", venue: "binance" });
+  assert.deepEqual(resolveSummaryTargetMarket("NVIDIA（NVDA）", "stocks", both), { symbol: "xyz:NVDA", venue: "binance" });
+
+  // Dot/hyphen share-class tickers stay pinned to the specified class and never fall back to another share class.
+  for (const label of [
+    "Berkshire Hathaway（BRK.A）",
+    "Berkshire Hathaway（BRK-A）",
+    "Berkshire Hathaway（brk.a）",
+    "Berkshire Hathaway（Brk-a）",
+    "BERKSHIRE HATHAWAY（BRK.A）",
+    "BERKSHIRE（BRK.A）",
+    "BERKSHIRE（BRK-A）",
+    "伯克希尔（BRK.A）",
+    "伯克希尔（BRK-A）",
+    "BRK.A",
+    "BRK-A",
+    "BRK.A（伯克希尔 A）",
+    "xyz:BRK.A",
+  ]) {
+    assert.deepEqual(extractSummaryTargetCandidates(label, "stocks"), ["xyz:BRKA"], label);
+    assert.equal(resolveSummaryTargetMarket(label, "stocks", both), null, `${label} must not fall back to BRKB`);
+  }
+  for (const label of [
+    "Berkshire Hathaway（BRK.B）",
+    "Berkshire Hathaway（BRK-B）",
+    "Berkshire Hathaway（brk.b）",
+    "BERKSHIRE（BRK.B）",
+    "伯克希尔（BRK.B）",
+    "BRK.B",
+    "BRK-B",
+    "BRK.B（伯克希尔 B）",
+  ]) {
+    assert.deepEqual(extractSummaryTargetCandidates(label, "stocks"), ["xyz:BRKB"], label);
+    assert.deepEqual(resolveSummaryTargetMarket(label, "stocks", both), { symbol: "xyz:BRKB", venue: "binance" }, label);
+  }
+  assert.equal(resolveSummaryTargetMarket("Berkshire Hathaway（BRK.A）", "crypto", both), null);
+  assert.equal(resolveSummaryTargetMarket("BRK.A", "crypto", both), null);
+
   assert.deepEqual(resolveSummaryTargetMarket("Meta Platforms", "stocks", both), { symbol: "xyz:META", venue: "binance" });
   assert.deepEqual(resolveSummaryTargetMarket("Berkshire Hathaway（伯克希尔）", "stocks", both), { symbol: "xyz:BRKB", venue: "binance" });
   assert.deepEqual(resolveSummaryTargetMarket("Johnson & Johnson（强生）", "stocks", both), { symbol: "xyz:JNJ", venue: "binance" });

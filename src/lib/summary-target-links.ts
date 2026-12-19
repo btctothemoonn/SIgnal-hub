@@ -13,6 +13,7 @@ import { newsPositionSymbol, normalizeNewsSymbol, parseNewsMarketSymbol } from "
 
 const PAIR_SUFFIX = /(?:\s*[/／]\s*|-)?(?:USDT|USDC)$/;
 const ASCII_TICKER = /^[A-Z0-9]{1,20}$/;
+const SHARE_CLASS_TICKER = /^([A-Za-z]{2,5})[.-]([A-Za-z])$/;
 const HL_SCALED_TICKER = /^k[A-Z][A-Z0-9]{0,19}$/;
 const BINANCE_SCALED_TICKER = /^1000([A-Z][A-Z0-9]{0,15})$/;
 const HAN_ONLY = /^[\p{Script=Han}]{1,12}$/u;
@@ -145,6 +146,14 @@ function fullMatch(text: string, pattern: RegExp): boolean {
   return Boolean(match && match[0].trim().length === text.length);
 }
 
+function parseShareClassTicker(raw: string): string | null {
+  const match = raw.match(SHARE_CLASS_TICKER);
+  if (!match) return null;
+  const prefix = match[1].toUpperCase();
+  if (TICKER_STOPWORDS.has(prefix)) return null;
+  return `${prefix}${match[2].toUpperCase()}`;
+}
+
 function parseExplicitTicker(raw: string, section: SummaryTargetSection): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -157,6 +166,8 @@ function parseExplicitTicker(raw: string, section: SummaryTargetSection): string
     const inner = normalized.slice(4);
     const commodity = COMMODITY_NAME_INDEX.get(inner.toLowerCase());
     if (commodity) return `xyz:${commodity}`;
+    const shareClass = parseShareClassTicker(inner);
+    if (shareClass) return `xyz:${shareClass}`;
     if (!ASCII_TICKER.test(inner) || !/[A-Z]/.test(inner) || TICKER_STOPWORDS.has(inner)) return null;
     return parseNewsMarketSymbol(normalized) ?? null;
   }
@@ -174,6 +185,12 @@ function parseExplicitTicker(raw: string, section: SummaryTargetSection): string
   // Explicit quote-suffixed Han perpetual (e.g. 龙虾USDT) in crypto.
   if (section === "crypto" && hadQuoteSuffix && HAN_ONLY.test(base)) {
     return parseNewsMarketSymbol(base) ?? null;
+  }
+
+  // Share-class equity tickers with dot or hyphen (e.g. BRK.A, BRK-A, BRK.B) stay pinned to that exact class.
+  if (section === "stocks") {
+    const shareClass = parseShareClassTicker(base);
+    if (shareClass) return `xyz:${shareClass}`;
   }
 
   if (!ASCII_TICKER.test(base) || !/[A-Z]/.test(base)) return null;
@@ -248,6 +265,11 @@ function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCa
   return { candidates: out, failOnAmbiguous: false };
 }
 
+function isAliasOnlyToken(text: string, ticker: string, section: SummaryTargetSection): boolean {
+  const aliases = extractAliasSpec(text, section).candidates;
+  return aliases.length > 0 && !aliases.includes(ticker);
+}
+
 function extractSummaryTargetSpec(target: string, section: SummaryTargetSection): TargetCandidateSpec {
   const raw = target.trim();
   if (!raw) return { candidates: [], failOnAmbiguous: false };
@@ -267,26 +289,36 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
   };
 
   const headTicker = parseExplicitTicker(head, section);
+  const noteTicker = note ? parseExplicitTicker(note, section) : null;
+
+  // Reject multi-target / sector headings before inspecting parenthetical notes (e.g. "英伟达供应链（NVDA）").
+  if (!headTicker && MULTI_OR_SECTOR_HEADING.test(head) && !(section === "stocks" && isExactWatchlistName(head))) {
+    return { candidates: [], failOnAmbiguous: false };
+  }
+
+  // When parentheses carry a concrete ticker (e.g. "ALPHABET（GOOG）", "Berkshire Hathaway（BRK.A）",
+  // "三星电子（SAMSUNGEM）"), honor that exact code whenever the prefix is a company name/alias
+  // instead of falling back to another share class or alias.
+  if (
+    noteTicker &&
+    !isAliasOnlyToken(note, noteTicker, section) &&
+    (!headTicker || isAliasOnlyToken(head, headTicker, section))
+  ) {
+    add(noteTicker);
+    return { candidates: out, failOnAmbiguous: false };
+  }
+
   if (headTicker) {
     add(headTicker);
-    // Keep alias fallbacks for all-caps company/coin names like "NVIDIA", "TSMC", "BITCOIN".
+    // Keep alias fallbacks for all-caps company/coin names like "NVIDIA", "TSMC", "BITCOIN", "ALPHABET".
     for (const alias of extractAliasSpec(head, section).candidates) add(alias);
     return { candidates: out, failOnAmbiguous: false };
   }
 
-  if (MULTI_OR_SECTOR_HEADING.test(head) && !(section === "stocks" && isExactWatchlistName(head))) {
-    return { candidates: [], failOnAmbiguous: false };
-  }
-
-  // When parentheses carry an explicit ticker (e.g. "三星电子（SAMSUNGEM）", "英伟达（NVDA）"),
-  // honor that explicit code instead of falling back to a different stock under the same Chinese label.
-  if (note) {
-    const noteTicker = parseExplicitTicker(note, section);
-    if (noteTicker) {
-      add(noteTicker);
-      for (const alias of extractAliasSpec(note, section).candidates) add(alias);
-      return { candidates: out, failOnAmbiguous: false };
-    }
+  if (noteTicker) {
+    add(noteTicker);
+    for (const alias of extractAliasSpec(note, section).candidates) add(alias);
+    return { candidates: out, failOnAmbiguous: false };
   }
 
   return extractAliasSpec(head, section);

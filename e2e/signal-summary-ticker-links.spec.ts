@@ -42,6 +42,8 @@ const rawCachedSnapshot: AlphaSummarySnapshot = {
       { target: "Alphabet（谷歌）", opinions: [{ author: "云厂商观察", view: "TPU 产能继续扩张。" }] },
       { target: "Alphabet（Google）", opinions: [{ author: "AI 搜索笔记", view: "Gemini 商业化加速。" }] },
       { target: "谷歌（Alphabet）", opinions: [{ author: "广告追踪", view: "搜索广告增速稳健。" }] },
+      { target: "ALPHABET（GOOG）", opinions: [{ author: "股类核对", view: "C 类股无合约时不应跳 GOOGL。" }] },
+      { target: "Berkshire Hathaway（BRK.A）", opinions: [{ author: "股类核对", view: "A 类股无合约时不应跳 BRKB。" }] },
       { target: "COHR（Coherent）", opinions: [{ author: "光通信笔记", view: "800G/1.6T 交付节奏加快。" }] },
       { target: "希捷", opinions: [{ author: "存储追踪", view: "硬盘周期景气。" }] },
       { target: "三星电子（SAMSUNGEM）", opinions: [{ author: "元件观察", view: "MLCC 需求回升。" }] },
@@ -67,6 +69,7 @@ const BINANCE_SYMBOLS = [
   { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "GOOGLUSDT", baseAsset: "GOOGL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "BRKBUSDT", baseAsset: "BRKB", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SAMSUNGUSDT", baseAsset: "SAMSUNG", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SAMSUNGEMUSDT", baseAsset: "SAMSUNGEM", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
 ];
@@ -207,6 +210,8 @@ for (const viewport of [
 
     // Non-contract targets and partial mentions remain plain text with 0 links.
     for (const [section, label] of [
+      [stocks, "ALPHABET（GOOG）"],
+      [stocks, "Berkshire Hathaway（BRK.A）"],
       [stocks, "英伟达供应商"],
       [stocks, "英伟达 2x"],
       [stocks, "HOYA"],
@@ -238,7 +243,7 @@ for (const viewport of [
     await expect(venueSelect).toHaveValue("hyperliquid");
     await expect(terminal).toContainText("xyz:STX");
     await expect(terminal).not.toContainText("币安暂无");
-    expect(candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:STX")).toBe(true);
+    await expect.poll(() => candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:STX")).toBe(true);
     expect(candleRequests.some((req) => req.venue === "binance" && req.pair === "STXUSDT")).toBe(false);
 
     // Manual venue switch must stick and never be overwritten back to URL venue.
@@ -255,7 +260,7 @@ for (const viewport of [
     await expect(page).toHaveURL(/\/news\?symbol=STX$/);
     await expect(venueSelect).toHaveValue("binance");
     await expect(terminal).toContainText("STXUSDT");
-    expect(candleRequests.some((req) => req.venue === "binance" && req.pair === "STXUSDT")).toBe(true);
+    await expect.poll(() => candleRequests.some((req) => req.venue === "binance" && req.pair === "STXUSDT")).toBe(true);
 
     // 3) Go back and click "COHR（Coherent）" (HL-only stock) -> must open Hyperliquid xyz:COHR!
     await page.goto("/");
@@ -268,7 +273,7 @@ for (const viewport of [
     await expect(venueSelect).toHaveValue("hyperliquid");
     await expect(terminal).toContainText("xyz:COHR");
     await expect(terminal).not.toContainText("币安暂无");
-    expect(candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:COHR")).toBe(true);
+    await expect.poll(() => candleRequests.some((req) => req.venue === "hyperliquid" && req.pair === "xyz:COHR")).toBe(true);
 
     expect(errors).toEqual([]);
   });
