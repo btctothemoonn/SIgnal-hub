@@ -10,11 +10,18 @@ import {
 const BINANCE_METADATA = [
   { symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "ETHUSDT", baseAsset: "ETH", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "SOLUSDT", baseAsset: "SOL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "DOGEUSDT", baseAsset: "DOGE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "MEMEUSDT", baseAsset: "MEME", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "GASUSDT", baseAsset: "GAS", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
+  { symbol: "PEOPLEUSDT", baseAsset: "PEOPLE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "WLDUSDT", baseAsset: "WLD", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "STXUSDT", baseAsset: "STX", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "1000PEPEUSDT", baseAsset: "1000PEPE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "TSLAUSDT", baseAsset: "TSLA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "ONUSDT", baseAsset: "ON", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "GOOGLUSDT", baseAsset: "GOOGL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "AAPLUSDT", baseAsset: "AAPL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "BABAUSDT", baseAsset: "BABA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
@@ -291,7 +298,26 @@ test("resolveSummaryTargetMarket isolates stocks (TradFi xyz:) from same-named c
   assert.equal(resolveSummaryTargetMarket("泡泡玛特（9992.HK）", "stocks", both), null);
   assert.deepEqual(resolveSummaryTargetMarket("比特币（spot）", "crypto", both), { symbol: "BTC", venue: "binance" });
 
-  // If a parenthetical code matches a live contract (even outside static watchlist), it overrides the prefix.
+  // Lowercase/mixed-case parenthetical words never hijack company/coin names even when a same-named live contract exists.
+  for (const [label, section, expectedSymbol] of [
+    ["狗狗币（meme）", "crypto", "DOGE"],
+    ["狗狗币（Meme）", "crypto", "DOGE"],
+    ["Solana（meme）", "crypto", "SOL"],
+    ["以太坊（gas）", "crypto", "ETH"],
+    ["以太坊（Gas）", "crypto", "ETH"],
+    ["比特币（people）", "crypto", "BTC"],
+    ["特斯拉（on）", "stocks", "xyz:TSLA"],
+    ["特斯拉（On）", "stocks", "xyz:TSLA"],
+    ["苹果（on）", "stocks", "xyz:AAPL"],
+  ]) {
+    assert.deepEqual(
+      resolveSummaryTargetMarket(label, section, both),
+      { symbol: expectedSymbol, venue: "binance" },
+      `${label} must resolve to company/coin name, not lowercase parenthetical word`,
+    );
+  }
+
+  // Only original UPPERCASE parenthetical codes match live contracts outside the static watchlist; lowercase/mixed-case do not.
   const withNewListing = {
     binance: [
       ...BINANCE_METADATA,
@@ -299,7 +325,9 @@ test("resolveSummaryTargetMarket isolates stocks (TradFi xyz:) from same-named c
     ],
     hyperliquid: HYPERLIQUID_ALL,
   };
-  assert.deepEqual(resolveSummaryTargetMarket("英伟达（newipo）", "stocks", withNewListing), { symbol: "xyz:NEWIPO", venue: "binance" });
+  assert.deepEqual(resolveSummaryTargetMarket("英伟达（NEWIPO）", "stocks", withNewListing), { symbol: "xyz:NEWIPO", venue: "binance" });
+  assert.deepEqual(resolveSummaryTargetMarket("英伟达（newipo）", "stocks", withNewListing), { symbol: "xyz:NVDA", venue: "binance" });
+  assert.deepEqual(resolveSummaryTargetMarket("英伟达（NewIpo）", "stocks", withNewListing), { symbol: "xyz:NVDA", venue: "binance" });
 
   // Existing crypto behavior for "希捷（stx）" stays untouched.
   assert.deepEqual(resolveSummaryTargetMarket("希捷（stx）", "crypto", both), { symbol: "STX", venue: "binance" });

@@ -338,13 +338,15 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
     return { candidates: [], failOnAmbiguous: false };
   }
 
-  const noteTicker = note ? parseExplicitTicker(note, section, { caseInsensitive: true }) : null;
+  const strictNoteTicker = note ? parseExplicitTicker(note, section) : null;
+  const noteTicker = strictNoteTicker ?? (note ? parseExplicitTicker(note, section, { caseInsensitive: true }) : null);
   const noteIsConcreteCode = Boolean(noteTicker && !isAliasOnlyToken(note, noteTicker, section));
   const headIsNameOrAlias = !headTicker || isAliasOnlyToken(head, headTicker, section);
 
-  // Company name comes first; parenthetical codes override only when they are known codes
-  // (watchlist / known share-class / explicit xyz: / live contract), while local exchange codes
-  // (000660.KS, 2330.TW, 9988.HK, GOOG.L) and ordinary words (nasdaq, adr, Earnings) fall back to the company name.
+  // Company name comes first; parenthetical codes override only when they are statically known
+  // (watchlist / known share-class / explicit xyz:, case-insensitive) or written in original uppercase
+  // (matching a live contract). Lowercase/mixed-case non-static words (meme, gas, people, on, nasdaq,
+  // adr, Earnings) and local exchange codes (000660.KS, 2330.TW, 9988.HK, GOOG.L) fall back to the company/coin name.
   if (noteIsConcreteCode && noteTicker && headIsNameOrAlias) {
     if (isKnownStaticTicker(note, noteTicker, section)) {
       add(noteTicker);
@@ -363,7 +365,7 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
       add(noteTicker);
       return { candidates: out, failOnAmbiguous: false };
     }
-    return { ...fallbackSpec, softNoteCandidate: noteTicker };
+    return strictNoteTicker ? { ...fallbackSpec, softNoteCandidate: strictNoteTicker } : fallbackSpec;
   }
 
   if (headTicker) {
@@ -373,7 +375,6 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
     return { candidates: out, failOnAmbiguous: false };
   }
 
-  const strictNoteTicker = note ? parseExplicitTicker(note, section) : null;
   if (strictNoteTicker) {
     add(strictNoteTicker);
     for (const alias of extractAliasSpec(note, section).candidates) add(alias);
