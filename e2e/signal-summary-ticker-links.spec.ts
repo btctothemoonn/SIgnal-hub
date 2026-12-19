@@ -43,6 +43,10 @@ const rawCachedSnapshot: AlphaSummarySnapshot = {
       { target: "Alphabet（Google）", opinions: [{ author: "AI 搜索笔记", view: "Gemini 商业化加速。" }] },
       { target: "谷歌（Alphabet）", opinions: [{ author: "广告追踪", view: "搜索广告增速稳健。" }] },
       { target: "ALPHABET（GOOG）", opinions: [{ author: "股类核对", view: "C 类股无合约时不应跳 GOOGL。" }] },
+      { target: "ALPHABET（goog）", opinions: [{ author: "股类核对", view: "小写括号代码无合约时不应跳 GOOGL。" }] },
+      { target: "Alphabet（GooG）", opinions: [{ author: "股类核对", view: "混写括号代码无合约时不应跳 GOOGL。" }] },
+      { target: "GOOG.L", opinions: [{ author: "股类核对", view: "带交易所后缀代码不应折叠为 GOOGL。" }] },
+      { target: "xyz:GOOG.L", opinions: [{ author: "股类核对", view: "带前缀的未知带点代码不应折叠为 GOOGL。" }] },
       { target: "Berkshire Hathaway（BRK.A）", opinions: [{ author: "股类核对", view: "A 类股无合约时不应跳 BRKB。" }] },
       { target: "COHR（Coherent）", opinions: [{ author: "光通信笔记", view: "800G/1.6T 交付节奏加快。" }] },
       { target: "希捷", opinions: [{ author: "存储追踪", view: "硬盘周期景气。" }] },
@@ -211,6 +215,10 @@ for (const viewport of [
     // Non-contract targets and partial mentions remain plain text with 0 links.
     for (const [section, label] of [
       [stocks, "ALPHABET（GOOG）"],
+      [stocks, "ALPHABET（goog）"],
+      [stocks, "Alphabet（GooG）"],
+      [stocks, "GOOG.L"],
+      [stocks, "xyz:GOOG.L"],
       [stocks, "Berkshire Hathaway（BRK.A）"],
       [stocks, "英伟达供应商"],
       [stocks, "英伟达 2x"],

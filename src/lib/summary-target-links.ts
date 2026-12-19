@@ -13,7 +13,10 @@ import { newsPositionSymbol, normalizeNewsSymbol, parseNewsMarketSymbol } from "
 
 const PAIR_SUFFIX = /(?:\s*[/／]\s*|-)?(?:USDT|USDC)$/;
 const ASCII_TICKER = /^[A-Z0-9]{1,20}$/;
-const SHARE_CLASS_TICKER = /^([A-Za-z]{2,5})[.-]([A-Za-z])$/;
+const ASCII_TICKER_CI = /^[A-Za-z0-9]{1,20}$/;
+const KNOWN_SHARE_CLASS_ROOTS = new Set(["BRK", "BF", "LEN", "HEI", "MOG", "CWEN", "UHAL"]);
+const SHARE_CLASS_TICKER = /^([A-Za-z]{2,5})[.-]([ABab])$/;
+const DOTTED_LISTING_CODE = /^(?:xyz:)?[A-Za-z0-9]{1,10}\.[A-Za-z]{1,4}$/i;
 const HL_SCALED_TICKER = /^k[A-Z][A-Z0-9]{0,19}$/;
 const BINANCE_SCALED_TICKER = /^1000([A-Z][A-Z0-9]{0,15})$/;
 const HAN_ONLY = /^[\p{Script=Han}]{1,12}$/u;
@@ -150,11 +153,15 @@ function parseShareClassTicker(raw: string): string | null {
   const match = raw.match(SHARE_CLASS_TICKER);
   if (!match) return null;
   const prefix = match[1].toUpperCase();
-  if (TICKER_STOPWORDS.has(prefix)) return null;
+  if (!KNOWN_SHARE_CLASS_ROOTS.has(prefix) || TICKER_STOPWORDS.has(prefix)) return null;
   return `${prefix}${match[2].toUpperCase()}`;
 }
 
-function parseExplicitTicker(raw: string, section: SummaryTargetSection): string | null {
+function parseExplicitTicker(
+  raw: string,
+  section: SummaryTargetSection,
+  { caseInsensitive = false }: { caseInsensitive?: boolean } = {},
+): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const noDollar = trimmed.startsWith("$") ? trimmed.slice(1).trim() : trimmed;
@@ -187,14 +194,17 @@ function parseExplicitTicker(raw: string, section: SummaryTargetSection): string
     return parseNewsMarketSymbol(base) ?? null;
   }
 
-  // Share-class equity tickers with dot or hyphen (e.g. BRK.A, BRK-A, BRK.B) stay pinned to that exact class.
+  // Only known multi-class equity tickers (e.g. BRK.A, BRK-A, BRK.B) strip dot/hyphen separators;
+  // other dotted exchange-suffix codes (e.g. GOOG.L) stay unlinked without an exact match.
   if (section === "stocks") {
     const shareClass = parseShareClassTicker(base);
     if (shareClass) return `xyz:${shareClass}`;
   }
 
-  if (!ASCII_TICKER.test(base) || !/[A-Z]/.test(base)) return null;
-  const canonical = section === "crypto" ? base.replace(BINANCE_SCALED_TICKER, "$1") : base;
+  const normalizedBase = caseInsensitive ? base.toUpperCase() : base;
+  const pattern = caseInsensitive ? ASCII_TICKER_CI : ASCII_TICKER;
+  if (!pattern.test(base) || !/[A-Z]/.test(normalizedBase)) return null;
+  const canonical = section === "crypto" ? normalizedBase.replace(BINANCE_SCALED_TICKER, "$1") : normalizedBase;
   if (TICKER_STOPWORDS.has(canonical)) return null;
   return section === "stocks" ? `xyz:${canonical}` : canonical;
 }
@@ -289,16 +299,22 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
   };
 
   const headTicker = parseExplicitTicker(head, section);
-  const noteTicker = note ? parseExplicitTicker(note, section) : null;
+  const noteTicker = note ? parseExplicitTicker(note, section, { caseInsensitive: true }) : null;
 
   // Reject multi-target / sector headings before inspecting parenthetical notes (e.g. "英伟达供应链（NVDA）").
   if (!headTicker && MULTI_OR_SECTOR_HEADING.test(head) && !(section === "stocks" && isExactWatchlistName(head))) {
     return { candidates: [], failOnAmbiguous: false };
   }
 
-  // When parentheses carry a concrete ticker (e.g. "ALPHABET（GOOG）", "Berkshire Hathaway（BRK.A）",
-  // "三星电子（SAMSUNGEM）"), honor that exact code whenever the prefix is a company name/alias
-  // instead of falling back to another share class or alias.
+  // Dotted exchange-suffix codes inside parentheses (e.g. "Alphabet（GOOG.L）", "泡泡玛特（9992.HK）")
+  // must stay plain text instead of falling back to a different listing via the prefix alias.
+  if (note && !noteTicker && DOTTED_LISTING_CODE.test(note) && (!headTicker || isAliasOnlyToken(head, headTicker, section))) {
+    return { candidates: [], failOnAmbiguous: false };
+  }
+
+  // When parentheses carry a concrete ticker (case-insensitive, e.g. "ALPHABET（goog）", "Alphabet（GooG）",
+  // "Berkshire Hathaway（BRK.A）", "三星电子（SAMSUNGEM）"), honor that exact code whenever the prefix
+  // is a company name/alias instead of falling back to another share class or alias.
   if (
     noteTicker &&
     !isAliasOnlyToken(note, noteTicker, section) &&
@@ -315,8 +331,9 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
     return { candidates: out, failOnAmbiguous: false };
   }
 
-  if (noteTicker) {
-    add(noteTicker);
+  const strictNoteTicker = note ? parseExplicitTicker(note, section) : null;
+  if (strictNoteTicker) {
+    add(strictNoteTicker);
     for (const alias of extractAliasSpec(note, section).candidates) add(alias);
     return { candidates: out, failOnAmbiguous: false };
   }

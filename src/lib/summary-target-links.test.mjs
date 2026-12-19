@@ -230,8 +230,18 @@ test("resolveSummaryTargetMarket isolates stocks (TradFi xyz:) from same-named c
   }
   assert.equal(resolveSummaryTargetMarket("Alphabet（谷歌）", "crypto", both), null);
 
-  // Explicit parenthetical code takes precedence over all-caps/mixed-case company aliases and never falls back across share classes.
-  for (const label of ["ALPHABET（GOOG）", "Alphabet（GOOG）", "alphabet（GOOG）", "GOOGLE（GOOG）", "GOOG（ALPHABET）", "ALPHABET（xyz:goog）"]) {
+  // Explicit parenthetical code takes precedence (case-insensitively) over company aliases and never falls back across share classes.
+  const googCaseVariants = [
+    "ALPHABET（GOOG）",
+    "Alphabet（GOOG）",
+    "alphabet（GOOG）",
+    "ALPHABET（goog）",
+    "Alphabet（GooG）",
+    "GOOGLE（GOOG）",
+    "GOOG（ALPHABET）",
+    "ALPHABET（xyz:goog）",
+  ];
+  for (const label of googCaseVariants) {
     assert.deepEqual(extractSummaryTargetCandidates(label, "stocks"), ["xyz:GOOG"], label);
     assert.equal(resolveSummaryTargetMarket(label, "stocks", both), null, `${label} must stay plain text when GOOG has no contract`);
   }
@@ -242,11 +252,23 @@ test("resolveSummaryTargetMarket isolates stocks (TradFi xyz:) from same-named c
     ],
     hyperliquid: HYPERLIQUID_ALL,
   };
-  for (const label of ["ALPHABET（GOOG）", "Alphabet（GOOG）", "alphabet（GOOG）", "GOOGLE（GOOG）", "GOOG（ALPHABET）"]) {
+  const googOnly = {
+    binance: [{ symbol: "GOOGUSDT", baseAsset: "GOOG", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" }],
+    hyperliquid: [],
+  };
+  for (const label of googCaseVariants) {
     assert.deepEqual(resolveSummaryTargetMarket(label, "stocks", withGoog), { symbol: "xyz:GOOG", venue: "binance" }, label);
+    assert.deepEqual(resolveSummaryTargetMarket(label, "stocks", googOnly), { symbol: "xyz:GOOG", venue: "binance" }, label);
   }
   assert.deepEqual(resolveSummaryTargetMarket("NVDA（NVIDIA）", "stocks", both), { symbol: "xyz:NVDA", venue: "binance" });
   assert.deepEqual(resolveSummaryTargetMarket("NVIDIA（NVDA）", "stocks", both), { symbol: "xyz:NVDA", venue: "binance" });
+
+  // Non-share-class dotted exchange-suffix codes (e.g. GOOG.L, xyz:GOOG.L) never collapse into GOOGL.
+  for (const label of ["GOOG.L", "xyz:GOOG.L", "Alphabet（GOOG.L）", "ALPHABET（GOOG.L）", "GOOG.L（Alphabet）"]) {
+    assert.deepEqual(extractSummaryTargetCandidates(label, "stocks"), [], label);
+    assert.equal(resolveSummaryTargetMarket(label, "stocks", both), null, `${label} must stay plain text`);
+    assert.equal(resolveSummaryTargetMarket(label, "stocks", withGoog), null, `${label} must stay plain text even with GOOG+GOOGL`);
+  }
 
   // Dot/hyphen share-class tickers stay pinned to the specified class and never fall back to another share class.
   for (const label of [
