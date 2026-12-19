@@ -1,6 +1,7 @@
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { join } from "node:path";
 import { normalizeEqnNews } from "../src/lib/eqn-news-core";
+import { resolveEqnAsset } from "../src/lib/eqn-news-market";
 import { openMarketAlertsStore } from "../src/lib/market-alerts-store";
 import { usMarketState } from "../src/lib/us-market-calendar";
 import { marketSignalsDbPath, openMarketSignalsStore } from "../src/lib/market-signals";
@@ -35,6 +36,9 @@ async function setup(page: Page, options: {
   onSocket?: (socket: WebSocketRoute) => void;
   tradeStatus?: TradeStatus;
   equityStory?: NewsFeed["items"][number];
+  markets?: Record<string, Partial<NewsMarket>>;
+  /** Exchange contract lists: the market mock then resolves symbols with the production resolver. */
+  metadata?: Partial<Record<"binance" | "hyperliquid", unknown[]>>;
 } = {}) {
   const items = options.equityStory ? [options.equityStory] : feed.items;
   let unlocked = false;
@@ -64,7 +68,14 @@ async function setup(page: Page, options: {
       });
       const view = url.searchParams.get("view");
       const market: NewsMarket = { symbol, pair: venue === "binance" ? `${symbol}USDT` : symbol, venue: venue as "binance" | "hyperliquid", tradable: !options.equityStory, price: 150, change24h: view === "chart" ? null : 4.2, changeDayStartMs: view === "chart" ? null : Math.floor((Date.now() + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000, marketCap: view === "chart" ? null : 70e9, fdv: view === "chart" ? null : 80e9, volume24h: view === "chart" ? null : 4e9, fundingRate: view === "chart" ? null : .0001, openInterest: view === "chart" ? null : 5e8, candles: view === "stats" ? [] : candles, fetchedAt: Date.now(), error: null };
-      await route.fulfill({ json: market });
+      const rows = options.metadata?.[venue as "binance" | "hyperliquid"];
+      if (rows) {
+        const asset = resolveEqnAsset(symbol, venue as "binance" | "hyperliquid", rows);
+        Object.assign(market, asset
+          ? { symbol: asset.symbol, pair: asset.pair, tradable: asset.tradable, alternatives: asset.alternatives }
+          : { pair: null, tradable: false, candles: [], price: null, error: `暂无 ${symbol} 合约行情` });
+      }
+      await route.fulfill({ json: { ...market, ...options.markets?.[`${venue}:${symbol}`] } });
       return;
     }
     if (url.pathname.endsWith(items[0].id)) {
@@ -201,6 +212,103 @@ test("news amount shortcuts split the order cap and clear pending confirmation",
   await expect(buy).toBeDisabled();
   await expect(form.getByRole("button", { name: "开空", exact: true })).toBeDisabled();
   expect(orders).toHaveLength(0);
+});
+
+test("TradFi commodity aliases and Han-named Binance contracts submit their exchange symbols", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const contract = (base: string, contractType = "TRADIFI_PERPETUAL", marginAsset = "USDT") =>
+    ({ symbol: `${base}USDT`, baseAsset: base, quoteAsset: "USDT", marginAsset, status: "TRADING", contractType });
+  const orders = await setup(page, { metadata: { binance: [
+    contract("BTC", "PERPETUAL"), contract("SOL", "PERPETUAL"), contract("XAU"), contract("NVDA"),
+    contract("龙虾", "PERPETUAL"), contract("PREIPO", "PERPETUAL", "USDC"),
+  ] } });
+  await page.getByLabel("交易 PIN", { exact: true }).fill("123456");
+  await page.getByRole("button", { name: "解锁", exact: true }).click();
+  const search = page.getByRole("textbox", { name: "行情币种" });
+  for (const [input, symbol] of [["黄金", "XAU"], ["nvda", "NVDA"], ["龙虾", "龙虾"]]) {
+    await search.fill(input);
+    await search.press("Enter");
+    await expect(search).toHaveValue(input.toUpperCase());
+    const openShort = page.getByRole("button", { name: "开空", exact: true });
+    await expect(openShort).toBeEnabled();
+    await openShort.click();
+    await page.getByRole("button", { name: "确认开空", exact: true }).click();
+    await expect.poll(() => orders.length).toBeGreaterThan(0);
+    expect(orders.at(-1)).toMatchObject({ venue: "binance", symbol, side: "sell" });
+    orders.length = 0;
+  }
+  await search.fill("PREIPO");
+  await search.press("Enter");
+  await expect(page.getByText("此合约暂仅支持看盘")).toBeVisible();
+  await expect(page.getByRole("button", { name: "开空", exact: true })).toBeDisabled();
+  expect(orders).toHaveLength(0);
+});
+
+test("Hyperliquid xyz equity and commodity contracts trade and open their charts from positions", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const xyzStatus: TradeStatus = { ...status, accounts: status.accounts.map(account => account.venue === "hyperliquid"
+    ? { ...account, positions: [{ symbol: "xyz:GOLD", side: "long", size: .05, notional: 215, entryPrice: 4200, markPrice: 4300, unrealizedPnl: 5, liquidationPrice: 3000, leverage: 5 }] }
+    : account) };
+  const orders = await setup(page, { tradeStatus: xyzStatus, metadata: { hyperliquid: [
+    { name: "BTC" }, { name: "SOL" }, { name: "xyz:NVDA" }, { name: "xyz:CL" }, { name: "xyz:GOLD" },
+  ] } });
+  await page.getByLabel("交易 PIN", { exact: true }).fill("123456");
+  await page.getByRole("button", { name: "解锁", exact: true }).click();
+  await page.getByRole("combobox", { name: "交易账户" }).selectOption("hyperliquid");
+  const search = page.getByRole("textbox", { name: "行情币种" });
+  for (const [input, symbol] of [["NVDA", "xyz:NVDA"], ["原油", "xyz:CL"]]) {
+    await search.fill(input);
+    await search.press("Enter");
+    const openLong = page.getByRole("button", { name: "开多", exact: true });
+    await expect(openLong).toBeEnabled();
+    await openLong.click();
+    await page.getByRole("button", { name: "确认开多", exact: true }).click();
+    await expect.poll(() => orders.length).toBeGreaterThan(0);
+    expect(orders.at(-1)).toMatchObject({ venue: "hyperliquid", symbol, side: "buy" });
+    orders.length = 0;
+  }
+  await page.getByTitle("查看 xyz:GOLD K 线", { exact: true }).click();
+  await expect(search).toHaveValue("xyz:GOLD");
+  await expect(page.getByRole("button", { name: "开多", exact: true })).toBeEnabled();
+});
+
+test("Hyperliquid xyz:STX never trades as the same-named STX coin", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const stockStatus: TradeStatus = { ...status, accounts: status.accounts.map(account => account.venue === "hyperliquid"
+    ? { ...account, positions: [{ symbol: "xyz:STX", side: "long", size: 1, notional: 30, entryPrice: 30, markPrice: 30, unrealizedPnl: 0, liquidationPrice: 10, leverage: 3 }] }
+    : account) };
+  const orders = await setup(page, { tradeStatus: stockStatus, metadata: { hyperliquid: [{ name: "BTC" }, { name: "SOL" }, { name: "STX" }, { name: "xyz:STX" }] } });
+  await page.getByLabel("交易 PIN", { exact: true }).fill("123456");
+  await page.getByRole("button", { name: "解锁", exact: true }).click();
+  await page.getByRole("combobox", { name: "交易账户" }).selectOption("hyperliquid");
+  const search = page.getByRole("textbox", { name: "行情币种" });
+  const openLong = page.getByRole("button", { name: "开多", exact: true });
+  const buyOnce = async (symbol: string) => {
+    await expect(openLong).toBeEnabled();
+    await openLong.click();
+    await page.getByRole("button", { name: "确认开多", exact: true }).click();
+    await expect.poll(() => orders.length).toBeGreaterThan(0);
+    expect(orders.at(-1)).toMatchObject({ venue: "hyperliquid", symbol, side: "buy" });
+    orders.length = 0;
+  };
+  // Position jump keeps the dex prefix.
+  await page.getByTitle("查看 xyz:STX K 线", { exact: true }).click();
+  await expect(search).toHaveValue("xyz:STX");
+  await buyOnce("xyz:STX");
+  // A bare name opens the coin and offers the stock; the button switches.
+  await search.fill("stx");
+  await search.press("Enter");
+  await expect(search).toHaveValue("STX");
+  await buyOnce("STX");
+  await page.getByRole("button", { name: "同名合约 xyz:STX", exact: true }).click();
+  await expect(search).toHaveValue("xyz:STX");
+  await buyOnce("xyz:STX");
+  // Typed lowercase prefix works too, and the stock offers the coin back.
+  await search.fill("xyz:stx");
+  await search.press("Enter");
+  await expect(search).toHaveValue("xyz:STX");
+  await expect(page.getByRole("button", { name: "同名合约 STX", exact: true })).toBeVisible();
+  await buyOnce("xyz:STX");
 });
 
 test("news desktop links story to chart, verifies nonblank canvas, and submits one confirmed order", async ({ page }, testInfo) => {

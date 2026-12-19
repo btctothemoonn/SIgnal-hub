@@ -15,6 +15,7 @@ import {
   newsExecutionSymbol,
   normalizeNewsOrder,
   tradeAmountPresets,
+  tradeAvailable,
 } from "./news-terminal-client.ts";
 
 const small = tradeAmountPresets(20, 4303.81, 5);
@@ -73,6 +74,13 @@ assert.equal(newsPriceMinMove(150), .001);
 assert.equal(newsPriceMinMove(.00000123), 1e-10);
 assert.equal(newsExecutionSymbol("1000PEPEUSDT", "binance"), "1000PEPE");
 assert.equal(newsExecutionSymbol("kPEPE", "hyperliquid"), "kPEPE");
+assert.equal(newsExecutionSymbol("xyz:NVDA", "hyperliquid"), "xyz:NVDA");
+assert.equal(newsExecutionSymbol("龙虾USDT", "binance"), "龙虾");
+assert.equal(newsExecutionSymbol("XAUUSDT", "binance"), "XAU");
+assert.equal(tradeAvailable({ availableBalance: 850, availableByDex: { "": 800, xyz: 50 } }, "hyperliquid", "xyz:NVDA"), 50, "xyz margin is its own");
+assert.equal(tradeAvailable({ availableBalance: 850, availableByDex: { "": 800, xyz: 50 } }, "hyperliquid", "BTC"), 800);
+assert.equal(tradeAvailable({ availableBalance: 850, availableByDex: { "": 800 } }, "hyperliquid", "xyz:NVDA"), null, "unknown dex balance never borrows the native one");
+assert.equal(tradeAvailable({ availableBalance: 900, availableByDex: null }, "binance", "NVDA"), 900);
 const close = normalizeNewsOrder({ type: "market", reduceOnly: true, limitPrice: 1, stopLossPct: 3, takeProfitPct: 5 });
 assert.equal(close.limitPrice, undefined);
 assert.equal(close.stopLossPct, undefined);
@@ -108,3 +116,20 @@ assert.notEqual(
 console.log(
   "ok - news client merge, candle markers, tiny prices and exact order confirmation",
 );
+
+// PM #79 r1: the xyz dex prefix survives search, prefs and position jumps.
+{
+  const { normalizeNewsSymbol, newsPositionSymbol, NEWS_SYMBOL_INPUT } = await import("./news-terminal-client.ts");
+  assert.equal(normalizeNewsSymbol(" xyz:stx "), "xyz:STX");
+  assert.equal(normalizeNewsSymbol("XYZ:stx"), "xyz:STX");
+  assert.equal(normalizeNewsSymbol("stx"), "STX");
+  assert.equal(normalizeNewsSymbol("龙虾"), "龙虾");
+  assert.equal(parseNewsMarketSymbol("xyz:stx"), "xyz:STX");
+  assert.equal(parseNewsMarketSymbol("STXUSDT"), "STX");
+  assert.equal(parseNewsMarketSymbol("flx:STX"), undefined);
+  assert.equal(newsPositionSymbol("xyz:STX", "hyperliquid"), "xyz:STX", "a stock position never opens the STX coin chart");
+  assert.equal(newsPositionSymbol("kPEPE", "hyperliquid"), "PEPE");
+  assert.equal(newsPositionSymbol("STX", "hyperliquid"), "STX");
+  assert.equal(newsPositionSymbol("1000PEPE", "binance"), "1000PEPE");
+  assert.ok(NEWS_SYMBOL_INPUT.test("xyz:STX") && !NEWS_SYMBOL_INPUT.test("xyz:stx"));
+}

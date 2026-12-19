@@ -5,11 +5,16 @@ import { getRuntimeDataPath } from "./runtime-storage.ts";
 import { eqnArray, eqnNumber, eqnObject, eqnText, isEqnSymbol } from "./eqn-news-core.ts";
 import { eqnFetchText, eqnRetryDelay, eqnWait, EqnUpstreamError } from "./eqn-news-client.ts";
 import type { NewsCandle, NewsMarket, NewsReaction } from "./news-terminal-types.ts";
+import { normalizeNewsSymbol } from "./news-terminal-client.ts";
 
 export const EQN_MARKET_INTERVALS = { "1m": 60000, "5m": 300000, "15m": 900000, "1h": 3600000, "4h": 14400000, "1d": 86400000 } as const;
 export type EqnMarketRequest = { symbol: string; venue: "binance" | "hyperliquid"; interval: keyof typeof EQN_MARKET_INTERVALS; assetId?: string | null };
 export type EqnMarketView = "full" | "chart" | "stats";
-export type EqnAsset = { symbol: string; pair: string; multiplier: number; tradable: boolean };
+export type EqnAsset = { symbol: string; pair: string; multiplier: number; tradable: boolean; alternatives?: string[] };
+// What the trader service accepts as an order symbol (trader/core.py SYMBOLS): Binance base asset
+// (ASCII or Han), Hyperliquid native or xyz:NAME. Anything else stays chart-only.
+const HAN_RANGES = "\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff";
+const TRADER_SYMBOL = { binance: new RegExp(`^[A-Za-z0-9${HAN_RANGES}]{1,24}$`, "u"), hyperliquid: /^(?:xyz:)?[A-Za-z0-9]{1,24}$/ };
 // Only cross-name/asset-id equivalences live here. New exact venue tickers do not need a registry entry.
 const ASSET_IDS: Record<string, string[]> = {
   BTC: ["bitcoin"], ETH: ["ethereum"], SOL: ["solana"], BNB: ["binancecoin"], XRP: ["ripple"], DOGE: ["dogecoin"],
@@ -32,37 +37,68 @@ const SCALED: Record<string, { binance: string; hyperliquid: string }> = {
 };
 // Explicit cross-exchange names for the same contract (Bybit LONGXIAUSDT is Binance 龙虾USDT).
 const NAMED: Record<string, Partial<Record<EqnMarketRequest["venue"], string>>> = { LONGXIA: { binance: "龙虾" } };
+// Common names for commodity contracts each venue actually lists (Binance TRADIFI_PERPETUAL base asset,
+// Hyperliquid xyz dex coin). Checked against both live listings 2026-12-18; nothing here is guessed.
+const COMMODITIES: { names: string[]; binance: string; hyperliquid: string }[] = [
+  { names: ["XAU", "GOLD", "黄金"], binance: "XAU", hyperliquid: "GOLD" },
+  { names: ["XAG", "SILVER", "白银"], binance: "XAG", hyperliquid: "SILVER" },
+  { names: ["XPT", "PLATINUM", "铂金"], binance: "XPT", hyperliquid: "PLATINUM" },
+  { names: ["XPD", "PALLADIUM", "钯金"], binance: "XPD", hyperliquid: "PALLADIUM" },
+  { names: ["COPPER", "铜", "期铜"], binance: "COPPER", hyperliquid: "COPPER" },
+  { names: ["CL", "WTI", "OIL", "原油", "美油", "美原油"], binance: "CL", hyperliquid: "CL" },
+  { names: ["BZ", "BRENT", "BRENTOIL", "布油", "布伦特"], binance: "BZ", hyperliquid: "BRENTOIL" },
+  { names: ["NATGAS", "NG", "天然气"], binance: "NATGAS", hyperliquid: "NATGAS" },
+];
+const COMMODITY_NAMES = new Map(COMMODITIES.flatMap((entry) => entry.names.map((name) => [name, entry] as const)));
 export function resolveEqnAsset(symbol: string, venue: EqnMarketRequest["venue"], metadata: unknown[], assetId?: string | null): EqnAsset | null {
-  const canonical = symbol.trim().toUpperCase();
-  if (!isEqnSymbol(canonical)) return null;
+  const requested = normalizeNewsSymbol(symbol);
+  // "xyz:NAME" asks for the TradFi contract only (Hyperliquid xyz dex, Binance TRADIFI_PERPETUAL); it never
+  // falls back to a same-named crypto perpetual.
+  const explicit = requested.startsWith("xyz:");
+  const name = explicit ? requested.slice(4) : requested;
+  if (!isEqnSymbol(name)) return null;
   // For known major tickers in ASSET_IDS, reject mismatched assetIds to prevent lookalike token spoofing.
   // For newly listed / long-tail tokens not in ASSET_IDS, allow unique exact venue perpetual matches.
-  const knownIds = ASSET_IDS[canonical];
-  if (assetId && knownIds && !knownIds.includes(assetId.replace(/^coingecko:/, ""))) return null;
+  const knownIds = ASSET_IDS[name];
+  if (!explicit && assetId && knownIds && !knownIds.includes(assetId.replace(/^coingecko:/, ""))) return null;
   const rows = metadata.map(eqnObject);
-  const scaledFallback = venue === "binance" ? `1000${canonical}` : `k${canonical}`;
-  const scaledCandidate = SCALED[canonical]?.[venue] ?? scaledFallback;
-  const candidates = [...new Set([canonical, scaledCandidate, NAMED[canonical]?.[venue]].filter((value): value is string => Boolean(value)))];
-  // Crypto perpetuals are tradable. Equity/TradFi markets are chart-only until the trader explicitly supports them.
-  const kinds = venue === "binance"
-    ? [{ market: "PERPETUAL", tradable: true }, { market: "TRADIFI_PERPETUAL", tradable: false }]
-    : [{ market: "", tradable: true }, { market: "xyz", tradable: false }];
-  for (const kind of kinds) for (const candidate of candidates) {
-    const matches = rows.filter((row) => venue === "binance"
-      ? row.baseAsset === candidate && row.quoteAsset === "USDT" && row.status === "TRADING" && row.contractType === kind.market && row.symbol === `${candidate}USDT`
-      : row.name === (kind.market ? `${kind.market}:${candidate}` : candidate) && row.isDelisted !== true);
-    // The trader only signs ASCII symbols; CJK-named Binance perpetuals are chart-only.
-    if (matches.length === 1) return { symbol: canonical, pair: venue === "binance" ? String(matches[0].symbol) : String(matches[0].name), multiplier: candidate === scaledCandidate && candidate !== canonical ? 1000 : 1, tradable: kind.tradable && /^[A-Za-z0-9]+$/.test(candidate) };
+  const scaledFallback = venue === "binance" ? `1000${name}` : `k${name}`;
+  const scaledCandidate = SCALED[name]?.[venue] ?? scaledFallback;
+  const unique = (values: (string | undefined)[]) => [...new Set(values.filter((value): value is string => Boolean(value)))];
+  // Commodity names (黄金, GOLD...) only ever pick TradFi contracts, so a same-named coin cannot take them.
+  const crypto = { market: venue === "binance" ? "PERPETUAL" : "", candidates: unique([name, scaledCandidate, NAMED[name]?.[venue]]) };
+  const tradfi = { market: venue === "binance" ? "TRADIFI_PERPETUAL" : "xyz", candidates: unique([name, COMMODITY_NAMES.get(name)?.[venue]]) };
+  const find = (kind: typeof crypto) => {
+    for (const candidate of kind.candidates) {
+      const matches = rows.filter((row) => venue === "binance"
+        ? row.baseAsset === candidate && row.quoteAsset === "USDT" && row.status === "TRADING" && row.contractType === kind.market && row.symbol === `${candidate}USDT`
+        : row.name === (kind.market ? `${kind.market}:${candidate}` : candidate) && row.isDelisted !== true);
+      if (matches.length === 1) return { row: matches[0], candidate, kind };
+    }
+    return null;
+  };
+  // Crypto perpetuals win over TradFi of the same bare name; "xyz:" selects TradFi explicitly.
+  const found = explicit ? find(tradfi) : find(crypto) ?? find(tradfi);
+  if (!found) return null;
+  const pair = String(venue === "binance" ? found.row.symbol : found.row.name);
+  const execution = venue === "binance" ? pair.replace(/USDT$/, "") : pair;
+  // Tradable exactly when the trader would accept it: USDT-margined on Binance, a symbol it can sign.
+  const tradable = TRADER_SYMBOL[venue].test(execution) && (venue !== "binance" || found.row.marginAsset === "USDT");
+  const asset: EqnAsset = { symbol: requested, pair, multiplier: found.kind === crypto && found.candidate === scaledCandidate && found.candidate !== name ? 1000 : 1, tradable };
+  // Hyperliquid can list one bare name twice (native STX coin, xyz:STX stock): offer the other explicitly.
+  if (venue === "hyperliquid") {
+    const other = found.kind === crypto ? find(tradfi) : find(crypto);
+    if (other) asset.alternatives = [found.kind === crypto ? `xyz:${name}` : name];
   }
-  return null;
+  return asset;
 }
 
 export function parseEqnMarketQuery(params: URLSearchParams): EqnMarketRequest {
-  const symbol = (params.get("symbol") || "BTC").trim().toUpperCase();
+  const symbol = normalizeNewsSymbol(params.get("symbol") || "BTC");
   const venue = params.get("venue") || "binance";
   const interval = params.get("interval") || "1m";
   const assetId = params.get("assetId");
-  if (!isEqnSymbol(symbol)) throw new Error("Invalid symbol");
+  if (!isEqnSymbol(symbol.replace(/^xyz:/, ""))) throw new Error("Invalid symbol");
   if (venue !== "binance" && venue !== "hyperliquid") throw new Error("Invalid venue");
   if (!Object.hasOwn(EQN_MARKET_INTERVALS, interval)) throw new Error("Invalid interval");
   if ((assetId?.length ?? 0) > 160) throw new Error("Invalid assetId");
@@ -308,6 +344,7 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
       const { mapping, meta } = await asset(request);
       if (!mapping) { result.error = `${request.venue === "binance" ? "币安" : "Hyperliquid"}暂无 ${request.symbol} 合约行情`; return result; }
       result.pair = mapping.pair; result.tradable = mapping.tradable;
+      if (mapping.alternatives) result.alternatives = mapping.alternatives;
       if (view === "chart") {
         result.candles = (await getCandles(request)).map((candle) => ({ ...candle, time: Math.floor(candle.time / 1000) }));
         result.price = result.candles.at(-1)?.close ?? null;
@@ -404,7 +441,9 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     resolve: async (request: EqnMarketRequest) => (await asset(request)).mapping,
     metadataRows,
     getCandles,
-    async getMarket(request: EqnMarketRequest, view: EqnMarketView = "full"): Promise<NewsMarket> {
+    async getMarket(input: EqnMarketRequest, view: EqnMarketView = "full"): Promise<NewsMarket> {
+      // One spelling per contract ("xyz:stx" → "xyz:STX") for the cache key and the answer.
+      const request = { ...input, symbol: normalizeNewsSymbol(input.symbol) };
       const key = `market:${view}:${request.venue}:${request.symbol}:${request.interval}:${request.assetId ?? ""}:${sgtDayStartMs(now())}`;
       const entry = cache.get(key)?.value as NewsMarket | undefined;
       try {
