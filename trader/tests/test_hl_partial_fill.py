@@ -144,6 +144,50 @@ class ModeSwitchTests(unittest.TestCase):
         finally:
             t.tearDown()
 
+    def mid_snapshot_switch(self, existing):
+        """Mode reads Standard before the balance reads, then flips to Unified during them (review r3 script)."""
+        t = test_engine.EngineTests()
+        t.setUp()
+        try:
+            hl = test_adapters.AdapterTests().hl_with_xyz()
+            t.engine.adapters['hyperliquid'] = hl
+            t.a.symbols.add('ETH')
+            t.a.state['positions'] = [position(1)]
+            daily = lambda: [tuple(r) for r in t.engine.db.execute('SELECT baseline, loss FROM daily')]
+            if existing:
+                t.engine.status()
+                t.now += 11
+            before = daily()
+            read = hl.info.user_state
+            def switching(account, dex=''):
+                hl.info.mode = 'unifiedAccount'
+                return dict(read(account, dex), marginSummary={'accountValue': '0'}, withdrawable='0')
+            hl.info.user_state = switching
+            with self.assertRaises(TradeError) as error:
+                t.engine.place(t.request(clientOrderId='during-switch', symbol='ETH'))
+            self.assertEqual(str(error.exception), RISK_DATA_UNAVAILABLE)
+            self.assertEqual(t.a.sent, [], 'no opening reaches Binance')
+            self.assertEqual(daily(), before, 'nothing written from mid-switch balances')
+            # Reductions and cancels still work while the mode reads Unified.
+            self.assertEqual(hl.info.mode, 'unifiedAccount')
+            self.assertEqual(t.engine.place(t.request(clientOrderId='close-during-switch', side='sell', reduceOnly=True))['status'], 'filled')
+            t.engine.cancel(dict(venue='hyperliquid', symbol='xyz:GOLD', orderId='7'))
+            self.assertEqual(hl.exchange.sent[-1], ('cancel', 'xyz:GOLD', 7))
+            self.assertEqual(daily(), before)
+            # Back to Standard for the whole snapshot: opens again, the baseline is the real one.
+            hl.info.user_state, hl.info.mode = read, 'disabled'
+            t.now += 11
+            self.assertEqual(t.engine.place(t.request(clientOrderId='after-switch', symbol='ETH'))['status'], 'filled')
+            self.assertEqual(daily(), [(5000 + 1200, 9)])
+        finally:
+            t.tearDown()
+
+    def test_mode_switch_between_reads_without_baseline(self):
+        self.mid_snapshot_switch(existing=False)
+
+    def test_mode_switch_between_reads_keeps_existing_baseline(self):
+        self.mid_snapshot_switch(existing=True)
+
     def test_unknown_mode_also_writes_nothing(self):
         t = test_engine.EngineTests()
         t.setUp()

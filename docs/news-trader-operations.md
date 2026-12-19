@@ -88,16 +88,20 @@ unfilled remainder; an uncertain intent still blocks openings. Positions and ope
 separate reads, so a fill can land between them (position read without it, order already
 smaller): when the listed remaining size is below the remainder last confirmed by reconcile,
 the difference is reserved too. That can count a fill twice until the next reconcile, never
-zero times.
+zero times. This applies to every venue, Binance-only setups included: a fill that lands after
+reconcile and before the position read is briefly double-counted, so an opening right at a limit
+can be refused once and pass after the next reconcile. This is intended (conservative).
 Hyperliquid account modes: the service reads `userAbstraction` and opens positions only in
 Standard mode (`disabled`, separate perp and per-dex balances). Unified account, Portfolio
 Margin, `default` (never set), the discontinued `dexAbstraction`, unknown values or an
 unreadable mode refuse openings with a Chinese reason shown on the panel; cancels and closes
-still work. Outside Standard mode (or with the mode unreadable) the perp-dex account values are
+still work. The mode is read before and again after the balance reads; equity counts only when
+both reads say Standard. Outside Standard mode (or with the mode unreadable or changing mid-read) the perp-dex account values are
 not the account's equity, so no daily baseline or drawdown is written from them: both venues
 refuse openings with 「风控数据不可用」 while it lasts (the panel shows it on each account), and
 cancels and closes stay available; nothing is latched, so switching back to Standard resumes
-normally. A Binance-only setup is unaffected. The trader never transfers funds or switches the mode. In Standard mode xyz has
+normally. Without Hyperliquid configured there is no mode check and the daily-loss path is as
+before. The trader never transfers funds or switches the mode. In Standard mode xyz has
 its own USDC margin: the panel shows and checks the target dex's withdrawable, and an xyz
 margin rejection names the xyz balance and asks the owner to move USDC to xyz first.
 An xyz market

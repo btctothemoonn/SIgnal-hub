@@ -525,7 +525,7 @@ class Hyperliquid:
                 raise TradeError('Cannot confirm isolated leverage', 409)
 
     def snapshot(self, since, *, include_pnl=True):
-        # Read the mode first: equity below is only meaningful in Standard mode.
+        # Read the mode first and again at the end: equity below is only meaningful in Standard mode.
         blocked = self.mode_block()
         positions, orders, equity, by_dex = [], [], 0.0, {}
         for dex in self.dexes():
@@ -557,6 +557,10 @@ class Hyperliquid:
         if len(funding) >= 500:
             raise TradeError('Daily funding history incomplete')
         realized += sum(float(f['delta']['usdc']) for f in funding)
+        # Confirm the mode again after every balance read: a switch to Unified mid-snapshot would
+        # otherwise pass perp-dex balances off as Standard equity. Only Standard at both ends counts;
+        # a failed read or a change returns the refusal reason (openings blocked, nothing written).
+        blocked = blocked or self.mode_block()
         return dict(equity=equity, availableBalance=sum(by_dex.values()), availableByDex=by_dex,
                     openBlocked=blocked, equityComparable=blocked is None,
                     positions=positions, orders=orders, realized=realized)
