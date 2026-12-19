@@ -579,13 +579,71 @@ test("香港·不可用：网络错误按 3 次重试后留队；积压满后停
   assert.equal(r.push.stoppedBy, "push_network_error");
   assert.equal(t.store.queue.length, 1);
   assert.equal(t.store.state.lastPush.result, "push_network_error");
-  for (let i = 0; i < LA_CYCLE_DEFAULTS.outboxMaxBatches; i++) t.store.enqueue(`00000000-0000-4000-8000-${String(900 + i).padStart(12, "0")}`, JSON.stringify(heartbeat({ batchId: `00000000-0000-4000-8000-${String(900 + i).padStart(12, "0")}` })));
+  // 已有 1 批，再补 47 批，恰好 48 批
+  for (let i = 0; i < LA_CYCLE_DEFAULTS.outboxMaxBatches - 1; i++) t.store.enqueue(`00000000-0000-4000-8000-${String(900 + i).padStart(12, "0")}`, JSON.stringify(heartbeat({ batchId: `00000000-0000-4000-8000-${String(900 + i).padStart(12, "0")}` })));
+  assert.equal(t.store.queue.length, LA_CYCLE_DEFAULTS.outboxMaxBatches);
   const failing = hongKong({ clock: () => t.now(), failures: Array(10).fill("network") });
   t.advance(30 * MIN);
   const full = await runLaCycle({ config: config(), store: t.store, secret: SECRET, bridge: t.fb.bridge, fetchImpl: failing.fetchImpl, clock: t.now, sleep: async () => {} });
   assert.deepEqual([full.status, full.reason], ["paused", "outbox_full"]);
   assert.equal(t.fb.reads().length, 1, "积压满时不读 X");
   assert.equal(failing.log.length, 3, "仍尝试推送最旧批次");
+});
+
+const fill = (store, n) => { for (let i = 0; i < n; i++) store.enqueue(`00000000-0000-4000-8000-${String(700 + i).padStart(12, "0")}`, JSON.stringify(heartbeat({ batchId: `00000000-0000-4000-8000-${String(700 + i).padStart(12, "0")}` }))); };
+
+test("满队列·47+1：本轮 1 批恰好填满到 48 批，照常读取、入队、推进检查点", async () => {
+  const t = harness({ hk: { failures: Array(10).fill(503) } });
+  fill(t.store, LA_CYCLE_DEFAULTS.outboxMaxBatches - 1);
+  const r = await t.run();
+  assert.deepEqual([r.status, r.queued], ["read", 1]);
+  assert.equal(t.store.queue.length, LA_CYCLE_DEFAULTS.outboxMaxBatches);
+  assert.equal(Object.keys(t.store.state.checkpoints).length, 3);
+});
+
+test("满队列·48+0 与满载连续两轮：不启动 doctor/bridge，每轮仍投递最旧批次", async () => {
+  const t = harness({ hk: { failures: Array(10).fill(503) } });
+  fill(t.store, LA_CYCLE_DEFAULTS.outboxMaxBatches);
+  for (let round = 1; round <= 2; round++) {
+    const before = t.hk.log.length;
+    const r = await t.run();
+    assert.deepEqual([r.status, r.reason], ["paused", "outbox_full"], `第 ${round} 轮`);
+    assert.equal(t.fb.tasks.length, 0, "doctor 与 read 都没启动");
+    assert.equal(t.hk.log.length, before + 1, "尝试投递最旧批次");
+    assert.equal(JSON.parse(t.hk.log.at(-1).init.body).batchId, "00000000-0000-4000-8000-000000000700");
+    assert.equal(t.store.queue.length, LA_CYCLE_DEFAULTS.outboxMaxBatches);
+    t.advance(30 * MIN);
+  }
+  // 香港恢复后送完积压，下一轮恢复读取
+  const ok = hongKong({ clock: t.now });
+  const drained = await runLaCycle({ config: config(), store: t.store, secret: SECRET, bridge: t.fb.bridge, fetchImpl: ok.fetchImpl, clock: t.now, sleep: async () => {} });
+  assert.equal(drained.push.delivered, LA_CYCLE_DEFAULTS.outboxMaxBatches);
+  assert.equal(t.fb.tasks.length, 0, "这一轮读前仍是满的，不读");
+  t.advance(30 * MIN);
+  await runLaCycle({ config: config(), store: t.store, secret: SECRET, bridge: t.fb.bridge, fetchImpl: ok.fetchImpl, clock: t.now, sleep: async () => {} });
+  assert.equal(t.fb.reads().length, 1);
+});
+
+test("满队列·字节边界：待推恰好 16 MiB 或总计恰好 32 MiB 都停读并投递；差 1 字节才读", async () => {
+  const MiB = 1024 * 1024;
+  const cases = [
+    [{ outboxBatches: 1, outboxBytes: 16 * MiB, quarantineBatches: 0, quarantineBytes: 0, tmpBytes: 0 }, "outbox_full"],
+    [{ outboxBatches: 1, outboxBytes: 1 * MiB, quarantineBatches: 3, quarantineBytes: 31 * MiB - 10, tmpBytes: 10 }, "disk_watermark"],
+    [{ outboxBatches: 1, outboxBytes: 16 * MiB - 1, quarantineBatches: 0, quarantineBytes: 0, tmpBytes: 0 }, null],
+    [{ outboxBatches: 1, outboxBytes: 1 * MiB, quarantineBatches: 3, quarantineBytes: 31 * MiB - 11, tmpBytes: 10 }, null],
+  ];
+  for (const [usage, reason] of cases) {
+    const t = harness({ hk: { failures: Array(10).fill(503) } });
+    fill(t.store, 1);
+    t.store.usage = () => ({ ...usage });
+    const r = await t.run();
+    if (reason) {
+      assert.deepEqual([r.status, r.reason, t.fb.tasks.length], ["paused", reason, 0], JSON.stringify(usage));
+      assert.equal(t.hk.log.length, 1, "仍投递旧批次");
+    } else {
+      assert.equal(t.fb.reads().length, 1, `差 1 字节应读取 ${JSON.stringify(usage)}`);
+    }
+  }
 });
 
 test("香港·去重两种顺序：985 先到 / 洛杉矶先到，都只留一行，首采来源与首次入库时间不变，观测齐全", async () => {
@@ -674,6 +732,44 @@ test("香港·格式错误只拒收且不开库：未知字段、嵌套多余字
   assert.equal((await post(h, JSON.stringify(good), T0)).status, 200);
   const row = h.db.prepare("select media_json, quoted_tweet_json from x_feed").get();
   assert.deepEqual(Object.keys(JSON.parse(row.media_json)[0]).sort(), ["height", "kind", "label", "mimeType", "playbackUrl", "previewUrl", "width"]);
+});
+
+test("香港·嵌套字段值：媒体 kind 为数组、证据 sourceEntryId 为对象等签名正确的坏值都 400，开库 0 次", async () => {
+  const h = hongKong({ clock: () => T0 });
+  const image = { kind: "image", mimeType: "image/jpeg", label: "x", previewUrl: "https://pbs.twimg.com/a.jpg", width: 1, height: 1 };
+  const withMedia = media => oneBatch([tweet("alpha", "7", T0 - MIN, { media })]).batches[0];
+  const quoteBase = { id: "1900000000000000001", text: "q", createdAt: iso(T0 - 2 * MIN), username: "beta", displayName: "B", profileUrl: "https://x.com/beta", userAvatar: "",
+    tweetUrl: "https://x.com/beta/status/1900000000000000001", media: [], translation: null, relation: "quote" };
+  const withEvidence = patch => { const b = structuredClone(oneBatch([tweet("alpha", "7", T0 - MIN)]).batches[0]); Object.assign(b.tweets[0].evidence, patch); return b; };
+  const withFeed = patch => { const b = structuredClone(oneBatch([tweet("alpha", "7", T0 - MIN)]).batches[0]); Object.assign(b.tweets[0].feedItem, patch); return b; };
+  const cases = {
+    kindArray: withMedia([{ ...image, kind: ["image"] }]),
+    kindUnknown: withMedia([{ ...image, kind: "audio" }]),
+    widthString: withMedia([{ ...image, width: "1" }]),
+    playbackHttp: withMedia([{ ...image, playbackUrl: "http://video.twimg.com/v.mp4" }]),
+    quoteMediaKindArray: oneBatch([tweet("alpha", "7", T0 - MIN, { quotedTweet: { ...quoteBase, media: [{ ...image, kind: ["image"] }] } })]).batches[0],
+    quoteRelation: oneBatch([tweet("alpha", "7", T0 - MIN, { quotedTweet: { ...quoteBase, relation: ["quote"] } })]).batches[0],
+    sourceEntryIdObject: withEvidence({ requestKind: "TweetDetail", requestedTweetId: undefined, sourceEntryId: { a: 1 } }),
+    sourceEntryIdWithoutDetail: withEvidence({ sourceEntryId: "tweet-1" }),
+    requestKindOther: withEvidence({ requestKind: "UserTweets" }),
+    requestedOtherTweet: withEvidence({ requestKind: "TweetDetail", requestedTweetId: "1900000000000000002" }),
+    entryTypeNumber: withEvidence({ entryType: 1 }),
+    pinnedString: withEvidence({ pinned: "false" }),
+    entryIdLong: withEvidence({ entryId: "e".repeat(257) }),
+    eventTypeArray: withFeed({ eventType: ["NEW_TWEET"] }),
+    hashtagNumber: withFeed({ hashtags: [1] }),
+  };
+  for (const [name, payload] of Object.entries(cases)) {
+    const body = JSON.stringify(payload);
+    const out = await post(h, body, T0);
+    assert.deepEqual([out.status, out.body.error], [400, "bad tweet"], name);
+  }
+  assert.equal(h.opened.n, 0, "坏值一律不开库");
+  assert.equal(feedRows(h.db).length, 0);
+  // 合法的 TweetDetail 证据（带 sourceEntryId）照常接收
+  const detail = withEvidence({ selection: "focal", requestKind: "TweetDetail", sourceEntryId: "conversationthread-1" });
+  detail.tweets[0].evidence.requestedTweetId = detail.tweets[0].feedItem.id;
+  assert.equal((await post(h, JSON.stringify(detail), T0)).status, 200);
 });
 
 test("香港·写入失败整体回滚，回 500，之后可重送", async () => {

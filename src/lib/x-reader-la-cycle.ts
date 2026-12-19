@@ -163,10 +163,18 @@ export function planLaRound(config: LaCycleConfig, state: LaState, nowMs: number
   });
 }
 
-function storageFull(u: LaStoreUsage, extraBatches = 0, extraBytes = 0) {
-  if (u.outboxBatches + extraBatches > LA_CYCLE_DEFAULTS.outboxMaxBatches || u.outboxBytes + extraBytes > LA_CYCLE_DEFAULTS.outboxMaxBytes) return "outbox_full";
+/** 读前：达到任一阈值（48 批、待推 16 MiB、总计 32 MiB、隔离 96 批）就停读，不启动 doctor/bridge，只投递旧批次。 */
+export function storageAtLimit(u: LaStoreUsage) {
+  if (u.outboxBatches >= LA_CYCLE_DEFAULTS.outboxMaxBatches || u.outboxBytes >= LA_CYCLE_DEFAULTS.outboxMaxBytes) return "outbox_full";
   if (u.quarantineBatches >= LA_CYCLE_DEFAULTS.quarantineMaxBatches ||
-    u.outboxBytes + u.quarantineBytes + u.tmpBytes + extraBytes > LA_CYCLE_DEFAULTS.storageMaxBytes) return "disk_watermark";
+    u.outboxBytes + u.quarantineBytes + u.tmpBytes >= LA_CYCLE_DEFAULTS.storageMaxBytes) return "disk_watermark";
+  return null;
+}
+
+/** 装箱后：本轮新批次加进来是否超出上限；允许恰好填满。 */
+function storageOverflow(u: LaStoreUsage, extraBatches: number, extraBytes: number) {
+  if (u.outboxBatches + extraBatches > LA_CYCLE_DEFAULTS.outboxMaxBatches || u.outboxBytes + extraBytes > LA_CYCLE_DEFAULTS.outboxMaxBytes) return "outbox_full";
+  if (u.outboxBytes + u.quarantineBytes + u.tmpBytes + extraBytes > LA_CYCLE_DEFAULTS.storageMaxBytes) return "disk_watermark";
   return null;
 }
 
@@ -201,7 +209,7 @@ export async function runLaCycle(input: {
   state.lastRunAt = isoMs(nowMs);
   if (state.pause && !activePause(state.pause, nowMs)) state.pause = null;
   const secret = laSecret(input.secret);
-  const full = storageFull(store.usage());
+  const full = storageAtLimit(store.usage());
 
   let runId: string | null = null;
   if (activePause(state.pause, nowMs)) {
@@ -231,7 +239,7 @@ export async function runLaCycle(input: {
       const built = buildLaBatches({ node: config.node, runId, generatedAt: iso(nowMs), accounts: read.coverage, tweets: read.tweets,
         status: statusOf(state, config, before.outboxBatches), newId: input.newId });
       const bodies = built.batches.map(batch => ({ id: batch.batchId, body: JSON.stringify(batch) }));
-      const overflow = storageFull(before, bodies.length, bodies.reduce((n, b) => n + Buffer.byteLength(b.body), 0));
+      const overflow = storageOverflow(before, bodies.length, bodies.reduce((n, b) => n + Buffer.byteLength(b.body), 0));
       let saved = 0;
       let writeFailed = false;
       if (!overflow) {

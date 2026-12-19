@@ -88,14 +88,68 @@ function statusProblem(s: unknown): string | null {
   return null;
 }
 
-/** 媒体项只保留读者协议校验过的字段；playbackUrl 可选且必须是 https。多余字段整批拒收。 */
+// ── LA 入口专用的字段值校验（只在这里收紧，不改香港自有读者共用的 v1 校验器） ──
+const str = (v: unknown, max: number, min = 0): v is string => typeof v === "string" && v.length >= min && v.length <= max;
+const dim = (v: unknown) => v === null || (Number.isSafeInteger(v) && Number(v) >= 0);
+const MEDIA_KINDS = new Set(["image", "video", "gif"]);
+const EVENT_TYPES = new Set(["NEW_TWEET", "NEW_TWEET_REPLY", "NEW_TWEET_QUOTE", "tweet", "reply", "quote"]);
+
+/** 媒体项：kind 必须是枚举字符串（不接受数组等会被字符串化的值），URL 必须是 https，尺寸为 null 或非负整数。 */
+function mediaProblem(list: unknown): boolean {
+  if (!Array.isArray(list) || list.length > 20) return true;
+  return list.some(m => !exactKeys(m, ["kind", "mimeType", "label", "previewUrl", "width", "height"], ["playbackUrl"]) ||
+    typeof m.kind !== "string" || !MEDIA_KINDS.has(m.kind) || !str(m.mimeType, 128, 1) || !str(m.label, 4096) || !httpsUrl(m.previewUrl) ||
+    !dim(m.width) || !dim(m.height) || (m.playbackUrl !== undefined && !httpsUrl(m.playbackUrl)));
+}
+
+function quoteProblem(q: unknown): boolean {
+  if (q === null) return false;
+  if (!exactKeys(q, ["id", "text", "createdAt", "username", "displayName", "profileUrl", "userAvatar", "tweetUrl", "media"],
+    ["translation", "relation", "contentSource", "contentComplete", "contentVersion"])) return true;
+  const r = q as Record<string, unknown>;
+  return !isId(r.id) || !str(r.text, 200_000) || !isIso(r.createdAt) || typeof r.username !== "string" || !normalizeXOwnedUsername(r.username) ||
+    !str(r.displayName, 1024) || !str(r.profileUrl, 4096, 1) || !str(r.userAvatar, 4096) || !str(r.tweetUrl, 4096, 1) || mediaProblem(r.media) ||
+    !(r.translation === undefined || r.translation === null) ||
+    !(r.relation === undefined || r.relation === "quote" || r.relation === "reply") ||
+    !(r.contentSource === undefined || r.contentSource === "owned-reader") ||
+    !(r.contentComplete === undefined || typeof r.contentComplete === "boolean") ||
+    !(r.contentVersion === undefined || str(r.contentVersion, 64, 1));
+}
+
+/** 证据：枚举、类型、长度与关联约束（TweetDetail 才有 requestedTweetId/sourceEntryId，且必须指向本条）。 */
+function evidenceProblem(e: Record<string, unknown>, tweetId: unknown, userId: unknown): boolean {
+  if (!str(e.entryId, 256, 1) || (e.entryType !== "TimelineTimelineItem" && e.entryType !== "TimelineTimelineModule") ||
+    (e.selection !== "standalone" && e.selection !== "focal") || typeof e.tweetId !== "string" || e.tweetId !== tweetId ||
+    typeof e.userId !== "string" || e.userId !== userId || typeof e.pinned !== "boolean") return true;
+  const detail = e.requestKind !== undefined;
+  if (detail && (e.requestKind !== "TweetDetail" || typeof e.requestedTweetId !== "string" || e.requestedTweetId !== tweetId)) return true;
+  if (!detail && (e.requestedTweetId !== undefined || e.sourceEntryId !== undefined)) return true;
+  return e.sourceEntryId !== undefined && !str(e.sourceEntryId, 256, 1);
+}
+
+/** 推文各字段的值类型（键名白名单已在调用前检查）。 */
+function tweetValueProblem(t: { account: Record<string, unknown>; feedItem: Record<string, unknown>; evidence: Record<string, unknown> }): boolean {
+  const f = t.feedItem;
+  if (typeof t.account.username !== "string" || typeof t.account.userId !== "string") return true;
+  if (!isId(f.id) || !str(f.text, 200_000) || !isIso(f.createdAt) || typeof f.username !== "string" || !str(f.displayName, 1024) ||
+    !str(f.profileUrl, 4096, 1) || !str(f.userAvatar, 4096) || !str(f.tweetUrl, 4096, 1) ||
+    !Array.isArray(f.hashtags) || f.hashtags.length > 100 || f.hashtags.some(h => !str(h, 280)) ||
+    [f.likes, f.retweets, f.replies, f.quotes, f.views].some(n => !Number.isSafeInteger(n) || Number(n) < 0) ||
+    mediaProblem(f.media) || quoteProblem(f.quotedTweet) ||
+    f.origin !== "watch" || f.queryLabel !== "owned-reader / full" || f.contentSource !== "owned-reader" || f.contentComplete !== true ||
+    !(f.translation === undefined || f.translation === null) ||
+    !(f.eventType === undefined || (typeof f.eventType === "string" && EVENT_TYPES.has(f.eventType))) ||
+    !(f.contentVersion === undefined || str(f.contentVersion, 64, 1)) ||
+    !(f.userId === undefined || (typeof f.userId === "string" && f.userId === t.account.userId))) return true;
+  return evidenceProblem(t.evidence, f.id, t.account.userId);
+}
+
+/** 媒体项只保留读者协议校验过的字段（值已由 mediaProblem 检查）。 */
 function rebuildMedia(list: unknown): TwitterMediaItem[] {
-  return (list as Record<string, unknown>[]).map(m => {
-    if (!exactKeys(m, ["kind", "mimeType", "label", "previewUrl", "width", "height"], ["playbackUrl"])) throw new Error("bad media");
-    if (m.playbackUrl !== undefined && !httpsUrl(m.playbackUrl)) throw new Error("bad media");
-    return { kind: m.kind as TwitterMediaItem["kind"], mimeType: String(m.mimeType), label: String(m.label), previewUrl: String(m.previewUrl),
-      width: m.width as number | null, height: m.height as number | null, ...(m.playbackUrl === undefined ? {} : { playbackUrl: String(m.playbackUrl) }) };
-  });
+  return (list as Record<string, unknown>[]).map(m => ({
+    kind: m.kind as TwitterMediaItem["kind"], mimeType: m.mimeType as string, label: m.label as string, previewUrl: m.previewUrl as string,
+    width: m.width as number | null, height: m.height as number | null, ...(m.playbackUrl === undefined ? {} : { playbackUrl: m.playbackUrl as string }),
+  }));
 }
 
 function rebuildQuote(q: unknown): TwitterQuotedTweet | null {
@@ -163,7 +217,7 @@ export function parseLaPayload(body: string, expectedNode: string, nowMs: number
     for (const t of p.tweets) {
       if (!exactKeys(t, ["account", "feedItem", "evidence"]) || !exactKeys(t.account, ["username", "userId"]) ||
         !exactKeys(t.feedItem, FEED_KEYS, FEED_OPTIONAL) || !exactKeys(t.evidence, EVIDENCE_KEYS, EVIDENCE_OPTIONAL)) return { ok: false, error: "bad tweet" };
-      if (t.feedItem.translation !== undefined && t.feedItem.translation !== null) return { ok: false, error: "bad tweet" };
+      if (tweetValueProblem(t as unknown as Parameters<typeof tweetValueProblem>[0])) return { ok: false, error: "bad tweet" };
       const event = validateXOwnedReaderEvent({ version: 1, runId, type: "tweet", account: t.account, feedItem: t.feedItem, evidence: t.evidence }, task);
       const v = event.feedItem!;
       if (ids.has(v.id)) return { ok: false, error: "bad tweet" };
