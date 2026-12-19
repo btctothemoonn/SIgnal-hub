@@ -34,7 +34,7 @@ export const LA_CYCLE_DEFAULTS = {
 
 const HARD = { maxRequests: 80, maxPages: 5, deadlineMs: 180_000, authors: 40 } as const;
 /** 运维清除前一直停着的原因：认证挑战、会话或 SDK 异常。 */
-const MANUAL_REASONS = new Set(["login_or_access_challenge", "session_unavailable", "sdk_unavailable", "configuration_missing"]);
+const MANUAL_REASONS = new Set(["login_or_access_challenge", "session_unavailable", "sdk_unavailable"]);
 const BUDGET_REASONS = new Set(["request_budget_reached", "cycle_deadline_reached"]);
 
 export type LaAuthor = { username: string; userId: string };
@@ -181,8 +181,8 @@ export async function runLaCycle(input: {
     // 积压满了说明香港长期收不到：停读，先把旧批次送出去，避免丢数据或无限堆积。
     result.status = "paused"; result.reason = "outbox_full";
   } else if (!secret || !config.pushUrl || !config.sessionDbPath || !config.cooldownFilePath) {
+    // 每轮重新检查，补齐配置或密钥后下一轮自动恢复；不写持久暂停。
     result.status = "paused"; result.reason = "configuration_missing";
-    pauseFor("configuration_missing", null);
   } else if (!config.authors.length) {
     result.status = "no_authors"; result.reason = "no_authors";
   } else {

@@ -470,6 +470,7 @@ test("关闭·洛杉矶：enabled=false（缺省）时不读状态、不跑 brid
   const missing = await runLaCycle({ config: config(), store: s.store, secret: "short", bridge: s.fb.bridge, fetchImpl: s.hk.fetchImpl, clock: () => T0 });
   assert.equal(missing.reason, "configuration_missing");
   assert.equal(s.fb.tasks.length, 0);
+  assert.equal(s.store.state.pause, null, "补齐密钥后下一轮自动恢复");
 });
 
 test("关闭·香港：开关或密钥缺失回 503，不读正文、不打开库、不建表；健康页不出现", async () => {
