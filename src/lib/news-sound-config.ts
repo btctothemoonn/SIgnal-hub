@@ -52,9 +52,15 @@ export const NEWS_SOUND_CHANNEL_KEYS = new Set(
   NEWS_SOUND_CHANNELS.map((channel) => channel.key),
 );
 
+export const NEWS_SOUND_MIN_VOLUME = 0;
+export const NEWS_SOUND_MAX_VOLUME = 100;
+export const NEWS_SOUND_DEFAULT_VOLUME = 80;
+
 export type NewsSoundPrefs = {
   /** Master mute switch. Defaults to true; channels and sources default empty so nothing plays until enabled. */
   enabled: boolean;
+  /** Playback volume percentage in [0, 100]. Defaults to 80 so chimes are clearly audible out of the box. */
+  volume: number;
   /** Enabled channel keys (lowercase, excluding "all"). */
   channels: string[];
   /** Enabled source keys (lowercase, trimmed, e.g. "apewire", "equationnews", "tradfin"). */
@@ -63,9 +69,20 @@ export type NewsSoundPrefs = {
 
 export const DEFAULT_NEWS_SOUND_PREFS: NewsSoundPrefs = Object.freeze({
   enabled: true,
+  volume: NEWS_SOUND_DEFAULT_VOLUME,
   channels: [],
   sources: [],
 });
+
+export function normalizeNewsSoundVolume(
+  value: unknown,
+  fallback = NEWS_SOUND_DEFAULT_VOLUME,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(NEWS_SOUND_MIN_VOLUME, Math.min(NEWS_SOUND_MAX_VOLUME, Math.round(value)));
+}
 
 export function normalizeNewsSoundChannelKey(value: unknown): string {
   if (typeof value !== "string") return "";
@@ -80,17 +97,23 @@ export function normalizeNewsSoundSourceKey(value: unknown): string {
 
 export function parseNewsSoundPrefs(raw: unknown): NewsSoundPrefs {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    return { enabled: true, channels: [], sources: [] };
+    return {
+      enabled: true,
+      volume: NEWS_SOUND_DEFAULT_VOLUME,
+      channels: [],
+      sources: [],
+    };
   }
   const input = raw as Record<string, unknown>;
   const enabled = typeof input.enabled === "boolean" ? input.enabled : true;
+  const volume = normalizeNewsSoundVolume(input.volume, NEWS_SOUND_DEFAULT_VOLUME);
   const channels = Array.isArray(input.channels)
     ? [...new Set(input.channels.map(normalizeNewsSoundChannelKey).filter(Boolean))].sort()
     : [];
   const sources = Array.isArray(input.sources)
     ? [...new Set(input.sources.map(normalizeNewsSoundSourceKey).filter(Boolean))].sort()
     : [];
-  return { enabled, channels, sources };
+  return { enabled, volume, channels, sources };
 }
 
 export function hasActiveNewsSoundRules(prefs: NewsSoundPrefs): boolean {
@@ -133,6 +156,11 @@ export function toggleNewsSoundSource(prefs: NewsSoundPrefs, source: string): Ne
 
 export function setNewsSoundMasterEnabled(prefs: NewsSoundPrefs, enabled: boolean): NewsSoundPrefs {
   return prefs.enabled === enabled ? prefs : { ...prefs, enabled };
+}
+
+export function setNewsSoundVolume(prefs: NewsSoundPrefs, volume: number): NewsSoundPrefs {
+  const normalized = normalizeNewsSoundVolume(volume, prefs.volume);
+  return prefs.volume === normalized ? prefs : { ...prefs, volume: normalized };
 }
 
 export function channelRuleKey(channel: string): string {
