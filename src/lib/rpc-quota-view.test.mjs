@@ -958,7 +958,9 @@ test("Step 2: buildLeasePoolView keeps provider units isolated and formats btw-s
         callsToday: 1_200,
         callsMonth: 21_000,
         failuresToday: 0,
+        failuresMonth: 0,
         limitedToday: 0,
+        limitedMonth: 0,
         activeLeasedUnits: 0,
         activeLeaseCount: 0,
         reservedUnits: 2_400_000,
@@ -985,7 +987,9 @@ test("Step 2: buildLeasePoolView keeps provider units isolated and formats btw-s
         callsToday: 210,
         callsMonth: 60_000,
         failuresToday: 0,
+        failuresMonth: 0,
         limitedToday: 0,
+        limitedMonth: 0,
         activeLeasedUnits: 158_000,
         activeLeaseCount: 1,
         reservedUnits: 0,
@@ -1012,7 +1016,9 @@ test("Step 2: buildLeasePoolView keeps provider units isolated and formats btw-s
         callsToday: 8_000,
         callsMonth: 65_000,
         failuresToday: 2,
+        failuresMonth: 19,
         limitedToday: 1,
+        limitedMonth: 5,
         activeLeasedUnits: 0,
         activeLeaseCount: 0,
         reservedUnits: 0,
@@ -1039,7 +1045,9 @@ test("Step 2: buildLeasePoolView keeps provider units isolated and formats btw-s
         callsToday: 300,
         callsMonth: 9_000,
         failuresToday: 0,
+        failuresMonth: 0,
         limitedToday: 0,
+        limitedMonth: 0,
         activeLeasedUnits: 0,
         activeLeaseCount: 0,
         reservedUnits: 0,
@@ -1078,4 +1086,81 @@ test("Step 2: buildLeasePoolView keeps provider units isolated and formats btw-s
   const pub = view.providers.find((p) => p.provider === "publicnode");
   assert.equal(pub?.isUnbounded, true);
   assert.equal(pub?.remainingPctText, "无上限");
+
+  // R1 P1-2: Global error rate & dRPC row error rate must use real call counts ("次"), NEVER CU!
+  const usageWithDrpc = {
+    day: "2026-12-19",
+    month: "2026-12",
+    now,
+    sample: null,
+    plan: null,
+    grant: null,
+    ankrEstimate: null,
+    scanBudget: null,
+    leasePool,
+    sampleExpired: false,
+    grantExpired: false,
+    rows: [
+      {
+        id: "chain:bsc",
+        name: "BSC",
+        source: "PublicNode · 公共节点",
+        provider: "public",
+        chain: "bsc",
+        host: "bsc-rpc.publicnode.com",
+        unit: "次",
+        state: "已采集",
+        quotaKind: "unbounded",
+        accountingNote: null,
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 60_000,
+        lastSuccessMs: now - 60_000,
+        today: { calls: 690, failures: 3, limited: 1, opens: 0 },
+        month: { calls: 10_000, failures: 20, limited: 4, opens: 0 },
+      },
+      {
+        id: "drpc",
+        name: "dRPC",
+        source: "多链共享池 · CU 配额（eth_getLogs 限 100 块/次）",
+        provider: "drpc",
+        origin: "shared_budget",
+        chain: "multi",
+        host: null,
+        unit: "次",
+        state: "已采集",
+        quotaKind: "drpc_pool",
+        accountingNote: null,
+        since: "2026-12-19",
+        detailSince: null,
+        at: now - 30_000,
+        lastSuccessMs: null,
+        today: { calls: 100, failures: 10, limited: 1, opens: 1, estUnits: 480_000, estUnit: "CU" },
+        month: { calls: 1_000, failures: 50, limited: 5, opens: 1, estUnits: 4_000_000, estUnit: "CU" },
+      },
+    ],
+  };
+
+  // Today: (3 + 10) / (690 + 100) = 13 / 790 = 1.6% (NEVER diluted by 480,000 CU!)
+  const sumToday = summarizeRpcNodes(usageWithDrpc, "today");
+  assert.equal(sumToday.failures, 13);
+  assert.equal(sumToday.errorRate?.label, "报错 1.6%");
+
+  // Month: (20 + 50) / (10,000 + 1,000) = 70 / 11,000 = 0.6% (distinct from today!)
+  const sumMonth = summarizeRpcNodes(usageWithDrpc, "month");
+  assert.equal(sumMonth.failures, 70);
+  assert.equal(sumMonth.limited, 9);
+  assert.equal(sumMonth.errorRate?.label, "报错 0.6%");
+
+  const visuals = buildRowVisuals(
+    usageWithDrpc,
+    "today",
+    buildQuotaCardModel({ remaining: null, total: null, expired: false }),
+    buildSharedBudgetModel(null, "today"),
+  );
+  const drpcVis = visuals.get("drpc");
+  assert.equal(drpcVis?.errorRate?.label, "报错 10%");
+  assert.equal(drpcVis?.errorRate?.tone, "critical");
+  assert.equal(drpcVis?.todaySubLabel, "480K CU · 占月上限 1%");
+  assert.equal(drpcVis?.monthSubLabel, "4M CU · 占月上限 8%");
 });

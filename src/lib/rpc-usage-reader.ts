@@ -302,10 +302,15 @@ function optional<T>(read: () => T) {
 function envCacheTag(env: EnvLike): string {
   return [
     env.ANKR_MONTHLY_CAP?.trim() ?? "",
+    env.RPC_ANKR_MONTHLY_CAP?.trim() ?? "",
     env.RPC_POOL_MODE?.trim() ?? "",
     env.RPC_LEASE_ENABLED?.trim() ?? "",
     env.RPC_BLOCKPI_MONTHLY_CAP?.trim() ?? "",
+    env.RPC_BLOCKPI_POST_EXPIRY_CAP?.trim() ?? "",
     env.RPC_DRPC_MONTHLY_CAP?.trim() ?? "",
+    env.RPC_BTW_SHADOW_RESERVE_MULTIPLIER?.trim() ?? "",
+    env.RPC_BTW_SHADOW_FALLBACK_DAILY_RU?.trim() ?? "",
+    env.RPC_LEASE_SECRET_FILE?.trim() ?? "",
     isRpcPoolEnabled(env) ? "1" : "0",
     readRpcLeaseSecret(env) ? "1" : "0",
   ].join("|");
@@ -914,6 +919,8 @@ export function readRpcUsage(
   if (drpcPoolActive && leaseDrpc && leasePool) {
     const drpcState: RpcRowState =
       leaseDrpc.status === "breaker_open" || leaseDrpc.status === "stale" ? "已过期" : "已采集";
+    // P1-2: Keep real HTTP call counts in `calls` (unit: "次") and CU spend in `estUnits` ("CU"),
+    // so global error rates and dRPC row error rates are NEVER diluted by CU denominators, and month errors use monthly totals.
     drpcRow = {
       ...emptyBase,
       id: "drpc",
@@ -922,7 +929,7 @@ export function readRpcUsage(
       provider: "drpc",
       origin: "shared_budget",
       chain: "multi",
-      unit: "CU",
+      unit: "次",
       state: drpcState,
       periodState: { today: drpcState, month: drpcState },
       quotaKind: "drpc_pool",
@@ -930,16 +937,20 @@ export function readRpcUsage(
       since: leasePool.day,
       at: leasePool.updatedAtMs,
       today: {
-        calls: leaseDrpc.usedToday,
+        calls: leaseDrpc.callsToday,
         failures: leaseDrpc.failuresToday,
         limited: leaseDrpc.limitedToday,
         opens: leaseDrpc.breakerUntilMs ? 1 : 0,
+        estUnits: leaseDrpc.usedToday,
+        estUnit: "CU",
       },
       month: {
-        calls: leaseDrpc.usedMonth,
-        failures: leaseDrpc.failuresToday,
-        limited: leaseDrpc.limitedToday,
+        calls: leaseDrpc.callsMonth,
+        failures: leaseDrpc.failuresMonth,
+        limited: leaseDrpc.limitedMonth,
         opens: leaseDrpc.breakerUntilMs ? 1 : 0,
+        estUnits: leaseDrpc.usedMonth,
+        estUnit: "CU",
       },
     };
   } else if (local && localDrpcRows.length > 0) {

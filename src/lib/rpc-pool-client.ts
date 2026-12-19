@@ -1,6 +1,7 @@
 // Unified Shared RPC Pool Client (Plan A data plane: direct from worker to upstream providers).
-// Coordinates budget with RpcLeaseClient, enforces provider capabilities (notably dRPC's 100-block eth_getLogs cap),
-// degrades gracefully to PublicNode when leases are exhausted or the broker is unreachable, and guarantees zero key leaks.
+// Coordinates budget with RpcLeaseClient, enforces provider capabilities (notably dRPC's 100-block eth_getLogs cap)
+// with per-segment lease headroom checks, degrades gracefully when the broker is unreachable (never touching BlockPI
+// during blind P0 fallback to protect btw-shadow's 2x reserve), and guarantees zero key leaks.
 import type { EnvLike } from "./important-push-types.ts";
 import { classifyRpcError, type RpcErrorKind } from "./onchain-scan-rpc.ts";
 import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
@@ -15,6 +16,7 @@ import {
   type RpcPoolProvider,
   type RpcPriority,
 } from "./rpc-pool-config.ts";
+import type { LeaseRecord } from "./rpc-lease-broker.ts";
 
 export class RpcPoolError extends Error {
   readonly kind: RpcErrorKind | "budget" | "degraded";
@@ -51,6 +53,30 @@ export type GetLogsFilter = Record<string, unknown> & {
 
 const HEX_QTY = /^0x[0-9a-f]+$/i;
 const hex = (n: number) => `0x${n.toString(16)}`;
+
+// P2-1: Cross-instance bounded degraded budget window for P0 non-publicnode fallback while broker is unreachable,
+// so periodic worker cycles cannot reset the local allowance on every 5-minute tick.
+const P0_DEGRADED_WINDOW_MS = 15 * 60_000;
+const p0DegradedWindows = new Map<string, { windowUntilMs: number; usedCalls: number }>();
+
+export function resetP0DegradedBudgetForTests(): void {
+  p0DegradedWindows.clear();
+}
+
+function consumeP0DegradedPaidAttempt(
+  key: string,
+  nowMs: number,
+  maxCalls: number,
+): boolean {
+  let state = p0DegradedWindows.get(key);
+  if (!state || state.windowUntilMs <= nowMs) {
+    state = { windowUntilMs: nowMs + P0_DEGRADED_WINDOW_MS, usedCalls: 0 };
+    p0DegradedWindows.set(key, state);
+  }
+  if (state.usedCalls >= maxCalls) return false;
+  state.usedCalls += 1;
+  return true;
+}
 
 /**
  * Split an eth_getLogs filter whose numeric [fromBlock, toBlock] span exceeds a provider's maxGetLogsRange
@@ -98,20 +124,26 @@ export type RpcPoolClientOptions = {
   priority: RpcPriority;
   requireArchive?: boolean;
   env?: EnvLike;
+  /** Upstream data-plane fetch (may be wrapped with meterRpcFetch). */
   fetchImpl?: LeaseFetchLike;
+  /** Control-plane fetch for internally-created RpcLeaseClient (must NOT be wrapped with meterRpcFetch). */
+  leaseFetchImpl?: LeaseFetchLike;
   leaseClient?: RpcLeaseClient;
   clock?: () => number;
   timeoutMs?: number;
   userAgent?: string;
   /** Override candidate endpoints for testing (never logged). */
   endpointsOverride?: Partial<Record<RpcPoolProvider, string>>;
-  /** Max local P0 fallback calls allowed during a broker-unreachable window. */
+  /** Max local P0 non-PublicNode fallback HTTP calls allowed per 15m degraded window (BlockPI is always excluded). */
   p0DegradedMaxCalls?: number;
   maxDrpcSegments?: number;
   config?: RpcPoolConfig;
+  /** Optional hook invoked right before each actual upstream HTTP attempt (including segmented getLogs chunks). */
+  onHttpAttempt?: (provider: RpcPoolProvider, method: string) => void;
 };
 
 export class RpcPoolClient {
+  readonly clientId: string;
   readonly chain: RpcPoolChain;
   readonly priority: RpcPriority;
   readonly requireArchive: boolean;
@@ -119,27 +151,31 @@ export class RpcPoolClient {
   private fetchImpl: LeaseFetchLike;
   private leaseClient: RpcLeaseClient;
   private ownsLeaseClient: boolean;
+  private clock: () => number;
   private config: RpcPoolConfig;
   private timeoutMs: number;
   private userAgent: string;
   private endpoints: Partial<Record<RpcPoolProvider, string>>;
   private routeOrder: RpcPoolProvider[];
   private p0DegradedMaxCalls: number;
-  private p0DegradedCallsUsed = 0;
   private maxDrpcSegments: number;
+  private onHttpAttempt?: (provider: RpcPoolProvider, method: string) => void;
   private lastUsedProvider: RpcPoolProvider | null = null;
 
   constructor(options: RpcPoolClientOptions) {
+    this.clientId = options.clientId;
     this.chain = options.chain;
     this.priority = options.priority;
     this.requireArchive = Boolean(options.requireArchive);
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.clock = options.clock ?? Date.now;
     this.config = options.config ?? loadRpcPoolConfig(this.env);
     this.timeoutMs = options.timeoutMs ?? 20_000;
     this.userAgent = options.userAgent ?? "SignalHub-rpc-pool/1.0";
     this.p0DegradedMaxCalls = options.p0DegradedMaxCalls ?? 20;
     this.maxDrpcSegments = options.maxDrpcSegments ?? 200;
+    this.onHttpAttempt = options.onHttpAttempt;
 
     if (options.leaseClient) {
       this.leaseClient = options.leaseClient;
@@ -148,8 +184,8 @@ export class RpcPoolClient {
       this.leaseClient = new RpcLeaseClient({
         clientId: options.clientId,
         env: this.env,
-        fetchImpl: this.fetchImpl,
-        clock: options.clock,
+        fetchImpl: options.leaseFetchImpl ?? this.fetchImpl,
+        clock: this.clock,
         config: this.config,
       });
       this.ownsLeaseClient = true;
@@ -186,6 +222,10 @@ export class RpcPoolClient {
     return redactRpcError(error, this.allSecrets()).slice(0, 200);
   }
 
+  private degradedKey(): string {
+    return `${this.clientId}:${this.chain}`;
+  }
+
   async latest(): Promise<number> {
     const valid = (r: unknown) =>
       typeof r === "string" && Number.isSafeInteger(Number(r)) && Number(r) > 0;
@@ -194,8 +234,8 @@ export class RpcPoolClient {
 
   /**
    * Execute a JSON-RPC method through the shared pool.
-   * Handles lease acquisition, dRPC 100-block getLogs segmentation, error classification,
-   * failover to next eligible provider, and graceful broker-unreachable fallback.
+   * Handles per-provider unit lease acquisition, dRPC 100-block getLogs segmentation with per-segment budget checks,
+   * error classification, failover to next eligible provider, and graceful broker-unreachable fallback.
    */
   async rpc<T>(
     method: string,
@@ -210,12 +250,11 @@ export class RpcPoolClient {
     let lastError: RpcPoolError | null = null;
 
     while (remainingCandidates.length > 0) {
-      const minUnits = estimatePoolUnits(remainingCandidates[0], method);
       const leaseRes = await this.leaseClient.ensureLease({
         chain: this.chain,
         priority: this.priority,
         providers: remainingCandidates,
-        minUnits,
+        methods: [method],
       });
 
       if (!leaseRes.ok) {
@@ -224,7 +263,8 @@ export class RpcPoolClient {
         }
         // All paid providers denied by watermark/reserve/breaker: fall back to PublicNode if allowed (live only).
         if (!this.requireArchive && this.endpoints.publicnode && remainingCandidates.includes("publicnode")) {
-          return this.callDirect<T>("publicnode", method, params, valid, null);
+          this.lastUsedProvider = "publicnode";
+          return this.callDirect<T>("publicnode", method, params, valid, null, false);
         }
         throw new RpcPoolError(
           "budget",
@@ -235,7 +275,7 @@ export class RpcPoolClient {
       const lease = leaseRes.lease;
       const provider = lease.provider;
       try {
-        const result = await this.callDirect<T>(provider, method, params, valid, lease);
+        const result = await this.callDirect<T>(provider, method, params, valid, lease, false);
         this.lastUsedProvider = provider;
         return result;
       } catch (error) {
@@ -243,7 +283,7 @@ export class RpcPoolClient {
           error instanceof RpcPoolError
             ? error
             : new RpcPoolError("network", `${this.chain} ${method}: ${this.sanitize(error)}`);
-        // Request-level answers (revert, history, range) are not provider outages: propagate immediately.
+        // Request-level answers (revert, history, range) or hard budget stops propagate immediately.
         if (!poolError.transient) throw poolError;
         lastError = poolError;
         remainingCandidates = remainingCandidates.filter((p) => p !== provider);
@@ -263,20 +303,42 @@ export class RpcPoolClient {
     let lastError: RpcPoolError | null = null;
 
     while (remainingCandidates.length > 0) {
-      const minUnits = estimatePoolUnits(remainingCandidates[0], methods);
       const leaseRes = await this.leaseClient.ensureLease({
         chain: this.chain,
         priority: this.priority,
         providers: remainingCandidates,
-        minUnits,
+        methods,
       });
       if (!leaseRes.ok) {
-        if (leaseRes.brokerUnreachable && !this.requireArchive && this.endpoints.publicnode) {
+        // P3-2: Align PublicNode live fallback on both broker-unreachable and paid-pool watermark denial.
+        if (!this.requireArchive && this.endpoints.publicnode && remainingCandidates.includes("publicnode")) {
+          this.lastUsedProvider = "publicnode";
           return this.callBatchDirect<T>("publicnode", calls, methods, null);
         }
-        throw new RpcPoolError("budget", `${this.chain} batch blocked (${leaseRes.reason})`);
+        throw new RpcPoolError(
+          leaseRes.brokerUnreachable ? "degraded" : "budget",
+          `${this.chain} batch blocked (${leaseRes.reason})`,
+        );
       }
       const lease = leaseRes.lease;
+      // P3-2: Defensively ensure no eth_getLogs item inside a batch violates provider maxGetLogsRange (e.g. dRPC 100 blocks).
+      const maxRange =
+        lease.provider === "drpc"
+          ? Math.min(DRPC_MAX_GETLOGS_RANGE, this.config.providers.drpc.maxGetLogsRange)
+          : this.config.providers[lease.provider].maxGetLogsRange;
+      for (const item of calls) {
+        if (item.method === "eth_getLogs" && Array.isArray(item.params) && item.params[0] && typeof item.params[0] === "object") {
+          const { segments, truncated } = segmentGetLogsFilter(item.params[0] as GetLogsFilter, maxRange, 1);
+          if (truncated || segments.length > 1) {
+            throw new RpcPoolError(
+              "range",
+              `${this.chain} batch eth_getLogs exceeds ${lease.provider} max span (${maxRange} blocks)`,
+              null,
+              true,
+            );
+          }
+        }
+      }
       try {
         const res = await this.callBatchDirect<T>(lease.provider, calls, methods, lease);
         this.lastUsedProvider = lease.provider;
@@ -305,7 +367,7 @@ export class RpcPoolClient {
     if (this.priority !== "P0") {
       if (!this.requireArchive && this.endpoints.publicnode) {
         this.lastUsedProvider = "publicnode";
-        return this.callDirect<T>("publicnode", method, params, valid, null);
+        return this.callDirect<T>("publicnode", method, params, valid, null, true);
       }
       throw new RpcPoolError(
         "degraded",
@@ -313,39 +375,38 @@ export class RpcPoolClient {
       );
     }
 
-    // P0 critical monitoring: allow a bounded local direct allowance or PublicNode so live monitoring never stalls.
-    if (this.p0DegradedCallsUsed < this.p0DegradedMaxCalls) {
-      const fallbackOrder = this.requireArchive
-        ? this.routeOrder
-        : ([
-            ...this.routeOrder.filter((p) => p === "publicnode"),
-            ...this.routeOrder.filter((p) => p !== "publicnode"),
-          ] as RpcPoolProvider[]);
-      let last: RpcPoolError | null = null;
-      for (const provider of fallbackOrder) {
-        if (provider !== "publicnode") this.p0DegradedCallsUsed += 1;
-        try {
-          const out = await this.callDirect<T>(provider, method, params, valid, null);
-          this.lastUsedProvider = provider;
-          return out;
-        } catch (error) {
-          const poolError =
-            error instanceof RpcPoolError
-              ? error
-              : new RpcPoolError("network", `${this.chain} ${method}: ${this.sanitize(error)}`);
-          if (!poolError.transient) throw poolError;
-          last = poolError;
-        }
+    // P2-1: P0 degraded fallback explicitly EXCLUDES BlockPI (protects btw-shadow 2x reserve when broker is down).
+    // PublicNode is tried first for live calls; any paid fallback (ankr/drpc) is strictly bounded per actual HTTP attempt.
+    const safeProviders = this.routeOrder.filter((p) => p !== "blockpi");
+    const fallbackOrder: RpcPoolProvider[] = this.requireArchive
+      ? safeProviders
+      : [
+          ...safeProviders.filter((p) => p === "publicnode"),
+          ...safeProviders.filter((p) => p !== "publicnode"),
+        ];
+
+    let last: RpcPoolError | null = null;
+    for (const provider of fallbackOrder) {
+      try {
+        const out = await this.callDirect<T>(provider, method, params, valid, null, true);
+        this.lastUsedProvider = provider;
+        return out;
+      } catch (error) {
+        const poolError =
+          error instanceof RpcPoolError
+            ? error
+            : new RpcPoolError("network", `${this.chain} ${method}: ${this.sanitize(error)}`);
+        if (!poolError.transient && poolError.kind !== "degraded") throw poolError;
+        last = poolError;
       }
-      if (last) throw last;
-    } else if (!this.requireArchive && this.endpoints.publicnode) {
-      this.lastUsedProvider = "publicnode";
-      return this.callDirect<T>("publicnode", method, params, valid, null);
     }
 
-    throw new RpcPoolError(
-      "degraded",
-      `${this.chain} ${method}: lease broker unreachable and local P0 fallback budget reached (${reason})`,
+    throw (
+      last ??
+      new RpcPoolError(
+        "degraded",
+        `${this.chain} ${method}: lease broker unreachable and local P0 fallback budget reached (${reason})`,
+      )
     );
   }
 
@@ -354,7 +415,8 @@ export class RpcPoolClient {
     method: string,
     params: unknown[],
     valid: ((result: unknown) => boolean) | undefined,
-    lease: Parameters<RpcLeaseClient["recordUsage"]>[0] | null,
+    lease: LeaseRecord | null,
+    degradedMode: boolean,
   ): Promise<T> {
     const url = this.endpoints[provider];
     if (!url) {
@@ -382,14 +444,35 @@ export class RpcPoolClient {
       }
       if (segments.length > 1) {
         const merged: unknown[] = [];
+        let activeLease = lease;
+        const segUnits = estimatePoolUnits(provider, "eth_getLogs");
         for (const seg of segments) {
+          // P1-1: Check remaining lease headroom BEFORE EVERY segment so segmented getLogs can NEVER breach monthly cap or watermark!
+          if (activeLease) {
+            if (this.leaseClient.remainingUnits(activeLease) < segUnits) {
+              const next = await this.leaseClient.ensureLease({
+                chain: this.chain,
+                priority: this.priority,
+                providers: [provider],
+                methods: ["eth_getLogs"],
+              });
+              if (!next.ok) {
+                throw new RpcPoolError(
+                  next.brokerUnreachable ? "degraded" : "budget",
+                  `${this.chain} eth_getLogs stopped mid-segmentation on ${provider} (${next.reason})`,
+                );
+              }
+              activeLease = next.lease;
+            }
+          }
           const part = await this.singleHttpRpc<unknown[]>(
             provider,
             url,
             method,
             [seg],
             Array.isArray,
-            lease,
+            activeLease,
+            degradedMode,
           );
           if (Array.isArray(part)) merged.push(...part);
         }
@@ -400,7 +483,7 @@ export class RpcPoolClient {
       }
     }
 
-    return this.singleHttpRpc<T>(provider, url, method, params, valid, lease);
+    return this.singleHttpRpc<T>(provider, url, method, params, valid, lease, degradedMode);
   }
 
   private async singleHttpRpc<T>(
@@ -409,8 +492,23 @@ export class RpcPoolClient {
     method: string,
     params: unknown[],
     valid: ((result: unknown) => boolean) | undefined,
-    lease: Parameters<RpcLeaseClient["recordUsage"]>[0] | null,
+    lease: LeaseRecord | null,
+    degradedMode: boolean,
   ): Promise<T> {
+    // P2-1: Enforce bounded per-HTTP-request P0 degraded budget for any non-PublicNode provider.
+    if (degradedMode && provider !== "publicnode") {
+      if (provider === "blockpi") {
+        throw new RpcPoolError("degraded", `${this.chain} ${method}: BlockPI disabled during degraded fallback`);
+      }
+      if (!consumeP0DegradedPaidAttempt(this.degradedKey(), this.clock(), this.p0DegradedMaxCalls)) {
+        throw new RpcPoolError(
+          "degraded",
+          `${this.chain} ${method}: P0 local degraded fallback cap (${this.p0DegradedMaxCalls}) reached`,
+        );
+      }
+    }
+
+    this.onHttpAttempt?.(provider, method);
     const units = estimatePoolUnits(provider, method);
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
     let res: Response;
@@ -524,10 +622,11 @@ export class RpcPoolClient {
     provider: RpcPoolProvider,
     calls: readonly Record<string, unknown>[],
     methods: readonly string[],
-    lease: Parameters<RpcLeaseClient["recordUsage"]>[0] | null,
+    lease: LeaseRecord | null,
   ): Promise<T> {
     const url = this.endpoints[provider];
     if (!url) throw new RpcPoolError("network", `${this.chain} batch: missing endpoint for ${provider}`);
+    this.onHttpAttempt?.(provider, "batch");
     const units = estimatePoolUnits(provider, methods);
     let res: Response;
     try {

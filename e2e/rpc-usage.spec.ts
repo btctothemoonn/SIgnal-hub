@@ -955,7 +955,9 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
               callsToday: 2_800,
               callsMonth: 56_000,
               failuresToday: 0,
+              failuresMonth: 0,
               limitedToday: 0,
+              limitedMonth: 0,
               activeLeasedUnits: 0,
               activeLeaseCount: 0,
               reservedUnits: 2_500_000,
@@ -982,7 +984,9 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
               callsToday: 1_600,
               callsMonth: 90_000,
               failuresToday: 1,
+              failuresMonth: 6,
               limitedToday: 0,
+              limitedMonth: 1,
               activeLeasedUnits: 380_000,
               activeLeaseCount: 1,
               reservedUnits: 0,
@@ -1008,8 +1012,10 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
               usedMonth: 6_200_000,
               callsToday: 8_000,
               callsMonth: 103_000,
-              failuresToday: 0,
-              limitedToday: 0,
+              failuresToday: 80,
+              failuresMonth: 412,
+              limitedToday: 2,
+              limitedMonth: 19,
               activeLeasedUnits: 114_000,
               activeLeaseCount: 1,
               reservedUnits: 0,
@@ -1036,7 +1042,9 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
               callsToday: 690,
               callsMonth: 20_400,
               failuresToday: 3,
+              failuresMonth: 25,
               limitedToday: 1,
+              limitedMonth: 10,
               activeLeasedUnits: 0,
               activeLeaseCount: 0,
               reservedUnits: 0,
@@ -1062,7 +1070,7 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
             origin: "shared_budget",
             chain: "multi",
             host: null,
-            unit: "CU",
+            unit: "次",
             state: "已采集",
             periodState: { today: "已采集", month: "已采集" },
             quotaKind: "drpc_pool",
@@ -1071,8 +1079,8 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
             detailSince: null,
             at: BASE_NOW - 20_000,
             lastSuccessMs: null,
-            today: { calls: 480_000, failures: 0, limited: 0, opens: 0 },
-            month: { calls: 6_200_000, failures: 0, limited: 0, opens: 0 },
+            today: { calls: 8_000, failures: 80, limited: 2, opens: 0, estUnits: 480_000, estUnit: "CU" },
+            month: { calls: 103_000, failures: 412, limited: 19, opens: 0, estUnits: 6_200_000, estUnit: "CU" },
           },
         ],
       },
@@ -1120,10 +1128,26 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
   const drpcRow = page.getByTestId("rpc-row-drpc");
   await expect(drpcRow).toContainText("池余 87.4%");
   await expect(drpcRow).toContainText("getLogs ≤ 100 块");
+  await expect(drpcRow).toContainText("8,000 次");
+  await expect(drpcRow).toContainText("480K CU · 占月上限 1%");
+  await expect(drpcRow).toContainText("报错 1%");
+
+  // P1-2: Global error rate must NOT be diluted by dRPC CU (83 / 8,690 = 1%, NOT <0.1%!)
+  const overview = page.locator('section[aria-label="RPC 节点运行概览"]');
+  await expect(overview).toContainText("83");
+  await expect(overview).toContainText("报错 1%");
+  await expect(overview).not.toContainText("报错 <0.1%");
+
+  // Switching to "本月" displays distinct monthly failures (25 + 412 = 437)
+  await page.getByRole("button", { name: "本月", exact: true }).click();
+  await expect(drpcRow).toContainText("412");
+  await expect(overview).toContainText("437");
+  await page.getByRole("button", { name: "今日", exact: true }).click();
 
   const screenshotDir = process.env.RPC_STEP2_SCREENSHOT_DIR?.trim();
 
   await page.setViewportSize({ width: 1440, height: 960 });
+  await page.evaluate(() => window.scrollTo(0, 0));
   if (screenshotDir) {
     await page.screenshot({ path: `${screenshotDir}/rpc-step2-desktop-1440.png`, fullPage: true });
   }
@@ -1133,6 +1157,7 @@ test("Step 2: /settings/rpc renders shared lease pool, btw-shadow 2x reserve, dR
   expect(desktopOk, "desktop 1440px zero horizontal overflow").toBe(true);
 
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => window.scrollTo(0, 0));
   if (screenshotDir) {
     await page.screenshot({ path: `${screenshotDir}/rpc-step2-mobile-390.png`, fullPage: true });
   }

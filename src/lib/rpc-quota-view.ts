@@ -514,7 +514,10 @@ export function summarizeRpcNodes(data: RpcUsage, period: "today" | "month") {
     if (stats && stats.failures != null) {
       hasErrorTelemetry = true;
       failures += stats.failures;
-      errorMeteredCalls += stats.calls;
+      // P1-2: Only rows metered in real request counts ("次") may enter the error-rate denominator (never CU / RU).
+      if (row.unit === "次") {
+        errorMeteredCalls += stats.calls;
+      }
       if (stats.limited != null) {
         hasLimitedTelemetry = true;
         limited += stats.limited;
@@ -796,8 +799,10 @@ function buildSingleRowVisual(
 
   if (row.quotaKind === "drpc_pool") {
     const drpc = data.leasePool?.providers.drpc;
-    const todayPct = formatRatioPercentage(drpc?.usedToday, drpc?.monthlyCap);
-    const monthPct = formatRatioPercentage(drpc?.usedMonth, drpc?.monthlyCap);
+    const todayCu = row.today?.estUnits ?? drpc?.usedToday;
+    const monthCu = row.month?.estUnits ?? drpc?.usedMonth;
+    const todayPct = formatRatioPercentage(todayCu, drpc?.monthlyCap);
+    const monthPct = formatRatioPercentage(monthCu, drpc?.monthlyCap);
     const remPct =
       drpc?.availableUnits != null && drpc?.monthlyCap != null && drpc.monthlyCap > 0
         ? formatQuotaPercentages(drpc.availableUnits, drpc.monthlyCap)
@@ -832,13 +837,21 @@ function buildSingleRowVisual(
           ariaLabel: "dRPC 共享池未配置月上限",
         };
 
+    const formatCuSub = (cu: number | null | undefined, ratio: RatioPercentage | null) => {
+      if (cu == null || !Number.isFinite(cu)) return ratio ? `占月上限 ${ratio.text}` : null;
+      const compact = formatCompactNumber(cu);
+      const amount = compact ? `${compact} CU` : `${formatCount(cu)} CU`;
+      return ratio ? `${amount} · 占月上限 ${ratio.text}` : amount;
+    };
+
     return {
       activeState,
       activeNote,
       quotaCell,
-      todaySubLabel: todayPct ? `占月上限 ${todayPct.text}` : null,
-      monthSubLabel: monthPct ? `占月上限 ${monthPct.text}` : null,
-      errorRate,
+      todaySubLabel: formatCuSub(todayCu, todayPct),
+      monthSubLabel: formatCuSub(monthCu, monthPct),
+      // Only compute error rate when row is metered in real call counts ("次"), never CU.
+      errorRate: row.unit === "次" ? errorRate : null,
     };
   }
 

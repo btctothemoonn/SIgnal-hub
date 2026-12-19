@@ -78,10 +78,14 @@ class PooledScanRpc implements RpcReader {
           this.meter.success();
           throw new RpcError(error.kind, error.message, error.code);
         }
-        const kind = error.kind === "budget" || error.kind === "degraded" ? "rate_limit" : error.kind;
-        const category = error.code === 429 || kind === "rate_limit" ? "HTTP 429" : kind;
-        this.meter.failure(this.chain, [method], category, kind);
-        throw new RpcError(kind, error.message, error.code);
+        // P1-3: Lease broker budget/watermark/degraded refusal is NOT an upstream HTTP 429 failure;
+        // throw ScanBudgetError so P2 throttling never increments failureStreak or trips the global breaker to starve P1!
+        if (error.kind === "budget" || error.kind === "degraded") {
+          throw new ScanBudgetError("cap", error.message);
+        }
+        const category = error.code === 429 || error.kind === "rate_limit" ? "HTTP 429" : error.kind;
+        this.meter.failure(this.chain, [method], category, error.kind);
+        throw new RpcError(error.kind, error.message, error.code);
       }
       this.meter.failure(this.chain, [method], "network error", "network");
       throw error;
@@ -98,6 +102,7 @@ export function readerFor(
 ): { rpc: ReturnType<typeof scanRpc>; reader: RpcReader } {
   const rpc = scanRpc(chain, env);
   if (isRpcPoolEnabled(env)) {
+    let callAttempts = 0;
     const pool = new RpcPoolClient({
       clientId: "onchain-scan",
       chain,
@@ -106,8 +111,30 @@ export function readerFor(
       env,
       fetchImpl,
       leaseClient: opts.leaseClient,
+      // Account extra segmented HTTP attempts (e.g. dRPC 100-block getLogs chunks 2..N) against local ScanMeter too.
+      onHttpAttempt: (_provider, m) => {
+        callAttempts += 1;
+        if (callAttempts > 1) {
+          try {
+            meter.reserve(chain, [m]);
+          } catch (err) {
+            throw new RpcPoolError("budget", err instanceof Error ? err.message : "scan budget reached");
+          }
+        }
+      },
     });
-    return { rpc, reader: new PooledScanRpc(chain, pool, meter) };
+    const baseReader = new PooledScanRpc(chain, pool, meter);
+    return {
+      rpc,
+      reader: {
+        chain,
+        latest: () => { callAttempts = 0; return baseReader.latest(); },
+        rpc: <T>(method: string, params: unknown[], valid?: (result: unknown) => boolean) => {
+          callAttempts = 0;
+          return baseReader.rpc<T>(method, params, valid);
+        },
+      },
+    };
   }
   const attempts = Number(env.ONCHAIN_SCAN_RPC_ATTEMPTS ?? 1) || 1;
   const backoff = Number(env.ONCHAIN_SCAN_RPC_BACKOFF_MS);

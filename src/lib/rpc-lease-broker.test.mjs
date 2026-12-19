@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -184,10 +185,31 @@ test("btw-shadow 2x daily RU reserve is strictly protected from P0/P1/P2 tasks, 
     RPC_BTW_SHADOW_FALLBACK_DAILY_RU: "1500000",
   };
 
-  // Case 1: Missing rpc-blockpi.json -> safe fallback reserve = 1.5M * 2 = 3.0M RU
+  // Case 1: Missing rpc-blockpi.json -> safe fallback reserve = 1.5M * 2 = 3.0M RU AND P0-1 fail-closed (availableUnits = 0)!
   let snap = readRpcLeaseSnapshot(root, NOW, env);
   assert.equal(snap.btwReserve.source, "fallback");
   assert.equal(snap.btwReserve.reserveRu, 3_000_000);
+  assert.equal(snap.providers.blockpi.status, "stale");
+  assert.equal(snap.providers.blockpi.availableUnits, 0);
+  assert.deepEqual(snap.providers.blockpi.allowedPriorities, []);
+  for (const priority of ["P0", "P1", "P2"]) {
+    const denied = handleLeaseCommand({
+      db,
+      body: JSON.stringify({
+        action: "acquire",
+        clientId: `worker-${priority}`,
+        provider: "blockpi",
+        chain: "bsc",
+        priority,
+        requestedUnits: 10_000,
+      }),
+      nowMs: NOW,
+      root,
+      env,
+    });
+    assert.equal(denied.body.granted, false, `${priority} must be fail-closed when rpc-blockpi.json is missing`);
+    assert.equal(denied.body.reason, "blockpi_snapshot_stale");
+  }
 
   // Case 2: Fresh rpc-blockpi.json with today = 2,000,000 RU, remaining = 4,100,000 RU -> 2x reserve = 4,000,000 RU!
   // Only 100,000 RU is above the btw-shadow reserve; heavy P2/P1/P0 tasks can NEVER touch the 4,000,000 RU reserve.
@@ -671,4 +693,312 @@ test("HTTP lease route enforces dedicated HMAC auth, rejects unauthorized/stale/
     }).ok,
     true,
   );
+});
+
+test("R1 P0-1 & P2-4: expired BlockPI sample (>6h) fails closed, pre-sample spend is never double-deducted, and day-1 midnight keeps fallback floor", (t) => {
+  const root = tempRoot(t);
+  const db = openRpcLeaseDb(join(root, "market-alerts", "rpc-lease-broker.sqlite"));
+  t.after(() => db.close());
+
+  const env = {
+    HOME: root,
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_BLOCKPI_MONTHLY_CAP: "50000000",
+    RPC_BTW_SHADOW_RESERVE_MULTIPLIER: "2.0",
+    RPC_BTW_SHADOW_FALLBACK_DAILY_RU: "1000000",
+  };
+
+  // P0-1b: btw-shadow used 47M RU, remaining 3M RU (< 4M RU 2x reserve). Sample ages past 6h -> MUST fail closed (0 available, P0 blocked!).
+  writeBlockpi(root, {
+    at: NOW - 60_000,
+    checked: NOW - 6 * 3_600_000 - 1_000, // expired (> 6h)
+    today: 2_000_000,
+    month: 47_000_000,
+    spent: 47_000_000,
+    remaining: 3_000_000,
+    total: 50_000_000,
+  });
+
+  const expiredSnap = readRpcLeaseSnapshot(root, NOW, env);
+  assert.equal(expiredSnap.providers.blockpi.status, "stale");
+  assert.equal(expiredSnap.providers.blockpi.availableUnits, 0);
+  assert.deepEqual(expiredSnap.providers.blockpi.allowedPriorities, []);
+  const p0Expired = handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "acquire",
+      clientId: "watch-coin",
+      provider: "blockpi",
+      chain: "bsc",
+      priority: "P0",
+      requestedUnits: 50_000,
+    }),
+    nowMs: NOW,
+    root,
+    env,
+  });
+  assert.equal(p0Expired.body.granted, false);
+  assert.equal(p0Expired.body.reason, "blockpi_snapshot_stale");
+
+  // P0-1c: Pre-sample consumption on a lease is NOT double-deducted after a newer sample arrives.
+  const t0 = NOW + 10_000;
+  writeBlockpi(root, {
+    at: t0 - 10_000,
+    checked: t0 - 20_000,
+    today: 1_000_000,
+    month: 10_000_000,
+    spent: 10_000_000,
+    remaining: 40_000_000,
+    total: 50_000_000,
+  });
+  const leaseRes = handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "acquire",
+      clientId: "watch-coin",
+      provider: "blockpi",
+      chain: "bsc",
+      priority: "P0",
+      requestedUnits: 250_000,
+      ttlMs: 120_000,
+    }),
+    nowMs: t0,
+    root,
+    env,
+  });
+  assert.equal(leaseRes.body.granted, true);
+  // Report 200,000 RU BEFORE the new package sample
+  handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "report",
+      leaseId: leaseRes.body.lease.leaseId,
+      clientId: "watch-coin",
+      usedUnits: 200_000,
+      calls: 1000,
+    }),
+    nowMs: t0 + 5_000,
+    root,
+    env,
+  });
+  // Fresh sample arrives at t0 + 10_000 already reflecting the 200k spend (remaining = 39,800,000)
+  const sampleAt = t0 + 10_000;
+  writeBlockpi(root, {
+    at: sampleAt + 1_000,
+    checked: sampleAt,
+    today: 1_000_000,
+    month: 10_000_000,
+    spent: 10_000_000,
+    remaining: 39_800_000,
+    total: 50_000_000,
+  });
+  // Lease reports +1,000 RU (total 201,000) and releases at t0 + 15_000 (AFTER sampleAt)
+  handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "release",
+      leaseId: leaseRes.body.lease.leaseId,
+      clientId: "watch-coin",
+      usedUnits: 201_000,
+      calls: 1005,
+    }),
+    nowMs: t0 + 15_000,
+    root,
+    env,
+  });
+  // Only the +1,000 delta after sampleAt should be deducted: 39,800,000 - 1,000 - 2,000,000 (reserve) = 37,799,000!
+  const afterDelta = readRpcLeaseSnapshot(root, t0 + 16_000, env);
+  assert.equal(afterDelta.providers.blockpi.availableUnits, 37_799_000);
+
+  // P2-4: Day 1 of month at 00:05 UTC with tiny partial-day today=5,000 and no prior full-day samples -> keeps 2M fallback reserve!
+  const day1Root = tempRoot(t);
+  const day1Now = Date.parse("2027-02-01T00:05:00Z");
+  writeBlockpi(day1Root, {
+    at: day1Now - 30_000,
+    since: Date.parse("2027-02-01T00:00:00Z"),
+    checked: day1Now - 60_000,
+    today: 5_000,
+    month: 5_000,
+    spent: 5_000,
+    remaining: 49_995_000,
+    total: 50_000_000,
+    expires: Date.parse("2027-06-01T00:00:00Z"),
+  });
+  const day1Snap = readRpcLeaseSnapshot(day1Root, day1Now, env);
+  assert.equal(day1Snap.btwReserve.source, "fallback");
+  assert.equal(day1Snap.btwReserve.dailyRu, 1_000_000);
+  assert.equal(day1Snap.btwReserve.reserveRu, 2_000_000);
+});
+
+test("R1 P2-2: renew enforces admission (breaker/watermark) without double-counting deltaUsed, and acquire deduplicates requestId replays", (t) => {
+  const root = tempRoot(t);
+  const db = openRpcLeaseDb(join(root, "market-alerts", "rpc-lease-broker.sqlite"));
+  t.after(() => db.close());
+
+  const env = {
+    HOME: root,
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_ANKR_MONTHLY_CAP: "1000000",
+    RPC_ANKR_BSC_URL: "https://rpc.ankr.com/bsc/fake_ankr_token_12345678",
+  };
+
+  // Acquire with requestId twice -> exact same leaseId returned, only 1 active lease!
+  const acquireBody = JSON.stringify({
+    action: "acquire",
+    requestId: "req_idempotent_001",
+    clientId: "worker-1",
+    provider: "ankr",
+    chain: "bsc",
+    priority: "P0",
+    requestedUnits: 400_000,
+    ttlMs: 60_000,
+  });
+  const first = handleLeaseCommand({ db, body: acquireBody, nowMs: NOW, root, env });
+  const replay = handleLeaseCommand({ db, body: acquireBody, nowMs: NOW + 1_000, root, env });
+  assert.equal(first.body.granted, true);
+  assert.equal(replay.body.granted, true);
+  assert.equal(replay.body.replayed, true);
+  assert.equal(replay.body.lease.leaseId, first.body.lease.leaseId);
+  assert.equal(readRpcLeaseSnapshot(root, NOW + 1_000, env).activeLeaseCount, 1);
+
+  // Mismatched clientId on same requestId -> 400
+  const hijack = handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "acquire",
+      requestId: "req_idempotent_001",
+      clientId: "other-worker",
+      provider: "ankr",
+      chain: "bsc",
+      priority: "P0",
+      requestedUnits: 100_000,
+    }),
+    nowMs: NOW + 1_000,
+    root,
+    env,
+  });
+  assert.equal(hijack.status, 400);
+
+  // Renew with usedUnits=400,000 + additionalUnits=600,000 -> must NOT double-count deltaUsed (all 600k remaining is available!)
+  const renewOk = handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "renew",
+      leaseId: first.body.lease.leaseId,
+      clientId: "worker-1",
+      usedUnits: 400_000,
+      calls: 2000,
+      additionalUnits: 600_000,
+      ttlMs: 60_000,
+    }),
+    nowMs: NOW + 10_000,
+    root,
+    env,
+  });
+  assert.equal(renewOk.body.renewed, true);
+  assert.equal(renewOk.body.grantedUnits, 1_000_000);
+
+  // Now trip breaker via rateLimited report -> subsequent renew (even with additionalUnits: 0) MUST be refused!
+  handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "report",
+      leaseId: first.body.lease.leaseId,
+      clientId: "worker-1",
+      usedUnits: 450_000,
+      calls: 2250,
+      failures: 1,
+      limited: 1,
+      rateLimited: true,
+    }),
+    nowMs: NOW + 15_000,
+    root,
+    env,
+  });
+  const renewBlocked = handleLeaseCommand({
+    db,
+    body: JSON.stringify({
+      action: "renew",
+      leaseId: first.body.lease.leaseId,
+      clientId: "worker-1",
+      usedUnits: 460_000,
+      calls: 2300,
+      additionalUnits: 0,
+      ttlMs: 120_000,
+    }),
+    nowMs: NOW + 20_000,
+    root,
+    env,
+  });
+  assert.equal(renewBlocked.body.renewed, false);
+  assert.equal(renewBlocked.body.reason, "breaker_open");
+  assert.equal(renewBlocked.body.usedUnits, 460_000);
+  assert.equal(renewBlocked.body.expiresAtMs, renewOk.body.expiresAtMs);
+});
+
+test("R1 P3-4: real multi-process SQLite concurrency never over-allocates across 4 racing worker processes", async (t) => {
+  const root = tempRoot(t);
+  const dbPath = join(root, "market-alerts", "rpc-lease-broker.sqlite");
+  // Pre-initialize schema once before concurrent workers race
+  const initDb = openRpcLeaseDb(dbPath);
+  initDb.close();
+
+  const childScript = `
+    import { handleLeaseCommand, openRpcLeaseDb } from "./src/lib/rpc-lease-broker.ts";
+    const db = openRpcLeaseDb(process.env.TEST_DB);
+    try {
+      const res = handleLeaseCommand({
+        db,
+        body: JSON.stringify({
+          action: "acquire",
+          clientId: process.env.TEST_CLIENT,
+          provider: "ankr",
+          chain: "bsc",
+          priority: "P0",
+          requestedUnits: 400000,
+          ttlMs: 60000,
+        }),
+        nowMs: Number(process.env.TEST_NOW),
+        root: process.env.TEST_ROOT,
+        env: { HOME: process.env.TEST_ROOT, RPC_ANKR_MONTHLY_CAP: "1000000" },
+      });
+      process.stdout.write(JSON.stringify(res.body));
+    } finally {
+      db.close();
+    }
+  `;
+
+  const runChild = (clientId) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--experimental-transform-types", "--input-type=module", "-e", childScript],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            TEST_DB: dbPath,
+            TEST_ROOT: root,
+            TEST_CLIENT: clientId,
+            TEST_NOW: String(NOW),
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { err += d; });
+      child.on("error", reject);
+      child.on("exit", (code) => {
+        if (code !== 0) reject(new Error(`child ${clientId} exited ${code}: ${err}`));
+        else resolve(JSON.parse(out));
+      });
+    });
+
+  const results = await Promise.all(["proc-1", "proc-2", "proc-3", "proc-4"].map(runChild));
+  const totalGranted = results.reduce((sum, r) => sum + (r.granted ? r.lease.grantedUnits : 0), 0);
+  const deniedCount = results.filter((r) => !r.granted).length;
+  assert.equal(totalGranted, 1_000_000, `multi-process total granted (${totalGranted}) must equal exact cap 1,000,000`);
+  assert.equal(deniedCount, 1, "exactly 1 of 4 racing processes must be denied when 4×400k races for 1,000k");
 });

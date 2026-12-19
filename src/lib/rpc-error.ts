@@ -85,7 +85,7 @@ export function rpcSecrets(env: EnvLike = process.env, endpoints: readonly strin
   add(firstLine(setting("RPC_ANKR_KEY_FILE") || (dir && join(dir, "ankr-key"))));
   add(firstLine(setting("RPC_LEASE_SECRET_FILE") || (dir && join(dir, "rpc-lease-secret"))));
   for (const name of available(() => Object.keys(env)) ?? []) {
-    if (!/^(?:(?:WATCH_COIN|PROBE|ONCHAIN_SCAN)_.+_RPC|RPC_(?:BLOCKPI|ANKR|DRPC)_.+_URL)$/.test(name)) continue;
+    if (!/^(?:(?:WATCH_COIN|PROBE|ONCHAIN_SCAN)_.+_RPC|RPC_(?:BLOCKPI|ANKR|DRPC|PUBLICNODE)_.+_URL|RPC_DRPC_URL_TEMPLATE)$/.test(name)) continue;
     for (const endpoint of setting(name)?.split(/[\s,]+/) ?? []) available(() => addEndpoint(endpoint));
   }
   return [...values];
@@ -93,7 +93,7 @@ export function rpcSecrets(env: EnvLike = process.env, endpoints: readonly strin
 
 // Match each URL on its own line. Decode only its outer wrapping, never delimiters inside raw userinfo.
 const SCHEME = /(?:https?|wss?)(?::\/\/|%3a%2f%2f|%253a%252f%252f)/i;
-const PROVIDER = /(?<![\w.-])(?:[\w-]+\.)*(?:ankr\.com|blockpi\.network|alchemy\.com|drpc\.org|publicnode\.com|quiknode\.pro)(?::\d+)?(?=[/?#]|%(?:25)?(?:2f|3f))/i;
+const PROVIDER = /(?<![\w.-])(?:[\w-]+\.)*(?:ankr\.com|blockpi\.(?:network|io)|alchemy\.com|drpc\.org|publicnode\.com|quiknode\.pro)(?::\d+)?(?=[/?#]|%(?:25)?(?:2f|3f))/i;
 const URL_IN_TEXT = new RegExp(
   "(?:" + SCHEME.source + "|" + PROVIDER.source + ")" +
   "(?:(?!," + SCHEME.source + ")[^\\s\"<>\\x60，。；）】])+", "gi",

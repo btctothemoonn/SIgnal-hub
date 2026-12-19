@@ -36,7 +36,12 @@ const HOUR_MS = 3_600_000;
 const BLOCKPI_SNAPSHOT_STALE_MS = 15 * 60_000;
 const BLOCKPI_SAMPLE_STALE_MS = 6 * HOUR_MS;
 const LEASE_RETENTION_MS = 7 * DAY_MS;
+const NONCE_RETENTION_MS = 10 * 60_000;
+const DELTA_RETENTION_MS = 24 * HOUR_MS;
 const USAGE_RETENTION_DAYS = 400;
+
+// Track DB paths already configured with WAL + DDL in this process so hot POSTs avoid per-request WAL write locks.
+const initializedDbPaths = new Set<string>();
 
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const safeCount = (n: unknown): n is number =>
@@ -182,6 +187,20 @@ export function ensureRpcLeaseTables(db: DatabaseSync): void {
       updated_ms INTEGER NOT NULL,
       PRIMARY KEY (day, provider)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS rpc_pool_usage_deltas (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts_ms INTEGER NOT NULL,
+      provider TEXT NOT NULL,
+      used_units INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS rpc_pool_usage_deltas_provider_ts ON rpc_pool_usage_deltas(provider, ts_ms);
+    CREATE TABLE IF NOT EXISTS rpc_lease_nonces (
+      request_id TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      created_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS rpc_lease_nonces_created ON rpc_lease_nonces(created_ms);
     CREATE TABLE IF NOT EXISTS rpc_broker_meta (
       k TEXT PRIMARY KEY,
       v TEXT NOT NULL
@@ -190,10 +209,18 @@ export function ensureRpcLeaseTables(db: DatabaseSync): void {
 }
 
 export function openRpcLeaseDb(path: string = rpcLeaseDbPath()): DatabaseSync {
-  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+  const isMemory = path === ":memory:";
+  if (!isMemory) {
+    mkdirSync(dirname(path), { recursive: true });
+    if (!existsSync(path)) initializedDbPaths.delete(path);
+  }
   const db = new DatabaseSync(path);
-  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
-  ensureRpcLeaseTables(db);
+  db.exec("PRAGMA busy_timeout=5000;");
+  if (isMemory || !initializedDbPaths.has(path)) {
+    db.exec("PRAGMA journal_mode=WAL;");
+    ensureRpcLeaseTables(db);
+    if (!isMemory) initializedDbPaths.add(path);
+  }
   return db;
 }
 
@@ -307,7 +334,9 @@ export type ProviderPoolSnapshot = {
   callsToday: number;
   callsMonth: number;
   failuresToday: number;
+  failuresMonth: number;
   limitedToday: number;
+  limitedMonth: number;
   activeLeasedUnits: number;
   activeLeaseCount: number;
   /** Reserved units protected from pool allocation (e.g. btw-shadow 2x daily RU on BlockPI). */
@@ -353,11 +382,15 @@ export type RpcLeasePoolSnapshot = {
 export type LeaseAcquireRequest = {
   action: "acquire";
   clientId: string;
+  requestId?: string;
   provider?: RpcPoolProvider;
   providers?: RpcPoolProvider[];
   chain: RpcPoolChain;
   priority: RpcPriority;
   requestedUnits: number;
+  requestedUnitsByProvider?: Partial<Record<RpcPoolProvider, number>>;
+  minUnits?: number;
+  minUnitsByProvider?: Partial<Record<RpcPoolProvider, number>>;
   ttlMs?: number;
 };
 
@@ -467,8 +500,13 @@ function computeBtwReserve(
       ? Math.ceil((pi.month - todayRu) / (dayOfMonth - 1))
       : 0;
 
-  const measuredDailyRu = Math.max(todayRu, priorMonthAvg, storedPriorAvg);
-  if (measuredDailyRu > 0) {
+  // P2-4: Without any completed prior day sample (e.g. day 1 right after UTC midnight), never let a tiny partial-day
+  // reading drop the reserve below the safe fallback floor.
+  const hasFullPriorDay = priorRows.length > 0 || priorMonthAvg > 0;
+  const fallbackDailyRu = config.btwReserve.fallbackDailyRu;
+
+  if (hasFullPriorDay) {
+    const measuredDailyRu = Math.max(todayRu, priorMonthAvg, storedPriorAvg);
     const reserveRu = Math.max(
       config.btwReserve.minReserveRu,
       Math.ceil(measuredDailyRu * config.btwReserve.multiplier),
@@ -476,12 +514,20 @@ function computeBtwReserve(
     return { reserveRu, dailyRu: measuredDailyRu, source: "measured_2x" };
   }
 
-  const fallbackDailyRu = config.btwReserve.fallbackDailyRu;
+  if (todayRu > 0 && todayRu >= fallbackDailyRu) {
+    const reserveRu = Math.max(
+      config.btwReserve.minReserveRu,
+      Math.ceil(todayRu * config.btwReserve.multiplier),
+    );
+    return { reserveRu, dailyRu: todayRu, source: "measured_2x" };
+  }
+
+  const effectiveDailyRu = Math.max(todayRu, fallbackDailyRu);
   const reserveRu = Math.max(
     config.btwReserve.minReserveRu,
-    Math.ceil(fallbackDailyRu * config.btwReserve.multiplier),
+    Math.ceil(effectiveDailyRu * config.btwReserve.multiplier),
   );
-  return { reserveRu, dailyRu: fallbackDailyRu, source: "fallback" };
+  return { reserveRu, dailyRu: effectiveDailyRu, source: "fallback" };
 }
 
 function evaluateProvider(input: {
@@ -507,7 +553,9 @@ function evaluateProvider(input: {
         COALESCE(SUM(CASE WHEN day = ? THEN calls ELSE 0 END), 0) AS ct,
         COALESCE(SUM(calls), 0) AS cm,
         COALESCE(SUM(CASE WHEN day = ? THEN failures ELSE 0 END), 0) AS ft,
-        COALESCE(SUM(CASE WHEN day = ? THEN limited ELSE 0 END), 0) AS lt
+        COALESCE(SUM(failures), 0) AS fm,
+        COALESCE(SUM(CASE WHEN day = ? THEN limited ELSE 0 END), 0) AS lt,
+        COALESCE(SUM(limited), 0) AS lm
        FROM rpc_pool_usage WHERE provider = ? AND day >= ? AND day <= ?`,
     )
     .get(today, today, today, today, provider, monthStart, today) as Record<string, unknown>;
@@ -524,7 +572,7 @@ function evaluateProvider(input: {
 
   const stateRow = db
     .prepare(
-      `SELECT breaker_until_ms, breaker_reason, failure_streak, observed_cap
+      `SELECT breaker_until_ms, breaker_reason, failure_streak, observed_cap, observed_remaining
        FROM rpc_provider_state WHERE provider = ?`,
     )
     .get(provider) as
@@ -533,6 +581,7 @@ function evaluateProvider(input: {
         breaker_reason: string | null;
         failure_streak: number;
         observed_cap: number | null;
+        observed_remaining: number | null;
       }
     | undefined;
 
@@ -541,7 +590,9 @@ function evaluateProvider(input: {
   const callsToday = Number(usageRow?.ct ?? 0);
   const callsMonth = Number(usageRow?.cm ?? 0);
   const failuresToday = Number(usageRow?.ft ?? 0);
+  const failuresMonth = Number(usageRow?.fm ?? 0);
   const limitedToday = Number(usageRow?.lt ?? 0);
+  const limitedMonth = Number(usageRow?.lm ?? 0);
   const activeLeaseCount = Number(leaseAgg?.cnt ?? 0);
   const activeLeasedUnits = Number(leaseAgg?.outstanding ?? 0);
   const breakerUntilMs =
@@ -550,6 +601,10 @@ function evaluateProvider(input: {
   const prevObservedCap =
     stateRow?.observed_cap != null && Number.isSafeInteger(Number(stateRow.observed_cap))
       ? Number(stateRow.observed_cap)
+      : null;
+  const prevObservedRemaining =
+    stateRow?.observed_remaining != null && Number.isSafeInteger(Number(stateRow.observed_remaining))
+      ? Number(stateRow.observed_remaining)
       : null;
 
   const configuredCap = policy.monthlyCap;
@@ -573,8 +628,12 @@ function evaluateProvider(input: {
       } else if (prevObservedCap != null && effectiveCap != null && effectiveCap < prevObservedCap) {
         planShrunk = true;
       }
-    } else if (prevObservedCap != null && effectiveCap != null && effectiveCap < prevObservedCap) {
-      planShrunk = true;
+    } else {
+      // P0-1: Missing rpc-blockpi.json is fail-closed so pool tasks can NEVER breach btw-shadow's reserve blindly.
+      blockpiSnapshotStale = true;
+      if (prevObservedCap != null && effectiveCap != null && effectiveCap < prevObservedCap) {
+        planShrunk = true;
+      }
     }
 
     if (allowWrite && effectiveCap != null) {
@@ -585,8 +644,8 @@ function evaluateProvider(input: {
          VALUES ('blockpi', ?, ?, ?, ?)
          ON CONFLICT (provider) DO UPDATE SET
            observed_cap = COALESCE(MAX(observed_cap, excluded.observed_cap), excluded.observed_cap),
-           observed_remaining = excluded.observed_remaining,
-           observed_at_ms = excluded.observed_at_ms,
+           observed_remaining = COALESCE(excluded.observed_remaining, rpc_provider_state.observed_remaining),
+           observed_at_ms = COALESCE(excluded.observed_at_ms, rpc_provider_state.observed_at_ms),
            updated_ms = excluded.updated_ms`,
       ).run(nextObservedCap, pi?.sample?.remaining ?? null, pi?.sample?.checked ?? null, nowMs);
     }
@@ -601,28 +660,43 @@ function evaluateProvider(input: {
   let remainingPct: number | null = null;
 
   if (effectiveCap != null) {
-    if (provider === "blockpi" && pi?.sample && !pi.sampleExpired) {
-      // Subtract any broker-reported BlockPI usage committed after the last package sample so we cannot double-spend
-      // during the 5-minute window before export-rpc-usage.py refreshes rpc-blockpi.json.
-      const interimRow = db
-        .prepare(
-          `SELECT COALESCE(SUM(used_units), 0) AS interim
-           FROM rpc_leases
-           WHERE provider = 'blockpi' AND updated_ms > ?`,
-        )
-        .get(pi.sample.checked) as { interim: number };
-      const interimUsed = Number(interimRow?.interim ?? 0);
-      rawRemaining = Math.max(0, Math.min(effectiveCap, pi.sample.remaining) - interimUsed);
+    if (provider === "blockpi") {
+      if (pi && pi.sample && !pi.sampleExpired && !pi.snapshotStale) {
+        // P0-1: Subtract ONLY incremental usage deltas committed strictly AFTER pi.sample.checked,
+        // avoiding double-deduction of pre-sample usage or lease expiry updates.
+        const interimRow = db
+          .prepare(
+            `SELECT COALESCE(SUM(used_units), 0) AS interim
+             FROM rpc_pool_usage_deltas
+             WHERE provider = 'blockpi' AND ts_ms > ?`,
+          )
+          .get(pi.sample.checked) as { interim: number };
+        const interimUsed = Number(interimRow?.interim ?? 0);
+        rawRemaining = Math.max(0, Math.min(effectiveCap, pi.sample.remaining) - interimUsed);
+        allocatableCap = Math.max(0, effectiveCap - reservedUnits);
+        availableUnits = Math.max(0, rawRemaining - reservedUnits - activeLeasedUnits);
+        remainingPct =
+          allocatableCap > 0
+            ? Math.max(0, Math.min(100, Math.round((availableUnits / allocatableCap) * 1000) / 10))
+            : 0;
+      } else {
+        // P0-1 fail-closed: missing or stale/expired BlockPI snapshot -> never fall back to effectiveCap - usedMonth.
+        const conservativeSample = pi?.sample?.remaining ?? prevObservedRemaining ?? 0;
+        const conservativeFromMonth = Math.max(0, effectiveCap - usedMonth - (pi?.month ?? 0));
+        rawRemaining = pi ? Math.max(0, Math.min(conservativeSample, conservativeFromMonth, effectiveCap)) : 0;
+        allocatableCap = Math.max(0, effectiveCap - reservedUnits);
+        availableUnits = 0;
+        remainingPct = 0;
+      }
     } else {
       rawRemaining = Math.max(0, effectiveCap - usedMonth);
+      allocatableCap = Math.max(0, effectiveCap - reservedUnits);
+      availableUnits = Math.max(0, rawRemaining - reservedUnits - activeLeasedUnits);
+      remainingPct =
+        allocatableCap > 0
+          ? Math.max(0, Math.min(100, Math.round((availableUnits / allocatableCap) * 1000) / 10))
+          : 0;
     }
-
-    allocatableCap = Math.max(0, effectiveCap - reservedUnits);
-    availableUnits = Math.max(0, rawRemaining - reservedUnits - activeLeasedUnits);
-    remainingPct =
-      allocatableCap > 0
-        ? Math.max(0, Math.min(100, Math.round((availableUnits / allocatableCap) * 1000) / 10))
-        : 0;
   }
 
   const allowedPriorities: RpcPriority[] = [];
@@ -638,8 +712,8 @@ function evaluateProvider(input: {
   } else if (provider === "blockpi" && blockpiPlanExpired && (effectiveCap ?? 0) <= 0) {
     status = "exhausted";
   } else if (provider === "blockpi" && blockpiSnapshotStale) {
+    // P0-1 fail-closed: pause all pool admissions (including P0) while BlockPI snapshot is missing or stale.
     status = "stale";
-    if ((availableUnits ?? 0) > 0) allowedPriorities.push("P0");
   } else if (availableUnits != null && availableUnits <= 0) {
     status = "exhausted";
   } else if (remainingPct != null) {
@@ -654,8 +728,6 @@ function evaluateProvider(input: {
     if (configured) allowedPriorities.push("P0", "P1", "P2");
   }
 
-  // Note: for BlockPI show official btw-shadow today/month only on the BlockPI official row; lease pool snapshot
-  // tracks broker-managed pool usage cleanly without double-counting external collector RU.
   return {
     snapshot: {
       provider,
@@ -670,7 +742,9 @@ function evaluateProvider(input: {
       callsToday,
       callsMonth,
       failuresToday,
+      failuresMonth,
       limitedToday,
+      limitedMonth,
       activeLeasedUnits,
       activeLeaseCount,
       reservedUnits,
@@ -701,6 +775,8 @@ export function reclaimExpiredLeases(db: DatabaseSync, nowMs: number): number {
   db.prepare(
     `DELETE FROM rpc_leases WHERE status IN ('released', 'expired') AND updated_ms < ?`,
   ).run(nowMs - LEASE_RETENTION_MS);
+  db.prepare("DELETE FROM rpc_pool_usage_deltas WHERE ts_ms < ?").run(nowMs - DELTA_RETENTION_MS);
+  db.prepare("DELETE FROM rpc_lease_nonces WHERE created_ms < ?").run(nowMs - NONCE_RETENTION_MS);
   db.prepare("DELETE FROM rpc_pool_usage WHERE day < ?").run(
     utcDay(nowMs - USAGE_RETENTION_DAYS * DAY_MS),
   );
@@ -729,7 +805,8 @@ function checkAdmission(
   if (snapshot.provider === "blockpi" && blockpiPlanExpired && (snapshot.monthlyCap ?? 0) <= 0) {
     return { ok: false, reason: "plan_expired" };
   }
-  if (snapshot.provider === "blockpi" && blockpiSnapshotStale && priority !== "P0") {
+  if (snapshot.provider === "blockpi" && blockpiSnapshotStale) {
+    // P0-1 fail-closed: deny ALL priorities (including P0) when rpc-blockpi.json is missing or stale.
     return { ok: false, reason: "blockpi_snapshot_stale" };
   }
 
@@ -872,8 +949,8 @@ function buildSnapshotFromDb(
       reserveRu: btw.reserveRu,
       source: btw.source,
       snapshotAtMs: pi?.at ?? null,
-      snapshotStale: pi?.snapshotStale ?? false,
-      sampleExpired: pi?.sampleExpired ?? false,
+      snapshotStale: pi ? pi.snapshotStale : true,
+      sampleExpired: pi ? pi.sampleExpired : true,
       planExpired: pi?.planExpired ?? false,
       planShrunk: blockpiEval.snapshot.planShrunk,
       effectiveCap: blockpiEval.snapshot.monthlyCap,
@@ -893,6 +970,28 @@ function validLeaseId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const clean = value.trim();
   return /^ls_[a-f0-9]{12,32}$/.test(clean) ? clean : null;
+}
+
+function validRequestId(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") return null;
+  const clean = value.trim();
+  return /^[A-Za-z0-9._:-]{8,80}$/.test(clean) ? clean : null;
+}
+
+function parseUnitsByProvider(
+  value: unknown,
+): Partial<Record<RpcPoolProvider, number>> | null {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  const out: Partial<Record<RpcPoolProvider, number>> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (!isRpcPoolProvider(k)) continue;
+    const n = Number(v);
+    if (!Number.isSafeInteger(n) || n <= 0 || n > 50_000_000) return null;
+    out[k] = n;
+  }
+  return out;
 }
 
 /**
@@ -946,6 +1045,22 @@ export function handleLeaseCommand(input: {
     if (!Number.isSafeInteger(requestedUnits) || requestedUnits <= 0 || requestedUnits > 50_000_000) {
       return { status: 400, body: { ok: false, error: "invalid requestedUnits" } };
     }
+    if (parsed.requestId !== undefined && !validRequestId(parsed.requestId)) {
+      return { status: 400, body: { ok: false, error: "invalid requestId" } };
+    }
+    const requestId = validRequestId(parsed.requestId);
+    const requestedUnitsByProvider = parseUnitsByProvider(parsed.requestedUnitsByProvider);
+    if (requestedUnitsByProvider === null) {
+      return { status: 400, body: { ok: false, error: "invalid requestedUnitsByProvider" } };
+    }
+    const minUnitsByProvider = parseUnitsByProvider(parsed.minUnitsByProvider);
+    if (minUnitsByProvider === null) {
+      return { status: 400, body: { ok: false, error: "invalid minUnitsByProvider" } };
+    }
+    const fallbackMinUnits =
+      parsed.minUnits !== undefined && Number.isSafeInteger(Number(parsed.minUnits)) && Number(parsed.minUnits) > 0
+        ? Number(parsed.minUnits)
+        : 1;
     let candidates: RpcPoolProvider[] = [];
     if (Array.isArray(parsed.providers) && parsed.providers.length > 0) {
       candidates = parsed.providers.filter(isRpcPoolProvider);
@@ -965,6 +1080,23 @@ export function handleLeaseCommand(input: {
 
     return tx(db, (): LeaseResponse => {
       reclaimExpiredLeases(db, nowMs);
+
+      // P2-2: Replay / retry deduplication within the ±5 min HMAC window via requestId nonce.
+      if (requestId) {
+        const existing = db
+          .prepare("SELECT client_id, response_json FROM rpc_lease_nonces WHERE request_id = ?")
+          .get(requestId) as { client_id: string; response_json: string } | undefined;
+        if (existing) {
+          if (existing.client_id !== clientId) {
+            return { status: 400, body: { ok: false, error: "requestId client mismatch" } };
+          }
+          return {
+            status: 200,
+            body: { ...(JSON.parse(existing.response_json) as Record<string, unknown>), replayed: true },
+          };
+        }
+      }
+
       const pi = readBlockpiSnapshotForBroker(root, nowMs);
       const btw = computeBtwReserve(db, pi, config, nowMs, true);
       const rejections: Record<string, LeaseDenialReason> = {};
@@ -986,8 +1118,10 @@ export function handleLeaseCommand(input: {
           continue;
         }
         const policy = config.providers[provider];
-        const grantedUnits = Math.min(requestedUnits, verdict.maxSingleLease, verdict.headroom);
-        if (grantedUnits <= 0) {
+        const providerRequested = requestedUnitsByProvider[provider] ?? requestedUnits;
+        const providerMin = minUnitsByProvider[provider] ?? fallbackMinUnits;
+        const grantedUnits = Math.min(providerRequested, verdict.maxSingleLease, verdict.headroom);
+        if (grantedUnits < providerMin || grantedUnits <= 0) {
           rejections[provider] = "quota_exhausted";
           continue;
         }
@@ -1031,30 +1165,39 @@ export function handleLeaseCommand(input: {
           expiresAtMs,
           maxGetLogsRange: policy.maxGetLogsRange,
         };
-        return {
-          status: 200,
-          body: {
-            ok: true,
-            granted: true,
-            lease,
-            rejections,
-          },
+        const responseBody = {
+          ok: true,
+          granted: true,
+          serverNowMs: nowMs,
+          ttlMs,
+          lease,
+          rejections,
         };
+        if (requestId) {
+          db.prepare(
+            "INSERT INTO rpc_lease_nonces (request_id, client_id, response_json, created_ms) VALUES (?, ?, ?, ?)",
+          ).run(requestId, clientId, JSON.stringify(responseBody), nowMs);
+        }
+        return { status: 200, body: responseBody };
       }
 
       db.prepare("INSERT OR REPLACE INTO rpc_broker_meta (k, v) VALUES ('updated_ms', ?)").run(
         String(nowMs),
       );
       const firstReason = rejections[candidates[0]] ?? "no_eligible_provider";
-      return {
-        status: 200,
-        body: {
-          ok: true,
-          granted: false,
-          reason: firstReason,
-          rejections,
-        },
+      const denyBody = {
+        ok: true,
+        granted: false,
+        serverNowMs: nowMs,
+        reason: firstReason,
+        rejections,
       };
+      if (requestId) {
+        db.prepare(
+          "INSERT INTO rpc_lease_nonces (request_id, client_id, response_json, created_ms) VALUES (?, ?, ?, ?)",
+        ).run(requestId, clientId, JSON.stringify(denyBody), nowMs);
+      }
+      return { status: 200, body: denyBody };
     });
   }
 
@@ -1126,6 +1269,11 @@ export function handleLeaseCommand(input: {
              failures = failures + excluded.failures,
              limited = limited + excluded.limited`,
         ).run(utcDay(nowMs), provider, chain, priority, deltaUsed, deltaCalls, deltaFailures, deltaLimited);
+        if (deltaUsed > 0) {
+          db.prepare(
+            "INSERT INTO rpc_pool_usage_deltas (ts_ms, provider, used_units) VALUES (?, ?, ?)",
+          ).run(nowMs, provider, deltaUsed);
+        }
       }
 
       // Shared circuit-breaker update
@@ -1162,48 +1310,71 @@ export function handleLeaseCommand(input: {
         ).run(provider, breakerUntil, breakerReason, streak, nowMs);
       }
 
+      // P2-2: Persist reconciled usage onto rpc_leases BEFORE evaluating renew admission so deltaUsed is never
+      // double-counted (once in rpc_pool_usage and once in granted_units - prevUsed).
+      db.prepare(
+        `UPDATE rpc_leases
+         SET used_units = ?, calls = ?, failures = ?, limited = ?, updated_ms = ?
+         WHERE lease_id = ?`,
+      ).run(nextUsed, nextCalls, nextFailures, nextLimited, nowMs, leaseId);
+
       let nextStatus = currentStatus;
       let nextGranted = prevGranted;
       let nextExpires = Number(row.expires_ms);
       let renewed = false;
+      let renewReason: LeaseDenialReason | null = null;
 
       if (action === "release") {
         nextStatus = "released";
       } else if (action === "renew" && currentStatus === "active") {
-        const policy = config.providers[provider];
-        const ttlMs = Math.max(
-          10_000,
-          Math.min(policy.maxLeaseTtlMs, requestedTtlMs ?? policy.defaultLeaseTtlMs),
-        );
-        nextExpires = Math.max(nextExpires, nowMs + ttlMs);
-        renewed = true;
-        if (additionalUnits > 0) {
-          const pi = readBlockpiSnapshotForBroker(root, nowMs);
-          const btw = computeBtwReserve(db, pi, config, nowMs, true);
-          const evalResult = evaluateProvider({
-            db,
-            provider,
-            config,
-            pi,
-            btwReserveRu: btw.reserveRu,
-            nowMs,
-            env,
-            allowWrite: true,
-          });
-          const verdict = checkAdmission(evalResult, priority, config);
-          if (verdict.ok) {
-            const added = Math.min(additionalUnits, verdict.maxSingleLease, verdict.headroom);
-            nextGranted += Math.max(0, added);
+        // P2-2: Always enforce admission checks (breaker, BlockPI expiry/stale, priority watermarks) on renew!
+        const pi = readBlockpiSnapshotForBroker(root, nowMs);
+        const btw = computeBtwReserve(db, pi, config, nowMs, true);
+        const evalResult = evaluateProvider({
+          db,
+          provider,
+          config,
+          pi,
+          btwReserveRu: btw.reserveRu,
+          nowMs,
+          env,
+          allowWrite: true,
+        });
+        const verdict = checkAdmission(evalResult, priority, config);
+        if (!verdict.ok) {
+          renewed = false;
+          renewReason = verdict.reason;
+        } else if (additionalUnits > 0) {
+          const added = Math.min(additionalUnits, verdict.maxSingleLease, verdict.headroom);
+          if (added > 0) {
+            const policy = config.providers[provider];
+            const ttlMs = Math.max(
+              10_000,
+              Math.min(policy.maxLeaseTtlMs, requestedTtlMs ?? policy.defaultLeaseTtlMs),
+            );
+            nextGranted += added;
+            nextExpires = Math.max(nextExpires, nowMs + ttlMs);
+            renewed = true;
+          } else {
+            renewed = false;
+            renewReason = "quota_exhausted";
           }
+        } else {
+          const policy = config.providers[provider];
+          const ttlMs = Math.max(
+            10_000,
+            Math.min(policy.maxLeaseTtlMs, requestedTtlMs ?? policy.defaultLeaseTtlMs),
+          );
+          nextExpires = Math.max(nextExpires, nowMs + ttlMs);
+          renewed = true;
         }
       }
 
       db.prepare(
         `UPDATE rpc_leases
-         SET granted_units = ?, used_units = ?, calls = ?, failures = ?, limited = ?,
-             status = ?, expires_ms = ?, updated_ms = ?
+         SET granted_units = ?, status = ?, expires_ms = ?, updated_ms = ?
          WHERE lease_id = ?`,
-      ).run(nextGranted, nextUsed, nextCalls, nextFailures, nextLimited, nextStatus, nextExpires, nowMs, leaseId);
+      ).run(nextGranted, nextStatus, nextExpires, nowMs, leaseId);
       db.prepare("INSERT OR REPLACE INTO rpc_broker_meta (k, v) VALUES ('updated_ms', ?)").run(
         String(nowMs),
       );
@@ -1212,13 +1383,16 @@ export function handleLeaseCommand(input: {
         status: 200,
         body: {
           ok: true,
+          serverNowMs: nowMs,
           leaseId,
           status: nextStatus,
           grantedUnits: nextGranted,
           usedUnits: nextUsed,
           releasedUnits: action === "release" ? Math.max(0, prevGranted - nextUsed) : 0,
           expiresAtMs: nextExpires,
+          ttlMs: Math.max(0, nextExpires - nowMs),
           renewed,
+          ...(renewReason ? { reason: renewReason } : {}),
           breakerUntilMs: breakerUntil > nowMs ? breakerUntil : null,
         },
       };

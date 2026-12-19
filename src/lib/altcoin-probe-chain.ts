@@ -6,7 +6,7 @@ import type { EnvLike } from "./important-push-types.ts";
 import { probeMarketData } from "./altcoin-probe-market-data.ts";
 import { redactedRpcException } from "./rpc-error.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
-import { RpcPoolClient } from "./rpc-pool-client.ts";
+import { RpcPoolClient, RpcPoolError } from "./rpc-pool-client.ts";
 import { isRpcPoolEnabled } from "./rpc-pool-config.ts";
 
 export type FetchLike = typeof fetch;
@@ -52,8 +52,24 @@ export class ChainReader {
     this.headers = headers;
     // Usage meter (rpc-local-meter.ts) around every RPC attempt, Safe probes included; results pass through unchanged.
     this.chain = chain; this.urls = urls; this.fetchImpl = meterRpcFetch(fetchImpl, { consumer: "altcoin-probe", chain }); this.budget = budget;
+    // P1-3: Pass raw unmetered fetchImpl as leaseFetchImpl so /api/rpc-quota/lease control-plane calls are NEVER
+    // metered as custom upstream RPCs; count every actual upstream HTTP attempt (including segmented getLogs) against budget.
     this.poolClient = isRpcPoolEnabled(env)
-      ? new RpcPoolClient({ clientId: "altcoin-probe", chain, priority: "P1", requireArchive: false, env, fetchImpl: this.fetchImpl })
+      ? new RpcPoolClient({
+          clientId: "altcoin-probe",
+          chain,
+          priority: "P1",
+          requireArchive: false,
+          env,
+          fetchImpl: this.fetchImpl,
+          leaseFetchImpl: fetchImpl,
+          onHttpAttempt: () => {
+            if (this.calls >= this.budget) {
+              throw new RpcPoolError("budget", `${this.chain} RPC budget used up`);
+            }
+            this.calls++;
+          },
+        })
       : null;
   }
 
@@ -81,7 +97,6 @@ export class ChainReader {
   async rpc<T>(method: string, params: unknown[]): Promise<T> {
     if (this.poolClient) {
       if (this.calls >= this.budget) throw new Error(`${this.chain} RPC budget used up`);
-      this.calls++;
       return this.poolClient.rpc<T>(method, params);
     }
     return this.request({ jsonrpc: "2.0", id: 1, method, params }, value => {
@@ -126,7 +141,6 @@ export class ChainReader {
       const headers = await (this.poolClient
         ? (() => {
             if (this.calls >= this.budget) return Promise.reject(new Error(`${this.chain} RPC budget used up`));
-            this.calls++;
             return this.poolClient.batch<{ id: number; result?: BlockHeader | null }[]>(calls).then(
               value => new Map(value.map(r => [r.id, r.result as BlockHeader | null])),
             );

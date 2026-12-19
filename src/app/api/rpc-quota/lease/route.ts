@@ -54,12 +54,19 @@ export async function POST(request: Request) {
     return json(verdict.status, { ok: false, error: verdict.reason });
   }
 
-  const db = openRpcLeaseDb();
+  let db: ReturnType<typeof openRpcLeaseDb> | null = null;
   try {
+    db = openRpcLeaseDb();
     const outcome = handleLeaseCommand({ db, body, nowMs: Date.now() });
     return json(outcome.status, outcome.body);
+  } catch {
+    return json(503, { ok: false, error: "lease ledger temporarily unavailable" });
   } finally {
-    db.close();
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
   }
 }
 

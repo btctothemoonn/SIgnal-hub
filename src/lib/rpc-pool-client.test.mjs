@@ -5,12 +5,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { ChainReader } from "./altcoin-probe-chain.ts";
 import { scanBudget } from "./onchain-scan-config.ts";
-import { RpcMeter } from "./onchain-scan-meter.ts";
+import { RpcMeter, ScanBudgetError } from "./onchain-scan-meter.ts";
 import { readerFor } from "./onchain-scan-runner.ts";
 import { openScanStore } from "./onchain-scan-store.ts";
-import { openRpcLeaseDb, readRpcLeaseSnapshot } from "./rpc-lease-broker.ts";
+import { handleLeaseCommand, openRpcLeaseDb, readRpcLeaseSnapshot } from "./rpc-lease-broker.ts";
 import { RpcLeaseClient } from "./rpc-lease-client.ts";
-import { RpcPoolClient, RpcPoolError, segmentGetLogsFilter } from "./rpc-pool-client.ts";
+import { rpcLocalMeter } from "./rpc-local-meter.ts";
+import { resetP0DegradedBudgetForTests, RpcPoolClient, RpcPoolError, segmentGetLogsFilter } from "./rpc-pool-client.ts";
 import {
   DRPC_MAX_GETLOGS_RANGE,
   isRpcPoolEnabled,
@@ -354,4 +355,422 @@ test("consumer integration: altcoin-probe ChainReader and onchain-scan readerFor
   assert.equal(seenHosts[1], "lb.drpc.org");
 
   await leaseClient.releaseAll();
+});
+
+test("R1 P0-2: near-expired cached lease flushes 70% consumed usage before eviction, and ±4m clock skew preserves lease TTL", async (t) => {
+  const dir = tempDir(t);
+  const db = openRpcLeaseDb(join(dir, "market-alerts", "rpc-lease-broker.sqlite"));
+  t.after(() => db.close());
+
+  const env = {
+    HOME: dir,
+    RPC_POOL_MODE: "lease",
+    RPC_LEASE_URL: "https://broker.local/api/rpc-quota/lease",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_DRPC_MONTHLY_CAP: "50000000",
+    DRPC_API_KEY: "clock_skew_test_drpc_key_12345678",
+  };
+
+  // Server clock is 4 minutes behind client clock (inside ±5m HMAC window, bigger than 3m TTL!)
+  let serverNow = NOW;
+  let clientNow = NOW + 4 * 60_000;
+
+  const brokerFetch = async (_url, init) => {
+    const out = handleLeaseCommand({
+      db,
+      body: String(init?.body ?? "{}"),
+      nowMs: serverNow,
+      root: dir,
+      env,
+    });
+    return Response.json(out.body, { status: out.status });
+  };
+
+  const client = new RpcLeaseClient({
+    clientId: "worker-skew",
+    env,
+    fetchImpl: brokerFetch,
+    clock: () => clientNow,
+  });
+
+  // Acquire 10,000 CU lease (server TTL = 180s). Even though client clock is +4m ahead of server expiresAtMs,
+  // relative local TTL keeps the lease cached!
+  const first = await client.ensureLease({
+    chain: "base",
+    priority: "P1",
+    providers: ["drpc"],
+    minUnits: 60,
+    requestedUnits: 10_000,
+  });
+  assert.equal(first.ok, true);
+
+  // Consume 7,000 CU (70% < 80% lowHeadroom threshold -> not yet flushed!)
+  await client.recordUsage(first.lease, { units: 7_000, calls: 100 });
+
+  // Advance 60s: still cached under relative TTL (same leaseId!)
+  serverNow += 60_000;
+  clientNow += 60_000;
+  const stillCached = await client.ensureLease({
+    chain: "base",
+    priority: "P1",
+    providers: ["drpc"],
+    minUnits: 60,
+  });
+  assert.equal(stillCached.ok, true);
+  assert.equal(stillCached.lease.leaseId, first.lease.leaseId);
+
+  // Advance to 176s (within 10s expiry flush margin): ensureLease MUST flush the 7,000 CU BEFORE acquiring a new lease!
+  serverNow += 116_000;
+  clientNow += 116_000;
+  const second = await client.ensureLease({
+    chain: "base",
+    priority: "P1",
+    providers: ["drpc"],
+    minUnits: 60,
+    requestedUnits: 10_000,
+  });
+  assert.equal(second.ok, true);
+  assert.notEqual(second.lease.leaseId, first.lease.leaseId);
+
+  const snap = readRpcLeaseSnapshot(dir, serverNow, env);
+  assert.equal(snap.providers.drpc.usedMonth, 7_000, "7,000 CU consumed before near-expiry eviction must be reconciled");
+  assert.equal(snap.providers.drpc.callsMonth, 100);
+  await client.releaseAll();
+});
+
+test("R1 P1-1: dRPC 100 CU cap strictly stops 5,000-block segmented getLogs at 1 call (60 CU <= 100 CU) and never mixes units across providers", async (t) => {
+  const dir = tempDir(t);
+  const db = openRpcLeaseDb(join(dir, "market-alerts", "rpc-lease-broker.sqlite"));
+  t.after(() => db.close());
+
+  const env = {
+    HOME: dir,
+    RPC_POOL_MODE: "local",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_DRPC_MONTHLY_CAP: "100", // only 100 CU total -> at most 1 eth_getLogs segment (60 CU)!
+    DRPC_API_KEY: "cap_100_drpc_test_key_1234567890",
+  };
+  const leaseClient = new RpcLeaseClient({
+    clientId: "onchain-scan",
+    env,
+    localDb: db,
+    runtimeRoot: dir,
+    clock: () => NOW,
+  });
+
+  let httpCalls = 0;
+  const client = new RpcPoolClient({
+    clientId: "onchain-scan",
+    chain: "base",
+    priority: "P0",
+    requireArchive: true,
+    env,
+    leaseClient,
+    clock: () => NOW,
+    fetchImpl: async () => {
+      httpCalls += 1;
+      return Response.json({ jsonrpc: "2.0", id: 1, result: [] });
+    },
+  });
+
+  // 5,000 blocks (50 segments × 60 CU = 3,000 CU) MUST stop after segment 1 (60 CU) and reject with budget error!
+  await assert.rejects(
+    () =>
+      client.rpc("eth_getLogs", [
+        { address: "0x1111111111111111111111111111111111111111", fromBlock: "0x1", toBlock: "0x1388" },
+      ]),
+    (err) => err instanceof RpcPoolError && err.kind === "budget",
+  );
+  assert.equal(httpCalls, 1, "dRPC must stop after 1 segment (60 CU) and never breach 100 CU monthly cap");
+
+  await leaseClient.releaseAll();
+  const snap = readRpcLeaseSnapshot(dir, NOW + 1_000, env);
+  assert.equal(snap.providers.drpc.usedMonth, 60);
+
+  // Per-provider unit isolation: Ankr Credits (200) must NOT evict a cached dRPC lease holding 150 CU (> 60 CU needed),
+  // and falling back from Ankr to PublicNode must request in PublicNode calls (20), NOT 4,000 Credits!
+  const isoDir = tempDir(t);
+  const isoDb = openRpcLeaseDb(join(isoDir, "market-alerts", "rpc-lease-broker.sqlite"));
+  t.after(() => isoDb.close());
+  const isoEnv = {
+    HOME: isoDir,
+    RPC_POOL_MODE: "local",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_ANKR_MONTHLY_CAP: "100", // too small for 200 Credits/call -> denied
+    RPC_DRPC_MONTHLY_CAP: "150", // enough for 2x eth_getLogs (120 CU), < 200 Ankr Credits
+  };
+  const isoClient = new RpcLeaseClient({
+    clientId: "unit-iso",
+    env: isoEnv,
+    localDb: isoDb,
+    runtimeRoot: isoDir,
+    clock: () => NOW,
+  });
+
+  const l1 = await isoClient.ensureLease({
+    chain: "bsc",
+    priority: "P0",
+    providers: ["ankr", "drpc", "publicnode"],
+    methods: ["eth_getLogs"],
+  });
+  assert.equal(l1.ok, true);
+  assert.equal(l1.lease.provider, "drpc");
+  assert.equal(l1.lease.grantedUnits, 150);
+
+  // Next call with ["ankr", "drpc", "publicnode"] must reuse the cached 150 CU dRPC lease (NOT compare against 200 Ankr Credits!)
+  const l2 = await isoClient.ensureLease({
+    chain: "bsc",
+    priority: "P0",
+    providers: ["ankr", "drpc", "publicnode"],
+    methods: ["eth_getLogs"],
+  });
+  assert.equal(l2.ok, true);
+  assert.equal(l2.lease.leaseId, l1.lease.leaseId);
+
+  // Exhaust dRPC and fall back to PublicNode: grantedUnits must be 20 calls (NOT 4,000 Ankr Credits!)
+  await isoClient.recordUsage(l1.lease, { units: 120, calls: 2 });
+  const l3 = await isoClient.ensureLease({
+    chain: "bsc",
+    priority: "P0",
+    providers: ["ankr", "drpc", "publicnode"],
+    methods: ["eth_getLogs"],
+  });
+  assert.equal(l3.ok, true);
+  assert.equal(l3.lease.provider, "publicnode");
+  assert.equal(l3.lease.grantedUnits, 20);
+  await isoClient.releaseAll();
+});
+
+test("R1 P1-3: altcoin-probe never meters control-plane lease calls as custom RPC failures, and onchain-scan P2 denial never trips global breaker", async (t) => {
+  const dir = tempDir(t);
+  const db = openRpcLeaseDb(join(dir, "market-alerts", "rpc-lease-broker.sqlite"));
+  const store = openScanStore(":memory:");
+  t.after(() => {
+    db.close();
+    store.close();
+  });
+
+  const env = {
+    HOME: dir,
+    SIGNAL_HUB_RUNTIME_DIR: dir,
+    RPC_POOL_MODE: "lease",
+    RPC_LEASE_URL: "https://hub.example/api/rpc-quota/lease",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    DRPC_API_KEY: "p13_test_drpc_key_1234567890",
+  };
+
+  // 1. Start global rpcLocalMeter with in-memory no-op writer and run ChainReader in lease mode
+  rpcLocalMeter.start(join(dir, "unused.sqlite"), {
+    intervalMs: 60_000,
+    writer: { write: async () => ({ status: "written" }), abandon() {} },
+  });
+  t.after(async () => {
+    await rpcLocalMeter.drain(100);
+  });
+
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes("/api/rpc-quota/lease")) {
+      const out = handleLeaseCommand({ db, body: String(init?.body ?? "{}"), nowMs: NOW, root: dir, env });
+      return Response.json(out.body, { status: out.status });
+    }
+    return Response.json({ jsonrpc: "2.0", id: 1, result: "0x99" });
+  };
+
+  const reader = new ChainReader("base", ["https://base-rpc.publicnode.com"], fetchImpl, 50, undefined, env);
+  assert.equal(await reader.latest(), 0x99);
+  await reader.close();
+
+  const buckets = rpcLocalMeter.pendingBuckets();
+  assert.equal(
+    buckets.some((b) => b.provider === "custom"),
+    false,
+    "control-plane /api/rpc-quota/lease calls must NEVER be metered as custom RPCs",
+  );
+  assert.equal(buckets.filter((b) => b.provider === "drpc" && b.failures === 0).length, 1);
+
+  // 2. onchain-scan P2 hitting lease budget/degraded refusal 6 times in a row must throw ScanBudgetError and NEVER open breaker!
+  const budgetEnv = {
+    HOME: dir,
+    RPC_POOL_MODE: "lease",
+    RPC_LEASE_URL: "https://broker.down.invalid/api/rpc-quota/lease",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_PUBLICNODE_BASE_URL: "",
+  };
+  const meter = new RpcMeter(store, { ...scanBudget(budgetEnv), failureThreshold: 3 }, () => NOW);
+  const { reader: scanReader } = readerFor(
+    "base",
+    budgetEnv,
+    async () => { throw new Error("unreachable"); },
+    meter,
+    {
+      priority: "P2",
+      leaseClient: new RpcLeaseClient({
+        clientId: "onchain-scan",
+        env: budgetEnv,
+        fetchImpl: async () => { throw new Error("broker offline"); },
+        clock: () => NOW,
+      }),
+    },
+  );
+  // Override route so P2 has no publicnode fallback (or simulate archive/budget denial): use PooledScanRpc with denied broker
+  const denyLeaseClient = new RpcLeaseClient({
+    clientId: "onchain-scan",
+    env: { ...env, RPC_DRPC_MONTHLY_CAP: "10" }, // too small for any call
+    localDb: db,
+    runtimeRoot: dir,
+    clock: () => NOW,
+  });
+  const { reader: p2DeniedReader } = readerFor(
+    "base",
+    { ...env, RPC_POOL_MODE: "local", RPC_DRPC_MONTHLY_CAP: "10" },
+    async () => Response.json({ jsonrpc: "2.0", id: 1, result: "0x1" }),
+    meter,
+    { priority: "P2", leaseClient: denyLeaseClient },
+  );
+  // Force a budget error by mocking fetch to fail only on broker and testing archive/budget path directly:
+  // Even easier: test scanReader when P2 hits degraded/budget (no publicnode in custom route or via 503 on publicnode? No, test P2 archive denial via budget!)
+  const poolDenied = new RpcPoolClient({
+    clientId: "onchain-scan",
+    chain: "base",
+    priority: "P2",
+    requireArchive: true,
+    env: { ...env, RPC_POOL_MODE: "local", RPC_DRPC_MONTHLY_CAP: "10" },
+    leaseClient: denyLeaseClient,
+    fetchImpl: async () => Response.json({ jsonrpc: "2.0", id: 1, result: "0x1" }),
+  });
+  await assert.rejects(() => poolDenied.latest(), (e) => e instanceof RpcPoolError && e.kind === "budget");
+
+  // Trigger 5 consecutive budget denials through readerFor (simulating P2 sub-wallet denial without PublicNode):
+  const noPubEnv = {
+    HOME: dir,
+    RPC_POOL_MODE: "local",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_DRPC_MONTHLY_CAP: "10",
+    RPC_POOL_CONFIG_FILE: join(dir, "pool-no-pub.json"),
+    DRPC_API_KEY: "p13_test_drpc_key_1234567890",
+  };
+  writeFileSync(join(dir, "pool-no-pub.json"), JSON.stringify({ routing: { "base:live": ["drpc"] } }));
+  const { reader: p2NoPub } = readerFor("base", noPubEnv, fetchImpl, meter, {
+    priority: "P2",
+    leaseClient: new RpcLeaseClient({ clientId: "onchain-scan", env: noPubEnv, localDb: db, runtimeRoot: dir, clock: () => NOW }),
+  });
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(() => p2NoPub.latest(), (err) => err instanceof ScanBudgetError);
+  }
+  assert.equal(meter.breaker(), null, "P2 lease budget refusal must NEVER trip the global circuit breaker");
+  assert.equal(meter.status().totals.base.today.limited, 0, "P2 lease refusal must NEVER pollute HTTP 429 count");
+  void scanReader;
+  void p2DeniedReader;
+});
+
+test("R1 P2-1, P2-3 & P3-2: P0 degraded fallback excludes BlockPI and bounds calls across instances; 404 never triggers cooldown; batch rejects >100-block dRPC getLogs", async (t) => {
+  resetP0DegradedBudgetForTests();
+  const dir = tempDir(t);
+  let now = NOW;
+
+  // P2-1: Broker down, PublicNode fails, route has [blockpi, ankr, publicnode]. P0 must NEVER touch BlockPI and must share cap=2 across instances!
+  const p21Env = {
+    HOME: dir,
+    RPC_POOL_MODE: "lease",
+    RPC_LEASE_URL: "https://broker.down.invalid/api/rpc-quota/lease",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    RPC_BLOCKPI_BSC_URL: "https://bsc.blockpi.network/v1/rpc/fake_blockpi_key_1234",
+    RPC_ANKR_BSC_URL: "https://rpc.ankr.com/bsc/fake_ankr_key_12345678",
+  };
+  const hitProviders = [];
+  const p21Fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("broker.down")) throw new Error("ECONNREFUSED");
+    if (s.includes("publicnode")) return new Response("err", { status: 502 });
+    if (s.includes("blockpi")) {
+      hitProviders.push("blockpi");
+      return Response.json({ jsonrpc: "2.0", id: 1, result: "0x1" });
+    }
+    if (s.includes("ankr")) {
+      hitProviders.push("ankr");
+      return Response.json({ jsonrpc: "2.0", id: 1, result: "0x7" });
+    }
+    throw new Error(`unexpected ${s}`);
+  };
+
+  const inst1 = new RpcPoolClient({
+    clientId: "watch-coin-p21",
+    chain: "bsc",
+    priority: "P0",
+    env: p21Env,
+    fetchImpl: p21Fetch,
+    clock: () => now,
+    p0DegradedMaxCalls: 2,
+  });
+  assert.equal(await inst1.latest(), 7);
+  assert.equal(await inst1.latest(), 7);
+
+  // Fresh instance in same 15m window (simulating next 5-minute watch-coin cycle) MUST share the cap=2 and refuse a 3rd paid call!
+  const inst2 = new RpcPoolClient({
+    clientId: "watch-coin-p21",
+    chain: "bsc",
+    priority: "P0",
+    env: p21Env,
+    fetchImpl: p21Fetch,
+    clock: () => now + 5 * 60_000,
+    p0DegradedMaxCalls: 2,
+  });
+  await assert.rejects(() => inst2.latest(), (e) => e instanceof RpcPoolError && e.kind === "degraded");
+  assert.deepEqual(hitProviders, ["ankr", "ankr"], "P0 degraded fallback must NEVER call BlockPI and must enforce cross-instance cap");
+
+  // P2-3: 404 lease not found on report/release must NOT set brokerDownUntilMs
+  const db = openRpcLeaseDb(join(dir, "market-alerts", "rpc-lease-broker.sqlite"));
+  t.after(() => db.close());
+  let force404OnRelease = true;
+  const p23Env = {
+    HOME: dir,
+    RPC_POOL_MODE: "lease",
+    RPC_LEASE_URL: "https://broker.ok/api/rpc-quota/lease",
+    RPC_LEASE_SECRET: TEST_SECRET,
+  };
+  const leaseClient404 = new RpcLeaseClient({
+    clientId: "client-404",
+    env: p23Env,
+    clock: () => now,
+    fetchImpl: async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      if (parsed.action === "release" && force404OnRelease) {
+        force404OnRelease = false;
+        return Response.json({ ok: false, error: "lease not found" }, { status: 404 });
+      }
+      const out = handleLeaseCommand({ db, body: String(init?.body ?? "{}"), nowMs: now, root: dir, env: p23Env });
+      return Response.json(out.body, { status: out.status });
+    },
+  });
+  const got = await leaseClient404.ensureLease({ chain: "bsc", priority: "P0", providers: ["ankr"], methods: ["eth_blockNumber"] });
+  assert.equal(got.ok, true);
+  await leaseClient404.releaseAll(); // triggers 404
+  assert.equal(leaseClient404.brokerUnreachableUntilMs, 0, "HTTP 404 must NEVER trip broker-unreachable cooldown");
+  const nextGot = await leaseClient404.ensureLease({ chain: "bsc", priority: "P0", providers: ["ankr"], methods: ["eth_blockNumber"] });
+  assert.equal(nextGot.ok, true, "next acquire after 404 must succeed immediately");
+  await leaseClient404.releaseAll();
+
+  // P3-2: batch() defensively refuses >100-block eth_getLogs on dRPC
+  const batchEnv = {
+    HOME: dir,
+    RPC_POOL_MODE: "local",
+    RPC_LEASE_SECRET: TEST_SECRET,
+    DRPC_API_KEY: "p32_batch_drpc_key_1234567890",
+  };
+  const batchPool = new RpcPoolClient({
+    clientId: "batch-guard",
+    chain: "base",
+    priority: "P1",
+    requireArchive: true,
+    env: batchEnv,
+    leaseClient: new RpcLeaseClient({ clientId: "batch-guard", env: batchEnv, localDb: db, runtimeRoot: dir, clock: () => now }),
+    fetchImpl: async () => Response.json([]),
+  });
+  await assert.rejects(
+    () =>
+      batchPool.batch([
+        { jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [{ fromBlock: "0x1", toBlock: "0x200" }] },
+      ]),
+    (e) => e instanceof RpcPoolError && e.kind === "range",
+  );
 });
