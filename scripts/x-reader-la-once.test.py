@@ -63,20 +63,23 @@ feed = dict(id=i, username="elonmusk", text="SECRET_SESSION🚀", displayName="S
 if scenario == "reply": feed["eventType"] = "NEW_TWEET_REPLY"
 if scenario == "wrong_time": feed["createdAt"] = (when - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 if scenario == "wrong_author": feed["userId"] = "7"
+if scenario == "older_mismatch": feed["createdAt"] = (when + timedelta(seconds=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
 if scenario != "empty":
     emit("tweet", account=account, feedItem=feed,
          evidence=dict(entryId="tweet-"+i, entryType="TimelineTimelineItem", selection="standalone",
                        tweetId=i, userId="44196397", pinned=False))
-if scenario == "multiple":
+multiple = scenario in ("multiple", "older_mismatch", "latest_mismatch")
+if multiple:
     later = when + timedelta(minutes=1)
     newer = str((int(later.timestamp()) * 1000 - 1288834974657) << 22)
-    emit("tweet", account=account, feedItem=dict(feed, id=newer, createdAt=later.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    reported = when - timedelta(seconds=1) if scenario == "latest_mismatch" else later
+    emit("tweet", account=account, feedItem=dict(feed, id=newer, createdAt=reported.strftime("%Y-%m-%dT%H:%M:%SZ"),
          tweetUrl=f"https://x.com/elonmusk/status/{newer}"),
          evidence=dict(entryId="tweet-"+newer, entryType="TimelineTimelineItem", selection="standalone",
                        tweetId=newer, userId="44196397", pinned=False))
 emit("account_complete", **account, throughAt=task["accounts"][0]["throughAt"],
      checkedAt=task["accounts"][0]["throughAt"], complete=True, pages=1,
-     accepted=2 if scenario == "multiple" else int(scenario != "empty"), quarantined=0, reason=None, coverageKind="posts-and-quotes",
+     accepted=2 if multiple else int(scenario != "empty"), quarantined=0, reason=None, coverageKind="posts-and-quotes",
      replyCoverageComplete=False, replyReason="reply_page_budget_unavailable")
 emit("cycle_complete", requests=81 if scenario == "budget" else 2, completedAccounts=1)
 if scenario == "trailing": emit("error", reason="SECRET_SESSION")
@@ -134,7 +137,7 @@ class TestOnce(unittest.TestCase):
             result = out.read()
         self.assertEqual((control / "pm80.used").exists(), claimed, result)
         self.assertNotRegex(result, "SECRET|Cookie|HIDDEN|private|accounts.db|https?://")
-        self.assertEqual(status, int(scenario not in ("ok", "multiple") or not claimed))
+        self.assertEqual(status, int(scenario not in ("ok", "multiple", "older_mismatch") or not claimed))
         return result
 
     def config(self, **data):
@@ -165,6 +168,17 @@ class TestOnce(unittest.TestCase):
         summary = self.run_case("multiple")
         self.assertIn(f"createdAt={iso(self.start - 3540)[:-1]}.000Z", summary)
         self.assertEqual(summary.count("tweetId="), 1)
+
+    def test_older_mismatch_does_not_veto_latest_sample(self):
+        summary = self.run_case("older_mismatch")
+        latest = ((self.start - 3540) * 1000 - 1288834974657) << 22
+        self.assertIn(f"READ_OK author=@elonmusk tweetId={latest} ", summary)
+        self.assertEqual(summary.count("tweetId="), 1)
+
+    def test_latest_mismatch_cannot_fall_back_to_older_post(self):
+        summary = self.run_case("latest_mismatch")
+        self.assertIn("STOP reason=protocol_invalid", summary)
+        self.assertNotIn("READ_OK", summary)
 
     def test_config_and_proxy(self):
         proxy = "http://dedicated:SECRET@proxy.invalid:8080"

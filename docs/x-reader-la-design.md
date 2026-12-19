@@ -129,7 +129,7 @@ Python 使用独立测试环境及 `scripts/requirements-x-owned-reader.txt`，�
 
 确认没有用其他身份或脚本间接调起本机探针的排程，检查私有会话沿用的冷却文件确为同目录 `cooldown.json`，无其他未到期暂停，库为独立账号所有的 0600 常规文件，私有目录 0700。不要重命名、复制或重置原状态。若路径不同或库内存有代理，先停并另行评审。
 
-临近执行时，由 root 在控制台运行下面的命令。输入批准的 **10 分钟执行空档起点**（UTC，精确到秒），命令自动生成截至该起点的前两小时窗口。将打印的起止时间与排班复核。代理隐藏输入，不经命令行、环境或 shell 历史传递。只在已确认允许且能够直连时留空。本机据交接通常需要代理，须由运维单独提供已授权给 xreader-la 的 HTTP CONNECT 代理 URL，带显式端口，例如 `http://proxy.example.invalid:8080`。有凭据时仅用专属短期凭据并按 URL 编码。不得借用 orca 的通道或凭据，不改全局代理和防火墙，无合适出口则停。
+临近执行时，由 root 在控制台运行下面的命令。输入批准的 **10 分钟执行空档起点**（UTC，精确到秒），命令自动生成截至该起点的前两小时窗口。将打印的起止时间与排班复核。**本次使用直连，`once.json` 不填 `proxy` 字段。** 若无法直连就停，不切换代理，不借用 orca 的通道或凭据，不改全局代理和防火墙。
 
 ```bash
 (
@@ -139,15 +139,12 @@ Python 使用独立测试环境及 `scripts/requirements-x-owned-reader.txt`，�
   test "$EUID" = 0
   cd /etc/x-reader-la
   /usr/bin/python3.12 -ISB -c '
-import getpass, json
+import json
 from datetime import datetime, timedelta
 fmt = "%Y-%m-%dT%H:%M:%SZ"
 start = datetime.strptime(input("UTC start YYYY-MM-DDTHH:MM:SSZ ").strip(), fmt)
-proxy = getpass.getpass("Dedicated proxy URL (empty for direct) ")
 data = {"startUtc": start.strftime(fmt), "throughAt": start.strftime(fmt),
         "fromAt": (start - timedelta(hours=2)).strftime(fmt)}
-if proxy:
-    data["proxy"] = proxy
 with open("once.json", "x") as file:
     json.dump(data, file)
 print("UTC window", data["fromAt"], data["throughAt"])
@@ -155,9 +152,9 @@ print("UTC window", data["fromAt"], data["throughAt"])
 )
 ```
 
-固定目录 0700，配置 root:root 0600。必填 `startUtc`、`fromAt`、`throughAt`，另可填 `proxy`。入口要求 UTC 窗口长度大于零且不超过 24 小时，窗口上界不晚于 `startUtc`，执行时刻不早于 `startUtc`。`startUtc` 或窗口上界距当前超过 6 小时均拒绝，防止只改执行时刻重用旧窗口。实际执行仍限批准的 10 分钟空档，登记前复核有效期和剩余时间。
+固定目录 0700，配置 root:root 0600。本次配置只含 `startUtc`、`fromAt`、`throughAt`。入口要求 UTC 窗口长度大于零且不超过 24 小时，窗口上界不晚于 `startUtc`，执行时刻不早于 `startUtc`。`startUtc` 或窗口上界距当前超过 6 小时均拒绝，防止只改执行时刻重用旧窗口。实际执行仍限批准的 10 分钟空档，登记前复核有效期和剩余时间。
 
-调用前 `env -i`，入口仅向正式 read 子进程传入代理配置。直连时不设代理变量，选代理时显式设 `TWS_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY`。twscrape 0.20.1 自定义 HTTPx 传输，单设 HTTPS_PROXY 不足以保证使用代理。入口还会以独立用户只读检查账号表，拒绝非空 proxy。doctor 无网络，不能证明出口可用。
+调用前用 `env -i` 清空环境，本次入口不设置代理变量。入口还会以独立用户只读检查账号表，拒绝非空 proxy。doctor 无网络，不能证明出口可用。
 
 ### 3. 开始时复核并执行一次
 
