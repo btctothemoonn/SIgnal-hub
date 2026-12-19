@@ -61,6 +61,8 @@ export type NewsMarket = {
   pair: string | null;
   venue: "binance" | "hyperliquid";
   tradable: boolean;
+  /** Other contracts the same bare name selects explicitly (Hyperliquid native STX vs xyz:STX). */
+  alternatives?: string[];
   price: number | null;
   /** Change since today's 00:00 SGT on Binance (src/lib/sgt-day.ts); Hyperliquid still reports its own prevDayPx (UTC day). Name kept for compatibility. */
   change24h: number | null;
@@ -110,6 +112,10 @@ export type TradeAccount = {
   configured: boolean;
   connected: boolean;
   availableBalance: number | null;
+  /** Hyperliquid Standard mode: withdrawable per perp dex ("" native, "xyz" HIP-3). */
+  availableByDex?: Record<string, number> | null;
+  /** Why the trader refuses new positions on this account (closing still works). */
+  openBlocked?: string | null;
   equity: number | null;
   positions: TradePosition[];
   orders: TradeOrder[];

@@ -49,6 +49,22 @@ ACTIVE = ('uncertain', 'open', 'partial')
 PROTECTION_WARNING = 'PROTECTION FAILURE/UNCERTAIN: position may be unprotected. Inspect exchange orders immediately; protection is never blindly retried.'
 
 
+# Binance lists some perpetuals under Han names (龙虾USDT, 币安人生USDT); only Binance accepts them.
+HAN = '\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff'
+# Hyperliquid: native perps, or the xyz HIP-3 dex (US equities, commodities) as xyz:NAME.
+SYMBOLS = {'binance': re.compile(f'[A-Za-z0-9{HAN}]{{1,24}}'), 'hyperliquid': re.compile(r'(?:xyz:)?[A-Za-z0-9]{1,24}')}
+# Same TradFi underlying under different venue names. Each entry is checked against the issuer's
+# official listing: trade.xyz specification index (xyz:SKHX = SK hynix KRX 000660, xyz:SMSN =
+# Samsung Electronics KRX 005930, xyz:TSM = TSMC ADS, xyz:ANT = Anthropic, metals by XAU/XAG/XPT/XPD,
+# BRENTOIL = Brent crude) and Binance TRADIFI_PERPETUAL base assets. Both sides map to one key.
+TRADFI_UNDERLYING = {'SKHX': 'SKHYNIX', 'SMSN': 'SAMSUNG', 'TSMC': 'TSM', 'ANTHROPIC': 'ANT',
+                     'GOLD': 'XAU', 'SILVER': 'XAG', 'PLATINUM': 'XPT', 'PALLADIUM': 'XPD', 'BRENTOIL': 'BZ'}
+
+
+def valid_symbol(venue, symbol):
+    return isinstance(symbol, str) and venue in SYMBOLS and SYMBOLS[venue].fullmatch(symbol) is not None
+
+
 def risk_symbol(symbol):
     # Group explicit native multiplier contracts for exposure only, never for execution sizing.
     if symbol.startswith('1000'):
@@ -56,6 +72,27 @@ def risk_symbol(symbol):
     elif symbol.startswith('k') and len(symbol) > 1 and symbol[1].isupper():
         symbol = symbol[1:]
     return symbol.upper()
+
+
+def risk_keys(adapter, symbol):
+    """Exposure keys by asset class: crypto STX and xyz:STX (a stock) never share a limit.
+
+    TradFi keys follow TRADFI_UNDERLYING across venues. An adapter that cannot tell the class of a
+    symbol (e.g. a contract no longer listed) gets both keys, which only ever over-counts.
+    """
+    kind = getattr(adapter, 'asset_class', lambda s: 'tradfi' if s.startswith('xyz:') else None)(symbol)
+    name = (symbol[4:] if symbol.startswith('xyz:') else symbol).upper()
+    keys = set()
+    if kind in ('crypto', None):
+        keys.add('crypto:' + risk_symbol(symbol))
+    if kind in ('tradfi', None):
+        keys.add('tradfi:' + TRADFI_UNDERLYING.get(name, name))
+    return keys
+
+
+def exchange_cid(adapter, cid):
+    # The client order id as the exchange reports it back (HL hashes it into a 0x cloid).
+    return str(getattr(adapter, 'exchange_cid', lambda c: c)(cid)).lower()
 
 
 class Engine:
@@ -171,9 +208,9 @@ class Engine:
             raise TradeError('Invalid order fields')
         if not isinstance(req.get('clientOrderId'), str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', req['clientOrderId']):
             raise TradeError('Invalid clientOrderId (8-64 letters, digits, dash, underscore)')
-        if not isinstance(req.get('symbol'), str) or not re.fullmatch(r'[A-Za-z0-9]{1,24}', req['symbol']):
-            raise TradeError('Invalid symbol')
         self.venue(req.get('venue'))
+        if not valid_symbol(req['venue'], req.get('symbol')):
+            raise TradeError('Invalid symbol')
         if req.get('side') not in ('buy', 'sell') or req.get('type') not in ('market', 'limit'):
             raise TradeError('Invalid side or type')
         if type(req.get('reduceOnly', False)) is not bool:
@@ -208,33 +245,46 @@ class Engine:
             raise TradeError('Daily loss limit reached; reduce-only operations only', 409)
         if notional > Decimal(str(self.limits['maxOrderNotional'])):
             raise TradeError('Order notional limit exceeded', 409)
+        target = risk_keys(self.adapters[req['venue']], req['symbol'])
+        same = lambda venue, symbol: venue in self.adapters and bool(target & risk_keys(self.adapters[venue], symbol))
         total, symbol_total = Decimal(0), Decimal(0)
-        seen = set()
-        for state in states.values():
+        listed_ids, listed_cids = set(), set()
+        for venue, state in states.items():
             for p in state['positions']:
                 n = Decimal(str(abs(p['notional'])))
                 total += n
-                if risk_symbol(p['symbol']) == risk_symbol(req['symbol']):
+                if same(venue, p['symbol']):
                     symbol_total += n
             for o in state['orders']:
+                listed_ids.add((venue, o['symbol'], str(o.get('id'))))
+                if o.get('clientOrderId'):
+                    listed_cids.add((venue, str(o['clientOrderId']).lower()))
                 if o.get('reduceOnly', False):
                     continue
+                # Exchange open orders report their remaining size.
                 n = Decimal(str(o['size'])) * max(Decimal(str(o.get('price') or 0)), Decimal(str(o.get('markPrice') or 0)))
                 if n <= 0:
                     raise TradeError('Cannot value pending order; opening blocked', 409)
                 total += n
-                if risk_symbol(o['symbol']) == risk_symbol(req['symbol']):
+                if same(venue, o['symbol']):
                     symbol_total += n
-                seen.add(o.get('clientOrderId'))
         for row in self.rows():
             plan = json.loads(row['plan'])
             if row['state'] == 'uncertain':
                 raise TradeError('Uncertain execution exists; reconcile before opening', 409)
-            if plan['reduceOnly'] or plan['cid'] in seen:
+            if plan['reduceOnly']:
                 continue
-            n = Decimal(plan['qty']) * Decimal(plan['price'])
+            result = json.loads(row['result'])
+            # An own order the exchange lists is already counted above, at its remaining size.
+            if ((plan['venue'], plan['symbol'], str(result.get('id'))) in listed_ids or
+                    (plan['venue'] in self.adapters and
+                     (plan['venue'], exchange_cid(self.adapters[plan['venue']], plan['cid'])) in listed_cids)):
+                continue
+            # Not listed (yet): reserve its unfilled remainder; confirmed fills are already positions.
+            remaining = max(Decimal(0), Decimal(plan['qty']) - Decimal(str(result.get('filled') or 0)))
+            n = remaining * Decimal(plan['price'])
             total += n
-            if risk_symbol(plan['symbol']) == risk_symbol(req['symbol']):
+            if same(plan['venue'], plan['symbol']):
                 symbol_total += n
         if symbol_total + notional > self.limits['maxSymbolNotional']:
             raise TradeError('Symbol exposure limit exceeded (positions and pending orders)', 409)
@@ -245,7 +295,7 @@ class Engine:
         if len(recent) >= 10:
             raise TradeError('Order rate limit reached', 429)
         duplicate = self.db.execute('SELECT request FROM intents WHERE created>?', (now - 10,)).fetchall()
-        if any(risk_symbol((r := json.loads(row['request']))['symbol']) == risk_symbol(req['symbol']) and r['side'] == req['side'] for row in duplicate):
+        if any((r := json.loads(row['request']))['side'] == req['side'] and same(r['venue'], r['symbol']) for row in duplicate):
             raise TradeError('Duplicate direction within 10 seconds', 429)
 
     def place(self, req):
@@ -467,6 +517,8 @@ class Engine:
                 connected = bool(state) and not state.get('_stale')
                 accounts.append(dict(venue=venue, configured=venue in self.adapters, connected=connected,
                                      availableBalance=state['availableBalance'] if state else None,
+                                     availableByDex=state.get('availableByDex') if state else None,
+                                     openBlocked=state.get('openBlocked') if state else None,
                                      equity=state['equity'] if state else None,
                                      positions=state['positions'] if state else [], orders=state['orders'] if state else [],
                                      error=None if connected else 'Account unavailable or not configured; displayed data may be stale',

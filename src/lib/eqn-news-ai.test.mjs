@@ -17,7 +17,7 @@ try {
   const before = store.feedRevision();
   const { analyzeNewsPairs } = await import("./eqn-news-ai.ts");
   const market = createEqnMarketClient({ fetch: async url => url.includes("exchangeInfo")
-    ? Response.json({ symbols: [{ symbol: "DOGEUSDT", baseAsset: "DOGE", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] })
+    ? Response.json({ symbols: [{ symbol: "DOGEUSDT", baseAsset: "DOGE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] })
     : Response.json([{ universe: [{ name: "DOGE", isDelisted: true }] }, [{}]]) });
   const shared = { AI_SUMMARY_MODEL: "MiniMax-M3", AI_SUMMARY_API_KEY: "test", AI_SUMMARY_BASE_URL: "https://example.test" };
   const env = { ...shared, ALPHA_SUMMARY_MODEL: "gpt-6.2-sol", ALPHA_SUMMARY_API_KEY: "news-test",

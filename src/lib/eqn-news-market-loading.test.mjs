@@ -14,7 +14,7 @@ const market = createEqnMarketClient({
   fetch: async (input) => {
     const url = new URL(String(input));
     requests.push(url);
-    if (url.pathname.endsWith("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+    if (url.pathname.endsWith("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
     if (url.pathname.endsWith("klines")) {
       if (failCandles) return new Response(null, { status: 503 });
       const start = Number(url.searchParams.get("startTime"));
@@ -81,7 +81,7 @@ const priority = createEqnMarketClient({
   rateLimit: { reserve: (_now, interactive) => interactive ? 0 : 9000, defer() {} },
   sleep: async ms => { if (ms === 9000) { markBackground(); await backgroundGate; } },
   fetch: async input => {
-    if (String(input).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+    if (String(input).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
     if (String(input).includes("klines")) return Response.json([bar(Math.floor(now / step) * step)]);
     return Response.json({ lastPrice: "101", lastFundingRate: ".0001", openInterest: "12" });
   },
@@ -106,7 +106,7 @@ const statsClient = createEqnMarketClient({
   now: () => now, rateLimit: null, sleep: async () => {}, optionalWaitMs: 1,
   valuations: () => ({ marketCap: null, fdv: null }),
   fetch: async input => {
-    if (String(input).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
+    if (String(input).includes("exchangeInfo")) return Response.json({ symbols: [{ symbol: "BTCUSDT", baseAsset: "BTC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" }] });
     await new Promise(resolve => setTimeout(resolve, 20));
     return Response.json({ lastPrice: "101", lastFundingRate: ".0001", openInterest: "12" });
   },

@@ -71,7 +71,7 @@ try {
   const pairEvent = source.readAfter(rows[0].sequence, 10)[0].event;
   assert.equal(pairEvent.target, "/news?symbol=SOL");
   const symbol = parseNewsMarketSymbol(new URL(pairEvent.target, "https://local.test").searchParams.get("symbol"));
-  const metadata = [{ baseAsset: "SOL", quoteAsset: "USDT", symbol: "SOLUSDT", status: "TRADING", contractType: "PERPETUAL" }];
+  const metadata = [{ baseAsset: "SOL", quoteAsset: "USDT", marginAsset: "USDT", symbol: "SOLUSDT", status: "TRADING", contractType: "PERPETUAL" }];
   assert.equal(resolveEqnAsset(symbol, "binance", metadata).pair, "SOLUSDT");
   assert.equal(resolveEqnAsset(symbol, "binance", []), null, "missing market never falls through to BTC");
   const pushStore = openWebPushStore(join(dir, "push.sqlite"));
