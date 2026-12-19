@@ -135,6 +135,7 @@ export const NEWS_CHIME_TOTAL_DURATION_S = Math.max(
 );
 
 type ActiveChimeVoice = {
+  kind: "chime" | "test";
   masterGain: GainLike;
   oscillators: OscillatorLike[];
   masterGainValue: number;
@@ -329,14 +330,30 @@ function stopOscillatorsSafely(oscillators: readonly OscillatorLike[], stopAt: n
   }
 }
 
+function cancelQueuedVoice(voice: ActiveChimeVoice, now: number): void {
+  const param = voice.masterGain.gain;
+  param.cancelScheduledValues?.(now);
+  setAudioParam(param, 0, now);
+  const stopAt = Math.max(now, voice.startTime) + 0.001;
+  stopOscillatorsSafely(voice.oscillators, stopAt);
+  voice.fadingOut = true;
+  voice.fadeEndTime = now;
+  voice.endTime = stopAt;
+}
+
 /**
- * Ensures at most one chime voice is ever audible at a time on a given AudioContext:
- * - Voices not yet audibly sounding (same-tick or queued future start) are muted immediately.
- * - Any currently sounding voice is ramped smoothly to 0 over NEWS_CHIME_VOICE_FADE_OUT_S (12ms).
- * Returns the earliest safe start time for the replacement voice (zero overlap, zero clipping,
- * even when DynamicsCompressor is unavailable or fails to initialize).
+ * Ensures at most one chime voice is ever audible at a time on a given AudioContext,
+ * while strictly prioritizing live news ("chime") over manual previews ("test"):
+ * - Voices that already ended are pruned.
+ * - Voices matching `targetKinds` that have not yet meaningfully started are zeroed immediately;
+ *   currently audible matching voices are ramped smoothly to 0 over 12ms.
+ * - Untargeted active voices (e.g. a live news chime when a preview arrives) remain untouched.
  */
-function fadeOutActiveVoices(state: ContextAudioState, now: number): number {
+function fadeOutVoices(
+  state: ContextAudioState,
+  now: number,
+  targetKinds: ReadonlySet<"chime" | "test">,
+): number {
   const remaining: ActiveChimeVoice[] = [];
   let fadeUntil = state.fadeTailUntil > now ? state.fadeTailUntil : now;
 
@@ -345,16 +362,17 @@ function fadeOutActiveVoices(state: ContextAudioState, now: number): number {
       continue;
     }
 
+    if (!targetKinds.has(voice.kind)) {
+      if (voice.fadingOut && voice.fadeEndTime > fadeUntil) {
+        fadeUntil = voice.fadeEndTime;
+      }
+      remaining.push(voice);
+      continue;
+    }
+
     if (voice.startTime >= now - IMMEDIATE_CANCEL_WINDOW_S) {
       // Same-instant or queued future voice: zero it before it contributes audio.
-      const param = voice.masterGain.gain;
-      param.cancelScheduledValues?.(now);
-      setAudioParam(param, 0, now);
-      const stopAt = Math.max(now, voice.startTime) + 0.001;
-      stopOscillatorsSafely(voice.oscillators, stopAt);
-      voice.fadingOut = true;
-      voice.fadeEndTime = now;
-      voice.endTime = stopAt;
+      cancelQueuedVoice(voice, now);
       continue;
     }
 
@@ -391,6 +409,9 @@ function fadeOutActiveVoices(state: ContextAudioState, now: number): number {
   state.fadeTailUntil = fadeUntil > now ? fadeUntil : 0;
   return fadeUntil;
 }
+
+const ALL_VOICE_KINDS = new Set<"chime" | "test">(["chime", "test"]);
+const TEST_VOICE_KINDS = new Set<"chime" | "test">(["test"]);
 
 function schedulePartial(
   ctx: AudioContextLike,
@@ -474,16 +495,52 @@ export function playNewsChime(
 ): boolean {
   const requestedVolume =
     typeof options === "number" ? options : (options?.volume ?? NEWS_SOUND_DEFAULT_VOLUME);
+  const kind: "chime" | "test" =
+    typeof options === "object" && options?.kind === "test" ? "test" : "chime";
   const masterGainValue = newsSoundVolumeToGain(requestedVolume);
   const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
   const state = getContextState(ctx);
 
   if (masterGainValue <= 0) {
-    fadeOutActiveVoices(state, now);
+    // Muting a preview never interrupts an active or queued live news chime.
+    fadeOutVoices(state, now, kind === "test" ? TEST_VOICE_KINDS : ALL_VOICE_KINDS);
     return false;
   }
 
-  const voiceStart = fadeOutActiveVoices(state, now);
+  let voiceStart: number;
+  if (kind === "test") {
+    // Prune ended voices and check if any live news ("chime") is queued or playing.
+    state.voices = state.voices.filter((voice) => voice.endTime > now);
+    let activeNewsEnd = 0;
+    let queuedTestVoice: ActiveChimeVoice | null = null;
+    for (const voice of state.voices) {
+      if (voice.kind === "chime" && !voice.fadingOut && voice.endTime > activeNewsEnd) {
+        activeNewsEnd = voice.endTime;
+      } else if (voice.kind === "test" && !voice.fadingOut && voice.startTime > now) {
+        queuedTestVoice = voice;
+      }
+    }
+
+    if (activeNewsEnd > now) {
+      // News priority: never interrupt or cancel a queued/playing news chime.
+      // Coalesce repeated preview clicks during the news chime into a single deferred preview.
+      if (queuedTestVoice && queuedTestVoice.startTime >= activeNewsEnd - 1e-6) {
+        const param = queuedTestVoice.masterGain.gain;
+        param.cancelScheduledValues?.(now);
+        setAudioParam(param, masterGainValue, queuedTestVoice.startTime);
+        queuedTestVoice.masterGainValue = masterGainValue;
+        return true;
+      }
+      const fadeUntil = fadeOutVoices(state, now, TEST_VOICE_KINDS);
+      voiceStart = Math.max(activeNewsEnd, fadeUntil);
+    } else {
+      voiceStart = fadeOutVoices(state, now, TEST_VOICE_KINDS);
+    }
+  } else {
+    // Live news ("chime") takes priority: fade out any active preview or cancel queued previews.
+    voiceStart = fadeOutVoices(state, now, ALL_VOICE_KINDS);
+  }
+
   const masterGain = ctx.createGain();
   setAudioParam(masterGain.gain, masterGainValue, voiceStart);
 
@@ -525,6 +582,7 @@ export function playNewsChime(
   };
 
   const voice: ActiveChimeVoice = {
+    kind,
     masterGain,
     oscillators,
     masterGainValue,

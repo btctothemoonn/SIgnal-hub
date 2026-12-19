@@ -207,7 +207,7 @@ test("playNewsChime synthesizes a brighter 0.68s harmonic ding-dong chime routed
   assert.equal(masterGain.disconnected, true);
 });
 
-test("rapid overlapping chimes fade out prior voices cleanly before starting replacement, even when compressor creation throws", () => {
+test("rapid overlapping previews fade out prior voices cleanly before starting replacement, even when compressor creation throws", () => {
   const { Ctor } = createFakeAudioContextCtor("running", { withCompressor: true });
   const ctx = new Ctor();
   ctx.createDynamicsCompressor = () => {
@@ -218,14 +218,13 @@ test("rapid overlapping chimes fade out prior voices cleanly before starting rep
   assert.equal(playNewsChime(ctx, { volume: 100, kind: "test" }), true);
   const firstMaster = ctx.gains[0];
   assert.equal(firstMaster.connectedTo, ctx.destination);
-  const firstStart = ctx.oscillators[0].startedAt;
-  assert.equal(firstStart, 1.0);
+  assert.equal(ctx.oscillators[0].startedAt, 1.0);
 
-  // Trigger #2 at t = 1.2s (200ms later while #1 is still sounding)
+  // Trigger #2 (another preview) at t = 1.2s (200ms later while #1 is still sounding)
   ctx.currentTime = 1.2;
-  assert.equal(playNewsChime(ctx, { volume: 100, kind: "chime" }), true);
+  assert.equal(playNewsChime(ctx, { volume: 100, kind: "test" }), true);
 
-  // Prior voice ramps linearly down to 0 over 12ms and stops before new voice starts
+  // Prior preview ramps linearly down to 0 over 12ms and stops before new preview starts
   const fadeRamp = firstMaster.calls.find(([kind, val]) => kind === "linear" && val === 0);
   assert.ok(fadeRamp, "expected linear fade-out to 0 on prior masterGain");
   const fadeEndTime = fadeRamp[2];
@@ -233,22 +232,86 @@ test("rapid overlapping chimes fade out prior voices cleanly before starting rep
   const secondStart = ctx.oscillators[6].startedAt;
   assert.ok(secondStart >= fadeEndTime - 1e-9, `expected replacement start ${secondStart} >= fadeEnd ${fadeEndTime}`);
 
-  // Same-instant retrigger (t = 1.2s again while #2 is queued at fadeEndTime) zeroes #2 immediately
+  // Same-instant preview retrigger (t = 1.2s again while #2 is queued at fadeEndTime) zeroes #2 immediately
   assert.equal(playNewsChime(ctx, { volume: 80, kind: "test" }), true);
   const secondMaster = ctx.gains[7];
   assert.equal(secondMaster.gain.value, 0);
   const thirdStart = ctx.oscillators[12].startedAt;
   assert.ok(thirdStart >= fadeEndTime - 1e-9);
 
-  // Triggering volume 0 while a voice is active silences it cleanly without scheduling new oscillators
+  // Triggering volume 0 while a preview voice is active silences it cleanly without scheduling new oscillators
   ctx.currentTime = 1.3;
-  assert.equal(playNewsChime(ctx, { volume: 0 }), false);
+  assert.equal(playNewsChime(ctx, { volume: 0, kind: "test" }), false);
   assert.equal(ctx.oscillators.length, 18);
   const thirdMaster = ctx.gains[14];
   assert.ok(
     thirdMaster.calls.some(([kind, val]) => kind === "linear" && val === 0),
-    "expected active voice to fade out when muted to 0%",
+    "expected active preview voice to fade out when muted to 0%",
   );
+});
+
+test("news chime has priority over preview: news fades active preview, while previews during news defer and coalesce", () => {
+  const { Ctor } = createFakeAudioContextCtor("running", { withCompressor: true });
+  const ctx = new Ctor();
+
+  // 1) 0ms preview -> 200ms news -> 208ms preview -> 250ms preview (different volume)
+  ctx.currentTime = 1.0;
+  assert.equal(playNewsChime(ctx, { volume: 100, kind: "test" }), true);
+  const preview1Master = ctx.gains[0];
+
+  ctx.currentTime = 1.2;
+  assert.equal(playNewsChime(ctx, { volume: 100, kind: "chime" }), true);
+  // Active preview fades out over 12ms; news starts at 1.212s
+  assert.ok(preview1Master.calls.some(([kind, val]) => kind === "linear" && val === 0));
+  const newsMaster = ctx.gains[7];
+  const newsStart = ctx.oscillators[6].startedAt;
+  const newsEnd = ctx.oscillators[9].stoppedAt; // dong fundamental stopAt = start + 0.68 + 0.02
+  assert.ok(Math.abs(newsStart - 1.212) < 1e-6);
+
+  // 208ms preview arrives while news is queued for 212ms -> MUST NOT cancel/fade news, defers to newsEnd
+  ctx.currentTime = 1.208;
+  assert.equal(playNewsChime(ctx, { volume: 100, kind: "test" }), true);
+  assert.equal(
+    newsMaster.calls.some(([, val]) => val === 0),
+    false,
+    "news chime must never be zeroed or faded by a subsequent preview",
+  );
+  const deferredPreviewMaster = ctx.gains[14];
+  const deferredPreviewStart = ctx.oscillators[12].startedAt;
+  assert.ok(
+    deferredPreviewStart >= newsEnd - 1e-6,
+    `expected deferred preview start ${deferredPreviewStart} >= newsEnd ${newsEnd}`,
+  );
+  assert.equal(ctx.oscillators.length, 18);
+
+  // Additional preview clicks during the same news chime coalesce into the single deferred preview
+  ctx.currentTime = 1.3;
+  assert.equal(playNewsChime(ctx, { volume: 50, kind: "test" }), true);
+  assert.equal(ctx.oscillators.length, 18, "repeated preview during news must coalesce without new oscillators");
+  assert.equal(deferredPreviewMaster.gain.value, newsSoundVolumeToGain(50));
+
+  // Muting a preview (volume 0) during news cancels only the deferred preview, never the news chime
+  ctx.currentTime = 1.35;
+  assert.equal(playNewsChime(ctx, { volume: 0, kind: "test" }), false);
+  assert.equal(deferredPreviewMaster.gain.value, 0);
+  assert.equal(
+    newsMaster.calls.some(([, val]) => val === 0),
+    false,
+    "muting preview must not silence active news chime",
+  );
+
+  // 2) Reverse same-tick order: news at 3.0s then preview at 3.0s -> news plays untouched, preview defers
+  ctx.currentTime = 3.0;
+  assert.equal(playNewsChime(ctx, { volume: 80, kind: "chime" }), true);
+  const news2Master = ctx.gains[21];
+  const news2Start = ctx.oscillators[18].startedAt;
+  const news2End = ctx.oscillators[21].stoppedAt;
+  assert.equal(news2Start, 3.0);
+
+  assert.equal(playNewsChime(ctx, { volume: 80, kind: "test" }), true);
+  assert.equal(news2Master.calls.some(([, val]) => val === 0), false);
+  const deferredPreview2Start = ctx.oscillators[24].startedAt;
+  assert.ok(deferredPreview2Start >= news2End - 1e-6);
 });
 
 test("playNewsChime gracefully falls back to destination when DynamicsCompressor is unavailable and stays silent at 0%", () => {

@@ -1052,7 +1052,7 @@ test("PM #81: volume slider defaults to 80%, drives test play, persists, syncs a
   await settingsPage.close();
 });
 
-test("PM #81 R1: OfflineAudioContext rendering preserves peak headroom (< 0.85, 0 clipped samples) across 0/80/100%, 200ms double-click, rapid clicks, test+news overlap, and compressor failure", async ({ page }) => {
+test("PM #81 R1/R2: OfflineAudioContext rendering preserves peak headroom (< 0.85, 0 clipped) and news priority across reverse & 3-way overlaps, rapid clicks, and compressor failure", async ({ page }) => {
   const compileTs = (relPath: string) =>
     ts.transpileModule(readFileSync(join(process.cwd(), relPath), "utf8"), {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
@@ -1079,19 +1079,79 @@ test("PM #81 R1: OfflineAudioContext rendering preserves peak headroom (< 0.85, 
         triggers,
         sampleRate = 48_000,
         disableCompressor = false,
+        tapLiveChannel = false,
       }: {
         label: string;
         triggers: Trigger[];
         sampleRate?: number;
         disableCompressor?: boolean;
+        tapLiveChannel?: boolean;
       }) {
         const lastAt = Math.max(...triggers.map((t) => t.at));
-        const ctx = new OfflineAudioContext(2, Math.ceil(sampleRate * (lastAt + 0.9)), sampleRate);
-        if (disableCompressor) {
+        const renderDuration = tapLiveChannel ? lastAt + 1.6 : lastAt + 0.9;
+        const ctx = new OfflineAudioContext(2, Math.ceil(sampleRate * renderDuration), sampleRate);
+
+        let currentKind: "chime" | "test" = "chime";
+        let expectMasterGain = false;
+
+        if (tapLiveChannel) {
+          const merger = ctx.createChannelMerger(2);
+          merger.connect(ctx.destination);
+
+          if (disableCompressor) {
+            ctx.createDynamicsCompressor = () => {
+              throw new Error("DynamicsCompressor unavailable");
+            };
+          } else {
+            const origCreateComp = ctx.createDynamicsCompressor.bind(ctx);
+            ctx.createDynamicsCompressor = () => {
+              const comp = origCreateComp();
+              const origConnect = comp.connect.bind(comp);
+              comp.connect = ((dest: unknown) => {
+                if (dest === ctx.destination) {
+                  return origConnect(merger, 0, 0);
+                }
+                return origConnect(dest as AudioNode);
+              }) as typeof comp.connect;
+              return comp;
+            };
+          }
+
+          const origCreateGain = ctx.createGain.bind(ctx);
+          ctx.createGain = () => {
+            const gain = origCreateGain();
+            const isMaster = expectMasterGain;
+            const kindForGain = currentKind;
+            expectMasterGain = false;
+            if (isMaster) {
+              if (kindForGain === "chime") {
+                gain.connect(merger, 0, 1);
+              }
+              if (disableCompressor) {
+                const origConnect = gain.connect.bind(gain);
+                gain.connect = ((dest: unknown) => {
+                  if (dest === ctx.destination) {
+                    return origConnect(merger, 0, 0);
+                  }
+                  return origConnect(dest as AudioNode);
+                }) as typeof gain.connect;
+              }
+            }
+            return gain;
+          };
+        } else if (disableCompressor) {
           ctx.createDynamicsCompressor = () => {
             throw new Error("DynamicsCompressor unavailable");
           };
         }
+
+        const fire = (trig: Trigger) => {
+          currentKind = trig.kind ?? "chime";
+          expectMasterGain = trig.volume > 0;
+          playNewsChime(ctx, { volume: trig.volume, kind: trig.kind });
+          expectMasterGain = false;
+        };
+
         const byTime = new Map<number, Trigger[]>();
         for (const trig of triggers) {
           const list = byTime.get(trig.at) ?? [];
@@ -1102,24 +1162,36 @@ test("PM #81 R1: OfflineAudioContext rendering preserves peak headroom (< 0.85, 
         for (const t of sortedTimes) {
           const batch = byTime.get(t)!;
           if (t === 0) {
-            for (const trig of batch) playNewsChime(ctx, { volume: trig.volume, kind: trig.kind });
+            for (const trig of batch) fire(trig);
           } else {
             void ctx.suspend(t).then(() => {
-              for (const trig of batch) playNewsChime(ctx, { volume: trig.volume, kind: trig.kind });
+              for (const trig of batch) fire(trig);
               void ctx.resume();
             });
           }
         }
         const buffer = await ctx.startRendering();
-        const data = buffer.getChannelData(0);
-        let peak = 0;
-        let over = 0;
-        for (let i = 0; i < data.length; i += 1) {
-          const abs = Math.abs(data[i]);
-          if (abs > peak) peak = abs;
-          if (abs >= 1) over += 1;
-        }
-        return { label, sampleRate, disableCompressor, peak: Number(peak.toFixed(5)), over };
+        const measure = (data: Float32Array) => {
+          let peak = 0;
+          let over = 0;
+          let first = -1;
+          let last = -1;
+          for (let i = 0; i < data.length; i += 1) {
+            const abs = Math.abs(data[i]);
+            if (abs > peak) peak = abs;
+            if (abs >= 1) over += 1;
+            if (abs > 0.0001) {
+              if (first === -1) first = i;
+              last = i;
+            }
+          }
+          const durationMs = first >= 0 ? Number((((last - first) * 1000) / sampleRate).toFixed(2)) : 0;
+          return { peak: Number(peak.toFixed(5)), over, durationMs };
+        };
+
+        const mix = measure(buffer.getChannelData(0));
+        const live = tapLiveChannel ? measure(buffer.getChannelData(1)) : null;
+        return { label, sampleRate, disableCompressor, tapLiveChannel, ...mix, live };
       }
 
       return Promise.all([
@@ -1170,6 +1242,78 @@ test("PM #81 R1: OfflineAudioContext rendering preserves peak headroom (< 0.85, 
             { at: 0.2, volume: 100, kind: "chime" },
           ],
           sampleRate: 48_000,
+          tapLiveChannel: true,
+        }),
+        renderCase({
+          label: "100% reverse same-tick (news + test at 0ms) 48k",
+          triggers: [
+            { at: 0, volume: 100, kind: "chime" },
+            { at: 0, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+          tapLiveChannel: true,
+        }),
+        renderCase({
+          label: "100% reverse same-tick (news + test at 0ms) 44.1k",
+          triggers: [
+            { at: 0, volume: 100, kind: "chime" },
+            { at: 0, volume: 100, kind: "test" },
+          ],
+          sampleRate: 44_100,
+          tapLiveChannel: true,
+        }),
+        renderCase({
+          label: "100% 3-way interleave (0ms test, 200ms news, 208ms test) 48k",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.2, volume: 100, kind: "chime" },
+            { at: 0.208, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+          tapLiveChannel: true,
+        }),
+        renderCase({
+          label: "100% 3-way interleave (0ms test, 200ms news, 208ms test) 44.1k",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.2, volume: 100, kind: "chime" },
+            { at: 0.208, volume: 100, kind: "test" },
+          ],
+          sampleRate: 44_100,
+          tapLiveChannel: true,
+        }),
+        renderCase({
+          label: "100% 3-way interleave no-compressor 48k",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.2, volume: 100, kind: "chime" },
+            { at: 0.208, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+          disableCompressor: true,
+          tapLiveChannel: true,
+        }),
+        renderCase({
+          label: "100% reverse same-tick no-compressor 48k",
+          triggers: [
+            { at: 0, volume: 100, kind: "chime" },
+            { at: 0, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+          disableCompressor: true,
+          tapLiveChannel: true,
+        }),
+        renderCase({
+          label: "100% repeated previews during news coalesce (80ms news, 88/160/240ms test)",
+          triggers: [
+            { at: 0, volume: 100, kind: "test" },
+            { at: 0.08, volume: 100, kind: "chime" },
+            { at: 0.088, volume: 100, kind: "test" },
+            { at: 0.16, volume: 100, kind: "test" },
+            { at: 0.24, volume: 100, kind: "test" },
+          ],
+          sampleRate: 48_000,
+          tapLiveChannel: true,
         }),
         renderCase({
           label: "100% no-compressor 200ms double-click",
@@ -1198,6 +1342,11 @@ test("PM #81 R1: OfflineAudioContext rendering preserves peak headroom (< 0.85, 
     } else {
       expect(row.peak, `${row.label} peak`).toBeGreaterThan(0.35);
       expect(row.peak, `${row.label} peak headroom`).toBeLessThan(0.85);
+    }
+    if (row.tapLiveChannel && row.live) {
+      expect(row.live.over, `${row.label} news channel clipped`).toBe(0);
+      expect(row.live.peak, `${row.label} news channel audible peak`).toBeGreaterThan(0.5);
+      expect(row.live.durationMs, `${row.label} news channel full duration`).toBeGreaterThan(650);
     }
   }
 });
@@ -1338,4 +1487,124 @@ test("PM #81 R1: storage write failure (QuotaExceededError) preserves in-session
 
   await leaderPage.close();
   await settingsPage.close();
+});
+
+test("PM #81 R2: live SSE news chime is never cancelled by a same-tick preview click on /settings", async ({ page }) => {
+  await page.addInitScript(() => {
+    const trace: Array<{ id: number; entries: Array<unknown[]>; now: number }> = [];
+    (window as unknown as { __pm81OverlapTrace?: typeof trace }).__pm81OverlapTrace = trace;
+    const NativeCtx = window.AudioContext;
+    let masters = 0;
+    let armed = false;
+    (window as unknown as { __armMicrotaskPreview?: () => void }).__armMicrotaskPreview = () => {
+      armed = true;
+    };
+    class TracedAudioContext extends NativeCtx {
+      createGain(): GainNode {
+        const gain = super.createGain();
+        const origConnect = gain.connect.bind(gain);
+        const entries: Array<unknown[]> = [];
+        const origSet = gain.gain.setValueAtTime.bind(gain.gain);
+        gain.gain.setValueAtTime = (value: number, startTime: number) => {
+          entries.push(["setValueAtTime", value, startTime]);
+          return origSet(value, startTime);
+        };
+        const origLinear = gain.gain.linearRampToValueAtTime.bind(gain.gain);
+        gain.gain.linearRampToValueAtTime = (value: number, endTime: number) => {
+          entries.push(["linearRampToValueAtTime", value, endTime]);
+          return origLinear(value, endTime);
+        };
+        const origCancel = gain.gain.cancelScheduledValues.bind(gain.gain);
+        gain.gain.cancelScheduledValues = (cancelTime: number) => {
+          entries.push(["cancelScheduledValues", cancelTime]);
+          return origCancel(cancelTime);
+        };
+        gain.connect = ((dest: unknown) => {
+          const res = (origConnect as (d: unknown) => unknown)(dest);
+          if (armed && dest instanceof DynamicsCompressorNode) {
+            const id = ++masters;
+            trace.push({ id, entries, now: this.currentTime });
+            if (id === 1) {
+              const btn = Array.from(document.querySelectorAll("button")).find(
+                (el) => el.textContent?.trim() === "试听提示音",
+              );
+              queueMicrotask(() => btn?.click());
+            }
+          }
+          return res;
+        }) as typeof gain.connect;
+        return gain;
+      }
+    }
+    Object.defineProperty(window, "AudioContext", {
+      configurable: true,
+      writable: true,
+      value: TracedAudioContext,
+    });
+  });
+
+  await login(page, "/settings");
+  await page.evaluate(
+    ({ prefsKey, playedKey, stateKey }) => {
+      localStorage.setItem(
+        prefsKey,
+        JSON.stringify({ enabled: true, volume: 80, channels: ["main"], sources: [] }),
+      );
+      localStorage.removeItem(playedKey);
+      localStorage.removeItem(stateKey);
+    },
+    { prefsKey: NEWS_SOUND_PREFS_KEY, playedKey: NEWS_SOUND_PLAYED_KEY, stateKey: NEWS_SOUND_STATE_KEY },
+  );
+
+  await page.goto("/settings");
+  await page.getByRole("button", { name: "重要通知", exact: true }).click();
+  await page.getByRole("button", { name: "试听提示音" }).click();
+  await page.waitForTimeout(900);
+
+  // Arm same-tick microtask preview right before injecting live SSE news
+  await page.evaluate(() => {
+    (window as unknown as { __armMicrotaskPreview?: () => void }).__armMicrotaskPreview?.();
+  });
+
+  const store = openTestNewsStore();
+  try {
+    const now = Date.now();
+    store.upsert(
+      normalizeEqnNews(
+        { no: 98301, time: now, source: "BWENEWS", channels: ["main"], zh: "News priority live overlap 98301" },
+        "mcp",
+        now,
+      )!,
+    );
+  } finally {
+    store.close();
+  }
+
+  await expect
+    .poll(async () => page.evaluate((k) => localStorage.getItem(k) || "", NEWS_SOUND_PLAYED_KEY), {
+      timeout: 10_000,
+    })
+    .toContain("98301");
+  await expect
+    .poll(
+      async () =>
+        page.evaluate(
+          () => ((window as unknown as { __pm81OverlapTrace?: unknown[] }).__pm81OverlapTrace ?? []).length,
+        ),
+      { timeout: 10_000 },
+    )
+    .toBe(2);
+
+  const trace = await page.evaluate(
+    () =>
+      (window as unknown as {
+        __pm81OverlapTrace?: Array<{ id: number; entries: Array<unknown[]>; now: number }>;
+      }).__pm81OverlapTrace ?? [],
+  );
+  const [live, preview] = trace;
+  expect(live.entries.some((e) => e[0] === "setValueAtTime" && e[1] === 0)).toBe(false);
+  expect(live.entries.some((e) => e[0] === "linearRampToValueAtTime" && e[1] === 0)).toBe(false);
+  const liveStart = Number(live.entries[0]?.[2]);
+  const previewStart = Number(preview.entries[0]?.[2]);
+  expect(previewStart).toBeGreaterThanOrEqual(liveStart + 0.68);
 });
