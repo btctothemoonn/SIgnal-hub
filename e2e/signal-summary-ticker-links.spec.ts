@@ -39,6 +39,9 @@ const rawCachedSnapshot: AlphaSummarySnapshot = {
     watchlist: [],
     stocks: [
       { target: "NVDA（英伟达）", opinions: [{ author: "算力观察", view: "推理集群需求维持高位。" }] },
+      { target: "Alphabet（谷歌）", opinions: [{ author: "云厂商观察", view: "TPU 产能继续扩张。" }] },
+      { target: "Alphabet（Google）", opinions: [{ author: "AI 搜索笔记", view: "Gemini 商业化加速。" }] },
+      { target: "谷歌（Alphabet）", opinions: [{ author: "广告追踪", view: "搜索广告增速稳健。" }] },
       { target: "COHR（Coherent）", opinions: [{ author: "光通信笔记", view: "800G/1.6T 交付节奏加快。" }] },
       { target: "希捷", opinions: [{ author: "存储追踪", view: "硬盘周期景气。" }] },
       { target: "三星电子（SAMSUNGEM）", opinions: [{ author: "元件观察", view: "MLCC 需求回升。" }] },
@@ -63,6 +66,7 @@ const BINANCE_SYMBOLS = [
   { symbol: "1000PEPEUSDT", baseAsset: "1000PEPE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "GOOGLUSDT", baseAsset: "GOOGL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SAMSUNGUSDT", baseAsset: "SAMSUNG", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SAMSUNGEMUSDT", baseAsset: "SAMSUNGEM", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
 ];
@@ -184,6 +188,9 @@ for (const viewport of [
     // Contract targets render with expected section-aware symbol & venue.
     for (const [section, label, href, title] of [
       [stocks, "NVDA（英伟达）", "/news?symbol=xyz%3ANVDA", "前往新闻交易查看 xyz:NVDA K 线与下单"],
+      [stocks, "Alphabet（谷歌）", "/news?symbol=xyz%3AGOOGL", "前往新闻交易查看 xyz:GOOGL K 线与下单"],
+      [stocks, "Alphabet（Google）", "/news?symbol=xyz%3AGOOGL", "前往新闻交易查看 xyz:GOOGL K 线与下单"],
+      [stocks, "谷歌（Alphabet）", "/news?symbol=xyz%3AGOOGL", "前往新闻交易查看 xyz:GOOGL K 线与下单"],
       [stocks, "COHR（Coherent）", "/news?symbol=xyz%3ACOHR&venue=hyperliquid", "前往新闻交易查看 xyz:COHR K 线与下单"],
       [stocks, "希捷", "/news?symbol=xyz%3ASTX&venue=hyperliquid", "前往新闻交易查看 xyz:STX K 线与下单"],
       [stocks, "三星电子（SAMSUNGEM）", "/news?symbol=xyz%3ASAMSUNGEM", "前往新闻交易查看 xyz:SAMSUNGEM K 线与下单"],

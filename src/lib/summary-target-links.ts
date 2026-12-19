@@ -48,6 +48,62 @@ type TargetCandidateSpec = {
 const EQUITY_WATCH_BASE_SYMBOLS = new Set(
   [...US_WATCH_SYMBOLS, ...ASIA_WATCH_SYMBOLS].map((pair) => pair.replace(/USDT$/, "")),
 );
+
+// Common English primary names (and concise Chinese aliases) for equities already on US_WATCHLIST / ASIA_AI_WATCHLIST
+// whose board labels are Chinese-only or abbreviated (e.g. GOOGL labeled "谷歌" -> also match "Alphabet" / "Google").
+const EQUITY_PRIMARY_NAME_ALIASES: ReadonlyArray<readonly [ticker: string, aliases: readonly string[]]> = [
+  ["GOOGL", ["Alphabet", "Google"]],
+  ["META", ["Meta Platforms"]],
+  ["AMZN", ["Amazon"]],
+  ["ORCL", ["Oracle"]],
+  ["BABA", ["Alibaba"]],
+  ["BRKB", ["Berkshire", "Berkshire Hathaway", "伯克希尔", "伯克希尔哈撒韦"]],
+  ["LLY", ["Eli Lilly"]],
+  ["WMT", ["Walmart"]],
+  ["JPM", ["JPMorgan", "JPMorgan Chase", "JP Morgan"]],
+  ["XOM", ["ExxonMobil", "Exxon Mobil", "Exxon"]],
+  ["JNJ", ["Johnson & Johnson"]],
+  ["ABBV", ["AbbVie"]],
+  ["AVGO", ["Broadcom"]],
+  ["INTC", ["Intel"]],
+  ["QCOM", ["Qualcomm"]],
+  ["TXN", ["Texas Instruments"]],
+  ["STM", ["STMicroelectronics"]],
+  ["SNPS", ["Synopsys", "新思科技"]],
+  ["TSM", ["Taiwan Semiconductor"]],
+  ["AMAT", ["Applied Materials"]],
+  ["LRCX", ["Lam Research", "泛林集团"]],
+  ["KLAC", ["KLA", "KLA Corp"]],
+  ["TER", ["Teradyne"]],
+  ["MU", ["Micron", "Micron Technology"]],
+  ["SNDK", ["SanDisk"]],
+  ["WDC", ["Western Digital"]],
+  ["STX", ["Seagate", "Seagate Technology"]],
+  ["ANET", ["Arista Networks"]],
+  ["AAOI", ["Applied Optoelectronics"]],
+  ["GLW", ["Corning"]],
+  ["CSCO", ["Cisco", "Cisco Systems"]],
+  ["NOK", ["Nokia"]],
+  ["SMCI", ["Supermicro", "Super Micro", "Super Micro Computer"]],
+  ["DELL", ["Dell", "Dell Technologies"]],
+  ["HPE", ["Hewlett Packard Enterprise"]],
+  ["VRT", ["Vertiv"]],
+  ["ETN", ["Eaton"]],
+  ["CEG", ["Constellation Energy"]],
+  ["CCJ", ["Cameco"]],
+  ["FLNC", ["Fluence", "Fluence Energy"]],
+  ["ACN", ["Accenture"]],
+  ["PANW", ["Palo Alto Networks"]],
+  ["ASTS", ["AST SpaceMobile"]],
+  ["SKHYNIX", ["SK Hynix"]],
+  ["SAMSUNG", ["Samsung Electronics"]],
+  ["SAMSUNGEM", ["Samsung Electro-Mechanics"]],
+  ["MEDIATEK", ["MediaTek"]],
+  ["FOXCONN", ["Foxconn", "Hon Hai", "富士康"]],
+  ["MOONSHOT", ["Moonshot", "Moonshot AI"]],
+  ["ZHIPU", ["Zhipu", "Zhipu AI"]],
+];
+
 const WATCHLIST_NAME_INDEX = buildWatchlistNameIndex();
 const COMMODITY_NAME_INDEX = buildCommodityNameIndex();
 
@@ -67,6 +123,10 @@ function buildWatchlistNameIndex(): Map<string, string[]> {
     for (const [ticker, name] of US_WATCHLIST[category]) register(ticker, name);
   }
   for (const [ticker, name] of ASIA_AI_WATCHLIST) register(ticker, name);
+  for (const [ticker, aliases] of EQUITY_PRIMARY_NAME_ALIASES) {
+    if (!EQUITY_WATCH_BASE_SYMBOLS.has(ticker)) continue;
+    for (const alias of aliases) register(ticker, alias);
+  }
   return index;
 }
 
@@ -122,9 +182,15 @@ function parseExplicitTicker(raw: string, section: SummaryTargetSection): string
   return section === "stocks" ? `xyz:${canonical}` : canonical;
 }
 
+function isExactWatchlistName(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  if (!lower) return false;
+  return WATCHLIST_NAME_INDEX.has(lower) || WATCHLIST_NAME_INDEX.has(lower.replace(/\s+/g, ""));
+}
+
 function extractAliasSpec(head: string, section: SummaryTargetSection): TargetCandidateSpec {
   const trimmed = head.trim();
-  if (!trimmed || MULTI_OR_SECTOR_HEADING.test(trimmed)) {
+  if (!trimmed || (MULTI_OR_SECTOR_HEADING.test(trimmed) && !(section === "stocks" && isExactWatchlistName(trimmed)))) {
     return { candidates: [], failOnAmbiguous: false };
   }
 
@@ -208,7 +274,9 @@ function extractSummaryTargetSpec(target: string, section: SummaryTargetSection)
     return { candidates: out, failOnAmbiguous: false };
   }
 
-  if (MULTI_OR_SECTOR_HEADING.test(head)) return { candidates: [], failOnAmbiguous: false };
+  if (MULTI_OR_SECTOR_HEADING.test(head) && !(section === "stocks" && isExactWatchlistName(head))) {
+    return { candidates: [], failOnAmbiguous: false };
+  }
 
   // When parentheses carry an explicit ticker (e.g. "三星电子（SAMSUNGEM）", "英伟达（NVDA）"),
   // honor that explicit code instead of falling back to a different stock under the same Chinese label.

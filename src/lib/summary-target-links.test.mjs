@@ -15,6 +15,11 @@ const BINANCE_METADATA = [
   { symbol: "1000PEPEUSDT", baseAsset: "1000PEPE", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "龙虾USDT", baseAsset: "龙虾", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "PERPETUAL" },
   { symbol: "NVDAUSDT", baseAsset: "NVDA", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "GOOGLUSDT", baseAsset: "GOOGL", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "METAUSDT", baseAsset: "META", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "BRKBUSDT", baseAsset: "BRKB", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "JNJUSDT", baseAsset: "JNJ", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
+  { symbol: "KLACUSDT", baseAsset: "KLAC", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "TSMUSDT", baseAsset: "TSM", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SKHYNIXUSDT", baseAsset: "SKHYNIX", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
   { symbol: "SAMSUNGUSDT", baseAsset: "SAMSUNG", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", contractType: "TRADIFI_PERPETUAL" },
@@ -112,6 +117,50 @@ test("extractSummaryTargetCandidates resolves full-name Chinese/company aliases 
   assert.deepEqual(extractSummaryTargetCandidates("现货黄金", "stocks"), ["xyz:XAU"]);
   assert.deepEqual(extractSummaryTargetCandidates("黄金", "stocks"), ["xyz:XAU"]);
 
+  // English primary names for Chinese-labeled stocks (both word orders & standalone).
+  for (const label of [
+    "Alphabet（谷歌）",
+    "Alphabet（Google）",
+    "谷歌（Alphabet）",
+    "Google（Alphabet）",
+    "Alphabet",
+    "Google",
+    "谷歌",
+  ]) {
+    assert.deepEqual(extractSummaryTargetCandidates(label, "stocks"), ["xyz:GOOGL"], label);
+  }
+  assert.deepEqual(extractSummaryTargetCandidates("ALPHABET", "stocks"), ["xyz:ALPHABET", "xyz:GOOGL"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Meta Platforms", "stocks"), ["xyz:META"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Meta Platforms（Meta）", "stocks"), ["xyz:META"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Berkshire", "stocks"), ["xyz:BRKB"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Berkshire Hathaway（伯克希尔）", "stocks"), ["xyz:BRKB"]);
+  assert.deepEqual(extractSummaryTargetCandidates("伯克希尔（Berkshire Hathaway）", "stocks"), ["xyz:BRKB"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Amazon（亚马逊）", "stocks"), ["xyz:AMZN"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Broadcom（博通）", "stocks"), ["xyz:AVGO"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Micron（美光）", "stocks"), ["xyz:MU"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Intel（英特尔）", "stocks"), ["xyz:INTC"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Qualcomm（高通）", "stocks"), ["xyz:QCOM"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Oracle（甲骨文）", "stocks"), ["xyz:ORCL"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Alibaba（阿里巴巴）", "stocks"), ["xyz:BABA"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Seagate（希捷）", "stocks"), ["xyz:STX"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Western Digital（西部数据）", "stocks"), ["xyz:WDC"]);
+  assert.deepEqual(extractSummaryTargetCandidates("SanDisk（闪迪）", "stocks"), ["xyz:SNDK"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Corning（康宁）", "stocks"), ["xyz:GLW"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Cisco（思科）", "stocks"), ["xyz:CSCO"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Supermicro（超微）", "stocks"), ["xyz:SMCI"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Dell（戴尔）", "stocks"), ["xyz:DELL"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Vertiv（维谛）", "stocks"), ["xyz:VRT"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Eli Lilly（礼来）", "stocks"), ["xyz:LLY"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Walmart（沃尔玛）", "stocks"), ["xyz:WMT"]);
+  assert.deepEqual(extractSummaryTargetCandidates("JPMorgan（摩根大通）", "stocks"), ["xyz:JPM"]);
+  assert.deepEqual(extractSummaryTargetCandidates("ExxonMobil（埃克森美孚）", "stocks"), ["xyz:XOM"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Johnson & Johnson（强生）", "stocks"), ["xyz:JNJ"]);
+  assert.deepEqual(extractSummaryTargetCandidates("KLA", "stocks"), ["xyz:KLA", "xyz:KLAC"]);
+  assert.deepEqual(extractSummaryTargetCandidates("SK Hynix（SK海力士）", "stocks"), ["xyz:SKHYNIX"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Samsung Electronics", "stocks"), ["xyz:SAMSUNG"]);
+  assert.deepEqual(extractSummaryTargetCandidates("MediaTek（联发科）", "stocks"), ["xyz:MEDIATEK"]);
+  assert.deepEqual(extractSummaryTargetCandidates("Foxconn（鸿海）", "stocks"), ["xyz:FOXCONN"]);
+
   assert.deepEqual(extractSummaryTargetCandidates("比特币", "crypto"), ["BTC"]);
   assert.deepEqual(extractSummaryTargetCandidates("以太坊", "crypto"), ["ETH"]);
   assert.deepEqual(extractSummaryTargetCandidates("Hyperliquid", "crypto"), ["HYPE"]);
@@ -123,6 +172,16 @@ test("extractSummaryTargetCandidates resolves full-name Chinese/company aliases 
     ["英伟达 2x", "stocks"],
     ["英伟达合作方", "stocks"],
     ["英伟达供应链", "stocks"],
+    ["Alphabet供应商", "stocks"],
+    ["Alphabet 2x", "stocks"],
+    ["Alphabet生态", "stocks"],
+    ["Alphabet / Meta", "stocks"],
+    ["NVDA & AMD", "stocks"],
+    ["Alphabet", "crypto"],
+    ["Google", "crypto"],
+    ["Meta Platforms", "crypto"],
+    ["Berkshire", "crypto"],
+    ["Seagate", "crypto"],
     ["特斯拉概念", "stocks"],
     ["泡泡玛特", "stocks"],
     ["泡泡玛特（9992.HK）", "stocks"],
@@ -149,19 +208,31 @@ test("resolveSummaryTargetMarket isolates stocks (TradFi xyz:) from same-named c
 
   // Dual-listed STX: Binance has STX coin, Hyperliquid has STX coin + xyz:STX stock.
   assert.deepEqual(resolveSummaryTargetMarket("希捷", "stocks", both), { symbol: "xyz:STX", venue: "hyperliquid" });
+  assert.deepEqual(resolveSummaryTargetMarket("Seagate（希捷）", "stocks", both), { symbol: "xyz:STX", venue: "hyperliquid" });
   assert.deepEqual(resolveSummaryTargetMarket("STX", "stocks", both), { symbol: "xyz:STX", venue: "hyperliquid" });
   assert.deepEqual(resolveSummaryTargetMarket("xyz:STX", "stocks", both), { symbol: "xyz:STX", venue: "hyperliquid" });
   assert.deepEqual(resolveSummaryTargetMarket("STX", "crypto", both), { symbol: "STX", venue: "binance" });
   assert.deepEqual(resolveSummaryTargetMarket("xyz:STX", "crypto", both), null);
 
-  // Coin-only STX (no TradFi STX anywhere): stocks "希捷" and "STX" must stay plain text.
+  // Coin-only STX (no TradFi STX anywhere): stocks "希捷", "Seagate" and "STX" must stay plain text.
   const coinOnly = {
     binance: BINANCE_METADATA,
     hyperliquid: HYPERLIQUID_ALL.filter((row) => row.name !== "xyz:STX"),
   };
   assert.equal(resolveSummaryTargetMarket("希捷", "stocks", coinOnly), null);
+  assert.equal(resolveSummaryTargetMarket("Seagate", "stocks", coinOnly), null);
   assert.equal(resolveSummaryTargetMarket("STX", "stocks", coinOnly), null);
   assert.deepEqual(resolveSummaryTargetMarket("STX", "crypto", coinOnly), { symbol: "STX", venue: "binance" });
+
+  // English primary names resolve cleanly on Binance TradFi without leaking into crypto.
+  for (const label of ["Alphabet（谷歌）", "Alphabet（Google）", "谷歌（Alphabet）", "Google（Alphabet）", "Alphabet", "ALPHABET"]) {
+    assert.deepEqual(resolveSummaryTargetMarket(label, "stocks", both), { symbol: "xyz:GOOGL", venue: "binance" }, label);
+  }
+  assert.equal(resolveSummaryTargetMarket("Alphabet（谷歌）", "crypto", both), null);
+  assert.deepEqual(resolveSummaryTargetMarket("Meta Platforms", "stocks", both), { symbol: "xyz:META", venue: "binance" });
+  assert.deepEqual(resolveSummaryTargetMarket("Berkshire Hathaway（伯克希尔）", "stocks", both), { symbol: "xyz:BRKB", venue: "binance" });
+  assert.deepEqual(resolveSummaryTargetMarket("Johnson & Johnson（强生）", "stocks", both), { symbol: "xyz:JNJ", venue: "binance" });
+  assert.deepEqual(resolveSummaryTargetMarket("KLA（科磊）", "stocks", both), { symbol: "xyz:KLAC", venue: "binance" });
 
   // Stock-only xyz:STX (no crypto STX anywhere): crypto "STX" must stay plain text.
   const stockOnly = {
