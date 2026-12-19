@@ -800,7 +800,7 @@ function normalizeImpactDirection(
   return undefined;
 }
 
-const KNOWN_BRIEF_TICKER_PATTERNS: Array<[string, RegExp]> = [
+export const KNOWN_BRIEF_TICKER_PATTERNS: Array<[string, RegExp]> = [
   ["BTC", /\b(BTC|BITCOIN)\b|比特币/i],
   ["ETH", /\b(ETH|ETHEREUM)\b|以太坊/i],
   ["SOL", /\b(SOL|SOLANA)\b/i],
@@ -819,7 +819,7 @@ const KNOWN_BRIEF_TICKER_PATTERNS: Array<[string, RegExp]> = [
   ["TSM", /\b(TSM|TSMC)\b|台积电/i],
 ];
 
-const TICKER_STOPWORDS = new Set([
+export const TICKER_STOPWORDS = new Set([
   "AI", "US", "UK", "EU", "UN", "CEO", "CFO", "ETF", "SEC", "FED", "GDP", "CPI", "PPI", "FOMC", "IPO", "API", "GPU", "HBM", "LLM", "USD", "CNY", "JPY", "KRW", "RSS", "AP",
 ]);
 

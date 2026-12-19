@@ -39,7 +39,7 @@ const SCALED: Record<string, { binance: string; hyperliquid: string }> = {
 const NAMED: Record<string, Partial<Record<EqnMarketRequest["venue"], string>>> = { LONGXIA: { binance: "龙虾" } };
 // Common names for commodity contracts each venue actually lists (Binance TRADIFI_PERPETUAL base asset,
 // Hyperliquid xyz dex coin). Checked against both live listings 2026-12-18; nothing here is guessed.
-const COMMODITIES: { names: string[]; binance: string; hyperliquid: string }[] = [
+export const COMMODITIES: { names: string[]; binance: string; hyperliquid: string }[] = [
   { names: ["XAU", "GOLD", "黄金"], binance: "XAU", hyperliquid: "GOLD" },
   { names: ["XAG", "SILVER", "白银"], binance: "XAG", hyperliquid: "SILVER" },
   { names: ["XPT", "PLATINUM", "铂金"], binance: "XPT", hyperliquid: "PLATINUM" },
@@ -223,6 +223,8 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
   const cache = new Map<string, { expires: number; value: unknown }>();
   const flights = new Map<string, Promise<unknown>>();
   const stale = new Map<string, unknown>();
+  const metadataLoadedAt = new Map<string, number>();
+  const metadataRefreshRetryAt = new Map<string, number>();
   const recentCandles = new Map<string, NewsCandle[]>();
   const cooldown = { binance: 0, hyperliquid: 0 };
   let queue = Promise.resolve();
@@ -234,7 +236,10 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     if (flights.size >= 24) throw new EqnUpstreamError("Market request capacity reached", 503);
     const flight = fn().then((value) => {
       cache.delete(key); cache.set(key, { expires: now() + ttl, value });
-      if (key.startsWith("metadata:")) stale.set(key, value);
+      if (key.startsWith("metadata:")) {
+        stale.set(key, value);
+        metadataLoadedAt.set(key, now());
+      }
       while (cache.size > 128) cache.delete(cache.keys().next().value!);
       return value;
     }).finally(() => flights.delete(key));
@@ -276,27 +281,33 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
   }
   const binance = (path: string, priority = false) => json("binance", `https://fapi.binance.com/fapi/v1/${path}`, undefined, priority);
   const hl = (body: unknown) => json("hyperliquid", "https://api.hyperliquid.xyz/info", body);
+  const binanceMetadataLoader = async () => {
+    const value = eqnObject(await binance("exchangeInfo", true));
+    if (!Array.isArray(value.symbols)) throw new EqnUpstreamError("Binance metadata unavailable");
+    return { rows: value.symbols, contexts: [] as unknown[], quotedAt: [] as number[] };
+  };
+  const hyperliquidMetadataLoader = async () => {
+    // Hyperliquid contexts carry no exchange timestamp: each group (main, xyz) records when its own request was
+    // sent, so a quote asked for before 00:00 SGT is never paired with today's open.
+    const read = async (dex?: string) => {
+      const askedAt = now();
+      const value = eqnArray(await hl(dex ? { type: "metaAndAssetCtxs", dex } : { type: "metaAndAssetCtxs" }));
+      const rows = eqnObject(value[0]).universe;
+      if (!Array.isArray(rows) || !Array.isArray(value[1]) || rows.length !== value[1].length) throw new EqnUpstreamError("Hyperliquid metadata unavailable");
+      return { rows: rows as unknown[], contexts: value[1] as unknown[], quotedAt: rows.map(() => askedAt) };
+    };
+    const main = await read();
+    // The HIP-3 xyz dex carries equity charts such as xyz:NVDA; main-market crypto must keep working if it is unavailable.
+    const xyz = await read("xyz").catch(() => ({ rows: [] as unknown[], contexts: [] as unknown[], quotedAt: [] as number[] }));
+    return { rows: [...main.rows, ...xyz.rows], contexts: [...main.contexts, ...xyz.contexts], quotedAt: [...main.quotedAt, ...xyz.quotedAt] };
+  };
   async function metadata(venue: EqnMarketRequest["venue"]) {
-    if (venue === "binance") return revalidated("metadata:binance", 300000, async () => {
-      const value = eqnObject(await binance("exchangeInfo", true));
-      if (!Array.isArray(value.symbols)) throw new EqnUpstreamError("Binance metadata unavailable");
-      return { rows: value.symbols, contexts: [] as unknown[], quotedAt: [] as number[] };
-    });
-    return revalidated("metadata:hyperliquid", 15000, async () => {
-      // Hyperliquid contexts carry no exchange timestamp: each group (main, xyz) records when its own request was
-      // sent, so a quote asked for before 00:00 SGT is never paired with today's open.
-      const read = async (dex?: string) => {
-        const askedAt = now();
-        const value = eqnArray(await hl(dex ? { type: "metaAndAssetCtxs", dex } : { type: "metaAndAssetCtxs" }));
-        const rows = eqnObject(value[0]).universe;
-        if (!Array.isArray(rows) || !Array.isArray(value[1]) || rows.length !== value[1].length) throw new EqnUpstreamError("Hyperliquid metadata unavailable");
-        return { rows: rows as unknown[], contexts: value[1] as unknown[], quotedAt: rows.map(() => askedAt) };
-      };
-      const main = await read();
-      // The HIP-3 xyz dex carries equity charts such as xyz:NVDA; main-market crypto must keep working if it is unavailable.
-      const xyz = await read("xyz").catch(() => ({ rows: [] as unknown[], contexts: [] as unknown[], quotedAt: [] as number[] }));
-      return { rows: [...main.rows, ...xyz.rows], contexts: [...main.contexts, ...xyz.contexts], quotedAt: [...main.quotedAt, ...xyz.quotedAt] };
-    });
+    if (venue === "binance") return revalidated("metadata:binance", 300000, binanceMetadataLoader);
+    return revalidated("metadata:hyperliquid", 15000, hyperliquidMetadataLoader);
+  }
+  function refreshMetadata(venue: EqnMarketRequest["venue"]) {
+    if (venue === "binance") return cached("metadata:binance", 300000, binanceMetadataLoader);
+    return cached("metadata:hyperliquid", 15000, hyperliquidMetadataLoader);
   }
   async function asset(request: EqnMarketRequest) {
     const meta = await metadata(request.venue);
@@ -420,8 +431,40 @@ export function createEqnMarketClient(runtime: MarketRuntime = {}) {
     result.fetchedAt = now();
     return result;
   }
+  async function metadataRows(
+    venue: EqnMarketRequest["venue"],
+    {
+      maxAgeMs = 300000,
+      retryBackoffMs = 60000,
+      skipColdFetch = false,
+      triggerRefresh = true,
+    }: {
+      maxAgeMs?: number;
+      retryBackoffMs?: number;
+      skipColdFetch?: boolean;
+      triggerRefresh?: boolean;
+    } = {},
+  ): Promise<unknown[] | null> {
+    const key = `metadata:${venue}`;
+    const previous = stale.get(key) as { rows: unknown[] } | undefined;
+    if (previous) {
+      const current = now();
+      const isStale = current - (metadataLoadedAt.get(key) ?? 0) >= maxAgeMs;
+      const canRetry = current >= (metadataRefreshRetryAt.get(key) ?? 0);
+      if (triggerRefresh && isStale && canRetry) {
+        refreshMetadata(venue).then(
+          () => { metadataRefreshRetryAt.delete(key); },
+          () => { metadataRefreshRetryAt.set(key, now() + retryBackoffMs); },
+        );
+      }
+      return previous.rows;
+    }
+    if (skipColdFetch) return null;
+    return (await metadata(venue)).rows;
+  }
   return {
     resolve: async (request: EqnMarketRequest) => (await asset(request)).mapping,
+    metadataRows,
     getCandles,
     async getMarket(input: EqnMarketRequest, view: EqnMarketView = "full"): Promise<NewsMarket> {
       // One spelling per contract ("xyz:stx" → "xyz:STX") for the cache key and the answer.

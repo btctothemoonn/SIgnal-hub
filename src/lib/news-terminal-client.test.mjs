@@ -132,4 +132,9 @@ console.log(
   assert.equal(newsPositionSymbol("STX", "hyperliquid"), "STX");
   assert.equal(newsPositionSymbol("1000PEPE", "binance"), "1000PEPE");
   assert.ok(NEWS_SYMBOL_INPUT.test("xyz:STX") && !NEWS_SYMBOL_INPUT.test("xyz:stx"));
+  const { parseNewsMarketVenue } = await import("./news-terminal-client.ts");
+  assert.equal(parseNewsMarketVenue("hyperliquid"), "hyperliquid");
+  assert.equal(parseNewsMarketVenue(" BINANCE "), "binance");
+  assert.equal(parseNewsMarketVenue("bybit"), undefined);
+  assert.equal(parseNewsMarketVenue(["hyperliquid"]), undefined);
 }
