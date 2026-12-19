@@ -20,12 +20,14 @@ import {
   NEWS_SOUND_STATE_KEY,
   newsSoundDedupKeys,
   newsStreamReconnectDelay,
+  normalizeNewsSoundVolume,
   parseNewsSoundPrefs,
   parseNewsSoundWatermarkState,
   parsePlayedKeys,
   pruneWatermarkStateForPrefs,
   selectAlertableNewsItems,
   setNewsSoundMasterEnabled,
+  setNewsSoundVolume,
   toggleNewsSoundChannel,
   toggleNewsSoundSource,
   type NewsSoundPrefs,
@@ -45,6 +47,7 @@ export type NewsSoundSnapshot = {
   audioState: AudioUnlockState;
   isLeader: boolean;
   missedWhileLocked: boolean;
+  prefsSaveFailed: boolean;
 };
 
 const SERVER_SNAPSHOT: NewsSoundSnapshot = Object.freeze({
@@ -52,6 +55,7 @@ const SERVER_SNAPSHOT: NewsSoundSnapshot = Object.freeze({
   audioState: "locked",
   isLeader: false,
   missedWhileLocked: false,
+  prefsSaveFailed: false,
 });
 
 const SSE_CLOSE_GRACE_MS = 1_500;
@@ -86,7 +90,7 @@ function createTabId(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function prefsEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
+function prefsRulesEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
   return (
     a.enabled === b.enabled &&
     a.channels.length === b.channels.length &&
@@ -94,6 +98,10 @@ function prefsEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
     a.channels.every((value, index) => value === b.channels[index]) &&
     a.sources.every((value, index) => value === b.sources[index])
   );
+}
+
+function prefsEqual(a: NewsSoundPrefs, b: NewsSoundPrefs): boolean {
+  return a.volume === b.volume && prefsRulesEqual(a, b);
 }
 
 function loadPrefsFromStorage(storage: StorageLike | null): NewsSoundPrefs {
@@ -108,12 +116,14 @@ function loadPrefsFromStorage(storage: StorageLike | null): NewsSoundPrefs {
   }
 }
 
-function savePrefsToStorage(storage: StorageLike | null, prefs: NewsSoundPrefs): void {
-  if (!storage) return;
+function savePrefsToStorage(storage: StorageLike | null, prefs: NewsSoundPrefs): boolean {
+  if (!storage) return false;
   try {
     storage.setItem(NEWS_SOUND_PREFS_KEY, JSON.stringify(prefs));
+    return true;
   } catch {
-    // Storage quota or privacy mode errors are non-fatal.
+    // Storage quota or privacy mode errors keep the in-session value active.
+    return false;
   }
 }
 
@@ -153,6 +163,8 @@ class NewsSoundRuntime {
   private audioState: AudioUnlockState = "locked";
   private isLeader = false;
   private missedWhileLocked = false;
+  private prefsSaveFailed = false;
+  private sessionVolumeOverride: number | null = null;
   private snapshot: NewsSoundSnapshot = SERVER_SNAPSHOT;
   private initialized = false;
 
@@ -206,7 +218,8 @@ class NewsSoundRuntime {
     this.coalescer = createSoundCoalescer({
       onPlay: () => {
         if (!hasActiveNewsSoundRules(this.prefs)) return;
-        void this.audio?.play().then((played) => {
+        const volume = this.readLatestVolume();
+        void this.audio?.play(volume).then((played) => {
           if (!played && this.audio?.getState() === "locked") {
             this.missedWhileLocked = true;
             this.emitSnapshot();
@@ -232,8 +245,8 @@ class NewsSoundRuntime {
       onRemotePlayed: (keys) => {
         this.rememberPlayedKeys(keys);
       },
-      onRemotePrefsChange: () => {
-        this.reloadPrefsFromStorage();
+      onRemotePrefsChange: (remoteVolume) => {
+        this.reloadPrefsFromStorage(remoteVolume, false);
       },
       onRemoteStreamUpdate: () => {
         for (const listener of this.feedListeners) listener();
@@ -252,13 +265,15 @@ class NewsSoundRuntime {
       this.prefs !== SERVER_SNAPSHOT.prefs ||
       this.audioState !== SERVER_SNAPSHOT.audioState ||
       this.isLeader !== SERVER_SNAPSHOT.isLeader ||
-      this.missedWhileLocked !== SERVER_SNAPSHOT.missedWhileLocked
+      this.missedWhileLocked !== SERVER_SNAPSHOT.missedWhileLocked ||
+      this.prefsSaveFailed !== SERVER_SNAPSHOT.prefsSaveFailed
     ) {
       this.snapshot = {
         prefs: this.prefs,
         audioState: this.audioState,
         isLeader: this.isLeader,
         missedWhileLocked: this.missedWhileLocked,
+        prefsSaveFailed: this.prefsSaveFailed,
       };
     }
   }
@@ -268,7 +283,8 @@ class NewsSoundRuntime {
       this.snapshot.prefs === this.prefs &&
       this.snapshot.audioState === this.audioState &&
       this.snapshot.isLeader === this.isLeader &&
-      this.snapshot.missedWhileLocked === this.missedWhileLocked
+      this.snapshot.missedWhileLocked === this.missedWhileLocked &&
+      this.snapshot.prefsSaveFailed === this.prefsSaveFailed
     ) {
       return;
     }
@@ -277,6 +293,7 @@ class NewsSoundRuntime {
       audioState: this.audioState,
       isLeader: this.isLeader,
       missedWhileLocked: this.missedWhileLocked,
+      prefsSaveFailed: this.prefsSaveFailed,
     };
     for (const listener of this.uiListeners) {
       listener();
@@ -337,20 +354,62 @@ class NewsSoundRuntime {
     }
   }
 
-  private reloadPrefsFromStorage() {
-    const next = loadPrefsFromStorage(getBrowserStorage());
-    if (prefsEqual(next, this.prefs)) return;
+  private readLatestVolume(): number {
+    // When storage persistence failed (e.g. QuotaExceededError) or a BroadcastChannel
+    // peer sent an unpersisted volume, always honor the in-session volume instead of
+    // reverting to stale localStorage data.
+    if (this.sessionVolumeOverride !== null) {
+      return this.sessionVolumeOverride;
+    }
+    const storage = getBrowserStorage();
+    if (!storage) return this.prefs.volume;
+    try {
+      const raw = storage.getItem(NEWS_SOUND_PREFS_KEY);
+      if (!raw) return this.prefs.volume;
+      return parseNewsSoundPrefs(JSON.parse(raw)).volume;
+    } catch {
+      return this.prefs.volume;
+    }
+  }
+
+  private reloadPrefsFromStorage(remoteVolume?: number, fromStorageEvent = false) {
+    const persisted = loadPrefsFromStorage(getBrowserStorage());
+    const prevSaveFailed = this.prefsSaveFailed;
+    let next = persisted;
+
+    if (fromStorageEvent) {
+      // Another tab persisted prefs to localStorage successfully; restore persisted mode.
+      this.sessionVolumeOverride = null;
+      this.prefsSaveFailed = false;
+    } else if (typeof remoteVolume === "number" && Number.isFinite(remoteVolume)) {
+      const normalizedRemote = normalizeNewsSoundVolume(remoteVolume, persisted.volume);
+      if (normalizedRemote !== persisted.volume) {
+        next = setNewsSoundVolume(persisted, normalizedRemote);
+        this.sessionVolumeOverride = normalizedRemote;
+        this.prefsSaveFailed = true;
+      } else {
+        this.sessionVolumeOverride = null;
+        this.prefsSaveFailed = false;
+      }
+    } else if (this.sessionVolumeOverride !== null) {
+      next = setNewsSoundVolume(persisted, this.sessionVolumeOverride);
+    }
+
+    if (prefsEqual(next, this.prefs) && prevSaveFailed === this.prefsSaveFailed) return;
+    const rulesChanged = !prefsRulesEqual(next, this.prefs);
     this.prefs = next;
-    // Prune disabled rules from watermark while preserving existing armed rules' start times.
-    this.pruneWatermarkForCurrentPrefs(this.isLeader);
-    this.syncCoordinatorState();
+    if (rulesChanged) {
+      // Prune disabled rules from watermark while preserving existing armed rules' start times.
+      this.pruneWatermarkForCurrentPrefs(this.isLeader);
+      this.syncCoordinatorState();
+    }
     this.emitPrefs();
     this.emitSnapshot();
   }
 
   private readonly handleWindowStorage = (event: StorageEvent) => {
     if (event.key === NEWS_SOUND_PREFS_KEY || event.key === null) {
-      this.reloadPrefsFromStorage();
+      this.reloadPrefsFromStorage(undefined, true);
     }
     this.coordinator?.handleStorageEvent(event.key);
   };
@@ -704,7 +763,14 @@ class NewsSoundRuntime {
     this.ensureInitialized();
     const normalized = prefsEqual(next, DEFAULT_NEWS_SOUND_PREFS) ? DEFAULT_NEWS_SOUND_PREFS : next;
     this.prefs = normalized;
-    savePrefsToStorage(getBrowserStorage(), normalized);
+    const saved = savePrefsToStorage(getBrowserStorage(), normalized);
+    if (saved) {
+      this.prefsSaveFailed = false;
+      this.sessionVolumeOverride = null;
+    } else {
+      this.prefsSaveFailed = true;
+      this.sessionVolumeOverride = normalized.volume;
+    }
     // Remove disabled rules from persisted watermark so re-enabling them later baselines fresh,
     // while keeping untouched enabled rules' original start times intact.
     const storedWatermark = loadWatermarkFromStorage(getBrowserStorage());
@@ -715,7 +781,7 @@ class NewsSoundRuntime {
     };
     saveWatermarkToStorage(getBrowserStorage(), this.watermark);
 
-    this.coordinator?.broadcastPrefsChanged();
+    this.coordinator?.broadcastPrefsChanged(normalized.volume);
     const nowActive = hasActiveNewsSoundRules(normalized);
     this.syncCoordinatorState();
     this.emitPrefs();
@@ -729,6 +795,25 @@ class NewsSoundRuntime {
     this.ensureInitialized();
     const next = setNewsSoundMasterEnabled(this.prefs, enabled);
     this.commitPrefs(next, enabled);
+  }
+
+  setVolume(volume: number) {
+    this.ensureInitialized();
+    const next = setNewsSoundVolume(this.prefs, volume);
+    if (next === this.prefs && !this.prefsSaveFailed) return;
+    const normalized = prefsEqual(next, DEFAULT_NEWS_SOUND_PREFS) ? DEFAULT_NEWS_SOUND_PREFS : next;
+    this.prefs = normalized;
+    const saved = savePrefsToStorage(getBrowserStorage(), normalized);
+    if (saved) {
+      this.prefsSaveFailed = false;
+      this.sessionVolumeOverride = null;
+    } else {
+      this.prefsSaveFailed = true;
+      this.sessionVolumeOverride = normalized.volume;
+    }
+    this.coordinator?.broadcastPrefsChanged(normalized.volume);
+    this.emitPrefs();
+    this.emitSnapshot();
   }
 
   toggleChannel(channel: string) {
@@ -759,9 +844,9 @@ class NewsSoundRuntime {
   async testPlay(): Promise<boolean> {
     this.ensureInitialized();
     if (!this.audio) return false;
-    const ok = await this.audio.testPlay();
+    const ok = await this.audio.testPlay(this.readLatestVolume());
     this.audioState = this.audio.getState();
-    if (ok) this.missedWhileLocked = false;
+    if (this.audioState === "unlocked") this.missedWhileLocked = false;
     this.syncCoordinatorPreference();
     this.emitSnapshot();
     return ok;
@@ -792,6 +877,10 @@ export function acquireNewsSoundMonitor(): () => void {
 
 export function setNewsSoundEnabled(enabled: boolean): void {
   getNewsSoundRuntime().setMasterEnabled(enabled);
+}
+
+export function setNewsSoundVolumeSetting(volume: number): void {
+  getNewsSoundRuntime().setVolume(volume);
 }
 
 export function toggleNewsSoundChannelSetting(channel: string): void {

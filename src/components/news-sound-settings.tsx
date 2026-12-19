@@ -1,18 +1,21 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { Bell, BellOff, Search, Volume2, VolumeX, X } from "lucide-react";
+import { type CSSProperties, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Bell, BellOff, Search, Volume1, Volume2, VolumeX, X } from "lucide-react";
 import {
   countSelectedNewsSoundRules,
   hasActiveNewsSoundRules,
   isNewsSoundChannelEnabled,
   isNewsSoundSourceEnabled,
+  NEWS_SOUND_MAX_VOLUME,
+  NEWS_SOUND_MIN_VOLUME,
   NEWS_SOUND_MORE_CHANNELS,
   NEWS_SOUND_PRIMARY_CHANNELS,
   normalizeNewsSoundSourceKey,
 } from "@/lib/news-sound-config";
 import {
   setNewsSoundEnabled,
+  setNewsSoundVolumeSetting,
   testPlayNewsSound,
   toggleNewsSoundChannelSetting,
   toggleNewsSoundSourceSetting,
@@ -38,10 +41,21 @@ export function NewsSoundSettings({
   sources?: readonly NewsSourceSummary[];
   onClose?: () => void;
 }) {
-  const { prefs, audioState } = useNewsSoundState();
+  const { prefs, audioState, prefsSaveFailed } = useNewsSoundState();
+  const volumeInputId = useId();
   const [fetchedSources, setFetchedSources] = useState<NewsSourceSummary[]>([]);
   const [sourceQuery, setSourceQuery] = useState("");
   const [testNotice, setTestNotice] = useState<string | null>(null);
+  const testNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (testNoticeTimerRef.current !== null) {
+        window.clearTimeout(testNoticeTimerRef.current);
+        testNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (suppliedSources) return;
@@ -115,8 +129,18 @@ export function NewsSoundSettings({
 
   const handleTest = async () => {
     const ok = await testPlayNewsSound();
-    setTestNotice(ok ? "已播放提示音" : "当前浏览器未能播放提示音");
-    window.setTimeout(() => setTestNotice(null), 2_000);
+    if (prefs.volume <= 0) {
+      setTestNotice("当前音量为 0%（静音），调高滑块即可试听");
+    } else {
+      setTestNotice(ok ? `已按 ${prefs.volume}% 音量播放提示音` : "当前浏览器未能播放提示音");
+    }
+    if (testNoticeTimerRef.current !== null) {
+      window.clearTimeout(testNoticeTimerRef.current);
+    }
+    testNoticeTimerRef.current = window.setTimeout(() => {
+      testNoticeTimerRef.current = null;
+      setTestNotice(null);
+    }, 2_000);
   };
 
   const containerClass =
@@ -197,6 +221,61 @@ export function NewsSoundSettings({
           </span>
         ) : null}
       </p>
+
+      <div
+        data-news-sound-volume-control
+        className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-workspace-line-strong bg-workspace-surface-raised px-3 py-2"
+      >
+        <label
+          htmlFor={volumeInputId}
+          className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-foreground"
+        >
+          {prefs.volume <= 0 ? (
+            <VolumeX aria-hidden className="h-3.5 w-3.5 text-muted" />
+          ) : prefs.volume < 50 ? (
+            <Volume1 aria-hidden className="h-3.5 w-3.5 text-accent" />
+          ) : (
+            <Volume2 aria-hidden className="h-3.5 w-3.5 text-accent" />
+          )}
+          <span>提示音音量</span>
+        </label>
+        <div className="flex min-w-[10rem] flex-1 items-center gap-2.5">
+          <input
+            id={volumeInputId}
+            type="range"
+            min={NEWS_SOUND_MIN_VOLUME}
+            max={NEWS_SOUND_MAX_VOLUME}
+            step={1}
+            value={prefs.volume}
+            aria-valuemin={NEWS_SOUND_MIN_VOLUME}
+            aria-valuemax={NEWS_SOUND_MAX_VOLUME}
+            aria-valuenow={prefs.volume}
+            aria-valuetext={`${prefs.volume}%`}
+            onChange={(event) => setNewsSoundVolumeSetting(Number(event.target.value))}
+            style={{ "--volume-pct": `${prefs.volume}%` } as CSSProperties}
+            className="news-sound-volume-slider w-full min-w-0 flex-1"
+          />
+          <output
+            htmlFor={volumeInputId}
+            data-news-sound-volume-value
+            className={[
+              "w-10 shrink-0 text-right font-mono text-xs font-semibold tabular-nums",
+              prefs.volume <= 0 ? "text-muted" : "text-foreground",
+            ].join(" ")}
+          >
+            {prefs.volume}%
+          </output>
+        </div>
+        {prefsSaveFailed ? (
+          <p
+            role="alert"
+            data-news-sound-save-warning
+            className="w-full text-[11px] font-medium text-warning"
+          >
+            保存失败，仅本次有效
+          </p>
+        ) : null}
+      </div>
 
       <div className="mt-3 space-y-3">
         <div>
