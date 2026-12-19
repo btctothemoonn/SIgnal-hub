@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
+import { tradeAuth, PIN_COOKIE, CSRF_COOKIE } from "../../../lib/trade-auth.ts";
 import { getPushRequestOrigin, revokePushForLogout } from "../../../lib/web-push-api.ts";
 import {
   ADMIN_SESSION_COOKIE,
@@ -24,5 +25,14 @@ export async function POST(request: Request) {
     maxAge: 0,
   });
 
-  return NextResponse.redirect(new URL("/login", getPushRequestOrigin(request) || request.url), { status: 303, headers: { "Cache-Control": "private, no-store" } });
+  cookieStore.set(PIN_COOKIE, "", tradeAuth.cookieOptions(true));
+  cookieStore.set(CSRF_COOKIE, "", tradeAuth.cookieOptions(true));
+  const headers = { "Cache-Control": "private, no-store" };
+  try {
+    tradeAuth.logout(request);
+  } catch {
+    // Clear the browser cookies even when server-side revocation fails.
+    return NextResponse.json({ error: "Trade unlock revocation failed", success: false }, { status: 503, headers });
+  }
+  return NextResponse.redirect(new URL("/login", getPushRequestOrigin(request) || request.url), { status: 303, headers });
 }

@@ -1,6 +1,6 @@
 import { AppShell } from "@/components/app-shell";
 import { NewsTerminal } from "@/components/news-terminal";
-import { parseNewsMarketSymbol } from "@/lib/news-terminal-client";
+import { parseNewsMarketSymbol, parseNewsMarketVenue } from "@/lib/news-terminal-client";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -8,6 +8,7 @@ export const runtime = "nodejs";
 export default async function NewsPage({ searchParams }: {
   searchParams: Promise<{
     symbol?: string | string[];
+    venue?: string | string[];
     alertAt?: string | string[];
     alertDir?: string | string[];
     alertPct?: string | string[];
@@ -17,6 +18,7 @@ export default async function NewsPage({ searchParams }: {
 }) {
   const params = await searchParams;
   const symbol = parseNewsMarketSymbol(params.symbol);
+  const venue = parseNewsMarketVenue(params.venue);
   const rawAt = typeof params.alertAt === "string" ? Number(params.alertAt) : NaN;
   const rawDir: "up" | "down" | undefined =
     params.alertDir === "up" || params.alertDir === "down" ? params.alertDir : undefined;
@@ -40,8 +42,9 @@ export default async function NewsPage({ searchParams }: {
       mainClassName="min-h-0 w-full p-0"
     >
       <NewsTerminal
-        key={`${symbol ?? "default"}|${story ?? ""}|${source ?? ""}`}
+        key={`${symbol ?? "default"}|${venue ?? ""}|${story ?? ""}|${source ?? ""}`}
         initialSymbol={symbol}
+        initialVenue={venue}
         initialAlertContext={initialAlertContext}
         initialStory={story}
         initialSource={source}

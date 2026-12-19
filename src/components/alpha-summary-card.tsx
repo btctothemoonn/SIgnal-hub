@@ -1,6 +1,8 @@
 "use client";
 
 import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { ArrowUpRight } from "lucide-react";
 import { formatSignalSummaryTime, SignalSummaryFreshness } from "./signal-summary-events";
 import type {
   AlphaSummaryAudience,
@@ -8,6 +10,7 @@ import type {
   AlphaSummaryOpinionSource,
   AlphaSummaryScope,
   AlphaSummarySnapshot,
+  AlphaSummaryTarget,
 } from "@/lib/alpha-summary";
 import { requestSignalFeedLocate, type SignalFeedLocateTarget } from "@/lib/signal-feed-locate";
 
@@ -186,6 +189,37 @@ function OpinionAuthor({ opinion }: { opinion: AlphaSummaryOpinion }) {
   );
 }
 
+function TargetHeading({ target }: { target: AlphaSummaryTarget }) {
+  if (!target.symbol) {
+    return (
+      <h4 className="break-words text-sm font-semibold text-accent">
+        {target.target}
+      </h4>
+    );
+  }
+  const params = new URLSearchParams({ symbol: target.symbol });
+  if (target.venue === "hyperliquid") params.set("venue", "hyperliquid");
+  return (
+    <h4 className="break-words text-sm font-semibold text-accent">
+      <Link
+        href={`/news?${params.toString()}`}
+        prefetch={false}
+        title={`前往新闻交易查看 ${target.symbol} K 线与下单`}
+        data-summary-target-link
+        data-summary-target-symbol={target.symbol}
+        data-summary-target-venue={target.venue || undefined}
+        className="group inline rounded-sm text-accent underline decoration-accent/55 decoration-dotted underline-offset-4 transition-colors hover:decoration-accent hover:decoration-solid focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-2 focus-visible:ring-offset-panel-strong"
+      >
+        {target.target}
+        <ArrowUpRight
+          aria-hidden
+          className="ml-0.5 inline-block h-3.5 w-3.5 align-[-0.15em] opacity-75 transition-opacity group-hover:opacity-100"
+        />
+      </Link>
+    </h4>
+  );
+}
+
 function AlphaSummaryScopeResult({
   audience,
   compact,
@@ -244,7 +278,7 @@ function AlphaSummaryScopeResult({
                       <div className="mt-3 space-y-4">
                         {targets.map((target) => (
                           <article key={target.target}>
-                            <h4 className="break-words text-sm font-semibold text-accent">{target.target}</h4>
+                            <TargetHeading target={target} />
                             <ul className="mt-2 space-y-2">
                               {target.opinions.map((opinion) => (
                                 <li key={`${opinion.author}-${opinion.view}`} className="break-words text-sm leading-6 text-foreground [overflow-wrap:anywhere]">

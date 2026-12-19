@@ -119,6 +119,10 @@ export type AlphaSummaryOpinion = {
 
 export type AlphaSummaryTarget = {
   target: string;
+  /** Resolved market symbol when Binance or Hyperliquid has an active contract (display-only). */
+  symbol?: string;
+  /** Venue to open when the contract is resolved on Hyperliquid only (display-only). */
+  venue?: "binance" | "hyperliquid";
   opinions: AlphaSummaryOpinion[];
 };
 

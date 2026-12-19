@@ -134,6 +134,7 @@ export type TradeStatus = {
   enabled: boolean;
   mode: "readonly" | "live";
   unlocked: boolean;
+  unlockExpiresAt: number | null; // Unix milliseconds, set by the web server.
   csrfToken: string;
   accounts: TradeAccount[];
   limits: TradeLimits;

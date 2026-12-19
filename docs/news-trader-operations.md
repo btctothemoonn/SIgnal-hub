@@ -84,12 +84,24 @@ trade.xyz specification index and Binance listings): `xyz:SKHX`↔`SKHYNIX`, `xy
 different instruments and are not merged. An own resting order is counted once: an intent
 whose exchange order id or reported client id (HL: hashed `0x` cloid) appears in the venue's
 open orders is taken at the exchange's remaining size; an unlisted active intent reserves its
-unfilled remainder; an uncertain intent still blocks openings.
+unfilled remainder; an uncertain intent still blocks openings. Positions and open orders are
+separate reads, so a fill can land between them (position read without it, order already
+smaller): when the listed remaining size is below the remainder last confirmed by reconcile,
+the difference is reserved too. That can count a fill twice until the next reconcile, never
+zero times. This applies to every venue, Binance-only setups included: a fill that lands after
+reconcile and before the position read is briefly double-counted, so an opening right at a limit
+can be refused once and pass after the next reconcile. This is intended (conservative).
 Hyperliquid account modes: the service reads `userAbstraction` and opens positions only in
 Standard mode (`disabled`, separate perp and per-dex balances). Unified account, Portfolio
 Margin, `default` (never set), the discontinued `dexAbstraction`, unknown values or an
 unreadable mode refuse openings with a Chinese reason shown on the panel; cancels and closes
-still work. The trader never transfers funds or switches the mode. In Standard mode xyz has
+still work. The mode is read before and again after the balance reads; equity counts only when
+both reads say Standard. Outside Standard mode (or with the mode unreadable or changing mid-read) the perp-dex account values are
+not the account's equity, so no daily baseline or drawdown is written from them: both venues
+refuse openings with 「风控数据不可用」 while it lasts (the panel shows it on each account), and
+cancels and closes stay available; nothing is latched, so switching back to Standard resumes
+normally. Without Hyperliquid configured there is no mode check and the daily-loss path is as
+before. The trader never transfers funds or switches the mode. In Standard mode xyz has
 its own USDC margin: the panel shows and checks the target dex's withdrawable, and an xyz
 margin rejection names the xyz balance and asks the owner to move USDC to xyz first.
 An xyz market
@@ -172,9 +184,39 @@ reopening a symbol. Close-all cancels current-venue orders, verifies cancellatio
 attempts one bounded reduce-only close per current position, then checks again.
 Partial/uncertain results require fresh position/order checks, never blind retry.
 
-Unlock lasts 8h with HttpOnly/SameSite cookies, login binding, same-origin CSRF,
-and five PIN attempts/15m globally. Lock revokes the current token; restarting the
-single web worker invalidates all unlocks. PIN rotation invalidates old tokens.
-Throttles are in-process and reset on web restart; do not expose multiple workers
-without a shared throttle/revocation store. Rotate signing secrets to revoke all
-sessions. Diagnostics are sanitized; do not enable SDK/HTTP debug logging.
+## Trade panel unlock
+
+After website login, enter the PIN once for a fixed **48 hours**. The panel shows
+the expiry in Beijing time (UTC+8). Status reads never extend it. Closing a tab,
+restarting the browser with cookies intact, restarting the web worker or
+switching releases preserves the unlock. The first upgrade from the old
+process-bound 8-hour tokens requires one new PIN entry.
+
+Use the same HTTPS host and browser profile. Both trade cookies are host-only,
+HttpOnly, SameSite=Strict, Secure in production, scoped to `/api/trade`, and set
+with Max-Age 172800 on unlock. A push or external link opens the news page, which
+checks status via a same-origin request. The service worker does not cache
+private pages or APIs. Writes still require login, a matching origin and CSRF
+header/cookie. A different device, browser, private window, in-app browser or
+installed web app with separate cookie storage may require its own login and PIN.
+Clearing site data or automatic cookie deletion also ends browser access.
+
+Lock and logout revoke the current login's grants, including pending PIN checks.
+A new login cannot reuse a previous unlock, even within the same second. Login
+expiry (30 days from login), PIN hash changes and signing-secret rotation
+invalidate access even before the displayed deadline. Rotate the trade signing
+secret to invalidate all trade unlocks or the admin signing secret to expire
+website sessions. Keep keys stable across routine releases.
+
+The web worker uses `$SIGNAL_HUB_RUNTIME_DIR/trade-auth.sqlite` (default
+`.signal-hub/trade-auth.sqlite` on the VPS, mode 0600). Keep the same local
+runtime directory across releases and rollbacks. The file stores active nonces,
+login digests, expiry and PIN attempt metadata. It contains no PIN, signed cookie
+or signing key. Missing or unreadable grant state cannot authorize a trade.
+Do not delete or roll back the file. Restoring an old copy can undo a lock, so
+rotate the signing secret before resuming after a restore.
+
+Five global PIN attempts per rolling 15 minutes are reserved transactionally
+before PIN verification. Successful verification clears prior failures. The
+limit survives restarts. Diagnostics are sanitized. Do not enable SDK/HTTP
+debug logging.

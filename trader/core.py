@@ -95,6 +95,9 @@ def exchange_cid(adapter, cid):
     return str(getattr(adapter, 'exchange_cid', lambda c: c)(cid)).lower()
 
 
+RISK_DATA_UNAVAILABLE = ('风控数据不可用：Hyperliquid 当前账户模式下余额口径与当日基准不可比，'
+                         '两个账户暂停开仓；撤单和平仓不受影响')
+
 class Engine:
     def __init__(self, path, adapters, enabled=False, mode='readonly', limits=None, clock=time.time):
         self.clock, self.adapters = clock, adapters
@@ -189,6 +192,11 @@ class Engine:
         return states
 
     def daily_loss(self, states):
+        # An account whose equity is not comparable with the day's baseline (Hyperliquid outside
+        # Standard mode, or its mode unknown) would write a false drawdown that stays latched all
+        # day and blocks every venue. Write nothing; refuse openings while it lasts.
+        if any(s.get('equityComparable') is False for s in states.values()):
+            raise TradeError(RISK_DATA_UNAVAILABLE, 409)
         day, _ = self.day()
         equity = sum(float(s['equity']) for s in states.values())
         # Positive unrealized PnL never offsets realized losses. Fees/funding are in realized.
@@ -248,7 +256,8 @@ class Engine:
         target = risk_keys(self.adapters[req['venue']], req['symbol'])
         same = lambda venue, symbol: venue in self.adapters and bool(target & risk_keys(self.adapters[venue], symbol))
         total, symbol_total = Decimal(0), Decimal(0)
-        listed_ids, listed_cids = set(), set()
+        # Own orders the exchange lists: remaining size and per-unit value, by order id and client id.
+        listed_ids, listed_cids = {}, {}
         for venue, state in states.items():
             for p in state['positions']:
                 n = Decimal(str(abs(p['notional'])))
@@ -256,13 +265,15 @@ class Engine:
                 if same(venue, p['symbol']):
                     symbol_total += n
             for o in state['orders']:
-                listed_ids.add((venue, o['symbol'], str(o.get('id'))))
+                # Exchange open orders report their remaining size.
+                unit = max(Decimal(str(o.get('price') or 0)), Decimal(str(o.get('markPrice') or 0)))
+                listed = (Decimal(str(o['size'])), unit)
+                listed_ids[(venue, o['symbol'], str(o.get('id')))] = listed
                 if o.get('clientOrderId'):
-                    listed_cids.add((venue, str(o['clientOrderId']).lower()))
+                    listed_cids[(venue, str(o['clientOrderId']).lower())] = listed
                 if o.get('reduceOnly', False):
                     continue
-                # Exchange open orders report their remaining size.
-                n = Decimal(str(o['size'])) * max(Decimal(str(o.get('price') or 0)), Decimal(str(o.get('markPrice') or 0)))
+                n = listed[0] * unit
                 if n <= 0:
                     raise TradeError('Cannot value pending order; opening blocked', 409)
                 total += n
@@ -275,14 +286,21 @@ class Engine:
             if plan['reduceOnly']:
                 continue
             result = json.loads(row['result'])
-            # An own order the exchange lists is already counted above, at its remaining size.
-            if ((plan['venue'], plan['symbol'], str(result.get('id'))) in listed_ids or
-                    (plan['venue'] in self.adapters and
-                     (plan['venue'], exchange_cid(self.adapters[plan['venue']], plan['cid'])) in listed_cids)):
-                continue
-            # Not listed (yet): reserve its unfilled remainder; confirmed fills are already positions.
+            # Remainder as last confirmed here (reconcile); confirmed fills are already positions.
             remaining = max(Decimal(0), Decimal(plan['qty']) - Decimal(str(result.get('filled') or 0)))
-            n = remaining * Decimal(plan['price'])
+            listed = listed_ids.get((plan['venue'], plan['symbol'], str(result.get('id'))))
+            if listed is None and plan['venue'] in self.adapters:
+                listed = listed_cids.get((plan['venue'], exchange_cid(self.adapters[plan['venue']], plan['cid'])))
+            if listed is None:
+                # Not listed (yet): reserve its whole unfilled remainder.
+                n = remaining * Decimal(plan['price'])
+            else:
+                # Listed: counted above at the exchange's remaining size. If that is smaller than the
+                # remainder confirmed here, the difference filled after reconcile, possibly between the
+                # position read and the order read, so the position snapshot may miss it: reserve it.
+                n = max(Decimal(0), remaining - listed[0]) * max(listed[1], Decimal(plan['price']))
+                if n == 0:
+                    continue
             total += n
             if same(plan['venue'], plan['symbol']):
                 symbol_total += n
@@ -509,7 +527,8 @@ class Engine:
         with self.guard:
             self.sync()
             states = self.snapshots(strict=False, fresh=False)
-            if states and len(states) == len(self.adapters) and not any(s.get('_stale') for s in states.values()):
+            unavailable = any(s.get('equityComparable') is False for s in states.values())
+            if states and len(states) == len(self.adapters) and not any(s.get('_stale') for s in states.values()) and not unavailable:
                 self.daily_loss(states)
             accounts = []
             for venue in ('binance', 'hyperliquid'):
@@ -518,7 +537,7 @@ class Engine:
                 accounts.append(dict(venue=venue, configured=venue in self.adapters, connected=connected,
                                      availableBalance=state['availableBalance'] if state else None,
                                      availableByDex=state.get('availableByDex') if state else None,
-                                     openBlocked=state.get('openBlocked') if state else None,
+                                     openBlocked=(state.get('openBlocked') or (RISK_DATA_UNAVAILABLE if unavailable else None)) if state else None,
                                      equity=state['equity'] if state else None,
                                      positions=state['positions'] if state else [], orders=state['orders'] if state else [],
                                      error=None if connected else 'Account unavailable or not configured; displayed data may be stale',

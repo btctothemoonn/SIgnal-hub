@@ -11,6 +11,11 @@ import type {
 } from "@/lib/news-terminal-types";
 import styles from "./news-terminal.module.css";
 
+const unlockTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hour12: false,
+});
+
 export type OrderDraft = {
   notional: number;
   leverage: number;
@@ -337,16 +342,19 @@ export function NewsTradePanel({
             </div>
           </form>
         ) : (
-          <button
-            className={styles.lockButton}
-            onClick={onLock}
-            disabled={busy}
-          >
+          <div className={styles.unlockStatus}>
             <LockKeyholeOpen size={13} />
             已解锁
-            <LockKeyhole size={13} />
-            锁定
-          </button>
+            {status.unlockExpiresAt && (
+              <time dateTime={new Date(status.unlockExpiresAt).toISOString()} title="北京时间">
+                解锁至 {unlockTime.format(status.unlockExpiresAt).replace("/", "-")}
+              </time>
+            )}
+            <button onClick={onLock} disabled={busy}>
+              <LockKeyhole size={13} />
+              锁定
+            </button>
+          </div>
         )}
       </div> : null}
       <p className={styles.gateReason}>

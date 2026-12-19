@@ -3,6 +3,7 @@ import {
   getOrCreateAlphaSummary,
   normalizeAlphaSummaryScope,
 } from "@/lib/alpha-summary";
+import { withSummaryTargetSymbols } from "@/lib/summary-target-links";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -11,7 +12,9 @@ export async function GET(request: Request) {
   const scope = normalizeAlphaSummaryScope(
     new URL(request.url).searchParams.get("scope"),
   );
-  const snapshot = await getOrCreateAlphaSummary({ scope, audience: "signals" });
+  const snapshot = await withSummaryTargetSymbols(
+    await getOrCreateAlphaSummary({ scope, audience: "signals" }),
+  );
   return NextResponse.json(snapshot);
 }
 
@@ -24,10 +27,12 @@ export async function POST(request: Request) {
     scope = normalizeAlphaSummaryScope(body.scope);
   } catch {}
 
-  const snapshot = await getOrCreateAlphaSummary({
-    force,
-    scope,
-    audience: "signals",
-  });
+  const snapshot = await withSummaryTargetSymbols(
+    await getOrCreateAlphaSummary({
+      force,
+      scope,
+      audience: "signals",
+    }),
+  );
   return NextResponse.json(snapshot);
 }

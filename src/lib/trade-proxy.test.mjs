@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after } from 'node:test';
 import { scryptSync } from 'node:crypto';
 import { createAdminSessionToken } from './admin-auth.ts';
 import { TradeAuth } from './trade-auth.ts';
 import { handleTrade, offlineStatus } from './trade-proxy.ts';
 
 const salt = '1234567890abcdef';
-const env = { ADMIN_PASSWORD: 'login', ADMIN_SESSION_SECRET: 'a'.repeat(32), TRADER_SESSION_SECRET: 'b'.repeat(32),
+const dir = mkdtempSync(join(tmpdir(), 'trade-proxy-'));
+after(() => rmSync(dir, { recursive: true, force: true }));
+const env = { SIGNAL_HUB_RUNTIME_DIR: dir, ADMIN_PASSWORD: 'login', ADMIN_SESSION_SECRET: 'a'.repeat(32), TRADER_SESSION_SECRET: 'b'.repeat(32),
   TRADER_PIN_HASH: `scrypt$${salt}$${scryptSync('123456', salt, 32).toString('hex')}`, TRADER_INTERNAL_TOKEN: 'c'.repeat(32),
   TRADER_PUBLIC_ORIGIN: 'https://hub.example' };
 const auth = new TradeAuth(env);
@@ -28,9 +34,11 @@ assert.equal(calls.length, 0);
 let response = await run(req('status'), 'status');
 assert.equal(response.status, 200);
 const status = await response.json();
-assert.deepEqual(Object.keys(status).sort(), ['enabled','mode','unlocked','csrfToken','accounts','limits','logs','error','fills'].sort());
+assert.deepEqual(Object.keys(status).sort(), ['enabled','mode','unlocked','unlockExpiresAt','csrfToken','accounts','limits','logs','error','fills'].sort());
 assert.equal(status.fills[0].side, 'buy');
 assert.equal(status.unlocked, false);
+assert.equal(status.unlockExpiresAt, null);
+assert.match(response.headers.get('set-cookie'), /signal_hub_trade_csrf=.*Max-Age=172800/);
 assert.equal(response.headers.get('cache-control'), 'private, no-store');
 const beforeHoldings = calls.length;
 const readonlyOptions = {
@@ -54,8 +62,17 @@ cookies += `; signal_hub_trade_csrf=${csrf}`;
 assert.equal((await run(req('order', {}), 'order')).status, 403);
 response = await run(req('unlock', { pin: '123456' }), 'unlock');
 assert.equal(response.status, 200);
-const tradeCookie = response.headers.get('set-cookie').split(';')[0];
+const setCookies = response.headers.getSetCookie();
+assert.equal(setCookies.length, 2);
+for (const cookie of setCookies) assert.match(cookie, /Max-Age=172800; HttpOnly; SameSite=Strict; Secure/);
+assert.ok(setCookies.some(cookie => cookie.startsWith('signal_hub_trade_csrf=' + csrf + ';')));
+const tradeCookie = setCookies.find(cookie => cookie.startsWith('signal_hub_trade=')).split(';')[0];
 cookies += '; ' + tradeCookie;
+response = await run(req('status'), 'status', { auth: new TradeAuth(env) });
+const restored = await response.json();
+assert.equal(restored.unlocked, true);
+assert.equal(restored.unlockExpiresAt, JSON.parse(Buffer.from(tradeCookie.split('=')[1].split('.')[0], 'base64url')).exp * 1000);
+assert.equal(response.headers.has('set-cookie'), false, 'polls do not extend unlock or CSRF cookies');
 assert.equal((await run(req('order', {}, 'https://evil.example'), 'order')).status, 403);
 const payload = { clientOrderId: 'frontend-request-1', venue: 'binance', symbol: 'BTC', side: 'buy', type: 'market', notional: 100, leverage: 3 };
 response = await run(req('order', payload), 'order');
@@ -81,7 +98,8 @@ response = await run(req('order', { value: 'x'.repeat(20000) }), 'order');
 assert.equal(response.status, 413);
 response = await run(req('lock'), 'lock');
 assert.equal(response.status, 200);
-assert.equal((await run(req('order', payload), 'order')).status, 403);
+assert.match(response.headers.get('set-cookie'), /signal_hub_trade=; Path=\/api\/trade; Max-Age=0/);
+assert.equal((await run(req('order', payload), 'order', { auth: new TradeAuth(env) })).status, 403);
 for (const action of ['status', 'unlock', 'lock', 'order', 'cancel', 'close-all']) {
   const route = await import(`../app/api/trade/${action}/route.ts`);
   assert.equal(typeof route[action === 'status' ? 'GET' : 'POST'], 'function');

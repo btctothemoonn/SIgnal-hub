@@ -282,11 +282,13 @@ export type NewsAlertContext = {
 
 export function NewsTerminal({
   initialSymbol,
+  initialVenue,
   initialAlertContext,
   initialStory,
   initialSource,
 }: {
   initialSymbol?: string;
+  initialVenue?: TradeVenue;
   initialAlertContext?: NewsAlertContext;
   /** News id from a push notification (for example an ApeWire flash): opened once on load. */
   initialStory?: string;
@@ -311,9 +313,9 @@ export function NewsTerminal({
   const [sourceSaving, setSourceSaving] = useState(false);
   const [symbol, setSymbol] = useState(initialSymbol ?? "BTC");
   const [symbolDraft, setSymbolDraft] = useState(initialSymbol ?? "BTC");
-  const [venue, setVenue] = useState<TradeVenue>("binance");
+  const [venue, setVenue] = useState<TradeVenue>(initialVenue ?? "binance");
   const [preHydrationVenue] = useState<TradeVenue | null>(() => {
-    if (initialSymbol || typeof document === "undefined") return null;
+    if (initialSymbol || initialVenue || typeof document === "undefined") return null;
     const select = document.querySelector<HTMLSelectElement>(
       '[data-news-terminal] select[aria-label="交易账户"]',
     );
@@ -348,6 +350,7 @@ export function NewsTerminal({
   const olderRequest = useRef<AbortController | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const orderLock = useRef(false);
+  const tradeRefreshId = useRef(0);
   const orderIntent = useRef<{ key: string; id: string } | null>(null);
   const assetId = selected?.coins.find(coin => coin.symbol === symbol)?.assetId || "";
   const { market: matchingMarket, loading: marketLoading, error: marketError, live: marketLive } = useNewsMarket({ symbol, venue, interval, assetId }, revision);
@@ -382,7 +385,7 @@ export function NewsTerminal({
           setSymbol(normalizeNewsSymbol(prefs.symbol));
           setSymbolDraft(normalizeNewsSymbol(prefs.symbol));
         }
-        if (!initialSymbol && (prefs.venue === "binance" || prefs.venue === "hyperliquid"))
+        if (!initialSymbol && !initialVenue && (prefs.venue === "binance" || prefs.venue === "hyperliquid"))
           setVenue(prefs.venue);
         if (typeof prefs.compact === "boolean") setCompact(prefs.compact);
         if (typeof prefs.original === "boolean") setOriginal(prefs.original);
@@ -421,7 +424,7 @@ export function NewsTerminal({
     return () => {
       window.removeEventListener("keydown", focusSearch);
     };
-  }, [initialSymbol]);
+  }, [initialSymbol, initialVenue]);
 
   function savePrefs(patch: Record<string, unknown>) {
     try {
@@ -635,13 +638,15 @@ export function NewsTerminal({
   }
 
   const refreshTrade = useCallback(async (signal?: AbortSignal) => {
+    // A slow poll from before lock/unlock must not overwrite the post-action status.
+    const id = ++tradeRefreshId.current;
     try {
       const data = await readNewsJson<TradeStatus>("/api/trade/status", {
         signal,
       });
-      if (!signal?.aborted) setTrade(data);
+      if (!signal?.aborted && id === tradeRefreshId.current) setTrade(data);
     } catch (error) {
-      if (!signal?.aborted)
+      if (!signal?.aborted && id === tradeRefreshId.current)
         setTrade((previous) =>
           previous
             ? {
@@ -669,10 +674,13 @@ export function NewsTerminal({
       }
     }
     void load();
-    const timer = window.setInterval(() => {
+    function refreshVisible() {
       if (!document.hidden && !orderLock.current) void load();
-    }, 10_000);
+    }
+    const timer = window.setInterval(refreshVisible, 10_000);
+    document.addEventListener("visibilitychange", refreshVisible);
     return () => {
+      document.removeEventListener("visibilitychange", refreshVisible);
       controller.abort();
       window.clearInterval(timer);
     };
