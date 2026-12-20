@@ -75,6 +75,8 @@ export class AiProvidersBlockedError extends Error {
 }
 
 export function aiChatResponseError(payload: Record<string, unknown>, status: number, context: string) {
+  // Google can wrap OpenAI-compatible HTTP errors in a one-element array.
+  if (status >= 400 && Array.isArray(payload)) payload = payload[0] ?? {};
   captureAiResponseUsage(payload?.usage);
   const error = payload.error as Record<string, unknown> | string | undefined;
   const base = payload.base_resp as Record<string, unknown> | undefined;

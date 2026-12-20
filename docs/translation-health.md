@@ -2,6 +2,12 @@
 
 翻译默认使用 MiniMax-M3（`src/lib/translate.ts`）。X（985 补译、6551 异步翻译）和 Telegram 共用同一套逻辑与 `translation-cooldown.sqlite`。
 
+## Google AI Studio 免费层
+
+在 VPS 的 `.env.local` 中配置 `ALPHA_SUMMARY_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`、`ALPHA_SUMMARY_MODEL=gemini-3.5-flash-lite`、`ALPHA_SUMMARY_API_KEY` 和 `AI_TRANSLATION_PROVIDER=gemini`。请使用 AI Studio 中显示为 Free Tier 的项目。Google 可能使用免费层输入和输出改进产品。
+
+X 和 Telegram 翻译使用 `gemini-3.1-flash-lite`，失败事件为 `gemini_translation_failure`。首页总结和每日简报使用配置的 Gemini 模型，新闻币种识别使用 `gemini-3.5-flash-lite`。这些请求在额度耗尽时不转给其他提供商。修改后重启运行中的 monitor985、x-pipeline、telegram、alpha-summary、daily-brief 和 web，或随正式发布生效。
+
 ## 临时切到 OpenAI
 
 在 VPS 的 `.env.local` 设置 `AI_TRANSLATION_PROVIDER=openai`，仅切换 X 和 Telegram 翻译。模型固定为 `gpt-5.4-mini`，复用首页的 `ALPHA_SUMMARY_API_KEY`，要求 `ALPHA_SUMMARY_BASE_URL=https://api.openai.com/v1`。地址不匹配或缺少密钥时停止翻译，不跨服务商回退。保留已有的 MiniMax 配置，删除开关即可恢复。变更后重启 monitor985、x-pipeline、telegram 和 web 服务，或随正式版本发布生效。

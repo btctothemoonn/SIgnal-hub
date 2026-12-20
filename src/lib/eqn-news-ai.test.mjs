@@ -65,4 +65,18 @@ try {
   store.upsert(revised);
   store.saveAiPairs(news, updated.aiPairs);
   assert.equal(store.get("1").aiPairs, undefined, "late results cannot attach to changed text");
+  const google = { ...env, ALPHA_SUMMARY_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+    ALPHA_SUMMARY_MODEL: "gemini-3.5-flash-lite", ALPHA_SUMMARY_API_KEY: "google-test" };
+  await assert.rejects(analyzeNewsPairs(store, { env: google, fetch: async () => new Response(null, { status: 429 }) }),
+    { status: 429, retryAfterMs: 900000 });
+  const result = await analyzeNewsPairs(store, { env: google, fetch: async (url, init) => {
+    assert.equal(url, google.ALPHA_SUMMARY_BASE_URL + "chat/completions");
+    assert.equal(init.headers.Authorization, "Bearer google-test");
+    const body = JSON.parse(init.body);
+    assert.equal(body.model, "gemini-3.5-flash-lite");
+    assert.equal(body.max_tokens, 1024);
+    assert.ok(!("reasoning_effort" in body));
+    return response('{"symbols":[]}');
+  } });
+  assert.equal(result.pairs, 0);
 } finally { store.close(); }

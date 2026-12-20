@@ -678,6 +678,13 @@ try {
 
   resetAiProviderCircuitBreakers();
   exhausted = null;
+  calls.length = 0;
+  const google = { ...briefEnv, ALPHA_SUMMARY_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+    ALPHA_SUMMARY_MODEL: "gemini-3.5-flash-lite", ALPHA_SUMMARY_API_KEY: "google-test" };
+  assert.equal((await generate(google)).model, google.ALPHA_SUMMARY_MODEL);
+  assert.equal(calls[0].url, google.ALPHA_SUMMARY_BASE_URL + "chat/completions");
+  assert.equal(calls[0].auth, "Bearer google-test");
+  assert.ok(!("reasoning_effort" in calls[0].body));
   for (const overrides of [
     { ALPHA_SUMMARY_BASE_URL: "https://example.test/v1" },
     { ALPHA_SUMMARY_MODEL: "" },

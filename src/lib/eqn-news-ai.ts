@@ -1,3 +1,4 @@
+import { GEMINI_BASE_URL, isDedicatedAiEndpoint } from "./dedicated-ai.ts";
 import { getEqnMarketClient } from "./eqn-news-market.ts";
 import type { getEqnNewsStore } from "./eqn-news-store.ts";
 import type { NewsAiPair, NewsItem } from "./news-terminal-types.ts";
@@ -31,8 +32,8 @@ export async function analyzeNewsPairs(store: ReturnType<typeof getEqnNewsStore>
   const baseUrl = env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
   const apiKey = env.ALPHA_SUMMARY_API_KEY?.trim();
   const model = env.ALPHA_SUMMARY_MODEL?.trim();
-  // News pairs use only the homepage OpenAI configuration, never its shared fallback.
-  if (baseUrl !== "https://api.openai.com/v1" || !apiKey || !model) return null;
+  if (!baseUrl || !apiKey || !model || !isDedicatedAiEndpoint(baseUrl, model)) return null;
+  const gemini = baseUrl === GEMINI_BASE_URL;
   const now = Date.now();
   const item = store.feed({ limit: 200 }).items.find(row =>
     !row.aiPairs && row.publishedAt >= now - 86400000 && (runtime.retryAt?.get(row.id) ?? 0) <= now &&
@@ -44,8 +45,10 @@ export async function analyzeNewsPairs(store: ReturnType<typeof getEqnNewsStore>
       method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model, max_completion_tokens: 1024, response_format: { type: "json_object" },
-        reasoning_effort: env.ALPHA_SUMMARY_REASONING_EFFORT?.trim() || undefined,
+        response_format: { type: "json_object" },
+        ...(gemini
+          ? { model: "gemini-3.5-flash-lite", max_tokens: 1024 }
+          : { model, max_completion_tokens: 1024, reasoning_effort: env.ALPHA_SUMMARY_REASONING_EFFORT?.trim() || undefined }),
         messages: [{ role: "system", content: prompt }, { role: "user", content: JSON.stringify({
           title: item.title.slice(0, 600), original: item.original === item.title ? undefined : item.original.slice(0, 1600),
           existing: item.coins.map(c => c.symbol),
@@ -53,7 +56,8 @@ export async function analyzeNewsPairs(store: ReturnType<typeof getEqnNewsStore>
       }),
     });
     if (!response.ok) {
-      const retryAfterMs = [401, 402, 403].includes(response.status) ? 900000 : 30000;
+      const pause = (gemini && response.status === 429) || [401, 402, 403].includes(response.status);
+      const retryAfterMs = pause ? 900000 : 30000;
       throw Object.assign(new Error("News AI unavailable"), { status: response.status, retryAfterMs });
     }
     const choice = (await response.json()).choices?.[0];

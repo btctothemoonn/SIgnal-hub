@@ -44,3 +44,8 @@ assert.deepEqual(
   summarizeWorker("telegram", [{ event: "openai_translation_failure", model: "gpt-5.4-mini", failure: "quota" }]),
   { translated: 0, failed: 1, failures: { quota: 1 } },
 );
+
+assert.deepEqual(
+  summarizeWorker("telegram", [{ event: "gemini_translation_failure", model: "gemini-3.1-flash-lite", failure: "rate_limit" }]),
+  { translated: 0, failed: 1, failures: { rate_limit: 1 } },
+);
