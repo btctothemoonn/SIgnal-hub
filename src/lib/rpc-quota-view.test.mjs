@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildAnkrEstimateModel,
+  buildLeasePoolView,
   buildQuotaCardModel,
   buildRowVisuals,
   buildSharedBudgetModel,
@@ -903,4 +904,263 @@ test("P2 #1/#2/#3 and P3 #5/#6 regressions: over-cap Ankr, isolated scan stats, 
   assert.equal(monthVis?.activeState, "已采集");
   assert.equal(monthVis?.quotaCell.tone, "info");
   assert.match(monthVis?.activeNote ?? "", /本月已合并但本地计量未更新/);
+});
+
+test("Step 2: buildLeasePoolView keeps provider units isolated and formats btw-shadow reserve, shrink badge and dRPC cap", () => {
+  const now = Date.parse("2026-12-19T12:00:00Z");
+  assert.equal(buildLeasePoolView(null, now), null);
+
+  const leasePool = {
+    enabled: true,
+    updatedAtMs: now - 30_000,
+    day: "2026-12-19",
+    month: "2026-12",
+    activeLeaseCount: 1,
+    activeLeases: [
+      {
+        leaseId: "ls_1234567890abcd",
+        clientId: "watch-coin",
+        provider: "ankr",
+        chain: "bsc",
+        priority: "P0",
+        unit: "Credits",
+        grantedUnits: 200_000,
+        usedUnits: 42_000,
+        issuedAtMs: now - 20_000,
+        expiresAtMs: now + 160_000,
+        maxGetLogsRange: 5_000,
+      },
+    ],
+    btwReserve: {
+      dailyRu: 1_200_000,
+      multiplier: 2,
+      reserveRu: 2_400_000,
+      source: "measured_2x",
+      snapshotAtMs: now - 60_000,
+      snapshotStale: false,
+      sampleExpired: false,
+      planExpired: false,
+      planShrunk: true,
+      effectiveCap: 20_000_000,
+      configuredCap: 50_000_000,
+    },
+    providers: {
+      blockpi: {
+        provider: "blockpi",
+        label: "BlockPI",
+        unit: "RU",
+        configured: true,
+        monthlyCap: 20_000_000,
+        configuredCap: 50_000_000,
+        planShrunk: true,
+        usedToday: 120_000,
+        usedMonth: 2_100_000,
+        callsToday: 1_200,
+        callsMonth: 21_000,
+        failuresToday: 0,
+        failuresMonth: 0,
+        limitedToday: 0,
+        limitedMonth: 0,
+        activeLeasedUnits: 0,
+        activeLeaseCount: 0,
+        reservedUnits: 2_400_000,
+        availableUnits: 6_160_000,
+        remainingPct: 35,
+        status: "degraded_p2",
+        allowedPriorities: ["P0", "P1"],
+        breakerUntilMs: null,
+        breakerReason: null,
+        maxGetLogsRange: 5_000,
+        maxRps: 20,
+        planNote: null,
+      },
+      ankr: {
+        provider: "ankr",
+        label: "Ankr",
+        unit: "Credits",
+        configured: true,
+        monthlyCap: 200_000_000,
+        configuredCap: 200_000_000,
+        planShrunk: false,
+        usedToday: 42_000,
+        usedMonth: 12_000_000,
+        callsToday: 210,
+        callsMonth: 60_000,
+        failuresToday: 0,
+        failuresMonth: 0,
+        limitedToday: 0,
+        limitedMonth: 0,
+        activeLeasedUnits: 158_000,
+        activeLeaseCount: 1,
+        reservedUnits: 0,
+        availableUnits: 187_842_000,
+        remainingPct: 93.9,
+        status: "healthy",
+        allowedPriorities: ["P0", "P1", "P2"],
+        breakerUntilMs: null,
+        breakerReason: null,
+        maxGetLogsRange: 5_000,
+        maxRps: 30,
+        planNote: null,
+      },
+      drpc: {
+        provider: "drpc",
+        label: "dRPC",
+        unit: "CU",
+        configured: true,
+        monthlyCap: 50_000_000,
+        configuredCap: 50_000_000,
+        planShrunk: false,
+        usedToday: 500_000,
+        usedMonth: 4_000_000,
+        callsToday: 8_000,
+        callsMonth: 65_000,
+        failuresToday: 2,
+        failuresMonth: 19,
+        limitedToday: 1,
+        limitedMonth: 5,
+        activeLeasedUnits: 0,
+        activeLeaseCount: 0,
+        reservedUnits: 0,
+        availableUnits: 46_000_000,
+        remainingPct: 92,
+        status: "breaker_open",
+        allowedPriorities: [],
+        breakerUntilMs: now + 600_000,
+        breakerReason: "HTTP 429",
+        maxGetLogsRange: 100,
+        maxRps: 25,
+        planNote: null,
+      },
+      publicnode: {
+        provider: "publicnode",
+        label: "PublicNode",
+        unit: "calls",
+        configured: true,
+        monthlyCap: null,
+        configuredCap: null,
+        planShrunk: false,
+        usedToday: 300,
+        usedMonth: 9_000,
+        callsToday: 300,
+        callsMonth: 9_000,
+        failuresToday: 0,
+        failuresMonth: 0,
+        limitedToday: 0,
+        limitedMonth: 0,
+        activeLeasedUnits: 0,
+        activeLeaseCount: 0,
+        reservedUnits: 0,
+        availableUnits: null,
+        remainingPct: null,
+        status: "healthy",
+        allowedPriorities: ["P0", "P1", "P2"],
+        breakerUntilMs: null,
+        breakerReason: null,
+        maxGetLogsRange: 5_000,
+        maxRps: null,
+        planNote: null,
+      },
+    },
+  };
+
+  const view = buildLeasePoolView(leasePool, now);
+  assert.ok(view);
+  assert.equal(view.btwReserve.reserveText, "2.4M RU");
+  assert.equal(view.btwReserve.planShrunk, true);
+  assert.equal(view.btwReserve.tone, "warning");
+
+  const blockpi = view.providers.find((p) => p.provider === "blockpi");
+  assert.equal(blockpi?.unit, "RU");
+  assert.equal(blockpi?.statusLabel, "P2 降级");
+  assert.equal(blockpi?.allowedPriorities.P2, false);
+  assert.equal(blockpi?.allowedPriorities.P1, true);
+  assert.equal(blockpi?.reservedText, "2.4M RU");
+
+  const drpc = view.providers.find((p) => p.provider === "drpc");
+  assert.equal(drpc?.unit, "CU");
+  assert.equal(drpc?.capabilityBadge, "getLogs ≤ 100 块");
+  assert.equal(drpc?.statusLabel, "熔断冷却");
+  assert.ok(drpc?.breakerCountdown);
+
+  const pub = view.providers.find((p) => p.provider === "publicnode");
+  assert.equal(pub?.isUnbounded, true);
+  assert.equal(pub?.remainingPctText, "无上限");
+
+  // R1 P1-2: Global error rate & dRPC row error rate must use real call counts ("次"), NEVER CU!
+  const usageWithDrpc = {
+    day: "2026-12-19",
+    month: "2026-12",
+    now,
+    sample: null,
+    plan: null,
+    grant: null,
+    ankrEstimate: null,
+    scanBudget: null,
+    leasePool,
+    sampleExpired: false,
+    grantExpired: false,
+    rows: [
+      {
+        id: "chain:bsc",
+        name: "BSC",
+        source: "PublicNode · 公共节点",
+        provider: "public",
+        chain: "bsc",
+        host: "bsc-rpc.publicnode.com",
+        unit: "次",
+        state: "已采集",
+        quotaKind: "unbounded",
+        accountingNote: null,
+        since: "2026-12-01",
+        detailSince: null,
+        at: now - 60_000,
+        lastSuccessMs: now - 60_000,
+        today: { calls: 690, failures: 3, limited: 1, opens: 0 },
+        month: { calls: 10_000, failures: 20, limited: 4, opens: 0 },
+      },
+      {
+        id: "drpc",
+        name: "dRPC",
+        source: "多链共享池 · CU 配额（eth_getLogs 限 100 块/次）",
+        provider: "drpc",
+        origin: "shared_budget",
+        chain: "multi",
+        host: null,
+        unit: "次",
+        state: "已采集",
+        quotaKind: "drpc_pool",
+        accountingNote: null,
+        since: "2026-12-19",
+        detailSince: null,
+        at: now - 30_000,
+        lastSuccessMs: null,
+        today: { calls: 100, failures: 10, limited: 1, opens: 1, estUnits: 480_000, estUnit: "CU" },
+        month: { calls: 1_000, failures: 50, limited: 5, opens: 1, estUnits: 4_000_000, estUnit: "CU" },
+      },
+    ],
+  };
+
+  // Today: (3 + 10) / (690 + 100) = 13 / 790 = 1.6% (NEVER diluted by 480,000 CU!)
+  const sumToday = summarizeRpcNodes(usageWithDrpc, "today");
+  assert.equal(sumToday.failures, 13);
+  assert.equal(sumToday.errorRate?.label, "报错 1.6%");
+
+  // Month: (20 + 50) / (10,000 + 1,000) = 70 / 11,000 = 0.6% (distinct from today!)
+  const sumMonth = summarizeRpcNodes(usageWithDrpc, "month");
+  assert.equal(sumMonth.failures, 70);
+  assert.equal(sumMonth.limited, 9);
+  assert.equal(sumMonth.errorRate?.label, "报错 0.6%");
+
+  const visuals = buildRowVisuals(
+    usageWithDrpc,
+    "today",
+    buildQuotaCardModel({ remaining: null, total: null, expired: false }),
+    buildSharedBudgetModel(null, "today"),
+  );
+  const drpcVis = visuals.get("drpc");
+  assert.equal(drpcVis?.errorRate?.label, "报错 10%");
+  assert.equal(drpcVis?.errorRate?.tone, "critical");
+  assert.equal(drpcVis?.todaySubLabel, "480K CU · 占月上限 1%");
+  assert.equal(drpcVis?.monthSubLabel, "4M CU · 占月上限 8%");
 });

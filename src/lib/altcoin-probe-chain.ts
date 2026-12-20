@@ -6,6 +6,8 @@ import type { EnvLike } from "./important-push-types.ts";
 import { probeMarketData } from "./altcoin-probe-market-data.ts";
 import { redactedRpcException } from "./rpc-error.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
+import { RpcPoolClient, RpcPoolError } from "./rpc-pool-client.ts";
+import { isRpcPoolEnabled } from "./rpc-pool-config.ts";
 
 export type FetchLike = typeof fetch;
 
@@ -43,12 +45,36 @@ export class ChainReader {
   private fetchImpl: FetchLike;
   private budget: number;
   private env: EnvLike;
+  private poolClient: RpcPoolClient | null;
   // Plain fields, not parameter properties: the worker runs this file with Node's strip-only TypeScript.
   constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200, headers?: VerifiedHeaderCache, env: EnvLike = process.env) {
     this.env = env;
     this.headers = headers;
     // Usage meter (rpc-local-meter.ts) around every RPC attempt, Safe probes included; results pass through unchanged.
     this.chain = chain; this.urls = urls; this.fetchImpl = meterRpcFetch(fetchImpl, { consumer: "altcoin-probe", chain }); this.budget = budget;
+    // P1-3: Pass raw unmetered fetchImpl as leaseFetchImpl so /api/rpc-quota/lease control-plane calls are NEVER
+    // metered as custom upstream RPCs; count every actual upstream HTTP attempt (including segmented getLogs) against budget.
+    this.poolClient = isRpcPoolEnabled(env)
+      ? new RpcPoolClient({
+          clientId: "altcoin-probe",
+          chain,
+          priority: "P1",
+          requireArchive: false,
+          env,
+          fetchImpl: this.fetchImpl,
+          leaseFetchImpl: fetchImpl,
+          onHttpAttempt: () => {
+            if (this.calls >= this.budget) {
+              throw new RpcPoolError("budget", `${this.chain} RPC budget used up`);
+            }
+            this.calls++;
+          },
+        })
+      : null;
+  }
+
+  async close() {
+    if (this.poolClient) await this.poolClient.release().catch(() => undefined);
   }
 
   private async request<T>(payload: unknown, parse: (value: unknown) => T): Promise<T> {
@@ -69,6 +95,10 @@ export class ChainReader {
   }
 
   async rpc<T>(method: string, params: unknown[]): Promise<T> {
+    if (this.poolClient) {
+      if (this.calls >= this.budget) throw new Error(`${this.chain} RPC budget used up`);
+      return this.poolClient.rpc<T>(method, params);
+    }
     return this.request({ jsonrpc: "2.0", id: 1, method, params }, value => {
       const json = value as {result?: T; error?: {message?: string}};
       if (json.error || !("result" in json)) throw new Error(json.error?.message ?? "Missing RPC result");
@@ -108,10 +138,18 @@ export class ChainReader {
     for (let i = 0; i < missing.length; i += 20) {
       const batch = missing.slice(i, i + 20);
       const calls = batch.map(([n]) => ({jsonrpc:"2.0", id:n, method:"eth_getBlockByNumber", params:[`0x${n.toString(16)}`,false]}));
-      const headers = await this.request(calls, value => {
-        if (!Array.isArray(value)) throw new Error("RPC does not support batched block headers");
-        return new Map(value.map(r => [r.id, r.result as BlockHeader | null]));
-      }).catch(() => null);
+      const headers = await (this.poolClient
+        ? (() => {
+            if (this.calls >= this.budget) return Promise.reject(new Error(`${this.chain} RPC budget used up`));
+            return this.poolClient.batch<{ id: number; result?: BlockHeader | null }[]>(calls).then(
+              value => new Map(value.map(r => [r.id, r.result as BlockHeader | null])),
+            );
+          })()
+        : this.request(calls, value => {
+            if (!Array.isArray(value)) throw new Error("RPC does not support batched block headers");
+            return new Map(value.map(r => [r.id, r.result as BlockHeader | null]));
+          })
+      ).catch(() => null);
       const verified: [number, string, number][] = [];
       try {
         for (const [n, hash] of batch) {

@@ -224,27 +224,31 @@ async function buildCard(row: CaseRow, ctx: {
   let best: { card: ProbeCase; evidence?: string } | null = null;
   for (const { chain, address } of contracts) {
     const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers, ctx.env);
-    const decimals = await reader.decimals(address);
-    let totalSupply: number | null = null;
-    try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }
-    const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price);
-    if (!transfers.length) continue;
-    const labelled = ctx.lookup;
-    const first = traceTransfers(chain, transfers, labelled);
-    const lookup = await enrichSources(chain, labelled, first, reader.budgetedFetch, ctx.env);
-    const trace = lookup === labelled ? first : traceTransfers(chain, transfers, lookup);
-    const source = trace.flows[0]?.sources[0];
-    const hl = source ? await hyperliquidPosition(source, asset, ctx.fetchImpl) : null;
-    const base = buildProbeCase({
-      symbol: asset, chain, contract: address, trigger: row.trigger, nowMs: ctx.nowMs, openedAtMs: row.openedAtMs, price,
-      change24hPct: ctx.change24h.get(row.perp) ?? 0, totalSupply, closes: tokenCloses, trace, positioning, hlPosition: hl,
-      activeReceipts: await activeReceipts(reader, trace, transfers, price),
-      coverage: unsupportedNote ? [unsupportedNote] : [],
-    });
-    const card = base && linkDispersals(ctx.store.db, base);
-    if (card && (!best || betterProbeCard(card, best.card))) {
-      // Do not retain one chain's full trace while reading the next chain or awaiting the model.
-      best = { card, evidence: needsEvidence ? modelEvidence(card, trace) : undefined };
+    try {
+      const decimals = await reader.decimals(address);
+      let totalSupply: number | null = null;
+      try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }
+      const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price);
+      if (!transfers.length) continue;
+      const labelled = ctx.lookup;
+      const first = traceTransfers(chain, transfers, labelled);
+      const lookup = await enrichSources(chain, labelled, first, reader.budgetedFetch, ctx.env);
+      const trace = lookup === labelled ? first : traceTransfers(chain, transfers, lookup);
+      const source = trace.flows[0]?.sources[0];
+      const hl = source ? await hyperliquidPosition(source, asset, ctx.fetchImpl) : null;
+      const base = buildProbeCase({
+        symbol: asset, chain, contract: address, trigger: row.trigger, nowMs: ctx.nowMs, openedAtMs: row.openedAtMs, price,
+        change24hPct: ctx.change24h.get(row.perp) ?? 0, totalSupply, closes: tokenCloses, trace, positioning, hlPosition: hl,
+        activeReceipts: await activeReceipts(reader, trace, transfers, price),
+        coverage: unsupportedNote ? [unsupportedNote] : [],
+      });
+      const card = base && linkDispersals(ctx.store.db, base);
+      if (card && (!best || betterProbeCard(card, best.card))) {
+        // Do not retain one chain's full trace while reading the next chain or awaiting the model.
+        best = { card, evidence: needsEvidence ? modelEvidence(card, trace) : undefined };
+      }
+    } finally {
+      await reader.close();
     }
   }
   if (!best) return null;

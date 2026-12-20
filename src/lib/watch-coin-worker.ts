@@ -11,7 +11,10 @@ import type { PushEvent } from "./important-push-types.ts";
 import { dayOpenFromKlines, sgtDayChangePct, sgtDayStartMs } from "./sgt-day.ts";
 import { openWatchCoinStore, watchCoinDbPath, type StoredTransfer, type WatchCoinStore } from "./watch-coin-store.ts";
 import { redactRpcError, redactedRpcException, rpcSecrets } from "./rpc-error.ts";
+import { RpcLeaseClient } from "./rpc-lease-client.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
+import { RpcPoolClient } from "./rpc-pool-client.ts";
+import { isRpcPoolEnabled } from "./rpc-pool-config.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -792,10 +795,28 @@ export async function runWatchCoinCycle(input: {
   const archiveEndpoints = archiveRpc(env);
   // Usage meter (rpc-local-meter.ts): counts each RPC attempt, passes calls and results through unchanged.
   const bscFetch = meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "bsc" });
-  const chain: Chain = {
-    live: rpcClient([...archiveEndpoints, ...coin.chain.rpc], bscFetch, env),
-    archive: archiveEndpoints.length ? rpcClient(archiveEndpoints, bscFetch, env) : null,
-  };
+  const poolEnabled = isRpcPoolEnabled(env);
+  const leaseClient = poolEnabled ? new RpcLeaseClient({ clientId: "watch-coin", env, fetchImpl }) : null;
+  let chain: Chain;
+  if (poolEnabled && leaseClient) {
+    const livePool = new RpcPoolClient({
+      clientId: "watch-coin", chain: "bsc", priority: "P0", requireArchive: false,
+      env, fetchImpl: bscFetch, leaseClient, timeoutMs: WATCH_RULES.fetchTimeoutMs, userAgent: USER_AGENT,
+    });
+    const archivePool = new RpcPoolClient({
+      clientId: "watch-coin", chain: "bsc", priority: "P2", requireArchive: true,
+      env, fetchImpl: bscFetch, leaseClient, timeoutMs: WATCH_RULES.fetchTimeoutMs, userAgent: USER_AGENT,
+    });
+    chain = {
+      live: <T>(method: string, params: unknown[]) => livePool.rpc<T>(method, params),
+      archive: archivePool.providers.length ? <T>(method: string, params: unknown[]) => archivePool.rpc<T>(method, params) : null,
+    };
+  } else {
+    chain = {
+      live: rpcClient([...archiveEndpoints, ...coin.chain.rpc], bscFetch, env),
+      archive: archiveEndpoints.length ? rpcClient(archiveEndpoints, bscFetch, env) : null,
+    };
+  }
   const rpc = chain.live;
   const key = coin.symbol;
   const result: WatchCoinCycleResult = { coin: key, market: false, bithumb: false, chain: null, balances: 0, holders: false, tvl: false, events: 0, pushed: 0, history: null, lockups: 0, reserves: 0, listings: false, keyHistory: null, errors: [] };
@@ -849,7 +870,16 @@ export async function runWatchCoinCycle(input: {
       return value;
     });
     if (coin.ethereum) {
-      const eth = rpcClient(ethereumRpc(coin, env), meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "ethereum" }), env);
+      const ethFetch = meterRpcFetch(fetchImpl, { consumer: "watch-coin", chain: "ethereum" });
+      const eth: Rpc = poolEnabled && leaseClient
+        ? (() => {
+            const ethPool = new RpcPoolClient({
+              clientId: "watch-coin", chain: "ethereum", priority: "P0", requireArchive: false,
+              env, fetchImpl: ethFetch, leaseClient, timeoutMs: WATCH_RULES.fetchTimeoutMs, userAgent: USER_AGENT,
+            });
+            return <T>(method: string, params: unknown[]) => ethPool.rpc<T>(method, params);
+          })()
+        : rpcClient(ethereumRpc(coin, env), ethFetch, env);
       await step("lockups", async () => {
         const previous = store.readSnapshot<LockupState[]>(key, "lockups")?.value ?? null;
         const current = await refreshLockups(coin, eth);
@@ -891,6 +921,10 @@ export async function runWatchCoinCycle(input: {
     store.prune(key, nowMs);
     return result;
   } finally {
+    if (leaseClient) {
+      await leaseClient.releaseAll().catch(() => undefined);
+      leaseClient.close();
+    }
     if (!input.store) store.close();
   }
 }

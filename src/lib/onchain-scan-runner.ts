@@ -17,7 +17,10 @@ import { RpcMeter, ScanBudgetError } from "./onchain-scan-meter.ts";
 import { batchTokenBalances } from "./onchain-scan-multicall.ts";
 import { focusFromDetection, profileSummaries, updateProfiles } from "./onchain-scan-profile.ts";
 import { scanChain, type ScanResult } from "./onchain-scan-reader.ts";
-import { ScanRpc, type FetchLike } from "./onchain-scan-rpc.ts";
+import { RpcError, ScanRpc, type FetchLike, type RpcReader } from "./onchain-scan-rpc.ts";
+import { RpcLeaseClient } from "./rpc-lease-client.ts";
+import { RpcPoolClient, RpcPoolError } from "./rpc-pool-client.ts";
+import { isRpcPoolEnabled, type RpcPriority } from "./rpc-pool-config.ts";
 import type { ScanStore } from "./onchain-scan-store.ts";
 import { pollSubwallets, registerSubwallets, subwalletStats } from "./onchain-scan-subwallets.ts";
 import { signPush, SIGNATURE_HEADER, TIMESTAMP_HEADER } from "./onchain-scan-ingest.ts";
@@ -50,8 +53,89 @@ export async function refreshPrices(store: ScanStore, fetchImpl: FetchLike, nowM
   } catch (error) { return { refreshed: 0, error: redact(error) }; }
 }
 
-export function readerFor(chain: ProbeChain, env: EnvLike, fetchImpl: FetchLike, meter: RpcMeter) {
+class PooledScanRpc implements RpcReader {
+  readonly chain: ProbeChain;
+  private pool: RpcPoolClient;
+  private meter: RpcMeter;
+  constructor(chain: ProbeChain, pool: RpcPoolClient, meter: RpcMeter) {
+    this.chain = chain;
+    this.pool = pool;
+    this.meter = meter;
+  }
+  async latest() {
+    const valid = (r: unknown) => typeof r === "string" && Number.isSafeInteger(Number(r)) && Number(r) > 0;
+    return Number(await this.rpc<string>("eth_blockNumber", [], valid));
+  }
+  async rpc<T>(method: string, params: unknown[], valid?: (result: unknown) => boolean): Promise<T> {
+    this.meter.reserve(this.chain, [method]);
+    try {
+      const result = await this.pool.rpc<T>(method, params, valid);
+      this.meter.success(this.chain);
+      return result;
+    } catch (error) {
+      if (error instanceof RpcPoolError) {
+        if (error.kind === "range" || error.kind === "history" || error.kind === "revert") {
+          this.meter.success();
+          throw new RpcError(error.kind, error.message, error.code);
+        }
+        // P1-3: Lease broker budget/watermark/degraded refusal is NOT an upstream HTTP 429 failure;
+        // throw ScanBudgetError so P2 throttling never increments failureStreak or trips the global breaker to starve P1!
+        if (error.kind === "budget" || error.kind === "degraded") {
+          throw new ScanBudgetError("cap", error.message);
+        }
+        const category = error.code === 429 || error.kind === "rate_limit" ? "HTTP 429" : error.kind;
+        this.meter.failure(this.chain, [method], category, error.kind);
+        throw new RpcError(error.kind, error.message, error.code);
+      }
+      this.meter.failure(this.chain, [method], "network error", "network");
+      throw error;
+    }
+  }
+}
+
+export function readerFor(
+  chain: ProbeChain,
+  env: EnvLike,
+  fetchImpl: FetchLike,
+  meter: RpcMeter,
+  opts: { priority?: RpcPriority; leaseClient?: RpcLeaseClient } = {},
+): { rpc: ReturnType<typeof scanRpc>; reader: RpcReader } {
   const rpc = scanRpc(chain, env);
+  if (isRpcPoolEnabled(env)) {
+    let callAttempts = 0;
+    const pool = new RpcPoolClient({
+      clientId: "onchain-scan",
+      chain,
+      priority: opts.priority ?? "P1",
+      requireArchive: false,
+      env,
+      fetchImpl,
+      leaseClient: opts.leaseClient,
+      // Account extra segmented HTTP attempts (e.g. dRPC 100-block getLogs chunks 2..N) against local ScanMeter too.
+      onHttpAttempt: (_provider, m) => {
+        callAttempts += 1;
+        if (callAttempts > 1) {
+          try {
+            meter.reserve(chain, [m]);
+          } catch (err) {
+            throw new RpcPoolError("budget", err instanceof Error ? err.message : "scan budget reached");
+          }
+        }
+      },
+    });
+    const baseReader = new PooledScanRpc(chain, pool, meter);
+    return {
+      rpc,
+      reader: {
+        chain,
+        latest: () => { callAttempts = 0; return baseReader.latest(); },
+        rpc: <T>(method: string, params: unknown[], valid?: (result: unknown) => boolean) => {
+          callAttempts = 0;
+          return baseReader.rpc<T>(method, params, valid);
+        },
+      },
+    };
+  }
   const attempts = Number(env.ONCHAIN_SCAN_RPC_ATTEMPTS ?? 1) || 1;
   const backoff = Number(env.ONCHAIN_SCAN_RPC_BACKOFF_MS);
   return { rpc, reader: new ScanRpc(chain, rpc.url, fetchImpl, meter, { env, attempts, ...(Number.isFinite(backoff) && backoff >= 0 && env.ONCHAIN_SCAN_RPC_BACKOFF_MS?.trim() ? { backoffMs: backoff } : {}) }) };
@@ -67,9 +151,10 @@ export async function scanAndDetect(input: {
   chain: ProbeChain; env: EnvLike; fetchImpl: FetchLike; store: ScanStore; meter: RpcMeter; labelDb: DatabaseSync; nowMs: number;
   clock?: () => number;
   stopAt?: number; maxSpans?: number; backfillBlocks?: number; prices?: Record<string, number>;
+  priority?: RpcPriority; leaseClient?: RpcLeaseClient;
 }): Promise<ChainTick> {
   const { chain, store, nowMs } = input;
-  const { reader } = readerFor(chain, input.env, input.fetchImpl, input.meter);
+  const { reader } = readerFor(chain, input.env, input.fetchImpl, input.meter, { priority: input.priority ?? "P1", leaseClient: input.leaseClient });
   const contracts = contractsOn(chain);
   const priceOf = (symbol: string) => input.prices?.[symbol] ?? store.lastPrice(symbol)?.usd ?? null;
   const exactMinTokens = new Map<string, number>();
@@ -120,7 +205,7 @@ export async function scanAndDetect(input: {
   return tick;
 }
 
-async function refreshFocusBalances(store: ScanStore, chain: ProbeChain, reader: ScanRpc, nowMs: number) {
+async function refreshFocusBalances(store: ScanStore, chain: ProbeChain, reader: RpcReader, nowMs: number) {
   for (const c of contractsOn(chain)) {
     const key = `balances:${chain}:${c.address}`;
     const cached = store.meta(key);
@@ -293,47 +378,56 @@ export async function runOnchainScanTick(input: { env: EnvLike; fetchImpl: Fetch
   const clock = input.clock ?? (input.nowMs !== undefined ? () => input.nowMs! : Date.now);
   const nowMs = input.nowMs ?? clock();
   const meter = new RpcMeter(store, scanBudget(env), clock);
-  const prices = await refreshPrices(store, fetchImpl, nowMs);
-  const chains: ChainTick[] = [];
-  for (const chain of SCAN_CHAINS) {
-    const last = JSON.parse(store.meta(`lastScan:${chain}`) ?? "null") as { atMs: number } | null;
-    if (!input.force && last && nowMs - last.atMs < chainIntervalMs(chain, env) - 5_000) { chains.push({ chain, scanned: false, withdrawals: 0, batchesOpened: 0, batches: 0, clusters: 0 }); continue; }
-    try {
-      const tick = await scanAndDetect({ chain, env, fetchImpl, store, meter, labelDb, nowMs, clock });
-      store.setMeta(`lastScan:${chain}`, JSON.stringify({ atMs: nowMs, head: tick.result?.head ?? null, error: null }));
-      chains.push(tick);
-    } catch (error) {
-      const message = safeMessage(error, env);
-      store.setMeta(`lastScan:${chain}`, JSON.stringify({ atMs: nowMs, head: null, error: message }));
-      chains.push({ chain, scanned: false, withdrawals: 0, batchesOpened: 0, batches: 0, clusters: 0, error: message });
-    }
-  }
-  let subwallets: Record<string, unknown> | null = null;
-  const lastSub = Number(store.meta("lastSubwalletMs") ?? 0);
-  if (input.force || nowMs - lastSub >= subwalletIntervalMs(env) - 5_000) {
-    subwallets = {};
+  const leaseClient = isRpcPoolEnabled(env) ? new RpcLeaseClient({ clientId: "onchain-scan", env, fetchImpl, clock }) : undefined;
+  try {
+    const prices = await refreshPrices(store, fetchImpl, nowMs);
+    const chains: ChainTick[] = [];
     for (const chain of SCAN_CHAINS) {
+      const last = JSON.parse(store.meta(`lastScan:${chain}`) ?? "null") as { atMs: number } | null;
+      if (!input.force && last && nowMs - last.atMs < chainIntervalMs(chain, env) - 5_000) { chains.push({ chain, scanned: false, withdrawals: 0, batchesOpened: 0, batches: 0, clusters: 0 }); continue; }
       try {
-        const { reader } = readerFor(chain, env, fetchImpl, meter);
-        subwallets[chain] = await pollSubwallets(store, chain, reader, nowMs);
-        await refreshFocusBalances(store, chain, reader, nowMs);
-      } catch (error) { subwallets[chain] = { error: safeMessage(error, env) }; }
+        const tick = await scanAndDetect({ chain, env, fetchImpl, store, meter, labelDb, nowMs, clock, priority: "P1", leaseClient });
+        store.setMeta(`lastScan:${chain}`, JSON.stringify({ atMs: nowMs, head: tick.result?.head ?? null, error: null }));
+        chains.push(tick);
+      } catch (error) {
+        const message = safeMessage(error, env);
+        store.setMeta(`lastScan:${chain}`, JSON.stringify({ atMs: nowMs, head: null, error: message }));
+        chains.push({ chain, scanned: false, withdrawals: 0, batchesOpened: 0, batches: 0, clusters: 0, error: message });
+      }
     }
-    store.setMeta("lastSubwalletMs", String(nowMs));
-  }
-  if (nowMs - Number(store.meta("lastPruneMs") ?? 0) >= 3600_000) { store.prune(nowMs, SCAN_CHAINS); store.setMeta("lastPruneMs", String(nowMs)); }
-  let push: Record<string, unknown> | null = null;
-  if (input.push !== false) {
-    const payload = buildPushPayload(store, meter, env, clock());
-    const digest = payloadDigest(payload);
-    const lastPush = JSON.parse(store.meta("lastPush") ?? "null") as { atMs: number; digest: string } | null;
-    if (!lastPush || lastPush.digest !== digest || nowMs - lastPush.atMs >= SCAN_RULES.pushHeartbeatMs) {
-      try {
-        const out = await sendPush(payload, env, fetchImpl, clock);
-        push = { ...out, bytes: Buffer.byteLength(JSON.stringify(payload)), events: payload.events.length, profiles: payload.profiles.length };
-        if (out.sent) store.setMeta("lastPush", JSON.stringify({ atMs: nowMs, digest }));
-      } catch (error) { push = { sent: false, reason: safeMessage(error, env) }; }
+    let subwallets: Record<string, unknown> | null = null;
+    const lastSub = Number(store.meta("lastSubwalletMs") ?? 0);
+    if (input.force || nowMs - lastSub >= subwalletIntervalMs(env) - 5_000) {
+      subwallets = {};
+      for (const chain of SCAN_CHAINS) {
+        try {
+          // Sub-wallet polling and focus balance sweeps are heavy batch work (P2) so they degrade before live P0/P1.
+          const { reader } = readerFor(chain, env, fetchImpl, meter, { priority: "P2", leaseClient });
+          subwallets[chain] = await pollSubwallets(store, chain, reader, nowMs);
+          await refreshFocusBalances(store, chain, reader, nowMs);
+        } catch (error) { subwallets[chain] = { error: safeMessage(error, env) }; }
+      }
+      store.setMeta("lastSubwalletMs", String(nowMs));
+    }
+    if (nowMs - Number(store.meta("lastPruneMs") ?? 0) >= 3600_000) { store.prune(nowMs, SCAN_CHAINS); store.setMeta("lastPruneMs", String(nowMs)); }
+    let push: Record<string, unknown> | null = null;
+    if (input.push !== false) {
+      const payload = buildPushPayload(store, meter, env, clock());
+      const digest = payloadDigest(payload);
+      const lastPush = JSON.parse(store.meta("lastPush") ?? "null") as { atMs: number; digest: string } | null;
+      if (!lastPush || lastPush.digest !== digest || nowMs - lastPush.atMs >= SCAN_RULES.pushHeartbeatMs) {
+        try {
+          const out = await sendPush(payload, env, fetchImpl, clock);
+          push = { ...out, bytes: Buffer.byteLength(JSON.stringify(payload)), events: payload.events.length, profiles: payload.profiles.length };
+          if (out.sent) store.setMeta("lastPush", JSON.stringify({ atMs: nowMs, digest }));
+        } catch (error) { push = { sent: false, reason: safeMessage(error, env) }; }
+      }
+    }
+    return { chains, prices, subwallets, push, usage: meter.status() };
+  } finally {
+    if (leaseClient) {
+      await leaseClient.releaseAll().catch(() => undefined);
+      leaseClient.close();
     }
   }
-  return { chains, prices, subwallets, push, usage: meter.status() };
 }
