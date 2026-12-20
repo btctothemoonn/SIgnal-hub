@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { AlphaSummarySnapshot } from "@/lib/alpha-summary";
 import type { SignalSummaryEvent } from "@/lib/signal-summary-events";
 
@@ -16,6 +17,15 @@ export function formatSignalSummaryTime(raw: string | null | undefined, timeZone
   }
 }
 
+function SummaryField({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="col-span-full grid grid-cols-subgrid">
+      <dt>{label}：</dt>
+      <dd className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">{children}</dd>
+    </div>
+  );
+}
+
 export function SignalSummaryFreshness({ snapshot }: { snapshot: AlphaSummarySnapshot | null }) {
   if (!snapshot) {
     return <p className="mb-4 text-xs leading-5 text-muted" role="status">正在读取总结与样本信息…</p>;
@@ -24,24 +34,41 @@ export function SignalSummaryFreshness({ snapshot }: { snapshot: AlphaSummarySna
   const coverage = snapshot.coverage;
   const failed = snapshot.status === "error" || snapshot.status === "needs_key";
   return (
-    <div data-signal-summary-freshness className="mb-4 space-y-1 text-xs leading-5 text-muted">
+    <div data-signal-summary-freshness className="mb-4 space-y-3 text-xs leading-5 text-muted">
       {failed && snapshot.summary ? (
         <div role="alert" className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-danger">
           <p className="font-semibold">更新失败，正在显示上次总结</p>
-          {snapshot.error ? <p className="mt-1 break-words">{snapshot.error}</p> : null}
+          {snapshot.error ? <p className="mt-1 [overflow-wrap:anywhere]">{snapshot.error}</p> : null}
         </div>
       ) : null}
-      <p>上次成功生成：{snapshot.generatedAt ? formatSignalSummaryTime(snapshot.generatedAt, timeZone) : snapshot.summary ? "未知" : "暂无"}</p>
-      {failed ? <p>本次尝试：{formatSignalSummaryTime(snapshot.lastAttemptAt, timeZone)}</p> : null}
-      {coverage ? (
-        <>
-          <p>实际纳入：{coverage.selectedCount} 条 / 候选 {coverage.candidateCount} 条</p>
-          <p>样本时间：{coverage.startAt && coverage.endAt ? `${formatSignalSummaryTime(coverage.startAt, timeZone)} 至 ${formatSignalSummaryTime(coverage.endAt, timeZone)}` : "暂无消息时间范围"}</p>
-        </>
-      ) : (
-        <p>总结消息：{snapshot.itemCount} 条 · 实际消息时间范围未知</p>
-      )}
-      <p>时区：{timeZone || "Asia/Shanghai"}</p>
+      <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-2 gap-y-1 tabular-nums">
+        <SummaryField label="上次成功生成">
+          {snapshot.generatedAt ? formatSignalSummaryTime(snapshot.generatedAt, timeZone) : snapshot.summary ? "未知" : "暂无"}
+        </SummaryField>
+        {failed ? (
+          <SummaryField label="本次尝试">{formatSignalSummaryTime(snapshot.lastAttemptAt, timeZone)}</SummaryField>
+        ) : null}
+        {coverage ? (
+          <>
+            <SummaryField label="实际纳入">
+              {coverage.selectedCount} 条 <span className="inline-block text-muted">/ 候选 {coverage.candidateCount} 条</span>
+            </SummaryField>
+            <SummaryField label="样本时间">
+              {coverage.startAt && coverage.endAt ? (
+                <>
+                  <span className="inline-block">
+                    <time dateTime={coverage.startAt}>{formatSignalSummaryTime(coverage.startAt, timeZone)}</time>
+                    <span className="text-muted"> 至</span>
+                  </span>{" "}
+                  <time className="inline-block" dateTime={coverage.endAt}>{formatSignalSummaryTime(coverage.endAt, timeZone)}</time>
+                </>
+              ) : "暂无消息时间范围"}
+            </SummaryField>
+          </>
+        ) : (
+          <SummaryField label="总结消息">{snapshot.itemCount} 条 · 实际消息时间范围未知</SummaryField>
+        )}
+      </dl>
     </div>
   );
 }

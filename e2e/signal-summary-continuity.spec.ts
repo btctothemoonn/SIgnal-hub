@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
 
+// The refresh confirmation and sample details must both use the summary's time zone.
+test.use({ timezoneId: "America/Los_Angeles" });
+
 const original = { id: "tg:original", source: "Telegram", author: "研究频道", createdAt: "2026-10-01T03:00:00Z", link: "https://t.me/research/123" };
 const update = { id: "x:update", source: "X", author: "@maintainer", createdAt: "2026-10-02T03:00:00Z", link: "https://x.com/maintainer/status/456" };
 const event = (id: string, title: string, state: "new" | "updated" | "continuing" | "invalidated") => ({
@@ -46,7 +49,7 @@ const refreshedSnapshot = {
   },
 };
 
-for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
+for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }, { width: 320, height: 740 }]) {
   test(`Signal category compatibility, refresh fallback and mobile layout at ${viewport.width}px`, async ({ page }) => {
     await page.setViewportSize(viewport);
     const errors: string[] = [];
@@ -79,13 +82,31 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     const pane = page.locator("[data-signal-summary-pane]");
     const stocks = pane.getByRole("region", { name: "股票", exact: true });
     const crypto = pane.getByRole("region", { name: "币圈", exact: true });
-    await expect(pane.getByRole("heading", { name: snapshot.summary.headline, exact: true })).toBeVisible();
+    const headline = pane.locator("[data-signal-summary-headline]");
+    await expect(pane.getByRole("heading", { name: "总结", exact: true })).toBeVisible();
+    await expect(headline).toHaveText(snapshot.summary.headline);
     await expect(stocks.getByRole("heading", { name: "NVDA", exact: true })).toBeVisible();
     await expect(stocks.getByText("@alice：看好算力需求。", { exact: true })).toBeVisible();
     await expect(stocks.getByText("@bob：估值仍需观察。", { exact: true })).toBeVisible();
     await expect(crypto.getByText("@carol：关注资金流入。", { exact: true })).toBeVisible();
     await expect(pane.getByText("实际纳入：48 条 / 候选 100 条", { exact: true })).toBeVisible();
     await expect(pane.locator("[data-alpha-summary-period]")).toHaveText("周期最近 12 小时");
+    await expect(pane.getByText("时区：Asia/Shanghai", { exact: true })).toBeVisible();
+    const controls = pane.getByRole("group", { name: "总结周期" });
+    const regenerate = pane.getByRole("button", { name: "重新生成", exact: true });
+    await expect(regenerate).toBeEnabled();
+    const [tabsBox, actionBox] = await Promise.all([controls.boundingBox(), regenerate.boundingBox()]);
+    expect(tabsBox!.y).toBeCloseTo(actionBox!.y, 0);
+    expect(tabsBox!.x + tabsBox!.width).toBeLessThan(actionBox!.x);
+    const fields = pane.locator("[data-signal-summary-freshness] dl");
+    const values = await fields.locator("dd").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().left));
+    expect(new Set(values).size).toBe(1);
+    const sampleTimes = fields.locator("time");
+    await expect(sampleTimes).toHaveText(["2026/10/02 01:00", "2026/10/02 11:00"]);
+    expect(await sampleTimes.evaluateAll(nodes => nodes.every(node =>
+      node.getBoundingClientRect().height <= parseFloat(getComputedStyle(node).lineHeight) + 1
+    ))).toBe(true);
+    expect(await fields.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
     await expect(pane.locator("[data-signal-event-id], [data-signal-event-history], [data-signal-new-evidence]")).toHaveCount(0);
     for (const title of ["延续观察的事件", "首次纳入的事件", "出现新进展的事件", "此前的观察记录"]) {
       await expect(pane.getByText(title, { exact: true })).toHaveCount(0);
@@ -95,27 +116,26 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await pane.getByRole("button", { name: "24h", exact: true }).click();
     await expect(pane.getByRole("button", { name: "24h", exact: true })).toHaveAttribute("aria-pressed", "true");
     await expect(pane.locator("[data-alpha-summary-period]")).toHaveText("周期最近 24 小时");
-    await expect(pane.getByRole("heading", { name: legacySnapshot.summary.headline, exact: true })).toBeVisible();
+    await expect(headline).toHaveText(legacySnapshot.summary.headline);
     await expect(pane.getByText("旧版总结正在更新标的分类。", { exact: true })).toHaveCount(2);
     await expect(pane.getByText("本期暂无相关标的观点。", { exact: true })).toHaveCount(0);
 
     await pane.getByRole("button", { name: "3天", exact: true }).click();
     await expect(pane.locator("[data-alpha-summary-period]")).toHaveText("周期近 3 天");
-    await expect(pane.getByRole("heading", { name: emptyCategoriesSnapshot.summary.headline, exact: true })).toBeVisible();
+    await expect(headline).toHaveText(emptyCategoriesSnapshot.summary.headline);
     await expect(pane.getByText("本期暂无相关标的观点。", { exact: true })).toHaveCount(2);
     await expect(pane.getByText("旧版总结正在更新标的分类。", { exact: true })).toHaveCount(0);
     await expect(stocks.getByRole("heading", { name: "NVDA", exact: true })).toHaveCount(0);
 
     await pane.getByRole("button", { name: "12h", exact: true }).click();
-    await expect(pane.getByRole("heading", { name: snapshot.summary.headline, exact: true })).toBeVisible();
-    const regenerate = pane.getByRole("button", { name: "重新生成", exact: true });
+    await expect(headline).toHaveText(snapshot.summary.headline);
     await expect(regenerate).toBeEnabled();
     const firstRequest = page.waitForRequest((request) => request.url().includes("/api/signal-summary?") && request.method() === "POST");
     await regenerate.click();
     expect((await firstRequest).postDataJSON()).toEqual({ force: true, scope: "12h", audience: "signals" });
     await expect(pane.getByRole("button", { name: "生成中...", exact: true })).toBeDisabled();
     await expect(pane.getByText("正在重新生成12h总结...", { exact: true })).toBeVisible();
-    await expect(pane.getByRole("heading", { name: snapshot.summary.headline, exact: true })).toBeVisible();
+    await expect(headline).toHaveText(snapshot.summary.headline);
     await expect(stocks.getByText("@alice：看好算力需求。", { exact: true })).toBeVisible();
     releaseRefresh();
     await expect(pane.getByText("更新失败，正在显示上次总结", { exact: true })).toBeVisible();
@@ -128,12 +148,12 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     const secondRequest = page.waitForRequest((request) => request.url().includes("/api/signal-summary?") && request.method() === "POST");
     await regenerate.click();
     expect((await secondRequest).postDataJSON()).toEqual({ force: true, scope: "12h", audience: "signals" });
-    await expect(pane.getByRole("heading", { name: refreshedSnapshot.summary.headline, exact: true })).toBeVisible();
+    await expect(headline).toHaveText(refreshedSnapshot.summary.headline);
     await expect(stocks.getByText("@alice：提高算力需求预期。", { exact: true })).toBeVisible();
     await expect(pane.getByText("上次成功生成：2026/10/02 13:00", { exact: true })).toBeVisible();
     await expect(pane.getByText("更新失败，正在显示上次总结", { exact: true })).toHaveCount(0);
     await expect(pane.getByText("本次尝试：2026/10/02 12:30", { exact: true })).toHaveCount(0);
-    await expect(pane.getByText(/^已重新生成：/)).toBeVisible();
+    await expect(pane.getByText("已重新生成：2026/10/02 13:00", { exact: true })).toBeVisible();
     expect(requests.filter((request) => request.method === "POST")).toEqual([
       { method: "POST", scope: "12h" }, { method: "POST", scope: "12h" },
     ]);

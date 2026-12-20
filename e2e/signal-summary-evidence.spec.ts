@@ -88,7 +88,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await expect(pane.getByText("本次尝试：2026/10/02 11:30", { exact: true })).toBeVisible();
     await expect(pane.getByText("样本时间：2026/09/29 13:00 至 2026/10/02 11:00", { exact: true })).toBeVisible();
     await expect(pane.getByText("实际纳入：110 条 / 候选 2100 条", { exact: true })).toBeVisible();
-    await expect(pane.getByRole("heading", { name: snapshot.summary.headline, exact: true })).toHaveCount(1);
+    await expect(pane.locator("[data-signal-summary-headline]")).toHaveText(snapshot.summary.headline);
     const stocks = pane.getByRole("region", { name: "股票", exact: true });
     const crypto = pane.getByRole("region", { name: "币圈", exact: true });
     await expect(stocks.getByRole("heading", { name: "NVDA", exact: true })).toBeVisible();
@@ -390,8 +390,9 @@ async function tap(link: Locator) {
 async function summaryPane(page: Page, mobile: boolean) {
   if (mobile) await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
   const pane = page.locator("[data-signal-summary-pane]");
-  const heading = pane.getByRole("heading", { name: "定位回归夹具。", exact: true });
-  await expect(heading).toBeVisible();
+  const headline = pane.locator("[data-signal-summary-headline]");
+  await expect(headline).toHaveText("定位回归夹具。");
+  await expect(headline).toBeVisible();
   if (mobile) {
     // Let the smooth swipe finish: clicking mid-swipe stops the pager halfway
     // and the page flips between panels (a test race, not a locate issue).
@@ -408,7 +409,7 @@ async function summaryPane(page: Page, mobile: boolean) {
       requestAnimationFrame(step);
     }));
     // Review #71-4: an old locate task must not drag the page away afterwards.
-    await expect.poll(() => trulyVisible(heading), { timeout: 4000 }).toBe(true);
+    await expect.poll(() => trulyVisible(headline), { timeout: 4000 }).toBe(true);
   }
   return pane;
 }
@@ -510,7 +511,7 @@ for (const viewport of [{ width: 1440, height: 880 }, { width: 390, height: 844 
       await tap(pane.getByRole("link", { name: "川沐", exact: true }));
       await page.getByRole("tab", { name: "AI 总结", exact: true }).click();
       await page.waitForTimeout(1500);
-      expect(await trulyVisible(pane.getByRole("heading", { name: "定位回归夹具。", exact: true }))).toBe(true);
+      expect(await trulyVisible(pane.locator("[data-signal-summary-headline]"))).toBe(true);
     } else {
       // "Jump to oldest" right after a located highlight wins over the hold phase.
       await tap(pane.getByRole("link", { name: "川沐", exact: true }));

@@ -292,7 +292,7 @@ export function buildSignalSummaryPrompt({ period, items, previousEvents = [], p
     })),
   };
   const outputShape = {
-    headline: "一段简短中文总结本周期主要股票、币圈观点与具体变化",
+    headline: "2–3 行简短中文总览（行间用 \\n 分隔）：第 1 行一句话点明主线，后续按需分列「股票：」「币圈：」或「宏观：」要点，建议 120–220 字",
     stocks: [{ target: "股票名称或代码", opinions: [{ author: "实际写下这段话的推特显示名称或频道名", view: "该来源对这个标的的看法", sourceIds: ["写下这段话的那一层的精确 id：外层正文用 messages[].id，被引用或回复的原帖用 messages[].referenced.id"] }] }],
     crypto: [{ target: "币种或项目名称", opinions: [{ author: "实际写下这段话的推特显示名称或频道名", view: "该来源对这个标的的看法", sourceIds: ["写下这段话的那一层的精确 id：外层正文用 messages[].id，被引用或回复的原帖用 messages[].referenced.id"] }] }],
     events: [{
@@ -335,7 +335,7 @@ export function buildSignalSummaryPrompt({ period, items, previousEvents = [], p
 - events 的每项 sourceIds 只使用 messages[].id（外层消息 id），逐字使用支持该项陈述的精确 id，至少引用 1 条具有有效 HTTP(S) 原文链接的消息。不要创造 id、拼接链接、输出 sources 或自行提供证据 URL。
 - 不给买卖指令，不编造输入中没有的目标价；如原文包含目标价，须归属于作者观点并引用对应原消息。潜在影响须表述为条件或推断，不承诺收益。
 - title 最多 120 字符，change 与 whyTrack 各最多 600 字符；watch、invalidate 各须至少 1 项非空具体条件，最多 4 项，每项最多 240 字符；sourceIds 去重后最多 16 项。
-- headline 用一段简短中文概括本周期主要观点和具体变化，最多 600 字符。events 为 [] 时仍可概括有依据的标的、宏观或行业观点；内容或证据不足时如实说明实际原因，不要填充通用行情评论。
+- headline 用 2–3 行简短中文概括本周期主要观点和具体变化（行间用 \n 分隔，最多 600 字符，建议控制在 120–220 字内）：第 1 行一句话点明本周期核心主线，后续按实际内容分列「股票：」「币圈：」或「宏观：」要点（无内容则省略该行），避免堆砌成大段长文。events 为 [] 时仍可概括有依据的标的、宏观或行业观点；内容或证据不足时如实说明实际原因，不要填充通用行情评论。
 - 只返回 JSON，不额外输出共识、风险、观察清单、作者简介或消息数量等展示模块。下面的结构仅为字段示例，不能当作原消息证据。
 
 OUTPUT_SCHEMA_JSON:

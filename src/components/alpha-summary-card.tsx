@@ -2,7 +2,7 @@
 
 import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { formatSignalSummaryTime, SignalSummaryFreshness } from "./signal-summary-events";
 import type {
   AlphaSummaryAudience,
@@ -63,17 +63,6 @@ type AlphaSummaryScopeResultProps = {
   manualMessage: string | null;
 };
 
-function formatTime(raw: string | null) {
-  if (!raw) return "n/a";
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) return "n/a";
-  return new Intl.DateTimeFormat("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).format(date);
-}
-
 function scopeConfig(scope: AlphaSummaryScope) {
   return SUMMARY_SCOPES.find((item) => item.id === scope) ?? SUMMARY_SCOPES[0];
 }
@@ -110,10 +99,28 @@ function manualResultMessage(snapshot: AlphaSummarySnapshot, label: string) {
   if (snapshot.status === "error") {
     return `生成失败：${snapshot.error || "请稍后重试。"}`;
   }
-  if (snapshot.status === "generated") {
-    return `已重新生成：${formatTime(snapshot.generatedAt)}`;
-  }
-  return `已刷新：${formatTime(snapshot.generatedAt)}`;
+  const action = snapshot.status === "generated" ? "已重新生成" : "已刷新";
+  return `${action}：${formatSignalSummaryTime(snapshot.generatedAt, snapshot.period.timeZone)}`;
+}
+
+const HEADLINE_LABEL_PATTERN =
+  /^(总览|主线|核心|宏观|股票\/AI|AI\/半导体|股票|美股|半导体|AI|科技|币圈|加密|其他)([：:])\s*(.+)$/;
+
+export function formatSummaryHeadlineLines(headline: string): string[] {
+  const trimmed = headline.trim();
+  if (!trimmed) return [];
+  const explicitLines = trimmed
+    .split(/\r?\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (explicitLines.length > 1) return explicitLines;
+  const single = explicitLines[0];
+  if (single.length <= 80) return [single];
+  const sentences = single
+    .split(/(?<=。)(?=[^\s」』”’）\)\]])/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return sentences.length > 1 ? sentences : [single];
 }
 
 function locateTarget(source: AlphaSummaryOpinionSource): SignalFeedLocateTarget {
@@ -241,7 +248,7 @@ function AlphaSummaryScopeResult({
         {audience === "signals" ? <SignalSummaryFreshness snapshot={snapshot} /> : null}
         {manualMessage ? (
           <p
-            className={`mb-4 rounded-lg border px-3 py-2 text-xs leading-5 ${
+            className={`mb-4 rounded-lg border px-3 py-2 text-xs leading-5 [overflow-wrap:anywhere] ${
               manualMessage.includes("失败") || manualMessage.includes("请求失败")
                 ? "border-danger/30 bg-danger-soft text-danger"
                 : "border-line/60 bg-panel-strong text-muted"
@@ -252,19 +259,42 @@ function AlphaSummaryScopeResult({
         ) : null}
 
         {summary ? (
-          <div className="space-y-5">
-            <div className="border-l-2 border-accent pl-3">
-              <p className="text-xs font-semibold uppercase text-muted">
+          <div className="space-y-4">
+            <section
+              aria-label="总结"
+              className="rounded-lg border border-line/60 border-l-2 border-l-accent bg-panel/60 px-3.5 py-3"
+            >
+              <h2 className="text-xs font-semibold tracking-wide text-muted">
                 总结
-              </p>
-              <h2
-                className={`mt-2 break-words font-semibold text-foreground [overflow-wrap:anywhere] ${
-                  compact ? "text-lg leading-7" : "text-xl leading-8 sm:text-2xl"
-                }`}
-              >
-                {summary.headline}
               </h2>
-            </div>
+              <div
+                data-signal-summary-headline
+                className="mt-2 space-y-2 break-words [overflow-wrap:anywhere]"
+              >
+                {formatSummaryHeadlineLines(summary.headline).map((line, index) => {
+                  const labeled = line.match(HEADLINE_LABEL_PATTERN);
+                  if (labeled) {
+                    const [, label, colon, body] = labeled;
+                    return (
+                      <p key={`${index}-${line}`} className="text-sm leading-6 font-normal text-foreground/90">
+                        <span className="font-semibold text-foreground">{label}{colon}</span>
+                        {body}
+                      </p>
+                    );
+                  }
+                  return (
+                    <p
+                      key={`${index}-${line}`}
+                      className={`text-sm leading-6 ${
+                        index === 0 ? "font-medium text-foreground" : "font-normal text-foreground/90"
+                      }`}
+                    >
+                      {line}
+                    </p>
+                  );
+                })}
+              </div>
+            </section>
 
             <div className={insightGridClass}>
               {[
@@ -306,7 +336,7 @@ function AlphaSummaryScopeResult({
               </h2>
             </div>
             <p
-              className={`rounded-lg border border-line/60 bg-panel-strong px-3 py-2 text-sm leading-6 ${
+              className={`rounded-lg border border-line/60 bg-panel-strong px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere] ${
                 isProblem ? "text-danger" : "text-muted"
               }`}
             >
@@ -349,9 +379,11 @@ export function AlphaSummaryCard({
     manualMessageRecord?.scope === scope ? manualMessageRecord.message : null;
   const activeScope = scopeConfig(scope);
   const summaryPeriodLabel = snapshot?.period.label ?? activeScope.emptyWindow;
+  const summaryTimeZone = snapshot?.period.timeZone || "Asia/Shanghai";
   const metaItems = snapshot
     ? [
         { label: "窗口", value: snapshot.period.label },
+        { label: "时区", value: summaryTimeZone },
         { label: "模型", value: snapshot.model },
         {
           label: "来源",
@@ -359,9 +391,7 @@ export function AlphaSummaryCard({
         },
         {
           label: audience === "signals" ? "成功" : "更新",
-          value: audience === "signals"
-            ? formatSignalSummaryTime(snapshot.generatedAt, snapshot.period.timeZone)
-            : formatTime(snapshot.generatedAt),
+          value: formatSignalSummaryTime(snapshot.generatedAt, summaryTimeZone),
         },
       ]
     : [
@@ -475,7 +505,11 @@ export function AlphaSummaryCard({
   }, [activeScope.pollMs, loadSummary, scope]);
 
   const scopeTabs = (
-    <div className="grid w-full grid-cols-3 gap-0.5 rounded-lg border border-line/70 bg-workspace-canvas p-0.5 sm:max-w-sm">
+    <div
+      role="group"
+      aria-label="总结周期"
+      className="grid min-w-0 flex-1 grid-cols-3 gap-0.5 rounded-md bg-workspace-canvas p-0.5"
+    >
       {SUMMARY_SCOPES.map((item) => {
         const selected = item.id === scope;
         return (
@@ -484,10 +518,10 @@ export function AlphaSummaryCard({
             type="button"
             aria-pressed={selected}
             onClick={() => setScope(item.id)}
-            className={`h-7 rounded-md border px-1.5 text-[11px] font-semibold transition-colors ${
+            className={`min-h-11 rounded px-1 text-xs font-semibold transition-colors lg:min-h-8 ${
               selected
-                ? "border-accent/40 bg-accent-soft text-foreground shadow-sm"
-                : "border-transparent text-muted hover:bg-panel hover:text-foreground"
+                ? "bg-brand text-brand-contrast"
+                : "text-muted hover:bg-panel hover:text-foreground"
             }`}
           >
             {item.label}
@@ -507,56 +541,46 @@ export function AlphaSummaryCard({
         .join(" ")}
     >
       <div className="border-b border-line/60 bg-panel-strong/72 px-4 py-3 sm:px-5">
-        <div
-          className={`flex flex-col gap-2 ${
-            compact ? "" : "xl:flex-row xl:items-center xl:justify-between"
-          }`}
-        >
-          <div className="flex min-w-0 flex-1 flex-col gap-2">
-            {showHeaderMeta ? (
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <span className="rounded-md border border-line/70 bg-background/45 px-2 py-1 text-[11px] font-semibold uppercase text-muted">
-                  {deskLabel}
-                </span>
-                <span
-                  className={`rounded-md px-2 py-1 text-[11px] font-semibold ${statusTone(snapshot)}`}
-                >
-                  {statusLabel(snapshot)}
-                </span>
-                {metaItems.map((item) => (
-                  <span
-                    key={item.label}
-                    className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border border-line/60 bg-panel px-2 py-1 text-[11px] text-muted"
-                  >
-                    <span className="shrink-0">{item.label}</span>
-                    <span className="min-w-0 truncate font-medium text-foreground">
-                      {item.value}
-                    </span>
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <div
-                data-alpha-summary-period
-                className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border border-line/60 bg-panel px-2 py-1 text-[11px] text-muted sm:w-fit"
+        <div className="space-y-2">
+          {showHeaderMeta ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="rounded-md border border-line/70 bg-background/45 px-2 py-1 text-[11px] font-semibold uppercase text-muted">
+                {deskLabel}
+              </span>
+              <span
+                className={`rounded-md px-2 py-1 text-[11px] font-semibold ${statusTone(snapshot)}`}
               >
-                <span className="shrink-0">周期</span>
-                <span className="min-w-0 truncate font-medium text-foreground">
-                  {summaryPeriodLabel}
+                {statusLabel(snapshot)}
+              </span>
+              {metaItems.map((item) => (
+                <span
+                  key={item.label}
+                  className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border border-line/60 bg-panel px-2 py-1 text-[11px] text-muted"
+                >
+                  <span className="shrink-0">{item.label}</span>
+                  <span className="min-w-0 truncate font-medium text-foreground">
+                    {item.value}
+                  </span>
                 </span>
-              </div>
-            )}
-
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs leading-5 text-muted">
+              <span data-alpha-summary-period className="inline-flex items-baseline gap-2">
+                周期<span className="font-semibold text-foreground">{summaryPeriodLabel}</span>
+              </span>
+              {snapshot ? <span className="[overflow-wrap:anywhere]">时区：{summaryTimeZone}</span> : null}
+            </div>
+          )}
+          <div className="flex items-stretch gap-2">
             {scopeTabs}
-          </div>
-
-          <div className="flex shrink-0 items-center">
             <button
               type="button"
               disabled={busyScope === scope}
               onClick={() => void loadSummary(true, scope)}
-              className="inline-flex h-8 shrink-0 items-center justify-center rounded-lg border border-accent/40 bg-accent-soft px-3 text-xs font-semibold text-accent transition-colors hover:border-accent/60 hover:bg-accent/20 disabled:opacity-60"
+              className="inline-flex min-w-24 shrink-0 items-center justify-center gap-1.5 rounded-md border border-line bg-workspace-surface-raised px-2 text-xs font-semibold text-foreground transition-colors hover:border-accent/60 hover:text-accent disabled:opacity-60"
             >
+              <RefreshCw aria-hidden="true" size={14} />
               {busyScope === scope ? "生成中..." : "重新生成"}
             </button>
           </div>

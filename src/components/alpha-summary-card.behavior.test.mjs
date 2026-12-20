@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { load } from "cheerio";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import TestRenderer, { act } from "react-test-renderer";
@@ -33,7 +34,7 @@ function moduleUrl(path, extra = "") {
   return `data:text/javascript;base64,${Buffer.from(output).toString("base64")}`;
 }
 
-const { AlphaSummaryCard, AlphaSummaryScopeResult } = await import(moduleUrl(
+const { AlphaSummaryCard, AlphaSummaryScopeResult, formatSummaryHeadlineLines } = await import(moduleUrl(
   join(directory, "alpha-summary-card.tsx"), "\nexport { AlphaSummaryScopeResult };\n",
 ));
 const { SignalSummaryEvents } = await import(moduleUrl(join(directory, "signal-summary-events.tsx")));
@@ -218,8 +219,50 @@ test("An absent category remains pending even when the other category is explici
 
 test("Signal unknown successful generation time is labelled honestly", () => {
   const html = markup(snapshot({ generatedAt: null, status: "error", success: false, error: "模型超时" }));
-  assert.match(html, /上次成功生成[：:]\s*未知/);
-  assert.match(html, /本次尝试[：:]\s*2026\/10\/02 09:20/);
+  const fields = load(html)("[data-signal-summary-freshness] dl").text();
+  assert.match(fields, /上次成功生成[：:]\s*未知/);
+  assert.match(fields, /本次尝试[：:]\s*2026\/10\/02 09:20/);
+});
+
+test("Signal freshness distinguishes missing coverage from an empty sample", () => {
+  const legacy = load(markup(snapshot({ coverage: null })));
+  assert.equal(legacy("dl dd").last().text(), "2 条 · 实际消息时间范围未知");
+  const empty = load(markup(snapshot({
+    status: "empty", generatedAt: null, summary: null, itemCount: 0,
+    coverage: { candidateCount: 0, selectedCount: 0, startAt: null, endAt: null },
+  })));
+  assert.deepEqual(empty("dl dd").toArray().map((field) => empty(field).text()), [
+    "暂无", "0 条 / 候选 0 条", "暂无消息时间范围",
+  ]);
+});
+
+test("Summary headline renders as readable body paragraphs for both long cached paragraphs and structured multi-line output", () => {
+  assert.deepEqual(formatSummaryHeadlineLines("算力需求与加密资产观点继续分化。"), ["算力需求与加密资产观点继续分化。"]);
+
+  const longCached =
+    "最近12小时内，市场关注点主要集中在加密货币的板块轮动、衍生品清算以及AI与半导体产业链的宏观进展上。" +
+    "AI方面，媒体报道日本芯片厂扩产因基建与劳动力短缺放缓，同时Omdia大幅上调2027年DRAM价格与收入预测；AI应用端与硬件融合持续受到讨论。" +
+    "币圈方面，ENA因Aurther Hayes喊单热度回升，HYPE、UNI、ETH等标的出现大额质押赎回、投降式抛售与机构大户建仓多空操作。";
+  const splitCached = formatSummaryHeadlineLines(longCached);
+  assert.equal(splitCached.length, 3);
+  assert.equal(splitCached.join(""), longCached);
+
+  const cachedDoc = load(markup(snapshot({ summary: { ...snapshot().summary, headline: longCached } })));
+  assert.equal(cachedDoc('section[aria-label="总结"] h2').text(), "总结");
+  assert.equal(cachedDoc("[data-signal-summary-headline] p").length, 3);
+  assert.equal(cachedDoc("[data-signal-summary-headline]").text(), longCached);
+  assert.doesNotMatch(cachedDoc("[data-signal-summary-headline]").html() ?? "", /text-lg|text-xl|text-2xl|<h2/);
+
+  const structured = "市场聚焦AI半导体产业链分化与加密板块轮动。\n股票/AI：日本芯片厂扩产放缓，Omdia上调2027年DRAM预测。\n币圈：ENA热度回升，HYPE、UNI、ETH出现大额赎回与多空建仓。";
+  const structuredDoc = load(markup(snapshot({ summary: { ...snapshot().summary, headline: structured } })));
+  const paragraphs = structuredDoc("[data-signal-summary-headline] p").toArray().map((el) => structuredDoc(el).text());
+  assert.deepEqual(paragraphs, [
+    "市场聚焦AI半导体产业链分化与加密板块轮动。",
+    "股票/AI：日本芯片厂扩产放缓，Omdia上调2027年DRAM预测。",
+    "币圈：ENA热度回升，HYPE、UNI、ETH出现大额赎回与多空建仓。",
+  ]);
+  const labels = structuredDoc("[data-signal-summary-headline] p span.font-semibold").toArray().map((el) => structuredDoc(el).text());
+  assert.deepEqual(labels, ["股票/AI：", "币圈："]);
 });
 
 for (const audience of ["signals"]) {
