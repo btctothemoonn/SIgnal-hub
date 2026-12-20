@@ -1,3 +1,4 @@
+import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
@@ -156,7 +157,7 @@ const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 const DEFAULT_MODEL = "gpt-4o-mini";
 const DEFAULT_MINIMAX_MODEL = "MiniMax-M2.7";
 const DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash";
-const DEFAULT_BASE_URL = "https://api.openai.com/v1";
+const DEFAULT_BASE_URL = OPENAI_BASE_URL;
 const DEFAULT_MINIMAX_BASE_URL = "https://api.minimaxi.com/v1";
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_AI_SUMMARY_TIMEOUT_MS = 240_000;
@@ -668,6 +669,7 @@ function getAlphaSummaryApiKey(env: EnvLike = process.env) {
 }
 
 function getAiProviderId(baseUrl: string) {
+  if (baseUrl === GEMINI_BASE_URL) return "gemini";
   return isMiniMaxBaseUrl(baseUrl)
     ? "minimax"
     : isDeepSeekBaseUrl(baseUrl)
@@ -720,9 +722,12 @@ export function getAlphaSummaryRequestProviders(
   const shared = getAlphaSummaryProviderCandidates(env);
   const apiKey = env.ALPHA_SUMMARY_API_KEY?.trim() || "";
   const model = env.ALPHA_SUMMARY_MODEL?.trim() || "";
-  if (!apiKey || !model) return shared;
   const baseUrl = (env.ALPHA_SUMMARY_BASE_URL?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "");
+  if ((baseUrl === GEMINI_BASE_URL) !== model.startsWith("gemini-")) return [];
+  if (!apiKey || !model) return baseUrl === GEMINI_BASE_URL ? [] : shared;
   const dedicated: AiProviderConfig = { id: getAiProviderId(baseUrl), baseUrl, apiKey, model };
+  // Free-tier Gemini must never spill over to a paid provider.
+  if (baseUrl === GEMINI_BASE_URL) return [dedicated];
   return [
     dedicated,
     ...shared.filter(
@@ -1211,6 +1216,7 @@ export async function requestAiSummary({
       try {
         response = await fetch(`${provider.baseUrl}/chat/completions`, {
           method: "POST",
+          redirect: "error",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${provider.apiKey}`,

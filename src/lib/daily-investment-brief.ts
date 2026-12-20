@@ -1,3 +1,4 @@
+import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { captureArchiveChanges } from "./backtest-archive.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -1438,10 +1439,8 @@ function inputHashForCandidates(candidates: DailyBriefCandidate[]) {
 
 function getDailyBriefProviders(env: EnvLike) {
   const baseUrl = env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
-  if (
-    env.DAILY_BRIEF_PROVIDER?.trim().toLowerCase() === "shared" ||
-    (baseUrl && baseUrl !== "https://api.openai.com/v1")
-  ) {
+  if (env.DAILY_BRIEF_PROVIDER?.trim().toLowerCase() === "shared" ||
+      (baseUrl && baseUrl !== OPENAI_BASE_URL && baseUrl !== GEMINI_BASE_URL)) {
     return getAlphaSummaryProviderCandidates(env);
   }
   return getAlphaSummaryRequestProviders(env);
@@ -1773,7 +1772,7 @@ async function runGetOrCreateDailyInvestmentBrief({
         briefDateKey: getSnapshotBriefDateKey(fallbackWithContent),
         lastAttemptAt: attemptedAt,
         error:
-          "请配置首页 OpenAI 密钥和模型（ALPHA_SUMMARY_API_KEY、ALPHA_SUMMARY_MODEL），或配置共享 AI 服务。",
+          "请配置首页 AI 密钥和模型（ALPHA_SUMMARY_API_KEY、ALPHA_SUMMARY_MODEL），或配置共享 AI 服务。",
       };
       writeFailedDailyBriefAttempt({
         snapshot,

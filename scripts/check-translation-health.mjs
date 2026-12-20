@@ -74,7 +74,7 @@ export function summarizeWorker(name, events) {
   let translated = 0;
   let backlog = null;
   for (const event of events) {
-    if (event.event === "minimax_translation_failure" || event.event === "openai_translation_failure") {
+    if (["minimax_translation_failure", "openai_translation_failure", "gemini_translation_failure"].includes(event.event)) {
       const reason = String(event.failure || "unknown");
       failures[reason] = (failures[reason] || 0) + 1;
     }

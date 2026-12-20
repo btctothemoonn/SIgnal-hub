@@ -1,3 +1,4 @@
+import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -13,7 +14,7 @@ import {
 export { isUsefulTranslation, shouldTranslateText } from "./translation-quality.ts";
 
 export type TranslationNote = {
-  provider: "google-web" | "mymemory" | "minimax" | "openai" | "985monitor";
+  provider: "google-web" | "mymemory" | "minimax" | "openai" | "gemini" | "985monitor";
   sourceLanguage: string;
   targetLanguage: string;
   text: string;
@@ -173,12 +174,13 @@ function getMiniMaxTranslationModel() {
 }
 
 export function getTranslationProvider() {
-  if (process.env.AI_TRANSLATION_PROVIDER?.trim().toLowerCase() === "openai") {
-    const baseUrl = "https://api.openai.com/v1";
+  const id = process.env.AI_TRANSLATION_PROVIDER?.trim().toLowerCase();
+  if (id === "openai" || id === "gemini") {
+    const baseUrl = id === "gemini" ? GEMINI_BASE_URL : OPENAI_BASE_URL;
     // Only reuse the homepage credential when it belongs to this exact endpoint.
     const summaryBase = process.env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
     return {
-      id: "openai" as const, baseUrl, model: "gpt-5.4-mini",
+      id: id as "openai" | "gemini", baseUrl, model: id === "gemini" ? "gemini-3.1-flash-lite" : "gpt-5.4-mini",
       apiKey: summaryBase === baseUrl ? process.env.ALPHA_SUMMARY_API_KEY?.trim() : undefined,
     };
   }
@@ -205,6 +207,7 @@ async function translateWithProvider(
   try {
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
@@ -243,7 +246,7 @@ async function translateWithProvider(
     unknown
   >;
   usage = payload?.usage;
-  const error = payload.error as Record<string, unknown> | undefined;
+  const error = (Array.isArray(payload) ? payload[0]?.error : payload.error) as Record<string, unknown> | undefined;
   const base = payload.base_resp as Record<string, unknown> | undefined;
   const code = String(base?.status_code ?? error?.code ?? "");
   const messageText = [base?.status_msg, error?.message, error?.type, code].join(" ");

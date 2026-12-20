@@ -72,6 +72,23 @@ try {
   assert.equal(calls[1].body.temperature, 0.2);
   assert.equal("reasoning_effort" in calls[1].body, false);
 
+  const google = { ...dedicated, ALPHA_SUMMARY_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+    ALPHA_SUMMARY_MODEL: "gemini-3.5-flash-lite", ALPHA_SUMMARY_API_KEY: "google-test" };
+  assert.deepEqual(getAlphaSummaryRequestProviders({ ...google, ALPHA_SUMMARY_BASE_URL: "" }), []);
+  calls = [];
+  assert.equal((await requestAiSummary({ prompt: "Test", env: google })).provider.id, "gemini");
+  assert.equal(calls[0].url, google.ALPHA_SUMMARY_BASE_URL + "chat/completions");
+  assert.ok(!("reasoning_effort" in calls[0].body));
+  const successfulFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    calls.push({ url });
+    return Response.json([{ error: { message: "Quota exceeded", code: 429 } }], { status: 429 });
+  };
+  await assert.rejects(requestAiSummary({ prompt: "Test", env: google }), /Quota exceeded/);
+  await assert.rejects(requestAiSummary({ prompt: "Test", env: google }), /temporarily blocked/);
+  assert.equal(calls.length, 2, "free-tier quota must not trigger a paid fallback");
+  globalThis.fetch = successfulFetch;
+
   // Shared-provider requests keep their existing parameters.
   resetAiProviderCircuitBreakers();
   calls = [];
