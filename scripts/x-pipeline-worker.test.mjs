@@ -26,7 +26,9 @@ const fixture = async ({ id, token }) => {
     return Response.json({ choices: [{ message: { content } }] });
   };
   const realSetInterval = globalThis.setInterval;
-  globalThis.setInterval = (fn, ms) => realSetInterval(fn, ms === 20_000 ? 20 : ms);
+  // Give the loopback client time to process pong and persist health under CI load.
+  // Keep the final 150 ms observation window inside one heartbeat period.
+  globalThis.setInterval = (fn, ms) => realSetInterval(fn, ms === 20_000 ? 250 : ms);
 
   // Keep the real ws client, only replace TLS transport with loopback HTTP.
   const { default: https } = await import("node:https");
