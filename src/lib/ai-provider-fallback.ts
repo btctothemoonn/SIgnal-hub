@@ -102,7 +102,7 @@ export async function runWithAiProviderFallback<T>({
   request: (provider: AiProviderConfig) => Promise<T>;
   now?: Date | number;
   cooldownMs?: number;
-  shouldFallback?: (error: unknown) => boolean;
+  shouldFallback?: (error: unknown, provider: AiProviderConfig) => boolean;
 }): Promise<{ value: T; provider: AiProviderConfig }> {
   const candidates = getAvailableAiProviders(providers, now);
   if (candidates.length === 0) {
@@ -121,7 +121,7 @@ export async function runWithAiProviderFallback<T>({
       return { value, provider };
     } catch (error) {
       lastError = error;
-      if (!shouldFallback(error)) {
+      if (!shouldFallback(error, provider)) {
         throw error;
       }
       blockedUntilByProvider.set(

@@ -685,6 +685,15 @@ try {
   assert.equal(calls[0].url, google.ALPHA_SUMMARY_BASE_URL + "chat/completions");
   assert.equal(calls[0].auth, "Bearer google-test");
   assert.ok(!("reasoning_effort" in calls[0].body));
+  calls.length = 0;
+  exhausted = "gemini-3.8-flash";
+  const routed = await generate({ ...google, GOOGLE_AI_FREE_ROUTING: "true", SIGNAL_HUB_RUNTIME_DIR: dir });
+  assert.equal(routed.status, "generated");
+  assert.equal(routed.model, "gemini-3.5-flash-lite");
+  assert.deepEqual(calls.map(c => c.body.model), ["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+  assert.ok(calls.every(c => c.auth === "Bearer google-test"));
+  exhausted = null;
+  resetAiProviderCircuitBreakers();
   for (const overrides of [
     { ALPHA_SUMMARY_BASE_URL: "https://example.test/v1" },
     { ALPHA_SUMMARY_MODEL: "" },

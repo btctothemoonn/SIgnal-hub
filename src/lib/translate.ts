@@ -1,3 +1,4 @@
+import { chatFetch, freeRouting, GOOGLE_MODELS, GoogleCapacityError } from "./google-free.ts";
 import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -107,6 +108,7 @@ function positiveInt(raw: string | undefined, fallback: number) {
 export function cleanTranslationText(text: string): string {
   let cleaned = text
     .trim()
+    .replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, "")
     .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "")
     .replace(/&lt;think&gt;[\s\S]*?(?:&lt;\/think&gt;|$)/gi, "")
     .trim();
@@ -173,14 +175,17 @@ function getMiniMaxTranslationModel() {
   );
 }
 
-export function getTranslationProvider() {
+export function getTranslationProvider(namespace = "x-pipeline") {
   const id = process.env.AI_TRANSLATION_PROVIDER?.trim().toLowerCase();
   if (id === "openai" || id === "gemini") {
     const baseUrl = id === "gemini" ? GEMINI_BASE_URL : OPENAI_BASE_URL;
     // Only reuse the homepage credential when it belongs to this exact endpoint.
     const summaryBase = process.env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
+    const googleModel = freeRouting(process.env, baseUrl)
+      ? (namespace === "telegram" || namespace === "telegram-pipeline" ? GOOGLE_MODELS.telegram : GOOGLE_MODELS.x)
+      : GOOGLE_MODELS.news;
     return {
-      id: id as "openai" | "gemini", baseUrl, model: id === "gemini" ? "gemini-3.1-flash-lite" : "gpt-5.4-mini",
+      id: id as "openai" | "gemini", baseUrl, model: id === "gemini" ? googleModel : "gpt-5.4-mini",
       apiKey: summaryBase === baseUrl ? process.env.ALPHA_SUMMARY_API_KEY?.trim() : undefined,
     };
   }
@@ -194,18 +199,24 @@ async function translateWithProvider(
   provider: ReturnType<typeof getTranslationProvider>,
   text: string,
   targetLanguage: string,
+  outcome: { failure?: string },
+  deadline: number,
 ): Promise<TranslationNote | null> {
   const { id, apiKey, baseUrl, model } = provider;
   if (!apiKey) return null;
   const maxTokens = positiveInt(process.env.AI_TRANSLATION_MAX_TOKENS, 2048);
   const cooldownKey = createHash("sha256").update(JSON.stringify([baseUrl, apiKey])).digest("hex");
-  if (translationCooldown(cooldownKey) > Date.now()) return null;
+  const routed = id === "gemini" && freeRouting(process.env, baseUrl);
+  const gemma = routed && model.startsWith("gemma-");
+  if (!routed && translationCooldown(cooldownKey) > Date.now()) return null;
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return null;
   let ok = false;
   let failure = "network";
   const started = performance.now();
   let usage: unknown;
   try {
-  const response = await fetch(`${baseUrl}/chat/completions`, {
+  const response = await chatFetch(process.env, baseUrl, {
     method: "POST",
     redirect: "error",
     headers: {
@@ -229,6 +240,7 @@ async function translateWithProvider(
         ? { max_completion_tokens: maxTokens, reasoning_effort: "none" }
         : {
             temperature: 0.1,
+            ...(gemma ? { reasoning_effort: "none" } : {}),
             max_tokens: maxTokens,
             // MiniMax-M3 can otherwise spend the whole budget on reasoning.
             ...(/^minimax/i.test(model) && process.env.AI_TRANSLATION_THINKING?.trim().toLowerCase() !== "enabled"
@@ -236,9 +248,7 @@ async function translateWithProvider(
               : {}),
           }),
     }),
-    signal: AbortSignal.timeout(
-      positiveInt(process.env.AI_TRANSLATION_TIMEOUT_MS, 45_000),
-    ),
+    signal: AbortSignal.timeout(gemma ? Math.min(remaining, 15_000) : remaining),
   });
 
   const payload = (await response.json().catch(() => ({}))) as Record<
@@ -257,7 +267,7 @@ async function translateWithProvider(
     failure = quota ? "quota" : rateLimit ? "rate_limit" :
       [401, 403].includes(response.status) ? "auth" :
       response.status >= 500 ? "upstream" : "provider_error";
-    if (quota || rateLimit) {
+    if (!routed && (quota || rateLimit)) {
       const retryAfter = response.headers.get("retry-after");
       const delay = retryAfter && /^\d+$/.test(retryAfter)
         ? Number(retryAfter) * 1000
@@ -295,12 +305,13 @@ async function translateWithProvider(
   ok = true;
   return note;
   } catch (error) {
+    if (error instanceof GoogleCapacityError) failure = "capacity";
     if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) failure = "timeout";
     return null;
   } finally {
-    if (!ok) console.warn(JSON.stringify({ event: `${id}_translation_failure`, model, failure }));
-    if (ok || TEXT_FAILURES.has(failure)) recordTextOutcome(textFailureKey(text, targetLanguage), ok ? null : failure);
-    try {
+    if (!ok) outcome.failure = failure;
+    if (!ok && failure !== "capacity") console.warn(JSON.stringify({ event: `${id}_translation_failure`, model, failure }));
+    if (failure !== "capacity") try {
       recordAiProviderAttempt({ providerId: id, model, ok, usage,
         durationMs: Math.round(performance.now() - started) });
     } catch {
@@ -327,7 +338,7 @@ export async function translateText(
 
   const targetLanguage = options?.targetLanguage?.trim() || "zh-CN";
   const cacheNamespace = options?.cacheNamespace?.trim() || "default";
-  const provider = getTranslationProvider();
+  const provider = getTranslationProvider(cacheNamespace);
   const cacheKey = `${provider.id}:${provider.model}:${cacheNamespace}:${targetLanguage}:${text}`;
   const cached = translationCache.get(cacheKey);
 
@@ -346,7 +357,19 @@ export async function translateText(
 
   const request = (async (): Promise<TranslationNote | null> => {
     try {
-      const result = await translateWithProvider(provider, text, targetLanguage).catch(() => null);
+      const deadline = Date.now() + positiveInt(process.env.AI_TRANSLATION_TIMEOUT_MS, 45_000);
+      const outcome: { failure?: string } = {};
+      let result = await translateWithProvider(provider, text, targetLanguage, outcome, deadline);
+      // Only the last attempt determines per-text backoff. A failed Gemma attempt
+      // must not suppress a usable Flash-Lite translation.
+      if (!result && provider.id === "gemini" && provider.apiKey && provider.model.startsWith("gemma-") &&
+          outcome.failure && outcome.failure !== "auth") {
+        result = await translateWithProvider({ ...provider, model: GOOGLE_MODELS.news },
+          text, targetLanguage, outcome, deadline);
+      }
+      if (result || (outcome.failure && TEXT_FAILURES.has(outcome.failure))) {
+        recordTextOutcome(textFailureKey(text, targetLanguage), result ? null : outcome.failure!);
+      }
       translationCache.delete(cacheKey);
       translationCache.set(cacheKey, { result, expiresAt: result ? Infinity : Date.now() + 5 * 60_000 });
       if (translationCache.size > 5000) {

@@ -1,3 +1,4 @@
+import { chatFetch, freeRouting, GOOGLE_MODELS } from "./google-free.ts";
 import { GEMINI_BASE_URL, isDedicatedAiEndpoint } from "./dedicated-ai.ts";
 import { getEqnMarketClient } from "./eqn-news-market.ts";
 import type { getEqnNewsStore } from "./eqn-news-store.ts";
@@ -41,23 +42,23 @@ export async function analyzeNewsPairs(store: ReturnType<typeof getEqnNewsStore>
       (row.channels.includes("major") && /USDT\].*%/.test(row.title)))));
   if (!item) return null;
   try {
-    const response = await (runtime.fetch ?? fetch)(`${baseUrl}/chat/completions`, {
+    const response = await chatFetch(env, baseUrl, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
         response_format: { type: "json_object" },
         ...(gemini
-          ? { model: "gemini-3.5-flash-lite", max_tokens: 1024 }
+          ? { model: freeRouting(env, baseUrl) ? GOOGLE_MODELS.news : GOOGLE_MODELS.summary, max_tokens: 1024 }
           : { model, max_completion_tokens: 1024, reasoning_effort: env.ALPHA_SUMMARY_REASONING_EFFORT?.trim() || undefined }),
         messages: [{ role: "system", content: prompt }, { role: "user", content: JSON.stringify({
           title: item.title.slice(0, 600), original: item.original === item.title ? undefined : item.original.slice(0, 1600),
           existing: item.coins.map(c => c.symbol),
         }) }],
       }),
-    });
+    }, runtime.fetch);
     if (!response.ok) {
-      const pause = (gemini && response.status === 429) || [401, 402, 403].includes(response.status);
-      const retryAfterMs = pause ? 900000 : 30000;
+      const pause = (gemini && !freeRouting(env, baseUrl) && response.status === 429) || [401, 402, 403].includes(response.status);
+      const retryAfterMs = pause ? 900000 : response.status === 429 ? 60000 : 30000;
       throw Object.assign(new Error("News AI unavailable"), { status: response.status, retryAfterMs });
     }
     const choice = (await response.json()).choices?.[0];

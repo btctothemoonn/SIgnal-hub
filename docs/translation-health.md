@@ -6,7 +6,23 @@
 
 在 VPS 的 `.env.local` 中配置 `ALPHA_SUMMARY_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`、`ALPHA_SUMMARY_MODEL=gemini-3.5-flash-lite`、`ALPHA_SUMMARY_API_KEY` 和 `AI_TRANSLATION_PROVIDER=gemini`。请使用 AI Studio 中显示为 Free Tier 的项目。Google 可能使用免费层输入和输出改进产品。
 
-X 和 Telegram 翻译使用 `gemini-3.1-flash-lite`，失败事件为 `gemini_translation_failure`。首页总结和每日简报使用配置的 Gemini 模型，新闻币种识别使用 `gemini-3.5-flash-lite`。这些请求在额度耗尽时不转给其他提供商。修改后重启运行中的 monitor985、x-pipeline、telegram、alpha-summary、daily-brief 和 web，或随正式发布生效。
+未开启分流时，X 和 Telegram 翻译使用 `gemini-3.1-flash-lite`，失败事件为 `gemini_translation_failure`。首页总结和每日简报使用配置的 Gemini 模型，新闻币种识别使用 `gemini-3.5-flash-lite`。这些请求在额度耗尽时不转给其他提供商。修改后重启运行中的 monitor985、x-pipeline、telegram、alpha-summary、daily-brief 和 web，或随正式发布生效。
+
+### 按任务分配模型
+
+设置 `GOOGLE_AI_FREE_ROUTING=true` 开启分流。该开关只用于上面的 Google 地址和免费项目。它不改变 Google 项目的计费设置。关闭开关并重启相应服务可恢复原分配。
+
+| 任务 | 模型 | 本地每分钟请求 | 每分钟输入 token | 每日请求 |
+| --- | --- | ---: | ---: | ---: |
+| X 翻译 | gemma-4-31b-it | 24 | 15,000 | 13,800 |
+| Telegram 翻译 | gemma-4-26b-a4b-it | 24 | 15,000 | 13,800 |
+| 新闻币种识别、翻译备用 | gemini-3.1-flash-lite | 12 | 240,000 | 480 |
+| 首页总结、简报备用 | gemini-3.5-flash-lite | 12 | 240,000 | 480 |
+| 每日简报 | gemini-3.8-flash | 4 | 240,000 | 18 |
+
+同一服务器的各进程通过运行目录的 `google-free.sqlite` 按模型错开请求。仅统计启用后经过本应用的调用，无法统计其他客户端。请求前以字节数保守预留输入额度，成功后按服务商返回的输入 token 修正。每日按美国太平洋时间零点重置。Google 的实际限额以项目控制台为准。
+
+翻译主模型最多等 15 秒，超时、繁忙、输出不可用或达到限额时尝试 3.1 Flash-Lite。简报主模型最多等 100 秒，失败时尝试 3.5 Flash-Lite。鉴权失败不会轮换模型。普通请求排队最多 12 秒，长文本总结和简报最多 65 秒，均受各自请求超时约束。某一模型的限流不会暂停其他模型。翻译失败日志按单次模型调用记录，最终补译结果见各 worker 的补译统计。
 
 ## 临时切到 OpenAI
 

@@ -1,3 +1,4 @@
+import { chatFetch, freeRouting, GOOGLE_MODELS } from "./google-free.ts";
 import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { captureArchiveChanges } from "./backtest-archive.ts";
 import { createHash } from "node:crypto";
@@ -1443,7 +1444,12 @@ function getDailyBriefProviders(env: EnvLike) {
       (baseUrl && baseUrl !== OPENAI_BASE_URL && baseUrl !== GEMINI_BASE_URL)) {
     return getAlphaSummaryProviderCandidates(env);
   }
-  return getAlphaSummaryRequestProviders(env);
+  const providers = getAlphaSummaryRequestProviders(env);
+  const primary = providers[0];
+  if (primary && freeRouting(env, primary.baseUrl)) {
+    return [GOOGLE_MODELS.brief, GOOGLE_MODELS.summary].map(model => ({ ...primary, model }));
+  }
+  return providers;
 }
 
 async function requestDailyBrief({
@@ -1455,7 +1461,9 @@ async function requestDailyBrief({
   provider: AiProviderConfig;
   env: EnvLike;
 }) {
-  const response = await fetch(`${provider.baseUrl}/chat/completions`, {
+  const preferred = freeRouting(env, provider.baseUrl) && provider.model === GOOGLE_MODELS.brief;
+  const timeout = positiveInt(env.DAILY_BRIEF_AI_TIMEOUT_MS || env.AI_SUMMARY_TIMEOUT_MS, DEFAULT_AI_TIMEOUT_MS);
+  const response = await chatFetch(env, provider.baseUrl, {
     method: "POST",
     redirect: "error",
     headers: {
@@ -1472,18 +1480,13 @@ async function requestDailyBrief({
         },
         { role: "user", content: prompt },
       ],
-      ...getSummarySamplingOptions(provider, env),
+      ...(preferred ? { reasoning_effort: "low" } : getSummarySamplingOptions(provider, env)),
       ...(isMiniMaxBaseUrl(provider.baseUrl)
         ? {}
         : { response_format: { type: "json_object" } }),
     }),
-    signal: AbortSignal.timeout(
-      positiveInt(
-        env.DAILY_BRIEF_AI_TIMEOUT_MS || env.AI_SUMMARY_TIMEOUT_MS,
-        DEFAULT_AI_TIMEOUT_MS,
-      ),
-    ),
-  });
+    signal: AbortSignal.timeout(preferred ? Math.min(timeout, 100_000) : timeout),
+  }, fetch, 65_000);
 
   const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   const responseError = aiChatResponseError(payload, response.status, "Daily brief AI");
@@ -1521,10 +1524,13 @@ async function runDailyBriefAi({
   const providers = getDailyBriefProviders(env);
   const result = await runWithAiProviderFallback({
     providers,
-    cooldownMs: positiveInt(
-      env.AI_SUMMARY_PROVIDER_COOLDOWN_MS,
-      6 * 60 * 60 * 1000,
-    ),
+    ...(providers[0] && freeRouting(env, providers[0].baseUrl)
+      ? {
+          cooldownMs: 60_000,
+          shouldFallback: (error: unknown, provider: AiProviderConfig) =>
+            provider.model === GOOGLE_MODELS.brief && !/HTTP (401|403)/.test(String(error)),
+        }
+      : { cooldownMs: positiveInt(env.AI_SUMMARY_PROVIDER_COOLDOWN_MS, 6 * 60 * 60 * 1000) }),
     request: async (provider) =>
       requestBrief
         ? (

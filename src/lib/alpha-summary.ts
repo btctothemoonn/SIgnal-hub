@@ -1,3 +1,4 @@
+import { chatFetch, freeRouting } from "./google-free.ts";
 import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -1197,7 +1198,8 @@ export async function requestAiSummary({
   };
   const result = await runWithAiProviderFallback({
     providers: getAlphaSummaryRequestProviders(env),
-    cooldownMs: positiveInt(env.AI_SUMMARY_PROVIDER_COOLDOWN_MS, 6 * 60 * 60 * 1000),
+    cooldownMs: freeRouting(env, env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "") ?? "")
+      ? 60_000 : positiveInt(env.AI_SUMMARY_PROVIDER_COOLDOWN_MS, 6 * 60 * 60 * 1000),
     request: async (provider) => {
       const useMiniMaxM3FastMode = provider.model === "MiniMax-M3" &&
         ["api.minimax.io", "api.minimaxi.com"].includes(new URL(provider.baseUrl).hostname);
@@ -1214,7 +1216,7 @@ export async function requestAiSummary({
       let response: Response;
       let payload: Record<string, unknown>;
       try {
-        response = await fetch(`${provider.baseUrl}/chat/completions`, {
+        response = await chatFetch(env, provider.baseUrl, {
           method: "POST",
           redirect: "error",
           headers: {
@@ -1236,7 +1238,7 @@ export async function requestAiSummary({
               : { response_format: { type: "json_object" } }),
           }),
           signal: requestSignal,
-        });
+        }, fetch, 65_000);
         payload = (await response.json().catch((error: unknown) => {
           // A partial response that timed out is not malformed model output.
           if (requestSignal.aborted || (error instanceof Error && error.name === "TimeoutError")) throw error;
@@ -1251,6 +1253,7 @@ export async function requestAiSummary({
       if (providerError) {
         // One same-provider retry per generation; it does not use up the JSON-repair attempt.
         if (
+          !freeRouting(env, provider.baseUrl) &&
           !transientRetryUsed &&
           isTransientSummaryHttpError(response.status, providerError) &&
           deadlineAt - Date.now() > transientRetryDelayMs + MIN_TRANSIENT_RETRY_WINDOW_MS
