@@ -1,3 +1,4 @@
+import { chatFetch } from "./google-free.ts";
 import { captureArchiveChanges } from "./backtest-archive.ts";
 import { PROBE_ATTRIBUTION_VERSION } from "./altcoin-probe-types.ts";
 // 山寨尽调 worker: open a case when the runner board flags a coin (主升中 / 庄撤退) or it gains ≥ 40% in 24h, then
@@ -61,7 +62,7 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     const { verdictEvidence, ...card } = saved;
     // A pre-upgrade cached explanation can be read before either worker runs.
     // Drop its digest too, so the next cycle retries with clean structured evidence.
-    if (card.dispersals && card.verdictSource === "minimax" && !validDispersalText(card.dispersals, card)) {
+    if (card.dispersals && card.verdictSource !== "rule" && !validDispersalText(card.dispersals, card)) {
       return { card: dispersalRule(card, card.dispersals) };
     }
     return { card, verdictEvidence };
@@ -220,7 +221,7 @@ async function buildCard(row: CaseRow, ctx: {
   if (!(price > 0)) return null;
   const tokenCloses = closes.map(([t, p]) => [t, p / factor] as [number, number]);
   const positioning = await binancePositioning(row.perp, ctx.fetchImpl);
-  const needsEvidence = row.card?.verdictSource === "minimax" || getAlphaSummaryProviderCandidates(ctx.env).length > 0;
+  const needsEvidence = (row.card && row.card.verdictSource !== "rule") || getAlphaSummaryProviderCandidates(ctx.env).length > 0;
   let best: { card: ProbeCase; evidence?: string } | null = null;
   for (const { chain, address } of contracts) {
     const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers, ctx.env);
@@ -255,11 +256,11 @@ async function buildCard(row: CaseRow, ctx: {
   const { card, evidence: verdictEvidence } = best;
   if (!verdictEvidence) return card;
   const previous = row.card;
-  if (previous?.verdictSource === "minimax" && row.verdictEvidence === verdictEvidence) {
-    return { ...card, verdict: previous.verdict, why: previous.why, next: previous.next, verdictSource: "minimax", verdictEvidence };
+  if (previous && previous.verdictSource !== "rule" && row.verdictEvidence === verdictEvidence) {
+    return { ...card, verdict: previous.verdict, why: previous.why, next: previous.next, verdictSource: previous.verdictSource, verdictEvidence };
   }
   const explained = await aiRewrite(card, ctx.env, ctx.fetchImpl);
-  return explained.verdictSource === "minimax" ? { ...explained, verdictEvidence } : card;
+  return explained.verdictSource !== "rule" ? { ...explained, verdictEvidence } : card;
 }
 
 /** Across chains: a pushable card first, then non-大额转入, then verified over 待核实-only, then the bigger amount. */
@@ -297,7 +298,7 @@ function modelEvidence(card: ProbeCase, trace: TraceResult) {
   return hash.digest("hex");
 }
 
-/** MiniMax rewrites verdict / why / next from the card's own facts; on any failure the rule text stays. */
+/** The configured model rewrites verdict / why / next from the card's own facts; on any failure the rule text stays. */
 export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchLike): Promise<ProbeCase> {
   // Internal-sweep and 待核实-only cards keep their rule text: no model call.
   if (!canRewrite(card)) return card;
@@ -313,14 +314,15 @@ export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchL
     JSON.stringify(facts),
   ].join("\n");
   try {
-    const { value } = await runWithAiProviderFallback({
+    const { value, provider: used } = await runWithAiProviderFallback({
       providers,
       request: async (provider) => {
-        const res = await fetchImpl(`${provider.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
-          method: "POST", headers: { Authorization: `Bearer ${provider.apiKey}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ model: provider.model, temperature: 0.2, messages: [{ role: "user", content: prompt }] }),
+        const res = await chatFetch(env, provider.baseUrl.replace(/\/+$/, ""), {
+          method: "POST", redirect: "error", headers: { Authorization: `Bearer ${provider.apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ model: provider.model, temperature: 0.2,
+            ...(provider.id === "gemini" ? { response_format: { type: "json_object" } } : {}), messages: [{ role: "user", content: prompt }] }),
           signal: AbortSignal.timeout(45_000),
-        });
+        }, fetchImpl);
         const payload = await res.json().catch(() => ({})) as { choices?: { message?: { content?: string } }[] };
         if (!res.ok) throw new Error(`altcoin probe AI HTTP ${res.status}`);
         return parseAi(payload.choices?.[0]?.message?.content ?? "");
@@ -328,7 +330,7 @@ export async function aiRewrite(card: ProbeCase, env: EnvLike, fetchImpl: FetchL
     });
     if (card.dispersals && !validDispersalText(card.dispersals, value)) return card;
     if (card.tag === "提币新地址" && /囤币|新地址/.test(JSON.stringify(value))) return card;
-    return { ...card, verdict: value.verdict, why: value.why, next: value.next, verdictSource: "minimax" };
+    return { ...card, verdict: value.verdict, why: value.why, next: value.next, verdictSource: used.id === "gemini" ? "gemini" : "minimax" };
   } catch { return card; }
 }
 
@@ -347,7 +349,7 @@ export function buildProbePush(card: ProbeCase, nowMs: number): PushEvent {
   // Use this scan's structured amounts. The detail and model text can both mention pending transfers.
   const lines = card.pending
     ? [card.headline, card.stats?.[0]?.sub, `另有 ${wan(card.pending.amount)}枚待核实（${card.pending.reasons.join("、")}），未计入上面的金额`]
-    : [card.headline, card.verdictSource === "minimax" ? card.detail : card.verdict];
+    : [card.headline, card.verdictSource !== "rule" ? card.detail : card.verdict];
   return {
     id, source: "signals", episodeId: id,
     stage: "altcoin_probe", priority: 1, title: `${card.symbol} 尽调：${card.tag}`,

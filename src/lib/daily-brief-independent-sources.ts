@@ -113,6 +113,7 @@ function isFresh(isoTime: string, now: Date, lookbackHours: number) {
 }
 
 function miniMaxSearchApiKey(env: EnvLike) {
+  if (env.AI_SUMMARY_PROVIDER?.trim().toLowerCase() === "gemini") return "";
   return [
     env.MINIMAX_WEB_SEARCH_API_KEY,
     env.MINIMAX_API_KEY,

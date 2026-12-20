@@ -1,4 +1,4 @@
-import { chatFetch, freeRouting } from "./google-free.ts";
+import { chatFetch, freeRouting, GOOGLE_MODELS } from "./google-free.ts";
 import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -681,6 +681,15 @@ function getAiProviderId(baseUrl: string) {
 export function getAlphaSummaryProviderCandidates(
   env: EnvLike = process.env,
 ): AiProviderConfig[] {
+  // Free shared jobs use only the dedicated Google credential. Never reuse a
+  // MiniMax key at a Google endpoint, even during a partial configuration change.
+  if (env.AI_SUMMARY_PROVIDER?.trim().toLowerCase() === "gemini") {
+    const baseUrl = env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "") ?? "";
+    const apiKey = env.ALPHA_SUMMARY_API_KEY?.trim();
+    return apiKey && freeRouting(env, baseUrl)
+      ? [{ id: "gemini", baseUrl, apiKey, model: GOOGLE_MODELS.summary }]
+      : [];
+  }
   const baseUrl = getAlphaSummaryBaseUrl(env);
   const primary: AiProviderConfig = {
     id: getAiProviderId(baseUrl),

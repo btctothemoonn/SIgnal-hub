@@ -89,7 +89,7 @@ function pause(env: Env, model: string, ms: number, day?: string) {
 }
 
 export async function chatFetch(env: Env, baseUrl: string, init: RequestInit & { body: string },
-  send: typeof fetch = fetch, maxWaitMs = 12_000) {
+  send: (url: string, init?: RequestInit) => Promise<Response> = fetch, maxWaitMs = 12_000) {
   const url = baseUrl + "/chat/completions";
   if (!freeRouting(env, baseUrl)) return send(url, init);
   const { model } = JSON.parse(init.body) as { model: string };

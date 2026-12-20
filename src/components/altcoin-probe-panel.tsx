@@ -969,7 +969,7 @@ function UnifiedDetailPanel({
             />
           </span>
         </div>
-        {probeCase?.verdictSource === "minimax" ? (
+        {probeCase?.verdictSource === "minimax" || probeCase?.verdictSource === "gemini" ? (
           <span
             data-ai-verdict="true"
             className="shrink-0 rounded-full bg-accent-soft px-2 py-0.5 text-[10.5px] font-semibold text-accent"

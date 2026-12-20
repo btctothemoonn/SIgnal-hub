@@ -999,7 +999,7 @@ function buildProbeCaseStatusPills(
       tone: "muted",
     });
   }
-  if (c.verdictSource === "minimax") {
+  if (c.verdictSource === "minimax" || c.verdictSource === "gemini") {
     pills.push({ label: "AI 判断", tone: "accent" });
   }
   return pills;

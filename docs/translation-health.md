@@ -24,6 +24,10 @@
 
 翻译主模型最多等 15 秒，超时、繁忙、输出不可用或达到限额时尝试 3.1 Flash-Lite。简报主模型最多等 100 秒，失败时尝试 3.5 Flash-Lite。鉴权失败不会轮换模型。普通请求排队最多 12 秒，长文本总结和简报最多 65 秒，均受各自请求超时约束。某一模型的限流不会暂停其他模型。翻译失败日志按单次模型调用记录，最终补译结果见各 worker 的补译统计。
 
+### 暂停 MiniMax
+
+生产设置 `AI_SUMMARY_PROVIDER=gemini`、`GOOGLE_AI_FREE_ROUTING=true`、`AI_TRANSLATION_PROVIDER=gemini` 和 `DAILY_BRIEF_MINIMAX_SEARCH_ENABLED=false`。移除生效环境中的 MiniMax、共享模型和付费回退密钥。盘中新闻筛选、市场告警、机会解释和链上异动解读共用首页 Gemini 3.5 Flash-Lite 的限额。缺少 Google 专用密钥、地址不匹配或关闭免费分流时，共享任务停止调用。独立新闻源保留，RSS 不可用时也不请求 MiniMax 搜索。应用开关不会变更服务商的订阅和续费设置。
+
 ## 临时切到 OpenAI
 
 在 VPS 的 `.env.local` 设置 `AI_TRANSLATION_PROVIDER=openai`，仅切换 X 和 Telegram 翻译。模型固定为 `gpt-5.4-mini`，复用首页的 `ALPHA_SUMMARY_API_KEY`，要求 `ALPHA_SUMMARY_BASE_URL=https://api.openai.com/v1`。地址不匹配或缺少密钥时停止翻译，不跨服务商回退。保留已有的 MiniMax 配置，删除开关即可恢复。变更后重启 monitor985、x-pipeline、telegram 和 web 服务，或随正式版本发布生效。

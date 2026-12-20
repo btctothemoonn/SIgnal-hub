@@ -1,3 +1,4 @@
+import { GEMINI_BASE_URL } from "./dedicated-ai";
 import { isAdminAuthConfigured } from "./admin-auth";
 import { getAlphaSummaryProviderCandidates } from "./alpha-summary";
 
@@ -10,6 +11,10 @@ export type SettingsConfigurationStatus = {
 };
 
 function hasTranslationCredentials(env: SettingsEnvironment): boolean {
+  if (env.AI_TRANSLATION_PROVIDER?.trim().toLowerCase() === "gemini") {
+    return env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "") === GEMINI_BASE_URL &&
+      Boolean(env.ALPHA_SUMMARY_API_KEY?.trim());
+  }
   if (env.AI_TRANSLATION_API_KEY?.trim() || env.MINIMAX_API_KEY?.trim()) {
     return true;
   }

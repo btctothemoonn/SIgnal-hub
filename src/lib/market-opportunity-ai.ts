@@ -1,3 +1,4 @@
+import { chatFetch } from "./google-free.ts";
 import {
   getAlphaSummaryProviderCandidates,
   isMiniMaxBaseUrl,
@@ -132,6 +133,7 @@ function parseItems(
 async function generate(input: {
   decisions: MarketOpportunityDecision[];
   providers: AiProviderConfig[];
+  env: Record<string, string | undefined>;
   fetchImpl: FetchLike;
   now: Date;
 }): Promise<MarketOpportunityAiResult> {
@@ -172,11 +174,12 @@ async function generate(input: {
   try {
     const generated = await runWithAiProviderFallback({
       providers: input.providers,
+      cooldownMs: input.providers[0]?.id === "gemini" ? 60_000 : undefined,
       request: async (provider) => {
-        const response = await input.fetchImpl(
-          `${provider.baseUrl.replace(/\/+$/, "")}/chat/completions`,
+        const response = await chatFetch(
+          input.env, provider.baseUrl.replace(/\/+$/, ""),
           {
-            method: "POST",
+            method: "POST", redirect: "error",
             headers: {
               Authorization: `Bearer ${provider.apiKey}`,
               "Content-Type": "application/json",
@@ -196,7 +199,7 @@ async function generate(input: {
                 : { response_format: { type: "json_object" } }),
             }),
             signal: AbortSignal.timeout(45_000),
-          },
+          }, input.fetchImpl,
         );
         const payload = (await response.json().catch(() => ({}))) as Record<
           string,
@@ -259,6 +262,7 @@ export function explainMarketOpportunities(input: {
   const request = generate({
     decisions: input.decisions,
     providers: input.providers ?? getAlphaSummaryProviderCandidates(input.env),
+    env: input.env ?? process.env,
     fetchImpl: input.fetchImpl ?? fetch,
     now: input.now ?? new Date(),
   }).finally(() => {

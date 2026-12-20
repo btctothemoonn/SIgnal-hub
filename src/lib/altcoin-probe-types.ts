@@ -102,8 +102,8 @@ export type ProbeCase = {
   derivatives: { oiChange24hPct: number | null; retailLongShort: number | null; topLongShort: number | null; hlPosition: string | null };
   why: string[];          // 「为什么说…」 3 lines, may contain **bold**
   next: string[];         // 「接下来看」 3 lines
-  verdict: string;        // one-sentence judgement (MiniMax, or rule template)
-  verdictSource: "minimax" | "rule";
+  verdict: string;        // one-sentence judgement (AI or rule template)
+  verdictSource: "minimax" | "gemini" | "rule";
   priceSeries: [number, number][];       // 1h closes [ms, price] over the case window
   markers: { atMs: number; amount: number; text: string }[]; // bubbles on the price line
   sources: string[];

@@ -9,7 +9,7 @@
 - **X 信号流**：生产由 Linux VPS 自有读者（`signal-hub-x-owned-reader`）与 985（`signal-hub-monitor985`）采集，按推文 ID 合并并保留首采来源。6551 实时推送已关闭（`X_6551_WS_ENABLED=false`，`signal-hub-x-pipeline` 已停用）。6551 令牌暂留给新增作者回补等普通接口，剩余积分用完后下线。`TWITTER_CONNECTOR_ENABLED` 和 `X_HYBRID_ENABLED` 关闭。作者覆盖以生产库和 `/api/x/coverage` 为准。
 - **自有读者间隔**：未设置 `X_OWNED_READER_INTERVAL_MS` 时默认 10 分钟，代码下限 5 分钟；生产环境设为 `960000`（16 分钟），并开启 `X_OWNED_READER_ACTIVITY_TIERS=true`。回复补采仅使用主帖之后的剩余请求预算。
 - **Telegram**：MTProto 用户会话加独立 worker（`signal-hub-telegram`）。
-- **AI 模型**：共享 AI（`AI_SUMMARY_*`：盘中巡检、新闻推送、财报、告警等）只用 MiniMax-M3；首页信号总结可经 `ALPHA_SUMMARY_*` 单独指定模型。Google AI Studio 免费层的接入见 docs/translation-health.md，Gemini 额度耗尽不切换其他服务商。
+- **AI 模型**：共享 AI 使用 `AI_SUMMARY_PROVIDER=gemini`，与首页总结复用 Google 项目的密钥和限额。Google AI Studio 免费层的接入见 docs/translation-health.md，Gemini 额度耗尽不切换其他服务商。
 - **每日简报**：`/intel` 使用独立新闻源（`signal-hub-daily-brief`），不复制 Signal 信息流。手动和定时生成默认复用首页 `ALPHA_SUMMARY_*` 的 OpenAI 或 Gemini 配置。设置 `DAILY_BRIEF_PROVIDER=shared` 可单独切回，修改后重启 Web 和简报服务。
 - **美股看板**：STOCKS 投研页已于 2026-12-08 下线，美股看 `/alerts/equities`。网站的企业微信同步与抖音采集也已下线（独立 Mac 企微项目不受影响）。
 - **Web Push**：生产开启 `WEB_PUSH_ENABLED=true`（`signal-hub-web-push`），使用固定 VAPID。
