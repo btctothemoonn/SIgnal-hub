@@ -181,18 +181,36 @@ export function getTranslationProvider(namespace = "x-pipeline") {
     const baseUrl = id === "gemini" ? GEMINI_BASE_URL : OPENAI_BASE_URL;
     // Only reuse the homepage credential when it belongs to this exact endpoint.
     const summaryBase = process.env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
-    const googleModel = freeRouting(process.env, baseUrl)
-      ? (namespace === "telegram" || namespace === "telegram-pipeline" ? GOOGLE_MODELS.telegram : GOOGLE_MODELS.x)
-      : GOOGLE_MODELS.news;
+    // With free routing, 3.1 Flash-Lite translates first (it leaves a daily share to
+    // news coin identification); the Gemma models, each with its own daily budget,
+    // are fallbacks. The pipeline's own Gemma model is tried before the other one.
+    const telegram = namespace === "telegram" || namespace === "telegram-pipeline";
+    const fallbacks: string[] = id === "gemini" && freeRouting(process.env, baseUrl)
+      ? (telegram ? [GOOGLE_MODELS.telegram, GOOGLE_MODELS.x] : [GOOGLE_MODELS.x, GOOGLE_MODELS.telegram])
+      : [];
     return {
-      id: id as "openai" | "gemini", baseUrl, model: id === "gemini" ? googleModel : "gpt-5.4-mini",
+      id: id as "openai" | "gemini", baseUrl, model: id === "gemini" ? GOOGLE_MODELS.news : "gpt-5.4-mini",
       apiKey: summaryBase === baseUrl ? process.env.ALPHA_SUMMARY_API_KEY?.trim() : undefined,
+      fallbacks,
     };
   }
   return {
     id: "minimax" as const, baseUrl: getMiniMaxTranslationBaseUrl(),
     model: getMiniMaxTranslationModel(), apiKey: getMiniMaxTranslationApiKey(),
+    fallbacks: [] as string[],
   };
+}
+
+// One log line per pause, daily stop or reserved share per process, not per text.
+const loggedSkips = new Map<string, string>();
+function logCapacitySkip(model: string, error: GoogleCapacityError) {
+  const bucket = ["busy", "too_large", "unknown_model"].includes(error.reason)
+    ? String(Math.floor(Date.now() / 60_000)) : String(error.until);
+  const key = `${error.reason}:${bucket}`;
+  if (loggedSkips.get(model) === key) return;
+  loggedSkips.set(model, key);
+  console.warn(JSON.stringify({ event: "gemini_translation_skip", model, reason: error.reason,
+    until: new Date(error.until).toISOString() }));
 }
 
 async function translateWithProvider(
@@ -249,7 +267,7 @@ async function translateWithProvider(
           }),
     }),
     signal: AbortSignal.timeout(gemma ? Math.min(remaining, 15_000) : remaining),
-  });
+  }, fetch, 12_000, { purpose: "translation" });
 
   const payload = (await response.json().catch(() => ({}))) as Record<
     string,
@@ -305,7 +323,10 @@ async function translateWithProvider(
   ok = true;
   return note;
   } catch (error) {
-    if (error instanceof GoogleCapacityError) failure = "capacity";
+    if (error instanceof GoogleCapacityError) {
+      failure = "capacity";
+      logCapacitySkip(model, error);
+    }
     if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) failure = "timeout";
     return null;
   } finally {
@@ -360,12 +381,11 @@ export async function translateText(
       const deadline = Date.now() + positiveInt(process.env.AI_TRANSLATION_TIMEOUT_MS, 45_000);
       const outcome: { failure?: string } = {};
       let result = await translateWithProvider(provider, text, targetLanguage, outcome, deadline);
-      // Only the last attempt determines per-text backoff. A failed Gemma attempt
-      // must not suppress a usable Flash-Lite translation.
-      if (!result && provider.id === "gemini" && provider.apiKey && provider.model.startsWith("gemma-") &&
-          outcome.failure && outcome.failure !== "auth") {
-        result = await translateWithProvider({ ...provider, model: GOOGLE_MODELS.news },
-          text, targetLanguage, outcome, deadline);
+      // Only the last attempt determines per-text backoff. A failed or skipped model
+      // must not suppress a usable translation from the next free model.
+      for (const model of provider.fallbacks) {
+        if (result || !provider.apiKey || !outcome.failure || outcome.failure === "auth") break;
+        result = await translateWithProvider({ ...provider, model }, text, targetLanguage, outcome, deadline);
       }
       if (result || (outcome.failure && TEXT_FAILURES.has(outcome.failure))) {
         recordTextOutcome(textFailureKey(text, targetLanguage), result ? null : outcome.failure!);

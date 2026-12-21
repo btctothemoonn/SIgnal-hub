@@ -3,9 +3,12 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { GEMINI_BASE_URL } from "./dedicated-ai.ts";
-import { chatFetch, reserveGoogleCall, GOOGLE_MODELS as models, GoogleCapacityError } from "./google-free.ts";
-import { translateText, isTranslationDeferred } from "./translate.ts";
+import {
+  chatFetch, estimateTokens, nextPacificMidnight, reserveGoogleCall, GOOGLE_MODELS as models, GoogleCapacityError,
+} from "./google-free.ts";
+import { getTranslationProvider, translateText, isTranslationDeferred } from "./translate.ts";
 import { analyzeNewsPairs } from "./eqn-news-ai.ts";
 
 const root = mkdtempSync(join(tmpdir(), "google-free-"));
@@ -14,19 +17,134 @@ const env = { SIGNAL_HUB_RUNTIME_DIR: root, GOOGLE_AI_FREE_ROUTING: "true",
   ALPHA_SUMMARY_MODEL: models.summary, AI_TRANSLATION_PROVIDER: "gemini" };
 const originalEnv = process.env;
 const originalFetch = globalThis.fetch;
+const originalWarn = console.warn;
+const warnings = [];
+const sub = name => ({ ...env, SIGNAL_HUB_RUNTIME_DIR: join(root, name) });
+const db = e => new DatabaseSync(join(e.SIGNAL_HUB_RUNTIME_DIR, "google-free.sqlite"));
+const blockedUntil = (e, model) => { const d = db(e); try {
+  return Number(d.prepare("SELECT blocked FROM budget WHERE model=?").get(model).blocked);
+} finally { d.close(); } };
+const setCalls = (e, model, calls) => { const d = db(e); try {
+  d.prepare("UPDATE budget SET calls=? WHERE model=?").run(calls, model);
+} finally { d.close(); } };
+const unblock = e => { try { const d = db(e); try { d.prepare("UPDATE budget SET blocked=0").run(); } finally { d.close(); } } catch {} };
+const capacity = (reason) => e => e instanceof GoogleCapacityError && e.reason === reason;
+const body = (model, chars = 10) => JSON.stringify({ model, messages: [{ role: "user", content: "x".repeat(chars) }] });
+const reply = (status, text = "", headers = {}) => async () => new Response(text, { status, headers });
+const ok = async () => Response.json({ choices: [{ message: { content: "好" } }], usage: { prompt_tokens: 5 } });
 try {
-  const clock = { ...env, SIGNAL_HUB_RUNTIME_DIR: join(root, "clock") };
+  console.warn = (...args) => { warnings.push(args.join(" ")); };
+
+  // Pacing within a minute and across Pacific days.
+  const clock = sub("clock");
   const start = Date.parse("2026-07-12T06:50:00Z");
   assert.equal(reserveGoogleCall(clock, models.x, 9000, start), 0);
   assert.equal(reserveGoogleCall(clock, models.x, 300, start + 10), 2490);
   assert.equal(reserveGoogleCall(clock, models.telegram, 300, start + 10), 0);
-  assert.equal(reserveGoogleCall(clock, models.x, 7000, start + 3000), 57000);
+  assert.equal(reserveGoogleCall(clock, models.x, 7000, start + 3000), 57000, "waits for the token window");
   assert.equal(reserveGoogleCall(clock, models.x, 7000, start + 60000), 0);
-  assert.throws(() => reserveGoogleCall(clock, models.x, 16000, start), GoogleCapacityError);
-  assert.throws(() => reserveGoogleCall(clock, "unknown", 1, start), GoogleCapacityError);
+  assert.throws(() => reserveGoogleCall(clock, models.x, 15_001, start), capacity("too_large"));
+  assert.throws(() => reserveGoogleCall(clock, "unknown", 1, start), capacity("unknown_model"));
   for (let i = 0; i < 18; i++) assert.equal(reserveGoogleCall(clock, models.brief, 12, start + i * 16000), 0);
-  assert.throws(() => reserveGoogleCall(clock, models.brief, 1, start + 300000), GoogleCapacityError);
+  assert.throws(() => reserveGoogleCall(clock, models.brief, 1, start + 300000), capacity("daily"));
   assert.equal(reserveGoogleCall(clock, models.brief, 1, start + 600000), 0, "Pacific midnight");
+  assert.equal(nextPacificMidnight(start), Date.parse("2026-07-12T07:00:00Z"), "PDT");
+  assert.equal(nextPacificMidnight(Date.parse("2026-12-20T14:38:00Z")), Date.parse("2026-12-21T08:00:00Z"), "PST");
+  assert.equal(nextPacificMidnight(Date.parse("2026-03-08T09:30:00Z")), Date.parse("2026-03-09T07:00:00Z"), "01:30 PST on the spring-forward day");
+
+  // Token estimate: ASCII at three characters per token, every other code point one token.
+  assert.equal(estimateTokens("a".repeat(16_000)), 5334);
+  assert.equal(estimateTokens("比特币"), 3);
+  assert.equal(estimateTokens("BTC 涨了"), 4);
+  // A 16,000-byte request used to be refused on Gemma (15,000 TPM); it now fits.
+  const big = sub("big");
+  const bigBody = body(models.x, 16_000 - body(models.x, 0).length);
+  assert.equal(Buffer.byteLength(bigBody), 16_000);
+  assert.equal((await chatFetch(big, GEMINI_BASE_URL, { body: bigBody }, ok)).status, 200);
+  // A single request above the model's per-minute limit is still refused locally.
+  let sent = 0;
+  await assert.rejects(chatFetch(big, GEMINI_BASE_URL, { body: body(models.telegram, 46_000) },
+    async () => { sent++; return ok(); }), capacity("too_large"));
+  assert.equal(sent, 0);
+  // Not enough tokens left this minute: wait for the window, even past the queue limit.
+  const full = db(big);
+  full.prepare("INSERT INTO recent VALUES(?,?,?)").run(models.telegram, Date.now() - 58_500, 14_900);
+  full.close();
+  const waitStart = Date.now();
+  assert.equal((await chatFetch(big, GEMINI_BASE_URL, { body: body(models.telegram, 3000) }, ok, 0)).status, 200);
+  assert.ok(Date.now() - waitStart >= 1000, "waited for the token window instead of throwing");
+  // A request-rate queue beyond the limit still fails fast.
+  await assert.rejects(chatFetch(big, GEMINI_BASE_URL, { body: body(models.telegram) }, ok, 0), capacity("busy"));
+
+  // Pauses: capped, logged, escalating, cleared on success, never shortening a longer pause.
+  const p = sub("pause");
+  warnings.length = 0;
+  let before = Date.now();
+  await chatFetch(p, GEMINI_BASE_URL, { body: body(models.summary) },
+    reply(503, "busy", { "retry-after": String(25 * 3600) }));
+  let until = blockedUntil(p, models.summary);
+  assert.ok(until <= Date.now() + 10 * 60_000 && until >= before + 10 * 60_000 - 50, "25h Retry-After capped at 10 min");
+  const logged = JSON.parse(warnings.find(w => w.includes("google_free.paused")));
+  assert.equal(logged.model, models.summary);
+  assert.equal(logged.reason, "upstream");
+  assert.equal(Date.parse(logged.until), until);
+  assert.ok(!/fake-google|xxxxxxxx/.test(warnings.join("\n")), "no key or prompt in logs");
+  assert.throws(() => reserveGoogleCall(p, models.summary, 1), capacity("paused"));
+
+  const capped = { ...sub("cap"), GOOGLE_AI_PAUSE_CAP_MS: "120000" };
+  for (const expected of [60_000, 120_000, 120_000]) {
+    unblock(capped); // clear the pause but keep the failure count
+    before = Date.now();
+    await chatFetch(capped, GEMINI_BASE_URL, { body: body(models.x) }, async () => { throw new TypeError("fetch failed"); })
+      .catch(() => {});
+    const last = JSON.parse(warnings.at(-1));
+    assert.ok(Math.abs(last.pausedMs - expected) < 50 && blockedUntil(capped, models.x) >= before + expected,
+      `consecutive failures pause ${expected}ms`);
+  }
+  assert.equal(JSON.parse(warnings.at(-1)).reason, "network");
+  unblock(capped);
+  await chatFetch(capped, GEMINI_BASE_URL, { body: body(models.x) }, ok);
+  unblock(capped);
+  await chatFetch(capped, GEMINI_BASE_URL, { body: body(models.x) }, reply(500));
+  assert.ok(Math.abs(JSON.parse(warnings.at(-1)).pausedMs - 60_000) < 50, "success resets the escalation");
+
+  // A long pause written by hand (e.g. skip Gemma for 24h) is kept, not shortened.
+  const manual = sub("manual");
+  const handSet = Date.now() + 24 * 3600_000;
+  // The hand-written pause lands while a request is in flight; its 503 must not shorten it.
+  await chatFetch(manual, GEMINI_BASE_URL, { body: body(models.x) }, async () => {
+    const r = db(manual); r.prepare("UPDATE budget SET blocked=? WHERE model=?").run(handSet, models.x); r.close();
+    return new Response("", { status: 503 });
+  });
+  assert.throws(() => reserveGoogleCall(manual, models.x, 1), e => capacity("paused")(e) && e.until === handSet);
+
+  // Daily-quota 429: stops until Pacific midnight, beyond the 10-minute cap.
+  const daily = sub("daily");
+  warnings.length = 0;
+  await chatFetch(daily, GEMINI_BASE_URL, { body: body(models.news) }, reply(429,
+    JSON.stringify([{ error: { details: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] } }]),
+    { "retry-after": "30" }));
+  const midnight = nextPacificMidnight();
+  assert.throws(() => reserveGoogleCall(daily, models.news, 1, Date.now() + 11 * 60_000),
+    e => capacity("daily")(e) && e.until === midnight);
+  assert.equal(reserveGoogleCall(daily, models.news, 1, midnight + 1), 0);
+  const dailyLog = JSON.parse(warnings.find(w => w.includes("google_free.paused")));
+  assert.deepEqual([dailyLog.reason, Date.parse(dailyLog.until)], ["daily_quota", midnight]);
+  // A per-minute 429 honours Retry-After (at least a minute) but stays capped.
+  await chatFetch(daily, GEMINI_BASE_URL, { body: body(models.summary) }, reply(429, "quota exceeded", { "retry-after": "120" }));
+  assert.throws(() => reserveGoogleCall(daily, models.summary, 1), e => e.retryAfterMs > 110_000 && e.retryAfterMs <= 120_000);
+
+  // News keeps a share of 3.1 Flash-Lite that translations cannot use.
+  const reserve = sub("reserve");
+  const noon = Date.parse("2026-12-20T20:00:00Z"); // 12:00 PST, half the day left
+  reserveGoogleCall(reserve, models.news, 1, noon - 600_000);
+  setCalls(reserve, models.news, 449);
+  assert.equal(reserveGoogleCall(reserve, models.news, 1, noon, "translation"), 0, "449 < 480 - 30");
+  assert.throws(() => reserveGoogleCall(reserve, models.news, 1, noon + 60_000, "translation"), capacity("reserved"));
+  assert.equal(reserveGoogleCall(reserve, models.news, 1, noon + 60_000), 0, "news still allowed");
+  setCalls(reserve, models.news, 478);
+  assert.equal(reserveGoogleCall(reserve, models.news, 1, Date.parse("2026-12-21T07:59:00Z"), "translation"), 0,
+    "the unused share is released by midnight");
 
   // Independent Node processes competing for exactly the same time slot.
   const race = () => new Promise((resolve, reject) => {
@@ -41,8 +159,12 @@ try {
   });
   assert.deepEqual((await Promise.all([race(), race(), race()])).sort(), [0, 5000, 5000]);
 
+  // Translation order: 3.1 Flash-Lite first, then the pipeline's own Gemma, then the other.
   process.env = { ...originalEnv, ...env };
-  const calls = [];
+  assert.deepEqual(getTranslationProvider("x-pipeline").fallbacks, [models.x, models.telegram]);
+  assert.deepEqual(getTranslationProvider("telegram-pipeline").fallbacks, [models.telegram, models.x]);
+  let calls = [];
+  let failing = new Set();
   const text = "US spot Bitcoin funds reported net inflows of $500 million this week.";
   const answer = "美国现货比特币基金本周报告净流入五亿美元。";
   globalThis.fetch = async (url, init) => {
@@ -50,19 +172,34 @@ try {
     assert.equal(init.headers.Authorization, "Bearer fake-google");
     const { model, reasoning_effort } = JSON.parse(init.body);
     calls.push(model);
-    if (model === models.x) return Response.json([{error:{message:"busy"}}], {status:503});
-    if (model === models.telegram) assert.equal(reasoning_effort, "none");
+    if (failing.has(model)) return Response.json([{error:{message:"busy"}}], {status:503});
+    if (model.startsWith("gemma-")) assert.equal(reasoning_effort, "none");
     return Response.json({ choices: [{message:{content:"<thought>discard</thought>" + answer}}], usage:{prompt_tokens:32} });
   };
   const [a, b] = await Promise.all([translateText(text), translateText(text)]);
   assert.equal(a.text, answer);
   assert.equal(b.text, answer);
-  assert.deepEqual(calls, [models.x, models.news]);
+  assert.deepEqual(calls, [models.news], "no Gemma wait when Flash-Lite works");
   assert.equal(isTranslationDeferred(text), false);
-  assert.throws(() => reserveGoogleCall(env, models.x, 1), GoogleCapacityError);
-  assert.equal((await translateText(text, {cacheNamespace:"telegram-pipeline"})).text, answer);
-  assert.equal(calls.at(-1), models.telegram);
-  const init = {body: JSON.stringify({ model: models.news })};
+
+  calls = [];
+  failing = new Set([models.news]);
+  assert.equal((await translateText(text + " 1", {cacheNamespace:"telegram-pipeline"})).text, answer);
+  assert.deepEqual(calls, [models.news, models.telegram]);
+  // Flash-Lite is now paused; Gemma serves X and the skip is logged once per pause.
+  calls = [];
+  warnings.length = 0;
+  failing = new Set([models.x]);
+  assert.equal((await translateText(text + " 2")).text, answer);
+  assert.equal((await translateText(text + " 3")).text, answer);
+  assert.deepEqual(calls, [models.x, models.telegram, models.telegram]);
+  const skips = warnings.filter(w => w.includes("gemini_translation_skip"));
+  assert.equal(skips.length, 2, "one skip line for Flash-Lite and one for the newly paused Gemma 31B");
+  assert.deepEqual(skips.map(s => JSON.parse(s).reason), ["paused", "paused"]);
+  assert.equal(isTranslationDeferred(text + " 3"), false);
+
+  const init = {body: JSON.stringify({ model: models.summary })};
+  reserveGoogleCall(env, models.summary, 1);
   await assert.rejects(chatFetch(env, GEMINI_BASE_URL, init, globalThis.fetch, 0), GoogleCapacityError);
 
   const item = {id:"test", coins:[], channels:[], title:"routine", original:"routine", publishedAt:Date.now()};
@@ -73,11 +210,9 @@ try {
       return Response.json({choices:[{message:{content:'{"symbols":[]}'}}]});
     }
   });
-  await chatFetch(env, GEMINI_BASE_URL, {body:JSON.stringify({model:models.summary})},
-    async () => Response.json([{error:{message:"quota exceeded"}}], {status:429,headers:{"retry-after":"120"}}));
-  assert.throws(() => reserveGoogleCall(env, models.summary, 1), e=> e.retryAfterMs > 110000);
-  console.log("ok - Google free models, cross-process quotas, fallbacks and cooldowns");
+  console.log("ok - Google free models, cross-process quotas, capped pauses, token estimate, news reserve, fallbacks");
 } finally {
+  console.warn = originalWarn;
   process.env = originalEnv;
   globalThis.fetch = originalFetch;
   rmSync(root,{recursive:true,force:true});
