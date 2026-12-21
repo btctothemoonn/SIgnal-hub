@@ -55,7 +55,7 @@ export async function analyzeNewsPairs(store: ReturnType<typeof getEqnNewsStore>
           existing: item.coins.map(c => c.symbol),
         }) }],
       }),
-    }, runtime.fetch);
+    }, runtime.fetch, 8_000); // queue at most 8 s of the 20 s timeout
     if (!response.ok) {
       const pause = (gemini && !freeRouting(env, baseUrl) && response.status === 429) || [401, 402, 403].includes(response.status);
       const retryAfterMs = pause ? 900000 : response.status === 429 ? 60000 : 30000;

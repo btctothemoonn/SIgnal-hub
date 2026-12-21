@@ -35,6 +35,10 @@ const MIN_PAUSE_MS = 60_000;
 // 3.1 Flash-Lite serves news coin identification and translations. Translations
 // leave this many daily calls (pro-rated over the rest of the Pacific day) to news.
 export const DEFAULT_NEWS_RESERVE = 60;
+// The pro-rated share never drops below this many calls before midnight.
+const NEWS_RESERVE_FLOOR = 5;
+// No caller queues longer than one token window.
+export const MAX_QUEUE_MS = 65_000;
 
 function nonNegativeInt(raw: string | undefined, fallback: number) {
   const value = Number(raw?.trim());
@@ -134,9 +138,11 @@ function reserveSlot(env: Env, model: string, tokens: number, now: number, purpo
     const midnight = nextPacificMidnight(now);
     if (Number(row.calls) >= limit.daily) throw new GoogleCapacityError(midnight - now, "daily", now);
     if (purpose === "translation" && model === GOOGLE_MODELS.news) {
-      // Keep the news share for the rest of today; it shrinks to zero by midnight,
-      // so translations can still use whatever news did not need.
-      const held = Math.ceil(newsReserve(env) * Math.min(1, (midnight - now) / 86_400_000));
+      // Keep the news share for the rest of today. It shrinks with the time left (but
+      // keeps a small floor) so translations can still use whatever news did not need.
+      const reserve = newsReserve(env);
+      const held = Math.min(reserve, Math.max(NEWS_RESERVE_FLOOR,
+        Math.ceil(reserve * Math.min(1, (midnight - now) / 86_400_000))));
       if (Number(row.calls) >= limit.daily - held) throw new GoogleCapacityError(midnight - now, "reserved", now);
     }
     db.prepare("DELETE FROM recent WHERE at<=?").run(now - 60_000);
@@ -150,16 +156,16 @@ function reserveSlot(env: Env, model: string, tokens: number, now: number, purpo
       total -= Number(item.tokens);
     }
     const wait = Math.max(rpmWait, tpmWait);
-    if (wait > 0) return { wait, tokenBound: tpmWait > 0 && tpmWait >= rpmWait };
+    if (wait > 0) return wait;
     db.prepare("INSERT INTO recent VALUES(?,?,?)").run(model, now, tokens);
     db.prepare("UPDATE budget SET calls=calls+1 WHERE model=?").run(model);
-    return { wait: 0, tokenBound: false };
+    return 0;
   });
 }
 
 export function reserveGoogleCall(env: Env, model: string, tokens: number, now = Date.now(),
   purpose: Purpose = "default") {
-  return reserveSlot(env, model, tokens, now, purpose).wait;
+  return reserveSlot(env, model, tokens, now, purpose);
 }
 
 export type PauseReason = "daily_quota" | "rate_limit" | "upstream" | "not_found" | "network" | "timeout";
@@ -196,20 +202,25 @@ export async function chatFetch(env: Env, baseUrl: string, init: RequestInit & {
   const { model } = JSON.parse(init.body) as { model: string };
   // Reserve an estimate, then replace it with Google's measured input.
   const tokens = estimateTokens(init.body);
-  const deadline = Date.now() + maxWaitMs;
+  // One total queue budget across every round. Callers pass a limit well below
+  // their own request timeout so the HTTP call keeps enough time once queued.
+  const deadline = Date.now() + Math.min(Math.max(0, maxWaitMs), MAX_QUEUE_MS);
   let at: number;
+  let lastWait = 0;
   for (;;) {
-    init.signal?.throwIfAborted();
+    // The caller gave up before or between queue rounds: a capacity skip, not a
+    // model failure (no pause, no strike, no per-text backoff).
+    if (init.signal?.aborted) throw new GoogleCapacityError(lastWait || 60_000, "busy");
     at = Date.now();
-    const { wait, tokenBound } = reserveSlot(env, model, tokens, at, options.purpose ?? "default");
+    const wait = reserveSlot(env, model, tokens, at, options.purpose ?? "default");
     if (!wait) break;
-    // Waiting for this minute's token window to free up is always allowed (at most
-    // one minute, still bounded by the caller's signal); request-rate queues are not.
-    if (!tokenBound && at + wait > deadline) throw new GoogleCapacityError(wait, "busy", at);
+    // Does not fit in the remaining queue budget: skip now so the caller can try a
+    // free fallback model instead of draining its own timeout.
+    if (at + wait > deadline) throw new GoogleCapacityError(wait, "busy", at);
+    lastWait = wait;
     try {
       await sleep(wait, undefined, { signal: init.signal ?? undefined });
     } catch (error) {
-      // The caller gave up while queued: capacity, not a model failure.
       if (init.signal?.aborted) throw new GoogleCapacityError(wait, "busy", at);
       throw error;
     }

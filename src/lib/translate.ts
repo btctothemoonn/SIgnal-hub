@@ -229,6 +229,10 @@ async function translateWithProvider(
   if (!routed && translationCooldown(cooldownKey) > Date.now()) return null;
   const remaining = deadline - Date.now();
   if (remaining <= 0) return null;
+  const requestTimeout = gemma ? Math.min(remaining, 15_000) : remaining;
+  // Queue at most half the request timeout (Gemma: 7.5 s, others up to 12 s), leaving
+  // the rest for the HTTP call; a longer queue skips to the next free model instead.
+  const queueLimit = Math.min(12_000, Math.floor(requestTimeout / 2));
   let ok = false;
   let failure = "network";
   const started = performance.now();
@@ -266,8 +270,8 @@ async function translateWithProvider(
               : {}),
           }),
     }),
-    signal: AbortSignal.timeout(gemma ? Math.min(remaining, 15_000) : remaining),
-  }, fetch, 12_000, { purpose: "translation" });
+    signal: AbortSignal.timeout(requestTimeout),
+  }, fetch, queueLimit, { purpose: "translation" });
 
   const payload = (await response.json().catch(() => ({}))) as Record<
     string,
