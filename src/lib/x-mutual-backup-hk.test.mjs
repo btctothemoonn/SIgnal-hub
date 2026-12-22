@@ -278,7 +278,7 @@ test("两边都停：香港 403 停采、洛杉矶也 95 分钟没状态 → 只
   assert.equal(readHkSelf(t.db).need.reason, "stopped");
 });
 
-test("健康页：关闭时没有这一项；香港需要时显示洛杉矶在替香港；演练与太远的演练时间有提示", () => {
+test("健康页：关闭时没有这一项；香港需要但洛杉矶没查询时如实说没有接手；演练与太远的演练时间有提示", () => {
   const db = new DatabaseSync(":memory:");
   initXPipelineDb(db);
   record(db, okRound, 0);
@@ -286,13 +286,44 @@ test("健康页：关闭时没有这一项；香港需要时显示洛杉矶在�
   assert.equal(normal.status, "ok");
   assert.match(normal.detail, /两边正常/);
   const drill = summarizeMutualBackup(readMutualBackupView(db, mutualBackupConfig({ X_MUTUAL_BACKUP_ENABLED: "true", X_MUTUAL_BACKUP_DRILL_UNTIL: new Date(at(60)).toISOString() }), at(1)), new Date(at(1)));
-  assert.match(drill.detail, /演练：洛杉矶正在替香港/);
+  assert.match(drill.detail, /演练：香港回答需要顶班，但洛杉矶没有接手/);
   const far = summarizeMutualBackup(readMutualBackupView(db, mutualBackupConfig({ X_MUTUAL_BACKUP_ENABLED: "true", X_MUTUAL_BACKUP_DRILL_UNTIL: new Date(at(600)).toISOString() }), at(1)), new Date(at(1)));
   assert.match(far.detail, /超过 6 小时/);
   record(db, stopRound, 30);
   const needed = summarizeMutualBackup(readMutualBackupView(db, mutualBackupConfig({ X_MUTUAL_BACKUP_ENABLED: "true" }), at(31)), new Date(at(31)));
   assert.equal(needed.status, "warning");
-  assert.match(needed.detail, /洛杉矶正在替香港/);
+  assert.match(needed.detail, /香港停采（登录或 403 停采），洛杉矶没有接手/);
+  assert.doesNotMatch(needed.detail, /洛杉矶正在替香港/);
+});
+
+test("健康页：香港停采时，洛杉矶旧版（从没查询）或查询已过期都写「洛杉矶没有接手」；洛杉矶确实在顶班时文案不变", () => {
+  const db = new DatabaseSync(":memory:");
+  initXPipelineDb(db);
+  record(db, okRound, 0);
+  record(db, stopRound, 30);
+  const mb = mutualBackupConfig({ X_MUTUAL_BACKUP_ENABLED: "true" });
+  const card = m => summarizeMutualBackup(readMutualBackupView(db, mb, at(m)), new Date(at(m)));
+  const query = (m, covering, level) => db.prepare("insert or replace into x_mutual_backup_state(key,value_json,updated_at) values('la-query:la-1',?,?)").run(JSON.stringify({
+    at: new Date(at(m)).toISOString(), report: { covering, level, since: covering ? new Date(at(m - 30)).toISOString() : null, stopped: false, pauseReason: null, lastReadAt: null, lastReason: null },
+    answer: { needed: true, reason: "stopped" }, episode: new Date(at(30)).toISOString() }), new Date(at(m)).toISOString());
+  // 旧版洛杉矶：从没查询过。
+  const never = card(31);
+  assert.match(never.detail, /香港停采（登录或 403 停采），洛杉矶没有接手/);
+  assert.match(never.detail, /洛杉矶尚未查询/);
+  assert.doesNotMatch(never.detail, /洛杉矶正在替香港|等洛杉矶下一轮接手/);
+  assert.equal(never.meta.laCovering, false);
+  // 洛杉矶确实在顶班：文案不变。
+  query(60, true, 2);
+  assert.match(card(70).detail, /洛杉矶正在替香港（登录或 403 停采）· 第 2 档（≤40 位、80 次）/);
+  // 刚查询、还没开始读：仍是「等洛杉矶下一轮接手」。
+  query(60, false, 0);
+  assert.match(card(70).detail, /洛杉矶正在替香港（登录或 403 停采）· 等洛杉矶下一轮接手/);
+  // 查询已过期（超过 95 分钟）：哪怕上次报告在顶班，也不再说在替香港。
+  query(60, true, 2);
+  const stale = card(160);
+  assert.match(stale.detail, /香港停采（登录或 403 停采），洛杉矶没有接手/);
+  assert.match(stale.detail, /洛杉矶上次查询/);
+  assert.doesNotMatch(stale.detail, /洛杉矶正在替香港/);
 });
 
 test("香港自有读者被 403 停采时，本轮记成「需要顶班」（通过真实轮次）", async () => {

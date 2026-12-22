@@ -445,6 +445,8 @@ export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupVi
   if (view.answer.needed && !view.both) {
     // 洛杉矶自报已无限期停采（403、登录挑战）时不再说它在替香港。
     if (queryFresh && q!.report.stopped) parts.push(`香港需要顶班（${mutualBackupReasonText(view.answer.reason)}），但洛杉矶自己也停采了（${q!.report.pauseReason ?? "停采"}）`);
+    // 洛杉矶是旧版、从没查询过或查询已过期：它不知道要顶班，如实说没有接手（查询时间在下面单独列出）。
+    else if (!queryFresh) parts.push(view.answer.reason === "drill" ? "演练：香港回答需要顶班，但洛杉矶没有接手" : `香港停采（${mutualBackupReasonText(view.answer.reason)}），洛杉矶没有接手`);
     else {
       const level = q?.report.covering ? `第 ${q.report.level} 档（${q.report.level === 2 ? "≤40 位、80 次" : "重点作者、≤40 次"}）` : "等洛杉矶下一轮接手";
       parts.push(`${view.answer.reason === "drill" ? "演练：" : ""}洛杉矶正在替香港（${mutualBackupReasonText(view.answer.reason)}）· ${level}`);
