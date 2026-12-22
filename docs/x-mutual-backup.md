@@ -23,8 +23,15 @@
 | 上次成功以来只有限流 | 多给一个调度间隔（现在 30 分钟），也就是一轮限流不会触发，连续限流到 75 分钟才触发 |
 | worker 没在跑（一个间隔加 15 分钟没有任何一轮） | 不给限流宽限，45 分钟触发 |
 | 已经需要之后 | 连续成功 2 轮才改回「不需要」。只成功 1 轮又失败，重新数 |
+| 「未完成」的一轮一位作者都没读完（0/N） | 不算成功 |
 
 判定状态存在 X 采集库的 `x_mutual_backup_state` 表，worker 每轮结束时写，Web 回答时读，进程重启或部署都不丢。worker 长时间没跑之后的第一轮成功，会补记一次「需要」，再等一轮才交还。
+
+- **开始时间**固定为「最近一次成功 + 45 分钟」，不随限流宽限、worker 停摆变化；之后转成 403 也沿用它。通知按开始时间去重，所以故障持续期间不会出现「已恢复」或第二次「开始」。
+- **本表记录过期时以 main 的表为准**：自有读者自己的记录（`x_owned_reader_state` 每位作者最近一次读完的时间、`x_owned_reader_control` 的停采状态）开关关闭时也照常更新。
+  - 还没有本表记录（刚打开开关、worker 还没跑完一轮）：启动前已经 403 停采 → 需要；最近一次成功超过 45 分钟 → 需要；否则不需要。
+  - 本表最后一轮之后，香港又成功读了超过一个间隔加 15 分钟（开关关过）：旧的「需要」和计数作废，按 main 的记录判断。worker 下一轮从 main 的记录重锚（只取本轮开始前的记录）。
+  - 正在跑的那一轮里读完的作者不会触发作废，所以香港恢复后仍要连续成功 2 轮才交还。
 
 **备用名单**：只写在洛杉矶 root 持有的 `/etc/x-reader-la-cycle/cycle.json` 的 `backup` 里，用户名和用户 ID 成对写死。与洛杉矶自己的 10 位不能重叠，最多 60 位，重点作者最多 10 位且必须在名单里，否则配置无效。香港收件仍只给**已关注且启用**的作者入库（现状如此，没有改）。
 
@@ -32,7 +39,7 @@
 
 | 阶段 | 读谁 | 每轮上限 |
 | --- | --- | --- |
-| 1（刚开始，或限流、异常之后） | 先 10 位重点作者，再自己的作者 | 40 次请求，约 20 位 |
+| 1（刚开始，或限流、异常之后） | 先 10 位重点作者，再自己的作者 | 40 次请求，最多 40 位（现在约 20 位） |
 | 2（第 1 阶段一轮正常之后） | 重点作者在前，其余按检查点从旧到新；6 小时内读到过新帖的每轮读，其余隔一轮读，没读过的先读 | 40 位、80 次请求 |
 
 - 限流：照旧停到 bridge 给的到期时间，之后从第 1 阶段重新开始。
@@ -58,11 +65,19 @@ worker 每轮开始时判定（`decideHkCoversLa`）。下面任一情况成立�
 成败以每轮的心跳为准：批次里带的是上一轮的原因，不算数。
 
 - **读谁**：洛杉矶最新自报名单里，不属于香港自有读者、且在香港已关注并启用的作者。名单来自洛杉矶自报，但香港只读自己本来就关注的人。
-- **怎么排**：和香港作者用同一套活跃度分档，排在 main 原有的全部任务之后（香港主帖、回复、985 对账、985 临时接管、不可用重试），只用剩下的请求预算。香港原有任务不会被挤掉；预算用完时洛杉矶作者留到下一轮。
+- **怎么排**：任务里标 `purpose: "cover"`。bridge 把它们放在最后一段执行：香港主帖、985 对账、香港回复、985 临时接管、不可用重试都跑完之后，只用剩下的请求预算。和香港作者用同一套活跃度分档。
+- **读多少**：只读主帖，每人最多 2 页，不读回复。窗口从洛杉矶最后正常的时刻往前 2 小时开始（最远不早于开始顶班前 4 小时），不用 48 小时的首轮回看；之后从上次上界减 15 分钟接着读。
+- **不会让香港被判暂停**：这些作者不计入 bridge 的「必须读完的自有作者」。香港自己的作者都读完后，即使在洛杉矶作者上用完 80 次，也只是正常结束，不写暂停。没读完的洛杉矶作者顺延下一轮。
+- **实测**（真实 bridge 核心、模拟 X，`src/lib/x-mutual-backup-bridge.test.mjs`）：香港 29 位作者加 1 位 985 对账，常规一轮用 60 次，剩 20 次。10 位洛杉矶作者（都要先查一次用户 ID，其中 2 位要翻 2 页）：
+  - 第 1 轮用 20 次，读完 9 位；
+  - 第 2 轮用 13 次，10 位全部读完。
+  - 香港连续多轮自己用满 80 次或 40 位时，洛杉矶作者顺延到有余量的轮次。这是「不挤掉香港」的取舍，已接受。
 - **上限**：一轮总共不超过 40 位作者，请求预算仍是 80 次。洛杉矶作者只用香港作者、985 对账、985 临时接管和重试之后剩下的名额。
+- **不与 985 对账重复**：顶班期间，985 对账不抽正在由香港顶班的洛杉矶作者（bridge 对同一作者出现两次的任务整轮拒收）。
 - **写入**：只写推文和观测，作者的备注、标签、名称不动。检查点写在 `x_owned_reader_state`，与 985 临时接管共用同一行。
 - **覆盖页**：这些作者的路由仍是 `monitor985`，`temporaryCollector=owned-reader`。readiness 只统计香港自有读者。
 - **交还**：洛杉矶连续成功 2 轮（看它推来的心跳）。
+- **开关关过时不误判**：观察记录只在开关打开时写。「洛杉矶 95 分钟没有成功」只在观察记录跟得上收到的状态时才判断（允许 2 分钟乱序），否则只看「95 分钟没状态」和「自报停采」。95 分钟以上没观察过，旧观察作废、从下一条状态重新数。顶班记录 95 分钟以上没被 worker 刷新、而洛杉矶现在没停，就直接交还。
 
 **和 985 断线同时发生**：985 临时接管照常，每轮最多 4 位、12 次请求，排在回复之后。正在由香港顶班的洛杉矶作者不再排进 985 接管，同一轮里不会重复读一个作者。洛杉矶作者排在 985 接管之后，只用剩余预算。如果香港自己也停了，两种顶班都不会发生，只剩 985。
 
@@ -72,7 +87,8 @@ worker 每轮开始时判定（`decideHkCoversLa`）。下面任一情况成立�
 
 - **通知**：写进香港现有的运维推送队列（`ops-watchdog.sqlite`，由 Web Push worker 投递），与 12-11 关掉的看门狗弹窗不是一回事。事件 ID 固定为 `ops:xmb:<类型>:<本次顶班开始时间>`，推送队列按 ID 去重，另有已发标记，所以每段顶班只推一次。
   - 开始顶班：洛杉矶顶香港由 Web 在回答时发，香港顶洛杉矶由 worker 发。
-  - 结束顶班：同上，只在推送过开始时才发。
+  - 结束顶班：同上，只在推送过开始时才发。香港持续需要期间，原因变化（限流转 403、演练转真实）沿用同一段，不发结束。
+  - 香港开始顶洛杉矶的通知写失败时，worker 下一轮重试（有已发标记，只发一次）。
   - 两边都停：Web 和 worker 谁先发现谁发。
 - **健康页**：只在开关打开时多一项「X 互相顶班」，显示谁在替谁、洛杉矶在第几阶段、两边都停、演练状态，以及演练时间太远或格式不对。洛杉矶替香港时，「X 洛杉矶采集」项不再把香港作者算作名单重叠。
 
@@ -86,7 +102,7 @@ worker 每轮开始时判定（`decideHkCoversLa`）。下面任一情况成立�
 **演练**：香港 `.env.local` 设 `X_MUTUAL_BACKUP_DRILL_UNTIL=<UTC 时间，如 2026-12-23T08:00:00Z>`，再重启两个 Web 槽位。
 
 - 到期前对查询回答「需要」（原因 `drill`），香港照常采集。
-- 只认 6 小时以内的到期时间，太远或格式不对不生效，健康页会提示。
+- 到期时间必须在**第一次看到它时**的 6 小时以内（香港收到第一条查询时记下）。误设成明天这种，一直无效，不会等到剩 6 小时时自动生效；格式不对也不生效。两种情况健康页都会提示。
 - 到期自动失效，不用回来关。
 
 ## 版本混用
@@ -198,9 +214,10 @@ systemctl enable --now x-reader-la-cycle.timer
    - 10 位重点作者都在名单里。
    - 不会包含 jason60704294、labubu_trader：它们不在香港名单里，主人也还没定。
 2. 用安全渠道把 `/tmp/xmb-backup.json` 交给洛杉矶 root。内容不是密钥，但要保证没被改。然后在香港删掉这个文件。
-3. 洛杉矶 root：先停 timer 等 service 退出（同 C1），再合并进 `cycle.json` 并用制品自带的解析器核验：
+3. 洛杉矶 root：先停 timer 等 service 退出（同 C1），再合并进 `cycle.json` 并用制品自带的解析器核验。新开的终端要先重新设 `B`（C2 打印的目录），下面第一行会检查：
 
    ```bash
+   [[ -n "$B" && -d "$B" ]] || { echo "先设 B=/root/x-reader-la-backup-<C2 打印的时间>"; false; }
    cp -a /etc/x-reader-la-cycle/cycle.json "$B/cycle.before-backup.json"
    python3 -I - /root/xmb-backup.json <<'PY'
    import json, os, sys
@@ -231,6 +248,7 @@ systemctl enable --now x-reader-la-cycle.timer
 1. 香港：`.env.local` 加 `X_MUTUAL_BACKUP_DRILL_UNTIL=<现在 + 2 小时的 UTC 时间>`，按 `docs/web-cutover.md` 切换两个 Web 槽位。健康页显示「演练：洛杉矶正在替香港」。
 2. 洛杉矶 root：停 timer 等 service 退出，把 `cycle.json` 的 `backup.enabled` 改成 `true`（同 C5 的原子写法），再 `systemctl enable --now x-reader-la-cycle.timer`。
 3. 观察洛杉矶 `journalctl -u x-reader-la-cycle -o cat` 的 `la.cycle.done`：
+   - 日志的 `backup` 字段：`query`、`reason`、`cover`、`level`、`authors`（本轮读了几位香港作者）、`started`、`ended`。没开顶班时日志没有这个字段，与 main 一致。
    - 第 1 轮：`backup.query=needed reason=drill level=1`，请求 ≤40。
    - 第 2 轮：`level=2`，请求 ≤80，作者 ≤40。
    - 限流时看到 `rate_limited` 并退回第 1 阶段。
@@ -256,13 +274,14 @@ systemctl enable --now x-reader-la-cycle.timer
 
 - 洛杉矶：停 timer 等 service 退出，把 `backup.enabled` 改成 `false`，再启 timer。下一轮就不再查询。
 - 香港：删掉 `X_MUTUAL_BACKUP_ENABLED`（或改成 `false`），重启 `signal-hub-x-owned-reader`，再切换两个 Web 槽位。之后的行为与 main 一致。
-- `x_mutual_backup_state` 表留着无害。要删就在 worker 和 Web 都已重启后执行 `DROP TABLE x_mutual_backup_state`。
+- `x_mutual_backup_state` 表留着无害：以后再打开开关时，过期的记录会按 main 的记录作废（见上文），不会误报。要删就在 worker 和 Web 都已重启后执行 `DROP TABLE x_mutual_backup_state`。
 - 已入库的推文不删。
 
 **F2 洛杉矶换回旧制品**（`$B` 为 C2 记下的目录）：
 
 ```bash
-systemctl disable --now x-reader-la-cycle.timer   # 并等 service inactive（同 C1）
+[[ -n "$B" && -d "$B/libexec" ]] || { echo "先设 B=/root/x-reader-la-backup-<C2 打印的时间>"; false; }
+systemctl disable --now x-reader-la-cycle.timer   # 并等 service inactive（同 C1）。C3 中途失败、unit 还没装上时这一句报错可忽略
 cp -a "$B/cycle.json" /etc/x-reader-la-cycle/cycle.json   # 旧解析器不认 backup 段，必须先恢复旧配置
 rm -rf /usr/local/libexec/x-reader-la-cycle
 mv "$B/libexec" /usr/local/libexec/x-reader-la-cycle
@@ -283,9 +302,19 @@ systemctl enable --now x-reader-la-cycle.timer
 
 ## 测试
 
-全部离线。用的是按 v1 协议吐事件的假 bridge、同进程的香港接口、内存或临时 SQLite，以及模拟时钟。
+全部离线。用的是按 v1 协议吐事件的假 bridge、同进程的香港接口、内存或临时 SQLite，以及模拟时钟。香港顶洛杉矶的排序、预算和去重另用真实 bridge 核心来测（见第一项）。
 
-- `src/lib/x-mutual-backup-la.test.mjs`（13 项）：
+- `src/lib/x-mutual-backup-bridge.test.mjs`（4 项）：真实的香港自有读者轮次，加真实的 Python bridge 核心（`validate_task`、`scan_cycle`、`RequestGate` 计数与 80 次预算、bridge 的暂停规则）。只有 X 的回应是模拟的（`scripts/x-mutual-backup-bridge-sim.test.py`）。
+  - 洛杉矶作者排在最后、只读主帖、每人最多 2 页；常规剩约 20 次时两轮读完 10 位（打印实测次数）。
+  - 香港用满预算时不判暂停，洛杉矶作者顺延。
+  - `X_985_AUDIT_ENABLED=true` 时不与 985 对账重复，真实 `validate_task` 通过；对账照常抽其他 985 作者。
+- `scripts/x-owned-reader-bridge.test.py` 新增 4 项：
+  - `cover` 段在回复、接管、重试之后，只读主帖、最多 2 页；
+  - `cover` 不计入必须读完的作者；
+  - 接受 `cover`，同一作者出现两次仍拒收；
+  - 真实 `bridge.run`（需要 twscrape 0.20.1 环境）在 `cover` 段用完预算不发暂停。
+
+- `src/lib/x-mutual-backup-la.test.mjs`（18 项）：
   - 开关关闭时与 main 一致；配置校验。
   - 开始、加量、40 位上限、两轮内覆盖全部 52 位，交还（成功 1 轮不交还）。
   - 限流退回；403 停（不重试、不清冷却）、上报停采、两边都停只通知一次。
@@ -294,7 +323,13 @@ systemctl enable --now x-reader-la-cycle.timer
   - 香港收查询：关闭时 503 且不开库；错签、推送签名冒充、重放、过期、错节点、坏正文。
   - 演练：生效、到期、太远。
   - 新旧版本混用；文件存储重启；查询地址推导；回答与查询绑定。
-- `src/lib/x-mutual-backup-hk.test.mjs`（13 项）：
+  - 复审第 1 轮补充 5 项：
+    - 洛杉矶 403 后不再报告顶班，健康页只说两边都停；
+    - 故障持续期间不误发「已恢复」、不重复「开始」；
+    - 第 1 档 40 位硬上限；
+    - 查询回应流式限长；
+    - `la.cycle.done` 的 `backup` 字段，关闭时与 main 一致。
+- `src/lib/x-mutual-backup-hk.test.mjs`（21 项）：
   - 轮次分类；短暂限流、持续限流、其他失败、403、worker 不跑。
   - 交还与抖动；SQLite 重启。
   - 开关关闭时与 main 一致。
@@ -302,6 +337,14 @@ systemctl enable --now x-reader-la-cycle.timer
   - 985 同时断线时不重复。
   - 活跃度分档排除只有洛杉矶读到的帖子。
   - 两边都停与健康页；真实轮次 403 记成需要。
+  - 复审第 1 轮补充 8 项：
+    - 开关关 4 小时再开不误报（两种情况）；
+    - 没有首轮记录时按 main 的记录回答；
+    - 开始时间稳定；
+    - 0/N 不算成功；
+    - 开始通知失败后重试；
+    - 演练按第一次看到时判定；
+    - worker 只取本轮开始前的证据。
 - `scripts/export-x-mutual-backup-authors.test.mjs`：只读导出、排除原因、洛杉矶解析器直接接受导出结果。
 
 没有验证的部分见交卷报告。

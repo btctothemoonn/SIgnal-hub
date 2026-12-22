@@ -273,7 +273,7 @@ export async function queryLaTakeover(input: {
   const ts = String(sentMs);
   const nonce = (input.nonce ?? newLaNonce)();
   let status: number;
-  let text: string;
+  let text: string | null;
   let signature: string | null;
   try {
     const response = await input.fetchImpl(input.url, {
@@ -282,14 +282,37 @@ export async function queryLaTakeover(input: {
     });
     status = response.status;
     signature = response.headers.get(LA_HEADERS.signature);
-    text = status === 200 ? await response.text() : "";
+    text = status === 200 ? await readLimitedText(response, LA_TAKEOVER_LIMITS.maxBytes) : "";
   } catch (error) {
     const name = (error as { name?: string })?.name;
     return { result: "failed", reason: name === "TimeoutError" || name === "AbortError" ? "query_timeout" : "query_network_error" };
   }
   if (status !== 200) return { result: "failed", reason: `http_${status}` };
+  if (text === null) return { result: "invalid", reason: "answer_too_large" };
   if (Buffer.byteLength(text) > LA_TAKEOVER_LIMITS.maxBytes || !signature || !verifyLaTakeoverAnswer(input.secret, nonce, text, signature)) return { result: "invalid", reason: "bad_answer_signature" };
   const answer = parseLaTakeoverAnswer(text, { node: input.node, queryId, nowMs: clock() });
   if (!answer) return { result: "invalid", reason: "bad_answer" };
   return { result: answer.needed ? "needed" : "not_needed", reason: answer.reason };
+}
+
+/** 读回应体，超过 max 字节就停读并返回 null（不把超长回应整个读进内存）。 */
+async function readLimitedText(response: { text(): Promise<string>; headers: { get(name: string): string | null }; body?: unknown }, max: number): Promise<string | null> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > max) return null;
+  const body = response.body as ReadableStream<Uint8Array> | null | undefined;
+  if (!body || typeof body.getReader !== "function") {
+    const text = await response.text();
+    return Buffer.byteLength(text) > max ? null : text;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) { await reader.cancel().catch(() => {}); return null; }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }

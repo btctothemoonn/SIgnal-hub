@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runOwnedReaderBridge } from "../src/lib/x-owned-reader-protocol.ts";
-import { parseLaCycleConfig, runLaCycle } from "../src/lib/x-reader-la-cycle.ts";
+import { laCycleDoneFields, parseLaCycleConfig, runLaCycle } from "../src/lib/x-reader-la-cycle.ts";
 import { createLaFileStore } from "../src/lib/x-reader-la-store.ts";
 
 const CONFIG_PATH = "/etc/x-reader-la-cycle/cycle.json";
@@ -32,11 +32,7 @@ async function main() {
     bridge: (task, onEvent) => runOwnedReaderBridge(task, bridgeConfig, onEvent),
     fetchImpl: (url, init) => fetch(url, init),
   });
-  log("la.cycle.done", {
-    status: result.status, reason: result.reason, requests: result.requests, tweets: result.tweets,
-    completed: result.completedAuthors.length, incomplete: result.incompleteAuthors.length, queued: result.queued,
-    oversizeDropped: result.oversizeDropped, missing: result.missing, push: result.push,
-  });
+  log("la.cycle.done", laCycleDoneFields(result));
 }
 
 main().catch(error => {

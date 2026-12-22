@@ -7,13 +7,14 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { initXPipelineDb, upsertXPipelineAccount } from "./x-pipeline-store.ts";
-import { emptyLaState, parseLaCycleConfig, runLaCycle } from "./x-reader-la-cycle.ts";
+import { emptyLaState, laCycleDoneFields, parseLaCycleConfig, runLaCycle } from "./x-reader-la-cycle.ts";
 import { createLaFileStore } from "./x-reader-la-store.ts";
 import { handleLaIngest, parseLaPayload } from "./x-reader-la-ingest.ts";
 import { handleLaTakeover } from "./x-reader-la-takeover.ts";
 import { LA_HEADERS, laTakeoverUrl, queryLaTakeover, signLaPush, signLaTakeoverAnswer, signLaTakeoverQuery } from "./x-reader-la-push.ts";
 import { LA_BACKUP, parseLaBackupConfig } from "./x-reader-la-backup.ts";
-import { readLaQuery, recordHkRound } from "./x-mutual-backup.ts";
+import { mutualBackupConfig, readLaQuery, readMutualBackupView, recordHkRound } from "./x-mutual-backup.ts";
+import { summarizeMutualBackup } from "./system-health.ts";
 
 const SECRET = "s".repeat(40);
 const PUSH = "https://hk.example/api/x-reader-la/ingest";
@@ -411,3 +412,77 @@ test("查询回答只认本次查询：换 queryId 或 node 的合法签名回�
     fetchImpl: async (_url, init) => ({ status: 200, headers: new Headers({ [LA_HEADERS.signature]: signLaTakeoverAnswer(SECRET, init.headers[LA_HEADERS.nonce], body) }), text: async () => body }) });
   assert.deepEqual(result, { result: "invalid", reason: "bad_answer" });
 });
+
+// ───────────── 复审第 1 轮 ─────────────
+
+test("建议：洛杉矶顶班中自己遇到 403 停采后，向香港报告不再顶班；健康页只说两边都停，不再说洛杉矶在替香港", async () => {
+  let blocked = false;
+  const read = task => blocked ? [{ type: "paused", reason: "login_or_access_challenge", nextRetryAt: null }, { type: "cycle_complete", requests: 1 }] : allComplete(task);
+  const t = harness({ read });
+  t.hk.hkStops(t.now());
+  await t.run();
+  t.advance(30 * MIN); await t.run();
+  assert.equal(readLaQuery(t.hk.db, "la-1").report.covering, true, "正在顶班时如实报告");
+  blocked = true;
+  t.advance(30 * MIN); await t.run();
+  t.advance(30 * MIN); await t.run();
+  const q = readLaQuery(t.hk.db, "la-1");
+  assert.equal(q.report.stopped, true);
+  assert.equal(q.report.covering, false, "停采后不报告在顶班");
+  const item = summarizeMutualBackup(readMutualBackupView(t.hk.db, mutualBackupConfig(HK_ENV), t.now()), new Date(t.now()));
+  assert.match(item.detail, /两边都停/);
+  assert.doesNotMatch(item.detail, /洛杉矶正在替香港/);
+  assert.equal(item.meta.laCovering, false);
+});
+
+test("建议 1：香港持续故障期间（45 分钟没成功后又转成 403），洛杉矶的查询不收到「已恢复」也不重复「开始」；恢复后各一次", async () => {
+  const t = harness();
+  t.hk.hkOk(t.now());
+  t.advance(50 * MIN); await t.run();                     // worker 停了 50 分钟：需要（no_success）
+  t.hk.hkStops(t.now() + 5 * MIN);                         // worker 回来第一轮就 403
+  t.advance(30 * MIN); await t.run();
+  t.advance(30 * MIN); await t.run();
+  const ids = () => t.hk.notified.map(e => e.id.split(":")[2]);
+  assert.deepEqual(ids().filter(k => k === "la-start"), ["la-start"], "只有一次「开始」");
+  assert.deepEqual(ids().filter(k => k === "la-end"), [], "故障中没有「已恢复」");
+  t.hk.hkOk(t.now() + MIN); t.hk.hkOk(t.now() + 2 * MIN);
+  t.advance(30 * MIN); await t.run();
+  assert.deepEqual(ids().filter(k => k === "la-end"), ["la-end"], "连续成功 2 轮后结束一次");
+});
+
+test("建议 4：第 1 档也守 40 位硬上限（自己每轮 40 位 + 重点 10 位时只排 40 位，重点在前）", async () => {
+  const own = Array.from({ length: 40 }, (_, i) => ({ username: `own${i}`, userId: String(3000 + i) }));
+  const cfg = parseLaCycleConfig({ enabled: true, pushUrl: PUSH, authors: own, maxAuthorsPerRound: 40, sessionDbPath: "/var/lib/xreader-la/accounts.db",
+    cooldownFilePath: "/var/lib/xreader-la/cooldown.json", backup: { enabled: true, authors: HK_AUTHORS, priority: PRIORITY } });
+  const t = harness({ cfg });
+  t.hk.hkStops(t.now());
+  const r = await t.run();
+  const task = t.reads()[0];
+  assert.equal(r.backup.level, 1);
+  assert.equal(task.accounts.length, 40);
+  assert.deepEqual(task.accounts.slice(0, 10).map(a => a.username), PRIORITY);
+  assert.equal(task.maxRequests, LA_BACKUP.rampMaxRequests);
+});
+
+test("建议：查询回应流式限长，超过 4 KiB 就停读、按无效处理", async () => {
+  let pulled = 0;
+  const big = new ReadableStream({ pull(controller) { pulled++; controller.enqueue(new Uint8Array(1024)); if (pulled > 1000) controller.close(); } });
+  const fetchImpl = async () => new Response(big, { status: 200, headers: { [LA_HEADERS.signature]: "a".repeat(64) } });
+  const r = await queryLaTakeover({ url: laTakeoverUrl(PUSH), secret: SECRET, node: "la-1", report: { covering: false, level: 0, since: null, stopped: false, pauseReason: null, lastReadAt: null, lastReason: null }, fetchImpl, clock: () => T0 });
+  assert.deepEqual(r, { result: "invalid", reason: "answer_too_large" });
+  assert.ok(pulled < 10, `只读到超限为止（读了 ${pulled} 块）`);
+  const declared = async () => new Response("x", { status: 200, headers: { "content-length": "999999" } });
+  assert.equal((await queryLaTakeover({ url: laTakeoverUrl(PUSH), secret: SECRET, node: "la-1", report: { covering: false, level: 0, since: null, stopped: false, pauseReason: null, lastReadAt: null, lastReason: null }, fetchImpl: declared, clock: () => T0 })).reason, "answer_too_large");
+});
+
+test("必须修 4：la.cycle.done 日志带 backup 字段；cycle.json 没开顶班时字段与 main 完全一致", async () => {
+  const on = harness();
+  on.hk.hkStops(on.now());
+  const fields = laCycleDoneFields(await on.run());
+  assert.deepEqual(Object.keys(fields.backup).sort(), ["authors", "cover", "ended", "level", "query", "reason", "started"]);
+  assert.equal(fields.backup.query, "needed"); assert.equal(fields.backup.level, 1);
+  const off = harness({ cfg: config({ backup: undefined }) });
+  const plain = laCycleDoneFields(await off.run());
+  assert.deepEqual(Object.keys(plain), ["status", "reason", "requests", "tweets", "completed", "incomplete", "queued", "oversizeDropped", "missing", "push"], "与 main 的字段和顺序一致");
+});
+

@@ -6,7 +6,7 @@ import { safeXOwnedReason, isUnavailableReason } from "./x-owned-reader-reasons.
 // deletedTweetIds: this author's tweets our own pipeline recorded as DELETE events near
 // the window. Only that independent evidence lets the bridge treat an empty TweetDetail
 // result as a deletion; an empty result alone is never proof.
-export type XOwnedReaderTaskAccount = {username:string;userId?:string;fromAt:string;throughAt:string;purpose?:"audit"|"failover"|"retry";deletedTweetIds?:string[]};
+export type XOwnedReaderTaskAccount = {username:string;userId?:string;fromAt:string;throughAt:string;purpose?:"audit"|"failover"|"retry"|"cover";deletedTweetIds?:string[]};
 export type XOwnedReaderTask = {version:1;runId:string;sessionDbPath:string;cooldownFilePath:string;maxRequests:number;deadlineMs:number;minIntervalMs:number;maxPages:number;accounts:XOwnedReaderTaskAccount[];mode?:"doctor"};
 export type XOwnedReaderEvent = Record<string,unknown> & {version:1;runId:string;type:string;feedItem?:TwitterFeedItem;account?:{username:string;userId:string}};
 const LINE_LIMIT=512*1024;

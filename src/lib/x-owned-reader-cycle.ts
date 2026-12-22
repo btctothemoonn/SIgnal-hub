@@ -3,12 +3,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { getXPipelineDb, setXPipelineHealth, upsertXPipelineFeedOnly, upsertXPipelineRealtimeUpdate } from "./x-pipeline-store.ts";
 import { normalizeXOwnedUsername, selectXOwnedReaderAccounts, X_OWNED_SOFT_COOLDOWN_REQUEST_RATIO, X_OWNED_STRUCTURAL_ISOLATE_AFTER, X_OWNED_STRUCTURAL_RETRY_MS, xOwnedReaderSoftCooldownMs, type XOwnedReaderConfig } from "./x-owned-reader-config.ts";
 import { getXOwnedReaderAccountState, getXOwnedReaderPause, initXOwnedReaderStateDb, pauseXOwnedReader, prepareXOwnedReaderAccounts, readOwnedReaderCooldown, recordXOwnedReaderRoutes, safeXOwnedReason, X_OWNED_STRUCTURAL_REASONS, getEffectiveXOwnedReaderConfig } from "./x-owned-reader-state.ts";
-import { runOwnedReaderBridge, validateXOwnedReaderEvent, type XOwnedReaderTask, type XOwnedReaderEvent } from "./x-owned-reader-protocol.ts";
+import { runOwnedReaderBridge, validateXOwnedReaderEvent, type XOwnedReaderTask, type XOwnedReaderTaskAccount, type XOwnedReaderEvent } from "./x-owned-reader-protocol.ts";
 import { isXOwnedReaderCheckDue, xOwnedReaderCheckRounds, xOwnedReaderSpreadQuietChecks } from "./x-owned-reader-activity.ts";
 import { prepare985AuditAccounts, complete985Audit, fetch985AuditEvidence, get985AuditLiveSince, record985PostRecheckAttempt, sync985ConfiguredAuthors, sync985AuthorMonitoringEvidence, type X985AuditEvidence } from "./x-985-audit.ts";
 import type { TwitterFeedItem } from "./6551-twitter.ts";
 import { get985FailoverStatus, select985FailoverAccounts } from './x-985-failover.ts';
-import { bothStopped, decideHkCoversLa, notices, recordHkRound, sendNotice, XMB, type HkCoversLa, type Notify } from './x-mutual-backup.ts';
+import { bothStopped, decideHkCoversLa, laCoverLookbackFrom, notices, readHkEvidence, recordHkRound, sendNotice, XMB, type HkCoversLa, type HkEvidence, type HkRoundResult, type Notify } from './x-mutual-backup.ts';
 
 let inFlight=false;
 // The first round after a process start checks every author so deploy readiness
@@ -25,6 +25,7 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
   if(mutual) Object.assign(result,{laCoverActive:false,laCoverAttempted:0,laCoverCompleted:0,laCoverIncomplete:0});
   const laCoverNames=new Set<string>();const laCoverPending=new Set<string>();
   let laCover:{active:HkCoversLa|null;started:HkCoversLa|null;ended:HkCoversLa|null}={active:null,started:null,ended:null};
+  let hkEvidence:HkEvidence|undefined;
   if(inFlight) return {...result,status:"skipped",reason:"in_progress"};
   inFlight=true;
   const pending=new Set<string>();const done=new Set<string>();const identities=new Map<string,string>();let cycleComplete=false;let globalPaused=false;let task:XOwnedReaderTask;
@@ -32,6 +33,8 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
   const failoverPending=new Set<string>();const failoverNames=new Set<string>();
   try {
     initXOwnedReaderStateDb(db);
+    // PM #98: the reader's own record before this round touches it (re-anchors stale mutual-backup state).
+    if(mutual) hkEvidence=readHkEvidence(db);
     config=getEffectiveXOwnedReaderConfig(config,db);
     const usernames=accounts.map(account=>typeof account === "string" ? account : account.username);
     const failover=get985FailoverStatus(db,nowMs);
@@ -91,7 +94,10 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
       setXPipelineHealth({scope:"owned-reader",status:"paused",detail:isolated ? "structural_isolated" : "no configured owned-reader accounts"},db);return result;
     }
     const liveAuditSince=config.auditEnabled ? get985AuditLiveSince(db,nowMs) : null;
-    let auditAccounts=liveAuditSince!==null ? prepare985AuditAccounts(usernames,config.allowlist,db,nowMs,1,config.intervalMs,liveAuditSince) : [];
+    // LA's authors are read through the LA cover below, so neither the 985 audit nor the 985 takeover schedules them
+    // too (the bridge rejects a task that names an author twice). Empty unless X_MUTUAL_BACKUP_ENABLED.
+    const laCoverAll=new Set(laCover.active?.authors ?? []);
+    let auditAccounts=liveAuditSince!==null ? prepare985AuditAccounts(laCoverAll.size ? usernames.filter(name=>!laCoverAll.has(normalizeXOwnedUsername(name))) : usernames,config.allowlist,db,nowMs,1,config.intervalMs,liveAuditSince) : [];
     const has985Primary=config.auditEnabled && usernames.some(name=>!config.allowlist.includes(normalizeXOwnedUsername(name)));
     if(has985Primary) {
       auditEvidence=await auditEvidenceProvider();
@@ -105,24 +111,22 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
       }
     }
     result.auditAttempted=auditAccounts.length;auditAccounts.forEach(account=>{auditPending.add(account.username);auditItems.set(account.username,[]);});
-    // LA's authors are read through the LA cover below, so the 985 takeover never schedules them twice.
-    const laCoverAll=new Set(laCover.active?.authors ?? []);
     const fallbackNames=result.failoverActive ? select985FailoverAccounts(usernames.filter(name=>!laCoverAll.has(normalizeXOwnedUsername(name))),config.allowlist,db,nowMs) : [];
     const fallbackAccounts=prepareXOwnedReaderAccounts(fallbackNames,{...config,allowlist:fallbackNames},db,nowMs)
       .map(account=>({...account,purpose:'failover' as const}));
     result.failoverAttempted=fallbackAccounts.length;
     fallbackAccounts.forEach(account=>{failoverNames.add(account.username);failoverPending.add(account.username);});
-    // At most 40 authors per round in total. LA's authors are queued after everything main already
-    // schedules (own, audit, 985 takeover, retries), so they only use the request budget left over.
-    const laSlots=Math.max(0,XMB.maxAuthorsPerRound-(queryAccounts.length+auditAccounts.length+fallbackAccounts.length+retries.length));
-    const laChosen=laCoverDue.slice(0,laSlots);
-    const laCoverAccounts=laChosen.length ? prepareXOwnedReaderAccounts(laChosen,{...config,allowlist:laChosen},db,nowMs) : [];
-    const laCoverMain=laCoverAccounts.filter(account=>!("purpose" in account));
-    const laCoverRetries=laCoverAccounts.filter(account=>"purpose" in account);
+    // At most 40 authors per round in total. LA's authors run under purpose 'cover': the bridge reads them after
+    // everything main schedules (own posts and replies, audit, 985 takeover, retries), posts only, at most 2 pages,
+    // and never counts them as required owned authors, so running out of budget on them cannot pause Hong Kong.
+    const scheduled=new Set([...queryAccounts,...auditAccounts,...fallbackAccounts,...retries].map(account=>normalizeXOwnedUsername(account.username)));
+    const laSlots=Math.max(0,XMB.maxAuthorsPerRound-scheduled.size);
+    const laChosen=laCoverDue.filter(name=>!scheduled.has(name)).slice(0,laSlots);
+    const laCoverAccounts=laChosen.length ? laCoverTaskAccounts(prepareXOwnedReaderAccounts(laChosen,{...config,allowlist:laChosen},db,nowMs),laCover.active!,db,nowMs) : [];
     laCoverAccounts.forEach(account=>{laCoverNames.add(account.username);laCoverPending.add(account.username);});
     if(mutual) result.laCoverAttempted=laCoverAccounts.length;
     if(!prepared.length && !auditAccounts.length && !fallbackAccounts.length && !laCoverAccounts.length) {result.reason='quiet_authors_not_due';return result;}
-    task={version:1,runId:result.runId,sessionDbPath:config.sessionDbPath,cooldownFilePath:config.cooldownFilePath,maxRequests:config.maxRequests,deadlineMs:config.deadlineMs,minIntervalMs:config.minIntervalMs,maxPages:config.maxPages,accounts:[...queryAccounts,...auditAccounts,...fallbackAccounts,...retries,...laCoverMain,...laCoverRetries]};
+    task={version:1,runId:result.runId,sessionDbPath:config.sessionDbPath,cooldownFilePath:config.cooldownFilePath,maxRequests:config.maxRequests,deadlineMs:config.deadlineMs,minIntervalMs:config.minIntervalMs,maxPages:config.maxPages,accounts:[...queryAccounts,...auditAccounts,...fallbackAccounts,...retries,...laCoverAccounts]};
     setXPipelineHealth({scope:"owned-reader",status:"connecting",detail:`checking ${queryAccounts.length} trial accounts`},db);
     await bridgeRunner(task,config,async(raw)=>{
       const event=validateXOwnedReaderEvent(raw,task);
@@ -257,18 +261,36 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     const status=result.status === "paused" ? "paused" : result.status === "error" || result.status === "incomplete" ? "error" : "live";
     for(const username of pending) db.prepare("update x_owned_reader_state set status=?,reason=?,next_retry_at=?,updated_at=? where username_key=?").run(result.status === "paused" ? "paused" : "incomplete",result.reason || "account_missing_completion",result.nextRetryAt,new Date(nowMs).toISOString(),username);
     setXPipelineHealth({scope:"owned-reader",status,detail:result.reason || `${result.completed}/${result.attempted} posts-and-quotes checks complete; ${result.ingested} feed items committed`},db);
-    if(mutual) await recordMutualBackupRound(db,config,result,laCover,nowMs,Math.max(nowMs,clock()),notify);
+    if(mutual) await recordMutualBackupRound(db,config,result,laCover,nowMs,Math.max(nowMs,clock()),notify,hkEvidence);
   }
   return result;
 }
 
+// PM #98: LA's authors only look back to shortly before LA stopped (not the 48-hour bootstrap), posts only.
+// A pending window that ends before that point is replaced by a fresh one ending now.
+function laCoverTaskAccounts(prepared:XOwnedReaderTaskAccount[],cover:HkCoversLa,db:DatabaseSync,nowMs:number):XOwnedReaderTaskAccount[] {
+  const floorMs=Date.parse(laCoverLookbackFrom(cover));
+  const nowAt=new Date(nowMs).toISOString();
+  return prepared.map(account=>{
+    let throughAt=account.throughAt;
+    if(Date.parse(throughAt)<=floorMs) {
+      throughAt=nowAt;
+      db.prepare("update x_owned_reader_state set pending_through_at=? where username_key=?").run(nowAt,normalizeXOwnedUsername(account.username));
+    }
+    const fromAt=new Date(Math.max(Date.parse(account.fromAt),floorMs)).toISOString();
+    return {...account,fromAt,throughAt,purpose:'cover' as const};
+  });
+}
+
 // PM #98: record whether this Hong Kong round succeeded (drives the answer LA gets), and send the
 // one-time notices for Hong Kong covering LA and for both sides being stopped. Never fails the round.
-async function recordMutualBackupRound(db:DatabaseSync,config:XOwnedReaderConfig,result:{status:string;reason:string|null;nextRetryAt:string|null},
-  laCover:{started:HkCoversLa|null;ended:HkCoversLa|null},startedMs:number,endedMs:number,notify?:Notify) {
+async function recordMutualBackupRound(db:DatabaseSync,config:XOwnedReaderConfig,result:HkRoundResult,
+  laCover:{active:HkCoversLa|null;started:HkCoversLa|null;ended:HkCoversLa|null},startedMs:number,endedMs:number,notify?:Notify,evidence?:HkEvidence) {
   try {
-    recordHkRound(db,{result,startedMs,endedMs,intervalMs:config.intervalMs});
-    if(laCover.started) await sendNotice(db,notices.hkStart(laCover.started.since,laCover.started.reason,laCover.started.authors.length),endedMs,notify);
+    recordHkRound(db,{result,startedMs,endedMs,intervalMs:config.intervalMs,evidence});
+    // Every round while covering: sendNotice is idempotent, so a failed write of the start notice is retried.
+    const covering=laCover.started ?? laCover.active;
+    if(covering) await sendNotice(db,notices.hkStart(covering.since,covering.reason,covering.authors.length),endedMs,notify);
     if(laCover.ended && db.prepare("select 1 from x_mutual_backup_state where key=?").get(`notice:hk-start:${laCover.ended.since}`))
       await sendNotice(db,notices.hkEnd(laCover.ended.since),endedMs,notify);
     const both=bothStopped(db,{enabled:true,node:config.laNode,drillUntil:null,drillInvalid:false},endedMs);

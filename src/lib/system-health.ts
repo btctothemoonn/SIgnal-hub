@@ -442,9 +442,13 @@ export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupVi
     status = "error";
     parts.push(`两边都停：香港${mutualBackupReasonText(view.both.hkReason)}，${mutualBackupReasonText(view.both.laReason) || "洛杉矶停采"}；只剩 985，需运维处理`);
   }
-  if (view.answer.needed) {
-    const level = q?.report.covering ? `第 ${q.report.level} 档（${q.report.level === 2 ? "≤40 位、80 次" : "重点作者、≤40 次"}）` : "等洛杉矶下一轮接手";
-    parts.push(`${view.answer.reason === "drill" ? "演练：" : ""}洛杉矶正在替香港（${mutualBackupReasonText(view.answer.reason)}）· ${level}`);
+  if (view.answer.needed && !view.both) {
+    // 洛杉矶自报已无限期停采（403、登录挑战）时不再说它在替香港。
+    if (queryFresh && q!.report.stopped) parts.push(`香港需要顶班（${mutualBackupReasonText(view.answer.reason)}），但洛杉矶自己也停采了（${q!.report.pauseReason ?? "停采"}）`);
+    else {
+      const level = q?.report.covering ? `第 ${q.report.level} 档（${q.report.level === 2 ? "≤40 位、80 次" : "重点作者、≤40 次"}）` : "等洛杉矶下一轮接手";
+      parts.push(`${view.answer.reason === "drill" ? "演练：" : ""}洛杉矶正在替香港（${mutualBackupReasonText(view.answer.reason)}）· ${level}`);
+    }
     if (status === "ok") status = "warning";
   }
   if (view.covers) {
@@ -459,7 +463,7 @@ export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupVi
   if (!parts.length || (!view.answer.needed && !view.covers && !view.both)) parts.unshift("两边正常，各读各的");
   return {
     id, label, status, detail: parts.join(" · "), updatedAt: q?.at ?? view.hk?.lastRoundAt ?? null, stale: false,
-    meta: { hkNeeds: view.answer.needed, reason: view.answer.reason, laCovering: !!q?.report.covering, laLevel: q?.report.level ?? 0,
+    meta: { hkNeeds: view.answer.needed, reason: view.answer.reason, laCovering: !!q?.report.covering && !q.report.stopped, laLevel: q?.report.level ?? 0,
       hkCoversLa: !!view.covers, hkCoversLaAuthors: view.covers?.authors.length ?? 0, bothStopped: !!view.both, drill: view.drill, drillUntil: view.drillUntil },
   };
 }

@@ -148,8 +148,9 @@ export function planLaBackupRound(input: {
   const ownRound = [...input.own].sort(byCheckpoint).slice(0, input.ownPerRound);
 
   if (input.level === 1) {
-    const accounts = [...priority, ...ownRound].map(window);
-    return { accounts, maxRequests: LA_BACKUP.rampMaxRequests, backupNames: priority.map(a => a.username) };
+    // 低用量档也守 40 位硬上限（重点作者在前），不依赖当前名单人数。
+    const chosen = [...priority, ...ownRound].slice(0, LA_BACKUP.fullMaxAuthors);
+    return { accounts: chosen.map(window), maxRequests: LA_BACKUP.rampMaxRequests, backupNames: chosen.filter(a => backupSet.has(a.username)).map(a => a.username) };
   }
   // 全量：发帖多的每轮读，少的隔一轮读（上一轮刚完整读过就跳过），没读过的先读；重点作者排最前，其余按检查点从旧到新。
   const due = (author: LaBackupAuthor) => {

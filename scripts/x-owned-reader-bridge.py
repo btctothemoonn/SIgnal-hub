@@ -104,7 +104,7 @@ async def run(task,emit):
     gate=core.RequestGate(task['cooldownFilePath'],max_requests=task['maxRequests'],deadline_ms=task['deadlineMs'],min_interval_ms=task['minIntervalMs'])
     core.DIAGNOSTIC_SINK=gate.record_structure
     completed=0; completed_owned=0
-    required_owned={account['username'].lower() for account in task['accounts'] if account.get('purpose') not in ('audit','failover','retry')}
+    required_owned=core.required_owned(task['accounts'])
     session_context=ExitStack()
     try:
         session_context.enter_context(reader_session_lock(task['sessionDbPath']))
@@ -160,7 +160,7 @@ async def run(task,emit):
                 await core.scan_cycle(task['accounts'],resolve,fetch,task['maxPages'],lambda event:emit('tweet',**event),finish,detail,
                     lambda:gate.limit_requests(6),lambda:gate.limit_requests(12,'failover_request_budget_reached'))
     except core.ReaderStop as stopped:
-        if completed_owned!=len(required_owned) or stopped.reason not in ('request_budget_reached','cycle_deadline_reached'):
+        if core.budget_stop_is_pause(completed_owned,required_owned,stopped.reason):
             emit('paused',reason=stopped.reason,nextRetryAt=stopped.next_retry_at)
     except TimeoutError:
         try: gate.stop('cycle_deadline_reached',time.time()+60,persist=False)

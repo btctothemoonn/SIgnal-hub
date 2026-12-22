@@ -9,7 +9,8 @@
 //   调度间隔（短暂限流不触发）；worker 本身没在跑（超过一个间隔加 15 分钟没有任何一轮）时不给宽限。
 // - 交还：开始需要之后，香港连续成功 2 轮才回答「不需要」（只成功 1 轮不算，避免来回切换）。状态存在 SQLite，重启不丢。
 // - 演练：X_MUTUAL_BACKUP_DRILL_UNTIL=<UTC 时间>，到期前对查询回答「需要」（原因 drill），香港照常采集；
-//   只认 6 小时以内的到期时间，太远的设置不生效并在健康页提示，过期自动失效。
+//   到期时间必须在第一次看到它时的 6 小时以内（误设成明天就一直无效），太远的设置在健康页提示，过期自动失效。
+// - 本表记录过期（开关关过、首轮还没记录）时，以自有读者自己的表（x_owned_reader_state / x_owned_reader_control）为准。
 //
 // 香港要不要顶洛杉矶（worker 每轮开始时判定）：超过 95 分钟没收到洛杉矶的状态、洛杉矶自报无限期停采，或 95 分钟
 // 没有成功的一轮 → 把洛杉矶的作者（它自报名单里不属于香港自有读者的、且在香港已关注且启用的）并入本轮。
@@ -48,13 +49,26 @@ export function mutualBackupConfig(env: Env = process.env) {
 }
 export type MutualBackupConfig = ReturnType<typeof mutualBackupConfig>;
 
-/** 演练是否生效：到期时间在未来 6 小时以内。 */
-export function drillState(config: MutualBackupConfig, nowMs: number): "off" | "active" | "too_far" | "invalid" | "expired" {
+/**
+ * 演练是否生效：到期时间必须在「第一次看到这个到期时间」起 6 小时以内。第一次看到时就超过 6 小时（例如误设成明天），
+ * 这个值永远无效，不会等到剩 6 小时时自动生效。firstSeenMs 由香港收查询时落盘（drill-seen:<到期时间>），没记录时按此刻算。
+ */
+export function drillState(config: MutualBackupConfig, nowMs: number, firstSeenMs: number | null = null): "off" | "active" | "too_far" | "invalid" | "expired" {
   if (config.drillInvalid) return "invalid";
   if (!config.drillUntil) return "off";
-  const left = Date.parse(config.drillUntil) - nowMs;
-  if (left <= 0) return "expired";
-  return left <= XMB.drillMaxMs ? "active" : "too_far";
+  const untilMs = Date.parse(config.drillUntil);
+  if (untilMs - Math.min(firstSeenMs ?? nowMs, nowMs) > XMB.drillMaxMs) return "too_far";
+  return untilMs - nowMs <= 0 ? "expired" : "active";
+}
+const drillSeenKey = (until: string) => `drill-seen:${until}`;
+/** 这个演练到期时间第一次被看到的时刻；record=true 时没有就记下此刻。 */
+export function drillFirstSeen(db: DatabaseSync, config: MutualBackupConfig, nowMs: number, record: boolean): number | null {
+  if (!config.drillUntil || config.drillInvalid) return null;
+  const row = getRow<{ at: string }>(db, drillSeenKey(config.drillUntil));
+  if (row && Number.isFinite(Date.parse(row.at))) return Date.parse(row.at);
+  if (!record) return null;
+  putRow(db, drillSeenKey(config.drillUntil), { at: isoAt(nowMs) }, nowMs);
+  return nowMs;
 }
 
 // ── 存储：一张键值表，worker 与 Web 都写，单行短事务 ──
@@ -65,10 +79,13 @@ function tableExists(db: DatabaseSync) {
   return !!db.prepare("select 1 from sqlite_master where type='table' and name='x_mutual_backup_state'").get();
 }
 function getRow<T>(db: DatabaseSync, key: string): T | null {
+  return getRowAt<T>(db, key)?.value ?? null;
+}
+function getRowAt<T>(db: DatabaseSync, key: string): { value: T; updatedAt: string } | null {
   if (!tableExists(db)) return null;
-  const row = db.prepare("select value_json from x_mutual_backup_state where key=?").get(key) as { value_json: string } | undefined;
+  const row = db.prepare("select value_json, updated_at from x_mutual_backup_state where key=?").get(key) as { value_json: string; updated_at: string } | undefined;
   if (!row) return null;
-  try { return JSON.parse(row.value_json) as T; } catch { return null; }
+  try { return { value: JSON.parse(row.value_json) as T, updatedAt: row.updated_at }; } catch { return null; }
 }
 function putRow(db: DatabaseSync, key: string, value: unknown, nowMs: number) {
   ensureMutualBackupTable(db);
@@ -91,9 +108,14 @@ export type HkSelfState = {
 const OK_PAUSES = new Set(["request_budget_reached", "cycle_deadline_reached", "rate_budget_soft_cooldown", "structural_isolated"]);
 const RL_REASONS = new Set(["rate_limited", "session_cooldown"]);
 
-/** 自有读者一轮的结果 → 成功 / 限流 / 无限期停采 / 其他失败；跳过的轮次（上一轮还在跑）返回 null。 */
-export function classifyHkRound(result: { status: string; reason: string | null; nextRetryAt: string | null }): HkRoundKind | null {
+/**
+ * 自有读者一轮的结果 → 成功 / 限流 / 无限期停采 / 其他失败；跳过的轮次（上一轮还在跑）返回 null。
+ * 「未完成」的一轮只要有作者读完就算成功；一位都没读完（0/N）不算。
+ */
+export type HkRoundResult = { status: string; reason: string | null; nextRetryAt: string | null; attempted?: number; completed?: number; unavailable?: number };
+export function classifyHkRound(result: HkRoundResult): HkRoundKind | null {
   if (result.status === "skipped") return null;
+  if (result.status === "incomplete" && (result.attempted ?? 0) > 0 && (result.completed ?? 0) + (result.unavailable ?? 0) === 0) return "fail";
   if (result.status === "live" || result.status === "incomplete") return "ok";
   if (result.status === "paused" && (result.reason === null || OK_PAUSES.has(result.reason))) return "ok";
   if (result.status === "paused" && result.nextRetryAt === null) return "stopped";
@@ -101,30 +123,79 @@ export function classifyHkRound(result: { status: string; reason: string | null;
   return "fail";
 }
 
-/** 现算：此刻香港要不要洛杉矶顶班（不含演练）。 */
-export function evaluateHkNeed(row: HkSelfState | null, nowMs: number): { needed: boolean; reason: "none" | "no_success" | "stopped"; since: string | null } {
-  if (!row) return { needed: false, reason: "none", since: null };
+/**
+ * 香港自有读者本身（main 的表，开关关闭时也照常更新）留下的证据：最近一次有作者读完的时间、是否无限期停采。
+ * 用来发现本表的记录过期（开关关过一段时间、首轮还没记录、启动前已经 403）。
+ */
+export type HkEvidence = { lastSuccessMs: number | null; stoppedSince: string | null; stoppedReason: string | null; rateLimited: boolean };
+export function readHkEvidence(db: DatabaseSync): HkEvidence {
+  const has = (name: string) => !!db.prepare("select 1 from sqlite_master where type='table' and name=?").get(name);
+  let lastSuccessMs: number | null = null;
+  if (has("x_owned_reader_state")) {
+    const row = db.prepare("select max(last_successful_check_at) as at from x_owned_reader_state").get() as { at: string | null } | undefined;
+    const ms = Date.parse(row?.at ?? "");
+    lastSuccessMs = Number.isFinite(ms) ? ms : null;
+  }
+  let stoppedSince: string | null = null, stoppedReason: string | null = null, rateLimited = false;
+  if (has("x_owned_reader_control")) {
+    const c = db.prepare("select reason, next_retry_at, updated_at from x_owned_reader_control where id=1 and paused=1").get() as { reason: string | null; next_retry_at: string | null; updated_at: string } | undefined;
+    if (c && !c.next_retry_at) { stoppedSince = c.updated_at; stoppedReason = c.reason; }
+    else if (c && RL_REASONS.has(c.reason ?? "")) rateLimited = true;
+  }
+  return { lastSuccessMs, stoppedSince, stoppedReason, rateLimited };
+}
+const NO_EVIDENCE: HkEvidence = { lastSuccessMs: null, stoppedSince: null, stoppedReason: null, rateLimited: false };
+
+/**
+ * 本表记录是否已过期：香港读者在本表最后一轮之后又成功读了很久（超过一个间隔加 15 分钟），说明这期间没在记录
+ * （开关关过）。正在跑的那一轮读完的作者不会超出这个余量，所以不会被误判。
+ */
+function hkRowStale(row: HkSelfState, ev: HkEvidence) {
+  return ev.lastSuccessMs !== null && ev.lastSuccessMs > Date.parse(row.lastRoundAt ?? row.armedAt) + row.intervalMs + XMB.workerSilentSlackMs;
+}
+
+/** 只看 main 的表：无限期停采就需要；最近一次成功超过 45 分钟（限流冷却中再多给一个间隔）也需要。 */
+function needFromEvidence(ev: HkEvidence, nowMs: number, intervalMs: number) {
+  if (ev.stoppedSince) return { needed: true, reason: "stopped" as const, since: ev.stoppedSince };
+  if (ev.lastSuccessMs === null) return { needed: false, reason: "none" as const, since: null };
+  const since = ev.lastSuccessMs + XMB.hkNoSuccessMs;
+  return nowMs >= since + (ev.rateLimited ? intervalMs : 0) ? { needed: true, reason: "no_success" as const, since: isoAt(since) } : { needed: false, reason: "none" as const, since: null };
+}
+
+/**
+ * 现算：此刻香港要不要洛杉矶顶班（不含演练）。ev 为 main 表里的证据：本表没有记录或已过期时以它为准；
+ * 否则成功时间取两者较晚的。开始时间（since）= 最近成功 + 45 分钟，不随限流宽限变化，通知按它去重。
+ */
+export function evaluateHkNeed(row: HkSelfState | null, nowMs: number, ev: HkEvidence | null = null, intervalMs = 30 * 60_000): { needed: boolean; reason: "none" | "no_success" | "stopped"; since: string | null } {
+  if (!row) return ev ? needFromEvidence(ev, nowMs, intervalMs) : { needed: false, reason: "none", since: null };
+  if (ev && hkRowStale(row, ev)) return needFromEvidence(ev, nowMs, row.intervalMs);
   if (row.need) return { needed: true, reason: row.need.reason, since: row.need.since };
-  const base = Date.parse(row.lastSuccessAt ?? row.armedAt);
+  const base = Math.max(Date.parse(row.lastSuccessAt ?? row.armedAt), ev?.lastSuccessMs ?? -Infinity);
   const lastRound = Date.parse(row.lastRoundAt ?? row.armedAt);
   const workerSilent = nowMs - lastRound > row.intervalMs + XMB.workerSilentSlackMs;
   const grace = !workerSilent && row.rlFailures > 0 && !row.otherFailure ? row.intervalMs : 0;
-  const due = base + XMB.hkNoSuccessMs + grace;
-  return nowMs >= due ? { needed: true, reason: "no_success", since: isoAt(due) } : { needed: false, reason: "none", since: null };
+  const since = base + XMB.hkNoSuccessMs;
+  return nowMs >= since + grace ? { needed: true, reason: "no_success", since: isoAt(since) } : { needed: false, reason: "none", since: null };
 }
 
 export function readHkSelf(db: DatabaseSync) { return getRow<HkSelfState>(db, "hk"); }
+/** Web 侧（回答查询、健康页、两边都停）用的现算：本表 + main 表证据。 */
+export function currentHkNeed(db: DatabaseSync, nowMs: number) { return evaluateHkNeed(readHkSelf(db), nowMs, readHkEvidence(db)); }
 
 /**
  * worker 每轮结束时调用（只在开关打开时）。返回本轮引起的变化：开始需要（started）或交还（ended）。
  * 交还要求开始需要之后连续成功 2 轮。
  */
-export function recordHkRound(db: DatabaseSync, input: { result: { status: string; reason: string | null; nextRetryAt: string | null }; startedMs: number; endedMs: number; intervalMs: number }) {
+export function recordHkRound(db: DatabaseSync, input: { result: HkRoundResult; startedMs: number; endedMs: number; intervalMs: number; evidence?: HkEvidence }) {
   const kind = classifyHkRound(input.result);
   const prev = readHkSelf(db);
   if (!kind) return { kind, started: null as HkNeed | null, ended: null as HkNeed | null, state: prev };
-  const row: HkSelfState = prev ?? { armedAt: isoAt(input.startedMs), intervalMs: input.intervalMs, lastRoundAt: null, lastKind: null, lastReason: null,
-    lastSuccessAt: null, consecutiveOk: 0, rlFailures: 0, otherFailure: false, need: null };
+  // 本轮开始前的 main 证据（不含本轮）：没有记录，或本表最后一轮之后香港还成功读过（开关关过、记录失败），就从证据重锚，
+  // 旧的「需要」和计数都作废。证据里的最近成功仍参与下面「开始前是否已断 45 分钟」的判断。
+  const ev = input.evidence ?? NO_EVIDENCE;
+  const reanchor = !prev || (ev.lastSuccessMs !== null && ev.lastSuccessMs > Date.parse(prev.lastRoundAt ?? prev.armedAt) + 1000);
+  const row: HkSelfState = !reanchor ? prev! : { armedAt: isoAt(input.startedMs), intervalMs: input.intervalMs, lastRoundAt: null, lastKind: null, lastReason: null,
+    lastSuccessAt: ev.lastSuccessMs !== null ? isoAt(ev.lastSuccessMs) : null, consecutiveOk: 0, rlFailures: 0, otherFailure: false, need: null };
   row.intervalMs = input.intervalMs;
   let started: HkNeed | null = null;
   let ended: HkNeed | null = null;
@@ -140,7 +211,9 @@ export function recordHkRound(db: DatabaseSync, input: { result: { status: strin
     row.consecutiveOk = 0;
     if (kind === "rate_limit") row.rlFailures++; else row.otherFailure = true;
     if (kind === "stopped") {
-      if (!row.need) { row.need = { since: isoAt(input.endedMs), reason: "stopped" }; started = row.need; }
+      // 已经因为 45 分钟没成功而需要（Web 已按那个开始时间回答过）时沿用原开始时间，避免重复「开始」通知。
+      const already = evaluateHkNeed(row, input.endedMs);
+      if (!row.need) { row.need = { since: already.needed ? already.since! : isoAt(input.endedMs), reason: "stopped" }; started = row.need; }
       else row.need.reason = "stopped";
     } else if (!row.need) {
       row.lastRoundAt = isoAt(input.endedMs);
@@ -156,14 +229,14 @@ export function recordHkRound(db: DatabaseSync, input: { result: { status: strin
 }
 
 // ── 洛杉矶查询与回答 ──
-export type LaQueryRecord = { at: string; report: LaTakeoverReport; answer: { needed: boolean; reason: LaTakeoverReason }; episode: string | null };
+export type LaQueryRecord = { at: string; report: LaTakeoverReport; answer: { needed: boolean; reason: LaTakeoverReason }; episode: string | null; episodeReason?: LaTakeoverReason | null };
 const laQueryKey = (node: string) => `la-query:${node}`;
 export function readLaQuery(db: DatabaseSync, node: string) { return getRow<LaQueryRecord>(db, laQueryKey(node)); }
 
 /** 香港此刻对查询的回答（演练优先）。 */
-export function answerFor(db: DatabaseSync, config: MutualBackupConfig, nowMs: number): { needed: boolean; reason: LaTakeoverReason; since: string | null } {
-  if (drillState(config, nowMs) === "active") return { needed: true, reason: "drill", since: `drill:${config.drillUntil}` };
-  const need = evaluateHkNeed(readHkSelf(db), nowMs);
+export function answerFor(db: DatabaseSync, config: MutualBackupConfig, nowMs: number, recordDrill = false): { needed: boolean; reason: LaTakeoverReason; since: string | null } {
+  if (drillState(config, nowMs, drillFirstSeen(db, config, nowMs, recordDrill)) === "active") return { needed: true, reason: "drill", since: `drill:${config.drillUntil}` };
+  const need = currentHkNeed(db, nowMs);
   return need.needed ? { needed: true, reason: need.reason, since: need.since } : { needed: false, reason: "none", since: null };
 }
 
@@ -185,7 +258,11 @@ export function readLaObservation(db: DatabaseSync, node: string) { return getRo
  * 原因才是本轮的。所以读取轮先登记为「未确认」，以心跳为准；没有读取的轮次（暂停中）按心跳记一次失败。
  */
 export function observeLaStatus(db: DatabaseSync, node: string, status: LaStatus, generatedAt: string, nowMs: number) {
-  const row: LaObservation = readLaObservation(db, node) ?? { armedAt: isoAt(nowMs), lastReadAtSeen: null, rounds: [], lastSuccessAt: null };
+  // 95 分钟以上没观察过（开关关过，或洛杉矶长时间没推）：旧记录作废，从这一条重新数，
+  // 免得拿关闭前的「最近成功」把正常的洛杉矶判成停采。
+  const prevAt = getRowAt<LaObservation>(db, laObsKey(node));
+  const fresh = prevAt && nowMs - Date.parse(prevAt.updatedAt) < XMB.laSilentMs ? prevAt.value : null;
+  const row: LaObservation = fresh ?? { armedAt: isoAt(nowMs), lastReadAtSeen: null, rounds: [], lastSuccessAt: null };
   const pauseStopped = !!status.pause && status.pause.nextRetryAt === null;
   const ok = !pauseStopped && LA_OK_REASONS.has(status.lastReason as never);
   const gen = Date.parse(generatedAt);
@@ -209,7 +286,13 @@ export function observeLaStatus(db: DatabaseSync, node: string, status: LaStatus
 }
 
 // ── 香港顶洛杉矶（worker 每轮开始时） ──
-export type HkCoversLa = { since: string; reason: "la_silent" | "la_stopped" | "la_no_success"; authors: string[] };
+export type HkCoversLa = { since: string; reason: "la_silent" | "la_stopped" | "la_no_success"; authors: string[]; lookbackFrom?: string };
+/** 顶班回看起点：洛杉矶最后正常的时刻往前 2 小时，最远不超过开始顶班前 4 小时（不用 48 小时的首轮回看）。 */
+export const LA_COVER_LOOKBACK_MS = 2 * 3600_000;
+export const LA_COVER_MAX_LOOKBACK_MS = 4 * 3600_000;
+export function laCoverLookbackFrom(cover: HkCoversLa) {
+  return cover.lookbackFrom ?? isoAt(Date.parse(cover.since) - LA_COVER_LOOKBACK_MS);
+}
 const hkCoversKey = (node: string) => `hk-covers-la:${node}`;
 export function readHkCoversLa(db: DatabaseSync, node: string) { return getRow<HkCoversLa>(db, hkCoversKey(node)); }
 
@@ -221,17 +304,26 @@ function readLaStatusRow(db: DatabaseSync, node: string): { status: LaStatus; re
   try { return { status: JSON.parse(row.status_json) as LaStatus, receivedAt: row.received_at }; } catch { return null; }
 }
 
-/** 洛杉矶此刻是否停采：多久没收到状态、是否自报无限期停采、多久没有成功的一轮。 */
-export function evaluateLaDown(db: DatabaseSync, node: string, nowMs: number): { down: boolean; reason: HkCoversLa["reason"] | null; authors: string[]; seen: boolean } {
+/**
+ * 洛杉矶此刻是否停采：多久没收到状态、是否自报无限期停采、多久没有成功的一轮。
+ * 「多久没有成功」只在观察记录跟得上状态时才看（同一事务写入，允许 2 分钟乱序）：开关关过时状态照收、观察没记，
+ * 旧观察不能压过刚收到的状态。lastGoodMs = 估计洛杉矶最后正常的时刻（顶班回看起点用）。
+ */
+export function evaluateLaDown(db: DatabaseSync, node: string, nowMs: number): { down: boolean; reason: HkCoversLa["reason"] | null; authors: string[]; seen: boolean; lastGoodMs: number | null } {
   const st = readLaStatusRow(db, node);
-  if (!st) return { down: false, reason: null, authors: [], seen: false };
-  const obs = readLaObservation(db, node);
+  if (!st) return { down: false, reason: null, authors: [], seen: false, lastGoodMs: null };
+  const obsAt = getRowAt<LaObservation>(db, laObsKey(node));
+  const receivedMs = Date.parse(st.receivedAt);
+  const obs = obsAt && Date.parse(obsAt.updatedAt) >= receivedMs - 2 * 60_000 ? obsAt.value : null;
   const authors = st.status.authors ?? [];
-  if (nowMs - Date.parse(st.receivedAt) >= XMB.laSilentMs) return { down: true, reason: "la_silent", authors, seen: true };
-  if (st.status.pause && st.status.pause.nextRetryAt === null) return { down: true, reason: "la_stopped", authors, seen: true };
-  const base = Date.parse(obs?.lastSuccessAt ?? obs?.armedAt ?? st.receivedAt);
-  if (Number.isFinite(base) && nowMs - base >= XMB.laSilentMs) return { down: true, reason: "la_no_success", authors, seen: true };
-  return { down: false, reason: null, authors, seen: true };
+  const lastGoodMs = obs?.lastSuccessAt ? Date.parse(obs.lastSuccessAt) : receivedMs;
+  if (nowMs - receivedMs >= XMB.laSilentMs) return { down: true, reason: "la_silent", authors, seen: true, lastGoodMs: Math.min(lastGoodMs, receivedMs) };
+  if (st.status.pause && st.status.pause.nextRetryAt === null) return { down: true, reason: "la_stopped", authors, seen: true, lastGoodMs };
+  if (obs) {
+    const base = Date.parse(obs.lastSuccessAt ?? obs.armedAt);
+    if (Number.isFinite(base) && nowMs - base >= XMB.laSilentMs) return { down: true, reason: "la_no_success", authors, seen: true, lastGoodMs: base };
+  }
+  return { down: false, reason: null, authors, seen: true, lastGoodMs };
 }
 
 /**
@@ -239,16 +331,23 @@ export function evaluateLaDown(db: DatabaseSync, node: string, nowMs: number): {
  * ownedAllowlist = 香港自有读者名单（含 985 迁移），configured = 香港已关注且启用的作者。
  */
 export function decideHkCoversLa(db: DatabaseSync, input: { node: string; nowMs: number; ownedAllowlist: readonly string[]; configured: readonly string[] }) {
-  const prev = readHkCoversLa(db, input.node);
+  const prevAt = getRowAt<HkCoversLa>(db, hkCoversKey(input.node));
   const la = evaluateLaDown(db, input.node, input.nowMs);
+  // worker 每轮都会刷新这一行；95 分钟以上没刷新（开关关过）且洛杉矶现在没停，就直接交还，不再沿用旧的顶班。
+  const prevStale = !!prevAt && input.nowMs - Date.parse(prevAt.updatedAt) >= XMB.laSilentMs && !la.down;
+  const prev = prevAt?.value ?? null;
   const owned = new Set(input.ownedAllowlist.map(normalizeXOwnedUsername));
   const configured = new Set(input.configured.map(normalizeXOwnedUsername).filter(Boolean));
   const pick = (names: readonly string[]) => [...new Set(names.map(normalizeXOwnedUsername))].filter(n => n && !owned.has(n) && configured.has(n));
   let started: HkCoversLa | null = null;
   let ended: HkCoversLa | null = null;
   let active = prev;
-  if (!prev && la.down) {
-    active = { since: isoAt(input.nowMs), reason: la.reason!, authors: pick(la.authors) };
+  if (prev && prevStale) {
+    ended = prev; active = null;
+    db.prepare("delete from x_mutual_backup_state where key=?").run(hkCoversKey(input.node));
+  } else if (!prev && la.down) {
+    const lookbackMs = Math.max((la.lastGoodMs ?? input.nowMs) - LA_COVER_LOOKBACK_MS, input.nowMs - LA_COVER_MAX_LOOKBACK_MS);
+    active = { since: isoAt(input.nowMs), reason: la.reason!, authors: pick(la.authors), lookbackFrom: isoAt(Math.min(lookbackMs, input.nowMs - 60_000)) };
     if (!active.authors.length) active = null;
     else { started = active; putRow(db, hkCoversKey(input.node), active, input.nowMs); }
   } else if (prev) {
@@ -270,7 +369,7 @@ export function decideHkCoversLa(db: DatabaseSync, input: { node: string; nowMs:
 
 // ── 两边都停 ──
 export function bothStopped(db: DatabaseSync, config: MutualBackupConfig, nowMs: number) {
-  const hk = evaluateHkNeed(readHkSelf(db), nowMs);
+  const hk = currentHkNeed(db, nowMs);
   if (!hk.needed) return null;
   const q = readLaQuery(db, config.node);
   // 洛杉矶最近还在查询：以它的自报为准（还活着、没停就不算两边都停）；否则看它推来的状态。
@@ -326,5 +425,5 @@ export function readMutualBackupView(db: DatabaseSync, config: MutualBackupConfi
   const query = readLaQuery(db, config.node);
   const covers = readHkCoversLa(db, config.node);
   const both = bothStopped(db, config, nowMs);
-  return { hk, answer, query, covers, both, drill: drillState(config, nowMs), drillUntil: config.drillUntil };
+  return { hk, answer, query, covers, both, drill: drillState(config, nowMs, drillFirstSeen(db, config, nowMs, false)), drillUntil: config.drillUntil };
 }

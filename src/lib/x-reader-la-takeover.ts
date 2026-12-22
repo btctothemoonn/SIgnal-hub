@@ -6,7 +6,7 @@
 // → 记下洛杉矶自报状态 → 回答。回答正文同样签名并绑定本次查询的 nonce 与 queryId（见 x-reader-la-push.ts）。
 // 香港只回答「需要 / 不需要」及原因类别，不下发作者或任何指令。
 import type { DatabaseSync } from "node:sqlite";
-import { answerFor, bothStopped, ensureMutualBackupTable, mutualBackupConfig, notices, readLaQuery, sendNotice, type LaQueryRecord, type Notify } from "./x-mutual-backup.ts";
+import { answerFor, bothStopped, ensureMutualBackupTable, mutualBackupConfig, notices, readLaQuery, sendNotice, XMB, type LaQueryRecord, type Notify } from "./x-mutual-backup.ts";
 import { ensureLaTables, laIngestConfig, precheckLaPush } from "./x-reader-la-ingest.ts";
 import {
   LA_HEADERS, LA_LIMITS, LA_TAKEOVER_LIMITS, signLaTakeoverAnswer, verifyLaTakeoverQuery,
@@ -88,6 +88,7 @@ export async function handleLaTakeover(request: Request, options: { env?: Env; n
   let db: DatabaseSync;
   let answer: ReturnType<typeof answerFor>;
   let previous: LaQueryRecord | null;
+  let episode: string | null = null;
   try {
     db = options.openDb();
     ensureLaTables(db);
@@ -97,9 +98,14 @@ export async function handleLaTakeover(request: Request, options: { env?: Env; n
       db.prepare("DELETE FROM x_reader_la_nonces WHERE seen_ms < ?").run(nowMs - 3 * LA_LIMITS.maxSkewMs);
       if (db.prepare("SELECT 1 FROM x_reader_la_nonces WHERE nonce = ?").get(nonce!)) { db.exec("ROLLBACK"); return jsonError(401, "replayed nonce"); }
       db.prepare("INSERT INTO x_reader_la_nonces (nonce, seen_ms) VALUES (?, ?)").run(nonce!, nowMs);
-      answer = answerFor(db, mb, nowMs);
+      answer = answerFor(db, mb, nowMs, true);
       previous = readLaQuery(db, mb.node);
-      const record: LaQueryRecord = { at: new Date(nowMs).toISOString(), report: query.la, answer: { needed: answer.needed, reason: answer.reason }, episode: answer.since };
+      // 一段持续「需要」只算一次顶班：上一条查询（95 分钟内）也回答了「需要」，就沿用它的开始时间，
+      // 期间开始时间的重算或原因变化（例如限流转 403、演练转真实）都不发「结束」也不重发「开始」。
+      const continuing = !!previous?.answer.needed && !!previous.episode && nowMs - Date.parse(previous.at) < XMB.laQueryFreshMs;
+      episode = answer.needed ? (continuing ? previous!.episode : answer.since) : null;
+      const episodeReason = answer.needed ? (continuing && answer.reason === "drill" ? (previous!.episodeReason ?? previous!.answer.reason) : answer.reason) : null;
+      const record: LaQueryRecord = { at: new Date(nowMs).toISOString(), report: query.la, answer: { needed: answer.needed, reason: answer.reason }, episode, episodeReason };
       db.prepare("insert into x_mutual_backup_state(key,value_json,updated_at) values(?,?,?) on conflict(key) do update set value_json=excluded.value_json,updated_at=excluded.updated_at")
         .run(`la-query:${mb.node}`, JSON.stringify(record), record.at);
       db.exec("COMMIT");
@@ -113,11 +119,11 @@ export async function handleLaTakeover(request: Request, options: { env?: Env; n
 
   // 通知（事务外，失败不影响回答）：洛杉矶开始顶班、结束顶班、两边都停各一次。
   try {
-    if (previous?.answer.needed && previous.episode && previous.episode !== answer.since) {
+    if (previous?.answer.needed && previous.episode && previous.episode !== episode) {
       const startSent = !!db.prepare("select 1 from x_mutual_backup_state where key=?").get(`notice:la-start:${previous.episode}`);
-      if (startSent) await sendNotice(db, notices.laEnd(previous.episode, previous.answer.reason), nowMs, options.notify);
+      if (startSent) await sendNotice(db, notices.laEnd(previous.episode, previous.episodeReason ?? previous.answer.reason), nowMs, options.notify);
     }
-    if (answer.needed && answer.since && !query.la.stopped) await sendNotice(db, notices.laStart(answer.since, answer.reason), nowMs, options.notify);
+    if (answer.needed && episode && !query.la.stopped) await sendNotice(db, notices.laStart(episode, answer.reason), nowMs, options.notify);
     const both = bothStopped(db, mb, nowMs);
     if (both) await sendNotice(db, notices.both(both.hkSince, both.hkReason, both.laReason), nowMs, options.notify);
   } catch { /* 通知是尽力而为 */ }

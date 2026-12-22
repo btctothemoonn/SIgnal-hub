@@ -329,11 +329,26 @@ function statusOf(state: LaState, config: LaCycleConfig, outboxDepth: number, ex
 }
 
 /** 随查询上报香港的自身状态：上一轮是否在顶班、阶段，以及自己是否无限期停采。 */
+/**
+ * 定时入口 la.cycle.done 日志的字段：阶段、原因码与计数，不含正文、凭据和私有路径。
+ * backup 只在 cycle.json 开了顶班时出现（查询结果、原因、档位、读了几位备用作者、开始/结束）；关闭时与 main 一致。
+ */
+export function laCycleDoneFields(result: LaCycleResult) {
+  return {
+    status: result.status, reason: result.reason, requests: result.requests, tweets: result.tweets,
+    completed: result.completedAuthors.length, incomplete: result.incompleteAuthors.length, queued: result.queued,
+    oversizeDropped: result.oversizeDropped, missing: result.missing, push: result.push,
+    ...(result.backup ? { backup: result.backup } : {}),
+  };
+}
+
 function laTakeoverReport(state: LaState, nowMs: number): LaTakeoverReport {
   const ep = state.backup?.episode ?? null;
-  const covering = !!ep && state.backup?.lastQuery?.result === "needed";
   const pause = state.pause && activePause(state.pause, nowMs) ? state.pause : null;
-  return { covering, level: covering ? ep!.level : 0, since: covering ? ep!.since : null, stopped: !!pause && pause.nextRetryAt === null,
+  const stopped = !!pause && pause.nextRetryAt === null;
+  // 自己已经无限期停采（403、登录挑战）就不算在顶班，健康页不再显示「洛杉矶正在替香港」。
+  const covering = !!ep && state.backup?.lastQuery?.result === "needed" && !stopped;
+  return { covering, level: covering ? ep!.level : 0, since: covering ? ep!.since : null, stopped,
     pauseReason: pause?.reason ?? null, lastReadAt: state.lastReadAt, lastReason: state.lastReason };
 }
 

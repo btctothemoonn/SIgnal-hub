@@ -13,7 +13,7 @@ import { runXOwnedReaderCycle } from "./x-owned-reader-cycle.ts";
 import { xOwnedReaderCheckRounds } from "./x-owned-reader-activity.ts";
 import { record985StreamState } from "./x-985-audit.ts";
 import { ensureLaTables } from "./x-reader-la-ingest.ts";
-import { classifyHkRound, evaluateHkNeed, mutualBackupConfig, observeLaStatus, readHkCoversLa, readHkSelf, readMutualBackupView, recordHkRound } from "./x-mutual-backup.ts";
+import { answerFor, bothStopped, classifyHkRound, drillFirstSeen, drillState, evaluateHkNeed, evaluateLaDown, mutualBackupConfig, observeLaStatus, readHkCoversLa, readHkEvidence, readHkSelf, readMutualBackupView, recordHkRound } from "./x-mutual-backup.ts";
 import { summarizeMutualBackup } from "./system-health.ts";
 
 const MIN = 60_000;
@@ -178,7 +178,8 @@ test("洛杉矶 95 分钟没状态 → 香港把它的作者并入本轮（只�
   const r = await t.cycle(0);
   assert.equal(r.laCoverActive, true);
   assert.deepEqual(t.tasks[0].accounts.map(a => a.username), [...OWNED, ...LA], "香港自己的作者在前");
-  assert.ok(t.tasks[0].accounts.every(a => !a.purpose), "按正式作者读：主帖在回复之前");
+  assert.ok(t.tasks[0].accounts.filter(a => LA.includes(a.username)).every(a => a.purpose === "cover"), "洛杉矶作者走独立的 cover，排在 bridge 最后");
+  assert.ok(t.tasks[0].accounts.filter(a => OWNED.includes(a.username)).every(a => !a.purpose));
   assert.equal(r.laCoverAttempted, 3); assert.equal(r.laCoverCompleted, 3);
   assert.equal(r.completed, 3, "香港自己的完成数不被洛杉矶作者抬高");
   assert.equal(t.db.prepare("select note from x_accounts where username_key='la0'").get().note, "note-la0", "备注不被改写");
@@ -239,7 +240,8 @@ test("985 同时断线：985 临时接管照常（每轮 ≤4 位），但不再
   assert.equal(r.failoverActive, true);
   assert.equal(failover.length, 4);
   assert.ok(failover.every(n => OTHER985.includes(n)), "985 接管只排其他 985 作者");
-  assert.deepEqual(task.accounts.filter(a => !a.purpose).map(a => a.username), [...OWNED, ...LA]);
+  assert.deepEqual(task.accounts.filter(a => !a.purpose).map(a => a.username), OWNED);
+  assert.deepEqual(task.accounts.filter(a => a.purpose === "cover").map(a => a.username), LA);
   const names = task.accounts.map(a => a.username);
   const lastFailover = Math.max(...failover.map(n => names.indexOf(n)));
   assert.ok(LA.every(n => names.indexOf(n) > lastFailover), "洛杉矶作者排在 985 接管之后，只用剩余预算");
@@ -300,3 +302,127 @@ test("香港自有读者被 403 停采时，本轮记成「需要顶班」（通
   assert.equal(r.status, "paused");
   assert.deepEqual(readHkSelf(t.db).need, { since: new Date(at(0)).toISOString(), reason: "stopped" });
 });
+
+// ───────────── 复审第 1 轮 ─────────────
+
+/** 开关关闭期间：香港自有读者和洛杉矶都照常（main 的表照常更新，本功能的表不记）。 */
+const offBridge = offBridgeFactory();
+async function offPeriod(t, from, to) {
+  const off = setup({ mutual: false });
+  for (let m = from; m <= to; m += 30) {
+    await runXOwnedReaderCycle({ accounts: [...OWNED, ...LA, ...OTHER985], config: off.config, db: t.db, nowMs: at(m), clock: () => at(m),
+      bridgeRunner: offBridge,
+      auditEvidenceProvider: async () => ({ healthy: false, monitored: [], tweetIds: [] }) });
+    // 洛杉矶照常推状态，但开关关着，收件不做观察。
+    writeLaStatus(t.db, laStatus({ lastReadAt: new Date(at(m + 5)).toISOString().replace(/\.\d{3}Z$/, "Z"), lastReason: null }), at(m + 6), at(m + 6));
+  }
+}
+/** 关闭期间的读者：每位作者都读完（只记 main 的表）。 */
+function offBridgeFactory() {
+  return async (task, _config, emit) => {
+    for (const a of task.accounts) await emit({ version: 1, runId: task.runId, type: "account_complete", username: a.username, userId: String(500 + LA.indexOf(a.username) + 10), complete: true,
+      throughAt: a.throughAt, checkedAt: a.throughAt, pages: 1, accepted: 0, quarantined: 0, reason: null, coverageKind: "posts-and-quotes", replyCoverageComplete: false, replyReason: "reply_page_budget_unavailable" });
+    await emit({ version: 1, runId: task.runId, type: "cycle_complete", requests: task.accounts.length });
+  };
+}
+
+test("必须修 3：开关打开过 → 关闭 4 小时（两边都正常）→ 再打开：不误报香港要顶班、不误判洛杉矶停采、不报两边都停、不顶洛杉矶", async () => {
+  const t = setup();
+  await t.cycle(0);
+  laRound(t.db, 5);
+  await offPeriod(t, 30, 240);
+  const mb = mutualBackupConfig(t.env);
+  assert.equal(answerFor(t.db, mb, at(250)).needed, false, "Web 回答洛杉矶：不需要");
+  assert.equal(evaluateLaDown(t.db, "la-1", at(250)).down, false, "刚收到的洛杉矶状态压过关闭前的旧观察");
+  assert.equal(bothStopped(t.db, mb, at(250)), null);
+  const r = await t.cycle(270);
+  assert.equal(r.laCoverActive, false, "不顶洛杉矶");
+  assert.equal(readHkSelf(t.db).need, null, "第一轮从 main 的记录重锚，不补记「需要」");
+  assert.deepEqual(t.notified.map(e => e.id), [], "没有任何通知");
+});
+
+test("必须修 3：关闭前香港正处于「需要」、洛杉矶正被香港顶着；关闭期间都恢复了 → 再打开后不沿用旧状态", async () => {
+  const t = setup();
+  writeLaStatus(t.db, laStatus(), at(-96), at(-96));
+  await t.cycle(0);
+  assert.ok(readHkCoversLa(t.db, "la-1"), "关闭前香港在顶洛杉矶");
+  record(t.db, stopRound, 10);
+  assert.ok(readHkSelf(t.db).need, "关闭前香港需要顶班");
+  await offPeriod(t, 30, 240);
+  assert.equal(answerFor(t.db, mutualBackupConfig(t.env), at(250)).needed, false, "旧的「需要」作废");
+  const r = await t.cycle(270);
+  assert.equal(r.laCoverActive, false, "旧的顶班直接交还");
+  assert.equal(readHkCoversLa(t.db, "la-1"), null);
+  assert.equal(readHkSelf(t.db).need, null);
+  assert.equal(t.notified.filter(e => e.id.startsWith("ops:xmb:hk-end")).length, 1, "补一条结束通知（开始通知发过）");
+});
+
+test("建议 2：香港还没有第一轮记录时，按 main 的记录回答：启动前已 403 → 需要；最近成功在 2 小时前 → 需要；正常 → 不需要", () => {
+  const mb = mutualBackupConfig({ X_MUTUAL_BACKUP_ENABLED: "true" });
+  const blocked = setup();
+  pauseXOwnedReader("login_or_access_challenge", null, blocked.db, at(-1));
+  assert.deepEqual(answerFor(blocked.db, mb, at(0)), { needed: true, reason: "stopped", since: new Date(at(-1)).toISOString() });
+  const stale = setup();
+  stale.db.prepare("insert into x_owned_reader_state(username_key,username,last_successful_check_at,status,updated_at) values('own1','own1',?,'complete',?)").run(new Date(at(-120)).toISOString(), new Date(at(-120)).toISOString());
+  assert.equal(answerFor(stale.db, mb, at(0)).needed, true);
+  assert.equal(answerFor(stale.db, mb, at(0)).since, new Date(at(-75)).toISOString());
+  const fine = setup();
+  fine.db.prepare("insert into x_owned_reader_state(username_key,username,last_successful_check_at,status,updated_at) values('own1','own1',?,'complete',?)").run(new Date(at(-20)).toISOString(), new Date(at(-20)).toISOString());
+  assert.equal(answerFor(fine.db, mb, at(0)).needed, false);
+  assert.equal(readHkSelf(fine.db), null, "Web 只读，不替 worker 建记录");
+});
+
+test("建议 1：开始时间不随限流宽限、worker 停摆或转成 403 而变（通知按它去重）", () => {
+  const db = new DatabaseSync(":memory:");
+  record(db, okRound, 0); record(db, rlRound, 30); record(db, rlRound, 60);
+  const atLimit = evaluateHkNeed(readHkSelf(db), at(75));
+  const silent = evaluateHkNeed(readHkSelf(db), at(100));
+  assert.equal(atLimit.needed, true);
+  assert.equal(atLimit.since, silent.since, "限流宽限用完与 worker 停摆两种算法给出同一开始时间");
+  const gone = new DatabaseSync(":memory:");
+  record(gone, okRound, 0);
+  const asked = evaluateHkNeed(readHkSelf(gone), at(50));
+  const r = record(gone, stopRound, 60);
+  assert.equal(r.started.since, asked.since, "worker 回来第一轮就 403：沿用 Web 已回答的开始时间");
+});
+
+test("建议：一位都没读完（0/N）的「未完成」轮次不算成功", () => {
+  assert.equal(classifyHkRound({ status: "incomplete", reason: "account_missing_completion", nextRetryAt: null, attempted: 5, completed: 0, unavailable: 0 }), "fail");
+  assert.equal(classifyHkRound({ status: "incomplete", reason: "account_missing_completion", nextRetryAt: null, attempted: 5, completed: 1, unavailable: 0 }), "ok");
+  assert.equal(classifyHkRound({ status: "incomplete", reason: "page_limit_reached", nextRetryAt: null, attempted: 0, completed: 0 }), "ok", "只有洛杉矶或对账作者的轮次照旧");
+});
+
+test("建议：香港开始顶洛杉矶的通知写入失败时，下一轮重试（只发一次）", async () => {
+  const t = setup();
+  writeLaStatus(t.db, laStatus(), at(-96), at(-96));
+  let fail = true;
+  const sent = [];
+  const notify = e => { if (fail) throw new Error("outbox write failed"); sent.push(e.id); };
+  await t.cycle(0, { notify });
+  assert.deepEqual(sent, []);
+  fail = false;
+  await t.cycle(30, { notify });
+  await t.cycle(60, { notify });
+  assert.equal(sent.filter(id => id.startsWith("ops:xmb:hk-start")).length, 1);
+});
+
+test("建议 3：演练到期时间第一次被看到时就超过 6 小时 → 一直无效，剩下不到 6 小时也不会自动生效", () => {
+  const db = new DatabaseSync(":memory:");
+  const mb = mutualBackupConfig({ X_MUTUAL_BACKUP_ENABLED: "true", X_MUTUAL_BACKUP_DRILL_UNTIL: new Date(at(24 * 60)).toISOString() });
+  assert.equal(answerFor(db, mb, at(0), true).reason, "none", "误设成明天：不生效");
+  assert.equal(drillState(mb, at(20 * 60), drillFirstSeen(db, mb, at(20 * 60), true)), "too_far", "20 小时后剩 4 小时，仍无效");
+  assert.equal(answerFor(db, mb, at(20 * 60), true).needed, false);
+  const ok = mutualBackupConfig({ X_MUTUAL_BACKUP_ENABLED: "true", X_MUTUAL_BACKUP_DRILL_UNTIL: new Date(at(120)).toISOString() });
+  assert.equal(answerFor(db, ok, at(0), true).reason, "drill", "6 小时以内的照常生效");
+  assert.equal(answerFor(db, ok, at(121), true).needed, false, "到期失效");
+});
+
+test("必须修 3（香港 worker 侧）：本轮开始前的 main 记录被带入本轮记录（证据只取开始前）", async () => {
+  const t = setup();
+  await t.cycle(0);
+  const ev = readHkEvidence(t.db);
+  assert.equal(ev.lastSuccessMs, at(0), "自有读者读完的作者留下 main 的成功时间");
+  await t.cycle(30);
+  assert.equal(readHkSelf(t.db).consecutiveOk, 2, "正常连续两轮不被重锚打断");
+});
+
