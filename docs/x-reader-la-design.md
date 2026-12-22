@@ -2,6 +2,8 @@
 
 **本期（2026-12-19 主人批准）**：洛杉矶本机定时低频采集，签名推到香港入库，两端默认关闭。本期只交方案、代码和模拟测试；未安装、未启用、未请求 X、未读 `xreader-la` 目录、未动香港、未合 main。Claude 写，小三审，PM 点头才开。第 1 轮审查（`pm-84-review-r1.md`）的 6 个阻塞项已在本分支修复，见文末「第 1 轮修复记录」；第 2 轮（`pm-84-review-r2.md`）的两处见「第 2 轮修复记录」。启用参数主人 12-19 已定「按建议」，见下一节。
 
+**PM #98 互相顶班**（2026-12-22 写代码，未上线）：洛杉矶每轮先向香港签名查询要不要顶班，香港停采时洛杉矶接手香港作者，洛杉矶停采时香港并入洛杉矶作者。批次格式不变，新增 `/api/x-reader-la/takeover`，洛杉矶制品多一个 `src/lib/x-reader-la-backup.ts`，`cycle.json` 多一个可选的 `backup` 段（默认关）。设计、升级执行单与回滚见 `docs/x-mutual-backup.md`。
+
 分支 `claude/xreader-la-push`，基于 `codex/xreader-la-once`（b98023f），已合入 origin/main（4c37695）。PM #78/#80 的原方案和一次性实测操作单保留在文末附录。12-19 的一次性实测里，直连出网、会话、doctor、读取都正常，5 页预算内翻完了 2 小时窗口，共 6 次请求，没有冷却。
 
 ## 启用参数（主人 2026-12-19 定：按建议）
@@ -167,11 +169,11 @@ orca 不能读会话，也不能提权到 `xreader-la`。所以以下步骤**都
 
 1. **发行材料**：由可信发布方从审定提交制作离线目录 `/root/x-reader-la-cycle-release`，做法同附录第 1 步。内容包括：
    - `scripts/`：`install-x-reader-la-cycle.sh`、`x-reader-la-cycle.mjs`、`x-owned-reader-bridge{,-core}.py`、`requirements-x-owned-reader.txt`
-   - `src/lib/`：`x-owned-reader-{config,protocol,reasons}.ts`、`x-reader-la-{cycle,push,store}.ts`
+   - `src/lib/`：`x-owned-reader-{config,protocol,reasons}.ts`、`x-reader-la-{cycle,push,store,backup}.ts`（`backup` 自 PM #98 起）
    - `deploy/x-reader-la/` 下的三个文件
    - Node v24.22.3 二进制、`wheels/`、`SHA256SUMS`
 2. **运行安装器**：核对独立记录的清单哈希后，执行 `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash ./scripts/install-x-reader-la-cycle.sh`。安装器：
-   - 拒绝覆盖已有的制品或单元。
+   - 拒绝覆盖已有的制品或单元。升级时先按 `docs/x-mutual-backup.md` 执行单 C 段把旧的挪到备份目录。
    - 核验 `/usr/local/libexec`、`/etc/systemd`、`/etc/systemd/system` 均为 root:root、无组写和他写、无扩展 ACL。
    - 建 root 持有的只读制品 `/usr/local/libexec/x-reader-la-cycle`，以及 `/etc/x-reader-la-cycle`（root:xreader-la 0750）。
    - **已有 `cycle.json` 时**：先核验它是普通文件、不是链接、`root:xreader-la 0640`、单链接、无 ACL，再用制品自带的解析器严格解析，并打印当前开关和作者数。任一项不符就停止。

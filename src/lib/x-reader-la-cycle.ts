@@ -13,7 +13,8 @@ import { randomUUID } from "node:crypto";
 import { normalizeXOwnedUsername } from "./x-owned-reader-config.ts";
 import { validateXOwnedReaderEvent, type XOwnedReaderTask, type XOwnedReaderEvent } from "./x-owned-reader-protocol.ts";
 import { safeXOwnedReason } from "./x-owned-reader-reasons.ts";
-import { buildLaBatches, deliverLaBody, laSecret, type LaCoverage, type LaPause, type LaPayload, type LaPushOutcome, type LaStatus, type LaTweet } from "./x-reader-la-push.ts";
+import { buildLaBatches, deliverLaBody, laSecret, laTakeoverUrl, queryLaTakeover, type LaCoverage, type LaPause, type LaPayload, type LaPushOutcome, type LaStatus, type LaTakeoverReport, type LaTweet } from "./x-reader-la-push.ts";
+import { applyLaTakeoverAnswer, emptyLaBackupState, parseLaBackupConfig, planLaBackupRound, recordLaBackupActivity, settleLaBackupLevel, type LaBackupConfig, type LaBackupState } from "./x-reader-la-backup.ts";
 
 export const LA_CYCLE_DEFAULTS = {
   intervalMs: 30 * 60_000,
@@ -51,6 +52,8 @@ export type LaCycleConfig = {
   enabled: boolean; node: string; pushUrl: string; authors: LaAuthor[];
   intervalMs: number; maxRequests: number; maxPages: number; maxAuthorsPerRound: number;
   initialLookbackMs: number; sessionDbPath: string; cooldownFilePath: string;
+  /** PM #98 顶香港的备用名单与开关；cycle.json 没有 `backup` 时为 null，行为与没有这项功能时完全一致。 */
+  backup: LaBackupConfig | null;
 };
 
 function fail(): never { throw new Error("configuration_invalid"); }
@@ -59,7 +62,7 @@ function fail(): never { throw new Error("configuration_invalid"); }
 export function parseLaCycleConfig(raw: unknown): LaCycleConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail();
   const r = raw as Record<string, unknown>;
-  const allowed = new Set(["enabled", "node", "pushUrl", "authors", "intervalMs", "maxRequests", "maxPages", "maxAuthorsPerRound", "initialLookbackMs", "sessionDbPath", "cooldownFilePath"]);
+  const allowed = new Set(["enabled", "node", "pushUrl", "authors", "intervalMs", "maxRequests", "maxPages", "maxAuthorsPerRound", "initialLookbackMs", "sessionDbPath", "cooldownFilePath", "backup"]);
   if (Object.keys(r).some(key => !allowed.has(key))) fail();
   const int = (value: unknown, fallback: number, min: number, max: number) => {
     if (value === undefined) return fallback;
@@ -99,6 +102,7 @@ export function parseLaCycleConfig(raw: unknown): LaCycleConfig {
     maxAuthorsPerRound: int(r.maxAuthorsPerRound, LA_CYCLE_DEFAULTS.maxAuthorsPerRound, 1, HARD.authors),
     initialLookbackMs: int(r.initialLookbackMs, LA_CYCLE_DEFAULTS.initialLookbackMs, 60_000, LA_CYCLE_DEFAULTS.maxLookbackMs),
     sessionDbPath: path(r.sessionDbPath), cooldownFilePath: path(r.cooldownFilePath),
+    backup: parseLaBackupConfig(r.backup, authors),
   };
 }
 
@@ -112,6 +116,8 @@ export type LaState = {
   lastPush: { at: string; result: string; status: number | null; delivered: number; pending: number } | null;
   /** 读取开始前落盘；正常结束清空。下一轮看到它说明上一轮在读取中被中断。 */
   inFlight: { startedAt: string } | null;
+  /** PM #98 顶班状态；只在 cycle.json 打开 backup 后才出现，旧版读到这个键也只是原样保留。 */
+  backup?: LaBackupState;
 };
 export const emptyLaState = (): LaState => ({ checkpoints: {}, pause: null, lastRunAt: null, lastReadAt: null, lastReason: null, lastRequests: null, lastPush: null, inFlight: null });
 export type LaStoreUsage = { outboxBatches: number; outboxBytes: number; quarantineBatches: number; quarantineBytes: number; tmpBytes: number };
@@ -142,6 +148,8 @@ export type LaCycleResult = {
   /** configuration_missing 时缺哪几项（只在本机日志里，不上送）：push_key / push_url / session_paths。 */
   missing?: string[];
   push: { delivered: number; quarantined: number; pending: number; stoppedBy: string | null; heartbeat: string | null };
+  /** 只在 backup.enabled 时出现：本轮查询结果、是否顶班、阶段、顶班作者数。 */
+  backup?: { query: string; reason: string; cover: boolean; level: 0 | 1 | 2; authors: number; started: boolean; ended: boolean };
 };
 
 const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -181,6 +189,8 @@ function storageOverflow(u: LaStoreUsage, extraBatches: number, extraBytes: numb
 export async function runLaCycle(input: {
   config: LaCycleConfig; store: LaStore; secret: string | null | undefined; bridge: LaBridge; fetchImpl: FetchLike;
   clock?: () => number; sleep?: (ms: number) => Promise<void>; newId?: () => string;
+  /** 顶班查询用的 fetch（需要读回应头与原始正文）；缺省为全局 fetch。 */
+  takeoverFetch?: Parameters<typeof queryLaTakeover>[0]["fetchImpl"];
 }): Promise<LaCycleResult> {
   const { config, store } = input;
   const clock = input.clock ?? Date.now;
@@ -211,6 +221,20 @@ export async function runLaCycle(input: {
   const secret = laSecret(input.secret);
   const full = storageAtLimit(store.usage());
 
+  // PM #98：每轮读之前问一次香港要不要顶班（暂停或积压时也问，好让香港知道洛杉矶还活着、是否停采）。
+  let cover: { level: 1 | 2 } | null = null;
+  const backupOn = !!config.backup?.enabled;
+  const takeoverUrl = backupOn && secret && config.pushUrl ? laTakeoverUrl(config.pushUrl) : null;
+  if (backupOn) {
+    const b = state.backup = { ...emptyLaBackupState(), ...state.backup };
+    const answer = takeoverUrl
+      ? await queryLaTakeover({ url: takeoverUrl, secret: secret!, node: config.node, report: laTakeoverReport(state, nowMs), fetchImpl: input.takeoverFetch ?? fetchForTakeover, clock })
+      : { result: "failed" as const, reason: "configuration_missing" };
+    const decided = applyLaTakeoverAnswer(b, answer, nowMs);
+    if (decided.cover) cover = { level: decided.level as 1 | 2 };
+    result.backup = { query: answer.result, reason: answer.reason, cover: decided.cover, level: decided.level, authors: 0, started: decided.started, ended: decided.ended };
+  }
+
   let runId: string | null = null;
   if (activePause(state.pause, nowMs)) {
     result.status = "paused"; result.reason = state.pause!.reason;
@@ -226,7 +250,13 @@ export async function runLaCycle(input: {
   } else {
     state.inFlight = { startedAt: isoMs(nowMs) };
     store.save(state);
-    const read = await readRound(config, state, nowMs, input.bridge, clock);
+    const backupPlan = cover && config.backup ? planLaBackupRound({
+      own: config.authors, ownPerRound: config.maxAuthorsPerRound, backup: config.backup, state: state.backup!, checkpoints: state.checkpoints,
+      level: cover.level, nowMs, intervalMs: config.intervalMs, initialLookbackMs: config.initialLookbackMs,
+      overlapMs: LA_CYCLE_DEFAULTS.overlapMs, maxLookbackMs: LA_CYCLE_DEFAULTS.maxLookbackMs,
+    }) : null;
+    if (backupPlan && result.backup) result.backup.authors = backupPlan.backupNames.length;
+    const read = await readRound(config, state, nowMs, input.bridge, clock, backupPlan ?? undefined);
     result.requests = read.requests;
     result.reason = read.reason;
     runId = read.runId;
@@ -234,10 +264,16 @@ export async function runLaCycle(input: {
     if (read.doctorPassed) state.lastReadAt = iso(nowMs);
     state.lastRequests = read.requests;
     result.status = read.discard ? "read_failed" : "read";
+    if (backupPlan && state.backup) {
+      // 一轮正常 → 下一轮升到全量；限流或任何异常 → 退回低用量（限流照旧停到 bridge 给的到期时间）。
+      const limited = read.pause?.reason === "rate_limited" || read.reason === "session_cooldown";
+      settleLaBackupLevel(state.backup, read.discard || read.pause ? (limited ? "rate_limited" : "failed") : "ok");
+      if (!read.discard) recordLaBackupActivity(state.backup, read.coverage, read.tweets);
+    }
     if (!read.discard && read.coverage.length) {
       const before = store.usage();
       const built = buildLaBatches({ node: config.node, runId, generatedAt: iso(nowMs), accounts: read.coverage, tweets: read.tweets,
-        status: statusOf(state, config, before.outboxBatches), newId: input.newId });
+        status: statusOf(state, config, before.outboxBatches, backupPlan?.backupNames), newId: input.newId });
       const bodies = built.batches.map(batch => ({ id: batch.batchId, body: JSON.stringify(batch) }));
       const overflow = storageOverflow(before, bodies.length, bodies.reduce((n, b) => n + Buffer.byteLength(b.body), 0));
       let saved = 0;
@@ -286,10 +322,22 @@ export async function runLaCycle(input: {
   return result;
 }
 
-function statusOf(state: LaState, config: LaCycleConfig, outboxDepth: number): LaStatus {
+/** extraAuthors：顶班轮读到的香港作者（香港要求批次里的每个作者都在自报名单里；状态格式不变，旧版香港也能收）。 */
+function statusOf(state: LaState, config: LaCycleConfig, outboxDepth: number, extraAuthors: string[] = []): LaStatus {
   return { lastReadAt: state.lastReadAt, lastReason: state.lastReason, requests: state.lastRequests, pause: state.pause,
-    outboxDepth, intervalMs: config.intervalMs, authors: config.authors.map(a => a.username) };
+    outboxDepth, intervalMs: config.intervalMs, authors: [...config.authors.map(a => a.username), ...extraAuthors] };
 }
+
+/** 随查询上报香港的自身状态：上一轮是否在顶班、阶段，以及自己是否无限期停采。 */
+function laTakeoverReport(state: LaState, nowMs: number): LaTakeoverReport {
+  const ep = state.backup?.episode ?? null;
+  const covering = !!ep && state.backup?.lastQuery?.result === "needed";
+  const pause = state.pause && activePause(state.pause, nowMs) ? state.pause : null;
+  return { covering, level: covering ? ep!.level : 0, since: covering ? ep!.since : null, stopped: !!pause && pause.nextRetryAt === null,
+    pauseReason: pause?.reason ?? null, lastReadAt: state.lastReadAt, lastReason: state.lastReason };
+}
+
+const fetchForTakeover: Parameters<typeof queryLaTakeover>[0]["fetchImpl"] = (url, init) => fetch(url, init);
 
 async function pushOutbox(input: { store: LaStore; secret: string; url: string; fetchImpl: FetchLike; clock: () => number; sleep?: (ms: number) => Promise<void> }) {
   let delivered = 0;
@@ -310,7 +358,8 @@ type ReadOutcome = {
   pause: { reason: string; nextRetryAt: string | null } | null; coverage: LaCoverage[]; tweets: LaTweet[];
 };
 
-async function readRound(config: LaCycleConfig, state: LaState, nowMs: number, bridge: LaBridge, clock: () => number): Promise<ReadOutcome> {
+async function readRound(config: LaCycleConfig, state: LaState, nowMs: number, bridge: LaBridge, clock: () => number,
+  override?: { accounts: { username: string; userId: string; fromAt: string; throughAt: string }[]; maxRequests: number }): Promise<ReadOutcome> {
   const out: ReadOutcome = { runId: null, requests: null, reason: null, discard: true, doctorPassed: false, pause: null, coverage: [], tweets: [] };
   const later = (ms: number) => iso(Math.max(nowMs, clock()) + ms);
   const base = { version: 1 as const, sessionDbPath: config.sessionDbPath, cooldownFilePath: config.cooldownFilePath, minIntervalMs: 2000 };
@@ -352,8 +401,8 @@ async function readRound(config: LaCycleConfig, state: LaState, nowMs: number, b
   out.doctorPassed = true;
 
   // 2) read：本轮作者与窗口，单轮请求预算。
-  const plan = planLaRound(config, state, nowMs);
-  const task: XOwnedReaderTask = { ...base, runId: randomUUID(), maxRequests: config.maxRequests, deadlineMs: LA_CYCLE_DEFAULTS.deadlineMs, maxPages: config.maxPages,
+  const plan = override?.accounts ?? planLaRound(config, state, nowMs);
+  const task: XOwnedReaderTask = { ...base, runId: randomUUID(), maxRequests: override?.maxRequests ?? config.maxRequests, deadlineMs: LA_CYCLE_DEFAULTS.deadlineMs, maxPages: config.maxPages,
     accounts: plan.map(({ username, userId, fromAt, throughAt }) => ({ username, userId, fromAt, throughAt })) };
   out.runId = task.runId;
   const tweets = new Map<string, LaTweet>();

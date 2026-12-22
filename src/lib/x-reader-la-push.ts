@@ -176,3 +176,120 @@ export async function deliverLaBody(input: Parameters<typeof sendLaBody>[0] & { 
   }
   return { outcome: last, attempts };
 }
+
+// ── PM #98 互相顶班：洛杉矶每轮开始前向香港发一次签名查询，香港只回答「要不要顶班」及原因类别 ──
+//
+// 只有洛杉矶主动出站（不开端口、不改防火墙），香港不能指定作者：备用名单只在洛杉矶 root 持有的 cycle.json 里。
+// 查询签名串与推送分域：`x-reader-la/takeover-query/v1\nPOST\n/api/x-reader-la/takeover\n<毫秒时间戳>\n<nonce>\n<sha256(正文)>`，
+// 时间窗与 nonce 防重放沿用推送规则（±5 分钟，香港同一张 nonce 表）。
+// 回答也签名，并绑定本次查询：`x-reader-la/takeover-answer/v1\n<查询 nonce>\n<sha256(回答正文)>`；回答正文里还带 queryId、
+// node 与 answeredAt（洛杉矶要求与本机时钟相差 ≤5 分钟），所以伪造、改写或拿旧回答重放都对不上。
+// 查询失败、超时、非 200、签名或字段不对，洛杉矶一律按「不需要」处理，照常读自己的作者。
+export const LA_TAKEOVER_PATH = "/api/x-reader-la/takeover";
+export const LA_TAKEOVER_QUERY_DOMAIN = "x-reader-la/takeover-query/v1";
+export const LA_TAKEOVER_ANSWER_DOMAIN = "x-reader-la/takeover-answer/v1";
+export const LA_TAKEOVER_LIMITS = { maxBytes: 4096, timeoutMs: 10_000 } as const;
+/** 香港回答的原因类别：none = 不需要；no_success = 45 分钟没有成功的一轮；stopped = 登录/403 等无限期停采；drill = 演练。 */
+export const LA_TAKEOVER_REASONS = ["none", "no_success", "stopped", "drill"] as const;
+export type LaTakeoverReason = typeof LA_TAKEOVER_REASONS[number];
+
+/** 洛杉矶随查询自报的状态（只供香港健康页和通知用，香港不据此改洛杉矶的任何东西）。 */
+export type LaTakeoverReport = {
+  /** 上一轮是否在替香港读。 */
+  covering: boolean;
+  /** 0 = 没在顶班；1 = 低用量（重点作者 + 自己的作者，≤40 次）；2 = 全量（≤40 位、≤80 次）。 */
+  level: 0 | 1 | 2;
+  since: string | null;
+  /** 洛杉矶自己是否无限期停采（登录挑战、403、会话不可用等，需运维处理）。 */
+  stopped: boolean;
+  pauseReason: string | null;
+  lastReadAt: string | null;
+  lastReason: string | null;
+};
+export type LaTakeoverQuery = { kind: "x-reader-la-takeover-query"; version: 1; node: string; queryId: string; sentAt: string; la: LaTakeoverReport };
+export type LaTakeoverAnswer = { kind: "x-reader-la-takeover-answer"; version: 1; node: string; queryId: string; answeredAt: string; needed: boolean; reason: LaTakeoverReason };
+
+export function laTakeoverSigningString(timestampMs: number | string, nonce: string, body: string | Uint8Array) {
+  return `${LA_TAKEOVER_QUERY_DOMAIN}\nPOST\n${LA_TAKEOVER_PATH}\n${timestampMs}\n${nonce}\n${sha256Hex(body)}`;
+}
+export function signLaTakeoverQuery(secret: string, timestampMs: number | string, nonce: string, body: string | Uint8Array) {
+  return `v1=${createHmac("sha256", secret).update(laTakeoverSigningString(timestampMs, nonce, body)).digest("hex")}`;
+}
+export function signLaTakeoverAnswer(secret: string, queryNonce: string, body: string | Uint8Array) {
+  return `v1=${createHmac("sha256", secret).update(`${LA_TAKEOVER_ANSWER_DOMAIN}\n${queryNonce}\n${sha256Hex(body)}`).digest("hex")}`;
+}
+const safeEqual = (expected: string, given: string) => {
+  const a = Buffer.from(expected);
+  const b = Buffer.from(given.trim());
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+export function verifyLaTakeoverQuery(secret: string, timestamp: string, nonce: string, body: string | Uint8Array, signature: string) {
+  return safeEqual(signLaTakeoverQuery(secret, timestamp, nonce, body), signature);
+}
+export function verifyLaTakeoverAnswer(secret: string, queryNonce: string, body: string | Uint8Array, signature: string) {
+  return safeEqual(signLaTakeoverAnswer(secret, queryNonce, body), signature);
+}
+
+/** 由推送地址推出查询地址：同一 https 源，固定路径（不另开配置项，避免指错主机）。 */
+export function laTakeoverUrl(pushUrl: string) {
+  const url = URL.parse(pushUrl);
+  if (!url || url.protocol !== "https:" || url.pathname !== LA_INGEST_PATH) return null;
+  return `${url.origin}${LA_TAKEOVER_PATH}`;
+}
+
+type TakeoverFetch = (url: string, init: { method: string; body: string; headers: Record<string, string>; redirect: "error"; signal: AbortSignal }) =>
+  Promise<{ status: number; headers: { get(name: string): string | null }; text(): Promise<string> }>;
+export type LaTakeoverResult =
+  | { result: "needed" | "not_needed"; reason: LaTakeoverReason }
+  | { result: "failed" | "invalid"; reason: string };
+
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
+/** 严格校验香港的回答正文（白名单字段、与本次查询绑定、时间在 ±5 分钟内）。 */
+export function parseLaTakeoverAnswer(text: string, expect: { node: string; queryId: string; nowMs: number }): LaTakeoverAnswer | null {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { return null; }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const a = raw as Record<string, unknown>;
+  const keys = ["kind", "version", "node", "queryId", "answeredAt", "needed", "reason"];
+  if (Object.keys(a).length !== keys.length || !keys.every(k => Object.hasOwn(a, k))) return null;
+  if (a.kind !== "x-reader-la-takeover-answer" || a.version !== 1 || a.node !== expect.node || a.queryId !== expect.queryId) return null;
+  if (typeof a.answeredAt !== "string" || !ISO_UTC.test(a.answeredAt) || Math.abs(Date.parse(a.answeredAt) - expect.nowMs) > LA_LIMITS.maxSkewMs) return null;
+  if (typeof a.needed !== "boolean" || typeof a.reason !== "string" || !(LA_TAKEOVER_REASONS as readonly string[]).includes(a.reason)) return null;
+  if (a.needed !== (a.reason !== "none")) return null;
+  return a as unknown as LaTakeoverAnswer;
+}
+
+/** 洛杉矶：发一次查询（不重试、不跟随重定向、10 秒超时）。任何异常都只返回 failed/invalid，由调用方按「不需要」处理。 */
+export async function queryLaTakeover(input: {
+  url: string; secret: string; node: string; report: LaTakeoverReport; fetchImpl: TakeoverFetch;
+  clock?: () => number; newId?: () => string; nonce?: () => string;
+}): Promise<LaTakeoverResult> {
+  const clock = input.clock ?? Date.now;
+  const queryId = (input.newId ?? randomUUID)();
+  const sentMs = clock();
+  const query: LaTakeoverQuery = { kind: "x-reader-la-takeover-query", version: 1, node: input.node, queryId, sentAt: new Date(sentMs).toISOString(), la: input.report };
+  const body = JSON.stringify(query);
+  const ts = String(sentMs);
+  const nonce = (input.nonce ?? newLaNonce)();
+  let status: number;
+  let text: string;
+  let signature: string | null;
+  try {
+    const response = await input.fetchImpl(input.url, {
+      method: "POST", body, redirect: "error", signal: AbortSignal.timeout(LA_TAKEOVER_LIMITS.timeoutMs),
+      headers: { "content-type": "application/json", [LA_HEADERS.timestamp]: ts, [LA_HEADERS.nonce]: nonce, [LA_HEADERS.signature]: signLaTakeoverQuery(input.secret, ts, nonce, body) },
+    });
+    status = response.status;
+    signature = response.headers.get(LA_HEADERS.signature);
+    text = status === 200 ? await response.text() : "";
+  } catch (error) {
+    const name = (error as { name?: string })?.name;
+    return { result: "failed", reason: name === "TimeoutError" || name === "AbortError" ? "query_timeout" : "query_network_error" };
+  }
+  if (status !== 200) return { result: "failed", reason: `http_${status}` };
+  if (Buffer.byteLength(text) > LA_TAKEOVER_LIMITS.maxBytes || !signature || !verifyLaTakeoverAnswer(input.secret, nonce, text, signature)) return { result: "invalid", reason: "bad_answer_signature" };
+  const answer = parseLaTakeoverAnswer(text, { node: input.node, queryId, nowMs: clock() });
+  if (!answer) return { result: "invalid", reason: "bad_answer" };
+  return { result: answer.needed ? "needed" : "not_needed", reason: answer.reason };
+}

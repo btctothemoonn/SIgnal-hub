@@ -33,6 +33,7 @@ import { AUTO_UPDATE_UNIT, EQN_NEWS_UNIT } from "./system-health-systemd.ts";
 import { summarizeOpsHealth } from "./system-health-ops.ts";
 import { findKnownHistoryGap, getXOwnedReaderConfig, ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
 import { laIngestConfig, readLaHealth, type LaHealthView } from "./x-reader-la-ingest.ts";
+import { mutualBackupConfig, mutualBackupReasonText, readMutualBackupView } from "./x-mutual-backup.ts";
 
 type EnvLike = Record<string, string | undefined>;
 type AlphaSummaryAudience = "signals";
@@ -378,7 +379,7 @@ export function summarizeXOwnedReaderCoverage({
  * 洛杉矶 X 读取器（签名推送）。仅在 Web 槽位同时有开关和凭据时出现；关闭时健康页与现在完全一样。
  * 显示香港最后一次收到推送的时间、洛杉矶自报的冷却/暂停、待推积压和 24 小时入库量；作者与香港自有读者重叠时提示。
  */
-export function summarizeLaReader(view: LaHealthView, now: Date, ownedAllowlist: readonly string[] = [], envSecretPresent = false): SystemHealthItem {
+export function summarizeLaReader(view: LaHealthView, now: Date, ownedAllowlist: readonly string[] = [], envSecretPresent = false, laCoveringHk = false): SystemHealthItem {
   const id = "x-reader-la";
   const label = "X 洛杉矶采集";
   if (!view.receivedAt || !view.status) {
@@ -391,7 +392,8 @@ export function summarizeLaReader(view: LaHealthView, now: Date, ownedAllowlist:
   const manual = !!pause && pause.nextRetryAt === null;
   const cooling = !!pause && !!pause.nextRetryAt && Date.parse(pause.nextRetryAt) > now.getTime();
   const owned = new Set(ownedAllowlist);
-  const overlap = st.authors.filter(name => owned.has(name)).length;
+  // 洛杉矶替香港读时，它自报的名单里本来就有香港作者（PM #98），不算重叠。
+  const overlap = laCoveringHk ? 0 : st.authors.filter(name => owned.has(name)).length;
   const noAuthors = st.authors.length === 0;
   const parts = [
     noAuthors ? "洛杉矶未配置作者" : null,
@@ -418,9 +420,57 @@ function laReaderHealthItem(env: EnvLike, now: Date): SystemHealthItem | null {
   const config = laIngestConfig(env);
   if (!config.enabled) return null;
   try {
-    return summarizeLaReader(readLaHealth(getXPipelineDb(), config.node, now.getTime()), now, getXOwnedReaderConfig(env).allowlist, config.envSecretPresent);
+    const mb = mutualBackupConfig(env);
+    const covering = mb.enabled ? !!readMutualBackupView(getXPipelineDb(), mb, now.getTime()).query?.report.covering : false;
+    return summarizeLaReader(readLaHealth(getXPipelineDb(), config.node, now.getTime()), now, getXOwnedReaderConfig(env).allowlist, config.envSecretPresent, covering);
   } catch {
     return healthErrorItem("x-reader-la", "X 洛杉矶采集", "无法读取洛杉矶推送状态");
+  }
+}
+
+/**
+ * PM #98「X 互相顶班」：只在 X_MUTUAL_BACKUP_ENABLED 时出现（关闭时健康页与现在一样）。显示谁在替谁、两边都停、演练状态。
+ */
+export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupView>, now: Date): SystemHealthItem {
+  const id = "x-mutual-backup";
+  const label = "X 互相顶班";
+  const q = view.query;
+  const queryFresh = !!q && now.getTime() - Date.parse(q.at) < 95 * 60_000;
+  const parts: string[] = [];
+  let status: SystemHealthItem["status"] = "ok";
+  if (view.both) {
+    status = "error";
+    parts.push(`两边都停：香港${mutualBackupReasonText(view.both.hkReason)}，${mutualBackupReasonText(view.both.laReason) || "洛杉矶停采"}；只剩 985，需运维处理`);
+  }
+  if (view.answer.needed) {
+    const level = q?.report.covering ? `第 ${q.report.level} 档（${q.report.level === 2 ? "≤40 位、80 次" : "重点作者、≤40 次"}）` : "等洛杉矶下一轮接手";
+    parts.push(`${view.answer.reason === "drill" ? "演练：" : ""}洛杉矶正在替香港（${mutualBackupReasonText(view.answer.reason)}）· ${level}`);
+    if (status === "ok") status = "warning";
+  }
+  if (view.covers) {
+    parts.push(`香港正在替洛杉矶（${mutualBackupReasonText(view.covers.reason)}，${view.covers.authors.length} 位，自 ${shanghaiClock(view.covers.since)}）`);
+    if (status === "ok") status = "warning";
+  }
+  if (view.drill === "too_far") { parts.push("演练到期时间超过 6 小时，未生效"); if (status === "ok") status = "warning"; }
+  if (view.drill === "invalid") { parts.push("演练到期时间格式不对，未生效"); if (status === "ok") status = "warning"; }
+  if (!view.hk) parts.push("等香港自有读者第一轮记录");
+  if (!q) parts.push("洛杉矶尚未查询（洛杉矶未升级或未开顶班）");
+  else if (!queryFresh) { parts.push(`洛杉矶上次查询 ${ageLabel(q.at, now)}`); if (status === "ok") status = "warning"; }
+  if (!parts.length || (!view.answer.needed && !view.covers && !view.both)) parts.unshift("两边正常，各读各的");
+  return {
+    id, label, status, detail: parts.join(" · "), updatedAt: q?.at ?? view.hk?.lastRoundAt ?? null, stale: false,
+    meta: { hkNeeds: view.answer.needed, reason: view.answer.reason, laCovering: !!q?.report.covering, laLevel: q?.report.level ?? 0,
+      hkCoversLa: !!view.covers, hkCoversLaAuthors: view.covers?.authors.length ?? 0, bothStopped: !!view.both, drill: view.drill, drillUntil: view.drillUntil },
+  };
+}
+
+function mutualBackupHealthItem(env: EnvLike, now: Date): SystemHealthItem | null {
+  const config = mutualBackupConfig(env);
+  if (!config.enabled) return null;
+  try {
+    return summarizeMutualBackup(readMutualBackupView(getXPipelineDb(), config, now.getTime()), now);
+  } catch {
+    return healthErrorItem("x-mutual-backup", "X 互相顶班", "无法读取顶班状态");
   }
 }
 
@@ -681,6 +731,7 @@ export async function getSystemHealthSnapshot({
 } = {}): Promise<SystemHealthSnapshot> {
   const ownedReader = await ownedReaderHealthItem(env, now);
   const laReader = laReaderHealthItem(env, now);
+  const mutualBackup = mutualBackupHealthItem(env, now);
   let marketAlertItems: SystemHealthItem[];
   try {
     const marketHealth = getMarketAlertsStore().readMarketHealth();
@@ -718,6 +769,7 @@ export async function getSystemHealthSnapshot({
     ...(realtime ? [realtime] : []),
     ...(ownedReader ? [ownedReader] : []),
     ...(laReader ? [laReader] : []),
+    ...(mutualBackup ? [mutualBackup] : []),
     summaryHealthItem({ audience: "signals", label: "AI 总结(信号)", env, now }),
     tigerHealthItem(env, now),
     ...marketAlertItems,

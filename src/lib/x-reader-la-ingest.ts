@@ -21,6 +21,7 @@ import { validateXOwnedReaderEvent, type XOwnedReaderTask } from "./x-owned-read
 import { safeXOwnedReason } from "./x-owned-reader-reasons.ts";
 import { upsertXPipelineFeedOnly } from "./x-pipeline-store.ts";
 import { LA_LOCAL_REASONS } from "./x-reader-la-cycle.ts";
+import { mutualBackupConfig, observeLaStatus } from "./x-mutual-backup.ts";
 import { LA_HEADERS, LA_LIMITS, laSecret, sha256Hex, verifyLaSignature, type LaPayload, type LaStatus } from "./x-reader-la-push.ts";
 
 export { LA_HEADERS };
@@ -243,7 +244,7 @@ export type LaIngestOutcome = { status: 200 | 400 | 401 | 409; body: { ok: boole
  * 已通过全部纯校验的批次，在一个 BEGIN IMMEDIATE 事务里：消费 nonce（重放 → 401）、batchId 幂等（同号同摘要 →
  * duplicate，同号异文 → 409）、核对已有推文的作者、逐条写推文与观测、写收件行与状态。写入异常整体回滚并抛出。
  */
-export function applyParsedLaIngest(db: DatabaseSync, parsed: LaParsed, input: { digest: string; bytes: number; nonce: string; nowMs: number }): LaIngestOutcome {
+export function applyParsedLaIngest(db: DatabaseSync, parsed: LaParsed, input: { digest: string; bytes: number; nonce: string; nowMs: number; observe?: boolean }): LaIngestOutcome {
   const { payload, feed } = parsed;
   const receivedAt = new Date(input.nowMs).toISOString();
   ensureLaTables(db);
@@ -287,6 +288,8 @@ export function applyParsedLaIngest(db: DatabaseSync, parsed: LaParsed, input: {
     if (!last || Date.parse(last.generated_at) <= Date.parse(payload.generatedAt)) {
       db.prepare("INSERT OR REPLACE INTO x_reader_la_status (node, status_json, generated_at, received_at) VALUES (?,?,?,?)")
         .run(payload.node, JSON.stringify(payload.status), payload.generatedAt, receivedAt);
+      // PM #98（只在 X_MUTUAL_BACKUP_ENABLED 时）：记下洛杉矶每轮成败，供香港判断是否顶洛杉矶、何时交还。
+      if (input.observe) observeLaStatus(db, payload.node, payload.status, payload.generatedAt, input.nowMs);
     } else {
       db.prepare("UPDATE x_reader_la_status SET received_at = ? WHERE node = ?").run(receivedAt, payload.node);
     }
@@ -344,7 +347,8 @@ export async function handleLaIngest(request: Request, options: { env?: Env; now
   const parsed = parseLaPayload(body, config.node, nowMs);
   if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } };
   try {
-    return applyParsedLaIngest(options.openDb(), parsed.value, { digest: sha256Hex(bytes), bytes: bytes.length, nonce: nonce!, nowMs });
+    return applyParsedLaIngest(options.openDb(), parsed.value, { digest: sha256Hex(bytes), bytes: bytes.length, nonce: nonce!, nowMs,
+      observe: mutualBackupConfig(options.env ?? process.env).enabled });
   } catch {
     return { status: 500, body: { ok: false, error: "store failed" } };
   }

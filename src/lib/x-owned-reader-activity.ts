@@ -8,10 +8,15 @@ export const X_OWNED_ACTIVITY_RECENT_POST_MS = 6 * 60 * 60_000;
 export const X_OWNED_ACTIVITY_QUIET_BELOW = 7;
 export const X_OWNED_ACTIVITY_MODERATE_BELOW = 21;
 
-export function xOwnedReaderCheckRounds(usernameKey: string, db: DatabaseSync, nowMs: number): 1 | 2 | 3 {
+// excludeLaOnly (PM #98, only with X_MUTUAL_BACKUP_ENABLED): posts that only the LA reader saw
+// while it covered for Hong Kong do not change Hong Kong's own tiers.
+const LA_ONLY = `and not (exists(select 1 from x_feed_observations o where o.tweet_id=x_feed.id and o.source='owned-reader-la')
+  and not exists(select 1 from x_feed_observations o where o.tweet_id=x_feed.id and o.source<>'owned-reader-la'))`;
+export function xOwnedReaderCheckRounds(usernameKey: string, db: DatabaseSync, nowMs: number, excludeLaOnly = false): 1 | 2 | 3 {
   const table = db.prepare("select 1 from sqlite_master where type='table' and name='x_feed'").get();
   if (!table) return 1;
-  const row = db.prepare("select count(*) as posts, max(created_at) as latest from x_feed where account_username_key=? and created_at>=?")
+  const observations = excludeLaOnly && db.prepare("select 1 from sqlite_master where type='table' and name='x_feed_observations'").get();
+  const row = db.prepare(`select count(*) as posts, max(created_at) as latest from x_feed where account_username_key=? and created_at>=? ${observations ? LA_ONLY : ""}`)
     .get(usernameKey, new Date(nowMs - X_OWNED_ACTIVITY_WINDOW_MS).toISOString()) as { posts: number; latest: string | null } | undefined;
   const posts = Number(row?.posts || 0);
   const latestMs = Date.parse(row?.latest || "");
