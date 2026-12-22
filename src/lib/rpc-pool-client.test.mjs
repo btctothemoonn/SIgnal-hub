@@ -11,7 +11,13 @@ import { openScanStore } from "./onchain-scan-store.ts";
 import { handleLeaseCommand, openRpcLeaseDb, readRpcLeaseSnapshot } from "./rpc-lease-broker.ts";
 import { RpcLeaseClient } from "./rpc-lease-client.ts";
 import { rpcLocalMeter } from "./rpc-local-meter.ts";
-import { resetP0DegradedBudgetForTests, RpcPoolClient, RpcPoolError, segmentGetLogsFilter } from "./rpc-pool-client.ts";
+import {
+  resetP0DegradedBudgetForTests,
+  resetRpcPoolStateForTests,
+  RpcPoolClient,
+  RpcPoolError,
+  segmentGetLogsFilter,
+} from "./rpc-pool-client.ts";
 import {
   DRPC_MAX_GETLOGS_RANGE,
   isRpcPoolEnabled,
@@ -23,6 +29,8 @@ const NOW = Date.parse("2026-12-19T11:00:00Z");
 const TEST_SECRET = "rpc-pool-client-secret-0123456789abcdef0123456789";
 
 function tempDir(t) {
+  // Pacing slots and chain heads are process-wide: start every test from a clean slate.
+  resetRpcPoolStateForTests();
   const dir = mkdtempSync(join(tmpdir(), "rpc-pool-client-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
@@ -76,6 +84,7 @@ test("dRPC eth_getLogs strictly enforces 100-block max range segmentation and me
     RPC_POOL_MODE: "local",
     RPC_LEASE_SECRET: TEST_SECRET,
     RPC_DRPC_MONTHLY_CAP: "50000000",
+    RPC_DRPC_MIN_INTERVAL_MS: "0", // pacing has its own test (fake clock); keep this one fast
   };
   const leaseClient = new RpcLeaseClient({
     clientId: "onchain-scan",
@@ -259,6 +268,7 @@ test("429 rate-limit trips shared broker circuit breaker and automatically fails
     RPC_LEASE_SECRET: TEST_SECRET,
     RPC_ANKR_BSC_URL: "https://rpc.ankr.com/bsc/fake_ankr_token_12345678",
     DRPC_API_KEY: "fake_drpc_key_for_failover_12345",
+    RPC_DRPC_MIN_INTERVAL_MS: "0",
   };
   const leaseClient = new RpcLeaseClient({
     clientId: "watch-coin",
@@ -270,6 +280,11 @@ test("429 rate-limit trips shared broker circuit breaker and automatically fails
 
   const hits = [];
   const fetchImpl = async (url) => {
+    // PM #95: live BSC reads go to PublicNode first; its 429 must fail over to the next live provider (dRPC).
+    if (url.includes("publicnode.com")) {
+      hits.push("publicnode");
+      return new Response("rate limited", { status: 429 });
+    }
     if (url.includes("ankr.com")) {
       hits.push("ankr");
       return new Response("rate limited", { status: 429 });
@@ -293,13 +308,15 @@ test("429 rate-limit trips shared broker circuit breaker and automatically fails
   });
 
   assert.equal(await client.latest(), 42);
-  assert.deepEqual(hits, ["ankr", "drpc"]);
+  assert.deepEqual(hits, ["publicnode", "drpc"]);
   assert.equal(client.activeProvider, "drpc");
 
-  // Verify broker opened shared breaker on Ankr so other workers skip Ankr immediately!
+  // Verify broker opened shared breaker on PublicNode so other workers skip it, but only briefly (2 min for a
+  // PublicNode 429) so live traffic returns to the free node instead of burning quota for 15 minutes.
   const snap = readRpcLeaseSnapshot(dir, NOW + 1_000, env);
-  assert.equal(snap.providers.ankr.status, "breaker_open");
-  assert.ok(snap.providers.ankr.breakerUntilMs > NOW);
+  assert.equal(snap.providers.publicnode.status, "breaker_open");
+  assert.equal(snap.providers.publicnode.breakerUntilMs, NOW + 2 * 60_000);
+  assert.equal(snap.providers.ankr.status === "breaker_open", false, "Ankr sits last and was never tried");
 
   await leaseClient.releaseAll();
 });
@@ -338,11 +355,11 @@ test("consumer integration: altcoin-probe ChainReader and onchain-scan readerFor
     return Response.json({ jsonrpc: "2.0", id: 1, result: [] });
   };
 
-  // onchain-scan readerFor routes to dRPC when RPC_POOL_MODE=local and meters into local ScanStore too
+  // onchain-scan readerFor routes live reads to PublicNode first when RPC_POOL_MODE=local, metering into ScanStore too
   const meter = new RpcMeter(store, scanBudget(env), () => NOW);
   const { reader } = readerFor("base", env, fetchImpl, meter, { priority: "P1", leaseClient });
   assert.equal(await reader.latest(), 256);
-  assert.equal(seenHosts[0], "lb.drpc.org");
+  assert.equal(seenHosts[0], "base-rpc.publicnode.com");
   assert.equal(meter.status().byChain.base.calls, 1);
 
   // altcoin-probe ChainReader routes through pool when RPC_POOL_MODE=local and closes lease cleanly
@@ -352,7 +369,7 @@ test("consumer integration: altcoin-probe ChainReader and onchain-scan readerFor
   } finally {
     await probeReader.close();
   }
-  assert.equal(seenHosts[1], "lb.drpc.org");
+  assert.equal(seenHosts[1], "base-rpc.publicnode.com");
 
   await leaseClient.releaseAll();
 });
@@ -447,7 +464,10 @@ test("R1 P1-1: dRPC 100 CU cap strictly stops 5,000-block segmented getLogs at 1
     HOME: dir,
     RPC_POOL_MODE: "local",
     RPC_LEASE_SECRET: TEST_SECRET,
-    RPC_DRPC_MONTHLY_CAP: "100", // only 100 CU total -> at most 1 eth_getLogs segment (60 CU)!
+    // PM #95: dRPC also has a daily ceiling floor(cap × 0.9 / 31); 3,100 CU/month -> 90 CU/day, i.e. room for exactly
+    // one eth_getLogs segment (60 CU) today.
+    RPC_DRPC_MONTHLY_CAP: "3100",
+    RPC_DRPC_MIN_INTERVAL_MS: "0",
     DRPC_API_KEY: "cap_100_drpc_test_key_1234567890",
   };
   const leaseClient = new RpcLeaseClient({
@@ -481,7 +501,7 @@ test("R1 P1-1: dRPC 100 CU cap strictly stops 5,000-block segmented getLogs at 1
       ]),
     (err) => err instanceof RpcPoolError && err.kind === "budget",
   );
-  assert.equal(httpCalls, 1, "dRPC must stop after 1 segment (60 CU) and never breach 100 CU monthly cap");
+  assert.equal(httpCalls, 1, "dRPC must stop after 1 segment (60 CU) and never breach its 90 CU daily ceiling");
 
   await leaseClient.releaseAll();
   const snap = readRpcLeaseSnapshot(dir, NOW + 1_000, env);
@@ -497,7 +517,7 @@ test("R1 P1-1: dRPC 100 CU cap strictly stops 5,000-block segmented getLogs at 1
     RPC_POOL_MODE: "local",
     RPC_LEASE_SECRET: TEST_SECRET,
     RPC_ANKR_MONTHLY_CAP: "100", // too small for 200 Credits/call -> denied
-    RPC_DRPC_MONTHLY_CAP: "150", // enough for 2x eth_getLogs (120 CU), < 200 Ankr Credits
+    RPC_DRPC_MONTHLY_CAP: "5167", // daily ceiling floor(5167 × 0.9 / 31) = 150 CU: 2x eth_getLogs (120 CU), < 200 Ankr Credits
   };
   const isoClient = new RpcLeaseClient({
     clientId: "unit-iso",
@@ -586,7 +606,7 @@ test("R1 P1-3: altcoin-probe never meters control-plane lease calls as custom RP
     false,
     "control-plane /api/rpc-quota/lease calls must NEVER be metered as custom RPCs",
   );
-  assert.equal(buckets.filter((b) => b.provider === "drpc" && b.failures === 0).length, 1);
+  assert.equal(buckets.filter((b) => b.provider === "publicnode" && b.failures === 0).length, 1);
 
   // 2. onchain-scan P2 hitting lease budget/degraded refusal 6 times in a row must throw ScanBudgetError and NEVER open breaker!
   const budgetEnv = {

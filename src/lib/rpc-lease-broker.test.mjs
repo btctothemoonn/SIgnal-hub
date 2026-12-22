@@ -451,6 +451,8 @@ test("priority QoS watermarks degrade P2 at <=40% and P1 at <=20% while keeping 
   };
 
   // Burn 650,000 CU (35% remaining): P2 (>40%) must degrade to publicnode, P1 (>20%) still gets dRPC.
+  // PM #95: the burns are booked on earlier days of the month so dRPC's daily ceiling does not mask the watermarks.
+  const DAY = 86_400_000;
   const seed = handleLeaseCommand({
     db,
     body: JSON.stringify({
@@ -461,7 +463,7 @@ test("priority QoS watermarks degrade P2 at <=40% and P1 at <=20% while keeping 
       priority: "P0",
       requestedUnits: 500_000,
     }),
-    nowMs: NOW,
+    nowMs: NOW - 2 * DAY,
     root,
     env,
   });
@@ -474,7 +476,7 @@ test("priority QoS watermarks degrade P2 at <=40% and P1 at <=20% while keeping 
       usedUnits: 650_000,
       calls: 1000,
     }),
-    nowMs: NOW + 1_000,
+    nowMs: NOW - 2 * DAY + 1_000,
     root,
     env,
   });
@@ -521,10 +523,24 @@ test("priority QoS watermarks degrade P2 at <=40% and P1 at <=20% while keeping 
       action: "release",
       leaseId: p1Try.body.lease.leaseId,
       clientId: "altcoin-probe",
-      usedUnits: 200_000,
-      calls: 200,
+      usedUnits: 0,
+      calls: 0,
     }),
     nowMs: NOW + 3_000,
+    root,
+    env,
+  });
+  const seed2 = handleLeaseCommand({
+    db,
+    body: JSON.stringify({ action: "acquire", clientId: "seed", provider: "drpc", chain: "ethereum", priority: "P0", requestedUnits: 1_000 }),
+    nowMs: NOW - DAY,
+    root,
+    env,
+  });
+  handleLeaseCommand({
+    db,
+    body: JSON.stringify({ action: "release", leaseId: seed2.body.lease.leaseId, clientId: "seed", usedUnits: 200_000, calls: 200 }),
+    nowMs: NOW - DAY + 1_000,
     root,
     env,
   });

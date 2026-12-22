@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh rpc-blockpi.json every 5 minutes (official package check at most hourly)
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target

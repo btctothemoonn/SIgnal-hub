@@ -1,0 +1,22 @@
+# PM #95: standalone BlockPI package sampler (replaces the rpc-blockpi.json export retired with btw-shadow).
+# Installed manually on the HK VPS (scripts/deploy-vps.sh manages only long-running workers):
+#   sudo install -m 644 deploy/systemd/signal-hub-blockpi-sample.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now signal-hub-blockpi-sample.timer
+# Rollback: sudo systemctl disable --now signal-hub-blockpi-sample.timer (the file then goes stale and the broker
+# closes BlockPI again, exactly as before). The script runs from the active release, so it ships with each deploy.
+[Unit]
+Description=Sample BlockPI package quota into rpc-blockpi.json (official read-only API)
+After=network-online.target
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/signal-hub-current
+# WATCH_COIN_BSC_RPC (BlockPI BSC URL with the key) comes from .env.local; the key is never printed.
+EnvironmentFile=/home/ubuntu/signal-hub/.env.local
+ExecStart=/usr/bin/node /home/ubuntu/signal-hub-current/scripts/blockpi-sample.mjs /home/ubuntu/signal-hub/.signal-hub
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/signal-hub/.signal-hub
+PrivateTmp=true
+TimeoutStartSec=30

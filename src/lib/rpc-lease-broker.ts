@@ -352,6 +352,10 @@ export type ProviderPoolSnapshot = {
   maxGetLogsRange: number;
   maxRps: number | null;
   planNote: string | null;
+  /** Hard UTC-day ceiling in the provider's own unit (null = none). */
+  dailyCap?: number | null;
+  /** Units still grantable today under dailyCap (null = no daily ceiling). */
+  dailyAvailableUnits?: number | null;
 };
 
 export type BtwReserveSnapshot = {
@@ -434,6 +438,7 @@ export type LeaseDenialReason =
   | "plan_expired"
   | "btw_shadow_reserved"
   | "quota_exhausted"
+  | "daily_cap_reached"
   | "watermark_p1_protected"
   | "watermark_p2_protected"
   | "no_eligible_provider";
@@ -699,6 +704,11 @@ function evaluateProvider(input: {
     }
   }
 
+  // PM #95: optional hard daily ceiling (dRPC), counted from reported usage today plus units still out on leases.
+  const dailyCap = policy.dailyCap ?? null;
+  const dailyAvailableUnits =
+    dailyCap != null ? Math.max(0, dailyCap - usedToday - activeLeasedUnits) : null;
+
   const allowedPriorities: RpcPriority[] = [];
   let status: ProviderPoolStatus;
 
@@ -714,7 +724,10 @@ function evaluateProvider(input: {
   } else if (provider === "blockpi" && blockpiSnapshotStale) {
     // P0-1 fail-closed: pause all pool admissions (including P0) while BlockPI snapshot is missing or stale.
     status = "stale";
-  } else if (availableUnits != null && availableUnits <= 0) {
+  } else if (
+    (availableUnits != null && availableUnits <= 0) ||
+    (dailyAvailableUnits != null && dailyAvailableUnits <= 0)
+  ) {
     status = "exhausted";
   } else if (remainingPct != null) {
     allowedPriorities.push("P0");
@@ -757,6 +770,8 @@ function evaluateProvider(input: {
       maxGetLogsRange: policy.maxGetLogsRange,
       maxRps: policy.maxRps,
       planNote: policy.planNote,
+      dailyCap,
+      dailyAvailableUnits,
     },
     allocatableCap,
     rawRemaining,
@@ -831,12 +846,17 @@ function checkAdmission(
     floor = Math.ceil((cap * policy.p2MinRemainingPct) / 100);
   }
 
-  const headroom = available - floor;
+  let headroom = available - floor;
   if (headroom <= 0) {
     return {
       ok: false,
       reason: priority === "P2" ? "watermark_p2_protected" : "watermark_p1_protected",
     };
+  }
+  const dailyAvailable = snapshot.dailyAvailableUnits ?? null;
+  if (dailyAvailable != null) {
+    if (dailyAvailable <= 0) return { ok: false, reason: "daily_cap_reached" };
+    headroom = Math.min(headroom, dailyAvailable);
   }
 
   // Dynamically tighten max grant size if plan cap shrunk below configured cap.
@@ -1285,7 +1305,8 @@ export function handleLeaseCommand(input: {
       let breakerReason: string | null = null;
       if (rateLimited || deltaLimited > 0) {
         streak += Math.max(1, deltaLimited);
-        breakerUntil = Math.max(breakerUntil, nowMs + config.breakerCooldownMs);
+        const rateCooldownMs = config.providers[provider]?.rateLimitCooldownMs ?? config.breakerCooldownMs;
+        breakerUntil = Math.max(breakerUntil, nowMs + rateCooldownMs);
         breakerReason = errorReason || "HTTP 429 / rate limit";
       } else if (deltaFailures > 0) {
         streak += deltaFailures;

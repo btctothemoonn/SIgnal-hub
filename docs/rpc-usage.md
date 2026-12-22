@@ -72,3 +72,15 @@ python3 /path/to/export-rpc-usage.py "$SIGNAL_HUB_RUNTIME_DIR"
   - `P2`（`watch-coin` 历史补抓、`onchain-scan` 子钱包/重扫）：池可分配余量 `> 40%` 放行，否则优先降级或暂停保留游标。
   - 租约超时（默认 3 分钟，上限 5 分钟）自动回收未用额度；控制面不可达时客户端进入冷却并优雅降级（P1/P2 切 PublicNode 或暂停批处理，P0 走小额本地兜底/PublicNode），不卡死业务。
 - **默认开关与回滚**：默认 `RPC_POOL_MODE=off` 且不配置 `RPC_LEASE_SECRET`（接口返回 `503`），零回归。启用时先在控制面配置 `RPC_LEASE_SECRET`，再在各 worker 逐个配置 `RPC_POOL_MODE=lease`、`RPC_LEASE_URL`、`RPC_LEASE_SECRET` 与对应节点 Key 文件；随时将 `RPC_POOL_MODE=off` 即可一键回退。
+
+## PM #95：路由顺序、dRPC 适配、BlockPI 采样与租约并发（2026-12-22）
+
+- **路由**（`rpc-pool-config.ts` 默认值；HK、Orca 均无 `rpc-pool.json`，环境变量不覆盖路由）：
+  - 最新数据 live：`bsc` = PublicNode → BlockPI → dRPC → Ankr；`ethereum` / `base` = PublicNode → dRPC → Ankr。
+  - 历史 archive：`bsc` = BlockPI → Ankr（dRPC 免费档 BSC 历史返回 code 19/27，`ARCHIVE_UNSUPPORTED` 连 `rpc-pool.json` 覆盖也剔除）；`ethereum` / `base` = dRPC → Ankr。Ankr 一律最后。
+- **历史判定**：同一进程按 `eth_blockNumber` 记录各链最新高度（15 分钟内有效）。读取的区块比最新高度老过 PublicNode 实测保留窗口即走 archive：BSC 日志/状态 6,000 块（约 45 分钟；实测 1 小时可读、2 小时拒绝）；ETH 日志 9,000 块（实测 24 小时可读、7 天拒绝）、状态 64 块（实测 64 可读、127 拒绝）；Base 302,400 块（7 天；实测 30 天仍可读）。可用 `RPC_LIVE_WINDOW_<BSC|ETH|BASE>_<LOGS|STATE>` 调整。高度未知或 PublicNode 仍答「历史数据」（如 `Archive requests require a personal token`）时，这次读取改走 archive 路由，不会当成空结果；按块龄判成历史、但 archive 节点全部失败时，最后再免费试一次 PublicNode。
+- **dRPC**：code 15 按限流（记 limited、上报共享熔断、换节点）；code 19（实测随 HTTP 500）按节点故障换节点；code 27（实测随 HTTP 400）按缺历史改走下一个 archive 节点；三者都不会变成「没有日志」。`eth_getLogs` 的结果不是数组一律算失败。单次最多 100 块（含首尾），分段逐段先占额度，任何一段失败整次换节点、不返回部分结果。同一进程对 dRPC 的请求至少间隔 `RPC_DRPC_MIN_INTERVAL_MS`（默认 1,000 毫秒，上限 60 秒）。
+- **dRPC 日上限**：`floor(月上限 × 0.9 / 31)`，默认 50,000,000 → 1,451,612 CU/天，31 天合计不超过 4,500 万。按「今日已上报 + 在外租约未用」计，用满拒发（`daily_cap_reached`），UTC 零点重置。`RPC_DRPC_DAILY_CAP` 只能调低。估算单价（20–60 CU/次）不低于 dRPC 现行实际计价，账面不会少记。
+- **PublicNode 429**：共享熔断只开 2 分钟（`RPC_PUBLICNODE_RATE_LIMIT_COOLDOWN_MS`），其他节点仍按 15 分钟。
+- **BlockPI 采样**：`scripts/blockpi-sample.mjs <运行目录>`，`deploy/systemd/signal-hub-blockpi-sample.{service,timer}` 每 5 分钟原子重写 `rpc-blockpi.json`（原格式，`today/month/spent` = 0，即 btw-shadow 停用后的账本），每小时最多调一次官方只读 `blockpi_packageExpiration`。失败保留旧样本，不改时间，6 小时后照旧判过期并关闭 BlockPI；采样器停了 15 分钟文件即过期。套餐到期后每天只问一次，broker 静默返回 `plan_expired`。`~/.hermes/btw-shadow/muse-gap/bsc.sqlite3` 存在时让位给原导出、不写文件。btw-shadow 2 倍预留不变。
+- **租约并发**：`RpcLeaseClient.ensureLease` 对同一（链、优先级、候选列表）只发一次 acquire，其余调用等它；每次调用在租约上先占自己的额度，合计不超过授予量。被替换、用尽或临近过期的租约先上报用量再归还；归还后才记账的调用仍按原租约补报。本地模式的账本改为跟随客户端自己的运行目录。

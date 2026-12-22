@@ -42,6 +42,15 @@ export type RpcProviderPolicy = {
   maxLeaseTtlMs: number;
   /** Optional daily budget ceiling per priority tier (in provider's own unit). */
   dailyPriorityCap?: Partial<Record<RpcPriority, number>>;
+  /**
+   * Hard daily ceiling in the provider's own unit (UTC day), enforced by the broker on top of the monthly cap
+   * (null = no daily ceiling). dRPC defaults to 90% of the monthly cap spread over 31 days.
+   */
+  dailyCap: number | null;
+  /** Minimum spacing between two upstream HTTP attempts to this provider from one process (0 = no pacing). */
+  minIntervalMs: number;
+  /** Shared breaker cooldown after an explicit rate limit (429 / provider rate-limit code). */
+  rateLimitCooldownMs: number | null;
   /** Optional informational renewal/expiry date label (ISO date). */
   planNote: string | null;
   archiveCapable: boolean;
@@ -62,6 +71,7 @@ export type RpcPoolConfig = {
   providers: Record<RpcPoolProvider, RpcProviderPolicy>;
   btwReserve: BtwShadowReservePolicy;
   routing: Record<`${RpcPoolChain}:${"live" | "archive"}`, RpcPoolProvider[]>;
+  liveWindowBlocks: Record<RpcPoolChain, LiveWindow>;
   breakerCooldownMs: number;
   breakerFailureThreshold: number;
   brokerUnavailableCooldownMs: number;
@@ -72,6 +82,41 @@ export const DRPC_MAX_GETLOGS_RANGE = 100;
 export const BLOCKPI_DEFAULT_MONTHLY_CAP = 50_000_000;
 export const ANKR_DEFAULT_MONTHLY_CAP = 200_000_000;
 export const DRPC_DEFAULT_MONTHLY_CAP = 50_000_000;
+/** Share of the dRPC monthly cap that the daily ceiling may spread over a 31-day month (10% headroom). */
+export const DRPC_DAILY_CAP_SHARE = 0.9;
+export const DRPC_DEFAULT_MIN_INTERVAL_MS = 1_000;
+export const PUBLICNODE_RATE_LIMIT_COOLDOWN_MS = 2 * 60_000;
+
+/** dRPC daily ceiling: floor(monthlyCap × 0.9 / 31), so 31 full days still stay ≤ 90% of the monthly cap. */
+export function drpcDailyCapFor(monthlyCap: number | null): number | null {
+  if (monthlyCap == null) return null;
+  return Math.max(1, Math.floor((monthlyCap * DRPC_DAILY_CAP_SHARE) / 31));
+}
+
+/**
+ * Providers that must never serve historical (archive) reads on a chain. dRPC's free tier answers BSC history with
+ * code 19 "Temporary internal error" (1 day back) or code 27 "Unknown state" (30 days back): PM test 2026-12-22.
+ */
+export const ARCHIVE_UNSUPPORTED: Partial<Record<RpcPoolProvider, readonly RpcPoolChain[]>> = {
+  drpc: ["bsc"],
+};
+
+/**
+ * How far behind the head (in blocks) PublicNode still serves a read on each chain. Older reads are "archive" and are
+ * routed to the archive providers from the start. Measured 2026-12-22 against the keyless PublicNode endpoints:
+ * - BSC: logs, headers and eth_call fine at 8,000 blocks (~1 h); "Archive requests require a personal token" at
+ *   ~16,000 blocks (2 h) and beyond.
+ * - Ethereum: logs fine at 7,200 blocks (24 h), refused at 50,400 (7 d); state (eth_call) fine at 64, refused at 127.
+ * - Base: logs and eth_call fine at 1,296,000 blocks (30 d). Seven days is used so that only genuinely old reads go
+ *   to the paid archive route; 24 h altcoin-probe windows stay on the free node.
+ * A read that PublicNode still refuses as historical fails over to the archive route anyway (see RpcPoolClient).
+ */
+export type LiveWindow = { logs: number; state: number };
+export const DEFAULT_LIVE_WINDOW_BLOCKS: Record<RpcPoolChain, LiveWindow> = {
+  bsc: { logs: 6_000, state: 6_000 },
+  ethereum: { logs: 9_000, state: 64 },
+  base: { logs: 302_400, state: 302_400 },
+};
 
 export const PUBLICNODE_URLS: Record<RpcPoolChain, string> = {
   bsc: "https://bsc-rpc.publicnode.com",
@@ -281,6 +326,9 @@ function defaultProviders(): Record<RpcPoolProvider, RpcProviderPolicy> {
       maxLeaseTtlMs: 300_000,
       planNote: "免费赠送档约 5,000 万 RU/月（20 req/s，约 2027-01-08 到期，按样本自动感知降档）",
       archiveCapable: true,
+      dailyCap: null,
+      minIntervalMs: 0,
+      rateLimitCooldownMs: null,
     },
     ankr: {
       provider: "ankr",
@@ -297,6 +345,9 @@ function defaultProviders(): Record<RpcPoolProvider, RpcProviderPolicy> {
       maxLeaseTtlMs: 300_000,
       planNote: "Freemium 约 2 亿 Credits/月（2027-01-01 续期，可配置上限）",
       archiveCapable: true,
+      dailyCap: null,
+      minIntervalMs: 0,
+      rateLimitCooldownMs: null,
     },
     drpc: {
       provider: "drpc",
@@ -311,8 +362,11 @@ function defaultProviders(): Record<RpcPoolProvider, RpcProviderPolicy> {
       maxLeaseUnits: { P0: 500_000, P1: 300_000, P2: 200_000 },
       defaultLeaseTtlMs: 180_000,
       maxLeaseTtlMs: 300_000,
-      planNote: "免费多链通用 Key（约 5,000 万 CU/月，eth_getLogs 限 100 区块/次）",
+      planNote: "免费多链通用 Key（约 5,000 万 CU/月，eth_getLogs 限 100 区块/次；BSC 不作历史归档）",
       archiveCapable: true,
+      dailyCap: null, // derived from monthlyCap in loadRpcPoolConfig
+      minIntervalMs: DRPC_DEFAULT_MIN_INTERVAL_MS,
+      rateLimitCooldownMs: null,
     },
     publicnode: {
       provider: "publicnode",
@@ -329,19 +383,35 @@ function defaultProviders(): Record<RpcPoolProvider, RpcProviderPolicy> {
       maxLeaseTtlMs: 300_000,
       planNote: "免费无配额兜底节点（不含深历史归档）",
       archiveCapable: false,
+      dailyCap: null,
+      minIntervalMs: 0,
+      // A PublicNode 429 is usually a short burst limit: keep the shared breaker short so live traffic returns to the
+      // free node quickly instead of spending paid quota for the full breaker cooldown.
+      rateLimitCooldownMs: PUBLICNODE_RATE_LIMIT_COOLDOWN_MS,
     },
   };
 }
 
+// PM #95: live reads go to the free PublicNode first; quota providers are only fallbacks. Historical reads go to the
+// archive route: BlockPI first on BSC (dRPC cannot serve BSC history), dRPC first on Ethereum/Base. Ankr is always
+// last, so a disabled Ankr key (HTTP 401 since 2026-12-20) never sits in front of a working node.
 function defaultRouting(): RpcPoolConfig["routing"] {
   return {
-    "bsc:live": ["ankr", "blockpi", "drpc", "publicnode"],
-    "bsc:archive": ["ankr", "blockpi", "drpc"],
-    "ethereum:live": ["ankr", "drpc", "publicnode"],
-    "ethereum:archive": ["ankr", "drpc"],
-    "base:live": ["ankr", "drpc", "publicnode"],
-    "base:archive": ["ankr", "drpc"],
+    "bsc:live": ["publicnode", "blockpi", "drpc", "ankr"],
+    "bsc:archive": ["blockpi", "ankr"],
+    "ethereum:live": ["publicnode", "drpc", "ankr"],
+    "ethereum:archive": ["drpc", "ankr"],
+    "base:live": ["publicnode", "drpc", "ankr"],
+    "base:archive": ["drpc", "ankr"],
   };
+}
+
+/** Archive routes never include PublicNode or a provider listed in ARCHIVE_UNSUPPORTED for that chain. */
+function sanitizeRoute(key: keyof RpcPoolConfig["routing"], list: RpcPoolProvider[]): RpcPoolProvider[] {
+  const [chain, kind] = key.split(":") as [RpcPoolChain, "live" | "archive"];
+  const unique = [...new Set(list)];
+  if (kind === "live") return unique;
+  return unique.filter((p) => p !== "publicnode" && !(ARCHIVE_UNSUPPORTED[p]?.includes(chain) ?? false));
 }
 
 /**
@@ -403,7 +473,7 @@ export function loadRpcPoolConfig(
     for (const key of Object.keys(routing) as (keyof typeof routing)[]) {
       const list = override.routing[key];
       if (Array.isArray(list)) {
-        const clean = list.filter(isRpcPoolProvider);
+        const clean = sanitizeRoute(key, list.filter(isRpcPoolProvider));
         if (clean.length) routing[key] = clean;
       }
     }
@@ -428,6 +498,28 @@ export function loadRpcPoolConfig(
   if (drpcCap != null) providers.drpc.monthlyCap = drpcCap;
   const drpcLogsRange = positiveInt(env.RPC_DRPC_MAX_GETLOGS_RANGE);
   if (drpcLogsRange != null) providers.drpc.maxGetLogsRange = Math.min(DRPC_MAX_GETLOGS_RANGE, drpcLogsRange);
+  // dRPC daily ceiling: derived from the (possibly overridden) monthly cap. RPC_DRPC_DAILY_CAP can only lower it.
+  const derivedDrpcDaily = drpcDailyCapFor(providers.drpc.monthlyCap);
+  const drpcDailyEnv = positiveInt(env.RPC_DRPC_DAILY_CAP);
+  providers.drpc.dailyCap =
+    derivedDrpcDaily == null ? drpcDailyEnv : Math.min(derivedDrpcDaily, drpcDailyEnv ?? derivedDrpcDaily);
+  const drpcInterval = nonNegativeInt(env.RPC_DRPC_MIN_INTERVAL_MS);
+  if (drpcInterval != null) providers.drpc.minIntervalMs = Math.min(drpcInterval, 60_000);
+  const pnCooldown = positiveInt(env.RPC_PUBLICNODE_RATE_LIMIT_COOLDOWN_MS);
+  if (pnCooldown != null) providers.publicnode.rateLimitCooldownMs = pnCooldown;
+
+  const liveWindowBlocks: Record<RpcPoolChain, LiveWindow> = {
+    bsc: { ...DEFAULT_LIVE_WINDOW_BLOCKS.bsc },
+    ethereum: { ...DEFAULT_LIVE_WINDOW_BLOCKS.ethereum },
+    base: { ...DEFAULT_LIVE_WINDOW_BLOCKS.base },
+  };
+  for (const chain of RPC_POOL_CHAINS) {
+    const envKey = chain === "ethereum" ? "ETH" : chain.toUpperCase();
+    const logs = positiveInt(env[`RPC_LIVE_WINDOW_${envKey}_LOGS`]);
+    if (logs != null) liveWindowBlocks[chain].logs = logs;
+    const state = positiveInt(env[`RPC_LIVE_WINDOW_${envKey}_STATE`]);
+    if (state != null) liveWindowBlocks[chain].state = state;
+  }
 
   const multEnv = positiveFloat(env.RPC_BTW_SHADOW_RESERVE_MULTIPLIER);
   if (multEnv != null && multEnv <= 20) btwReserve.multiplier = multEnv;
@@ -458,6 +550,7 @@ export function loadRpcPoolConfig(
     providers,
     btwReserve,
     routing,
+    liveWindowBlocks,
     breakerCooldownMs,
     breakerFailureThreshold,
     brokerUnavailableCooldownMs,
