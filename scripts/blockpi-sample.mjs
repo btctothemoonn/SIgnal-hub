@@ -8,10 +8,14 @@
 //   { at, since, today, month, spent, checked?, remaining?, total?, expires? }   (times in ms)
 // today/month/spent are btw-shadow's own BlockPI ledger, which is 0 now that btw-shadow is retired (the broker still
 // keeps its 2x reserve from stored samples or the fallback). The package (checked/remaining/total/expires) comes only
-// from BlockPI's official read-only `blockpi_packageExpiration`, called at most once an hour. A failed call keeps the
-// previous sample unchanged, so the broker's existing rules still apply: a sample older than 6 h is expired and
-// BlockPI is closed (fail-closed). After the package expiry the official API is asked once a day only, and the file
-// keeps the old expiry so the broker answers "plan_expired" quietly instead of erroring.
+// from BlockPI's official read-only `blockpi_packageExpiration`, called at most once an hour after a success.
+// PM #95 R1: a failed call closes BlockPI at once: the snapshot is written WITHOUT the package fields, so every reader
+// (broker, /settings/rpc) treats it as "no sample" and grants nothing until the next successful sample (retried every
+// 15 min). The last good sample stays in the sampler's own state file for diagnosis. After the package expiry, or when
+// BlockPI reports no package at all, the official API is asked once a day only; an expired package keeps its expiry so
+// the broker answers "plan_expired" quietly.
+// Failures are recorded and printed only as fixed categories (timeout, network, http_<status>, rpc_<code>, bad_answer,
+// error); no upstream text ever reaches the state file, the snapshot or the journal.
 //
 // If the btw-shadow ledger is back (~/.hermes/btw-shadow/muse-gap/bsc.sqlite3), its own exporter owns the file and
 // this sampler writes nothing. The API key is read from env (never printed): BLOCKPI_SAMPLE_URL, RPC_BLOCKPI_BSC_URL
@@ -33,6 +37,25 @@ const MAX_UNITS = 1e12;
 const isCount = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 const isTime = (n) => isCount(n) && n > 0 && n < 1e13;
 
+/** Fixed failure categories only (never upstream text). */
+const FAILURE_CATEGORY = /^(timeout|network|bad_answer|error|http_[1-5]\d\d|rpc_-?\d{1,6})$/;
+
+class SampleError extends Error {
+  constructor(category) {
+    super(category);
+    this.name = "SampleError";
+    this.category = FAILURE_CATEGORY.test(category) ? category : "error";
+  }
+}
+
+/** Map any thrown value to a fixed category; upstream messages are never kept. */
+export function failureCategory(error) {
+  if (error instanceof SampleError) return error.category;
+  if (error && typeof error === "object" && (error.name === "TimeoutError" || error.name === "AbortError")) return "timeout";
+  if (error instanceof TypeError) return "network";
+  return "error";
+}
+
 /** The BlockPI BSC API key from env, or null. Never logged. */
 export function blockpiKey(env = process.env) {
   const candidates = [
@@ -52,21 +75,21 @@ export function blockpiKey(env = process.env) {
  * reports no package at all, or throws on anything else (treated as a failed sample).
  */
 export function parsePackageAnswer(body) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("bad answer");
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new SampleError("bad_answer");
   if (body.error) {
-    const code = typeof body.error.code === "number" || typeof body.error.code === "string" ? String(body.error.code) : "?";
-    throw new Error(`rpc error ${code.slice(0, 12)}`);
+    const code = body.error.code;
+    throw new SampleError(Number.isSafeInteger(code) && Math.abs(code) < 1e6 ? `rpc_${code}` : "bad_answer");
   }
   const result = body.result;
-  if (!result || typeof result !== "object" || !Array.isArray(result.details)) throw new Error("bad result");
+  if (!result || typeof result !== "object" || !Array.isArray(result.details)) throw new SampleError("bad_answer");
   if (result.totalCount === 0 && result.details.length === 0) return { none: true };
-  if (result.details.length !== 1) throw new Error("unexpected package count");
+  if (result.details.length !== 1) throw new SampleError("bad_answer");
   const p = result.details[0];
   const total = p?.ruTotalAmount;
   const remaining = p?.ruLeftAmount;
   const expires = p?.expireTime;
   if (!isCount(total) || !isCount(remaining) || !isTime(expires) || total <= 0 || total > MAX_UNITS || remaining > total) {
-    throw new Error("bad package fields");
+    throw new SampleError("bad_answer");
   }
   return { remaining, total, expires };
 }
@@ -106,7 +129,10 @@ function validSample(s) {
   );
 }
 
-/** Build the rpc-blockpi.json body (existing format) from the last good sample. */
+/**
+ * Build the rpc-blockpi.json body (existing format). `sample` is null while sampling is failing: the file then carries
+ * no package fields and every reader treats BlockPI as unsampled (closed).
+ */
 export function buildSnapshot(nowMs, since, sample) {
   const out = { at: nowMs, since: Math.min(since, nowMs), today: 0, month: 0, spent: 0 };
   if (sample && sample.checked <= nowMs) {
@@ -127,8 +153,14 @@ async function fetchPackage(key, fetchImpl, timeoutMs) {
     body: JSON.stringify({ id: 1, jsonrpc: "2.0", method: "blockpi_packageExpiration", params: [{ apiKey: key }] }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return parsePackageAnswer(await res.json());
+  if (!res.ok) throw new SampleError(Number.isSafeInteger(res.status) && res.status >= 100 && res.status <= 599 ? `http_${res.status}` : "error");
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    throw new SampleError("bad_answer");
+  }
+  return parsePackageAnswer(body);
 }
 
 /**
@@ -150,7 +182,7 @@ export async function runBlockpiSample({
     since: isTime(prev.since) ? prev.since : nowMs,
     sample: validSample(prev.sample) ? prev.sample : null,
     lastAttemptMs: isTime(prev.lastAttemptMs) ? prev.lastAttemptMs : 0,
-    lastFailure: typeof prev.lastFailure === "string" ? prev.lastFailure.slice(0, 60) : null,
+    lastFailure: typeof prev.lastFailure === "string" ? (FAILURE_CATEGORY.test(prev.lastFailure) ? prev.lastFailure : "error") : null,
     mode: typeof prev.mode === "string" ? prev.mode : null,
   };
   const transition = (mode, text) => {
@@ -172,14 +204,16 @@ export async function runBlockpiSample({
   }
 
   const planExpired = Boolean(state.sample?.expires && state.sample.expires <= nowMs);
+  // No package at all is just as quiet as an expired one: asked once a day (PM #95 R1 suggestion 3).
+  const noPackage = Boolean(state.sample?.none);
   const sampleAge = state.sample ? nowMs - state.sample.checked : Infinity;
   const sinceAttempt = nowMs - state.lastAttemptMs;
-  const due = planExpired
+  const due = planExpired || noPackage
     ? sinceAttempt >= EXPIRED_RECHECK_MS
     : sampleAge >= SAMPLE_EVERY_MS && (state.lastFailure == null || sinceAttempt >= RETRY_AFTER_FAILURE_MS);
 
   let message;
-  let status = planExpired ? "plan_expired" : "fresh";
+  let status = planExpired ? "plan_expired" : noPackage ? "no_package" : state.lastFailure ? "sample_failed" : "fresh";
   if (due) {
     state.lastAttemptMs = nowMs;
     try {
@@ -187,7 +221,7 @@ export async function runBlockpiSample({
       state.lastFailure = null;
       if (pkg.none) {
         // No package at all (e.g. after expiry): zero remaining, no plan. The broker denies BlockPI quietly.
-        state.sample = { checked: nowMs, remaining: 0, total: null, expires: null };
+        state.sample = { checked: nowMs, remaining: 0, total: null, expires: null, none: true };
         status = "no_package";
         message = transition("no_package", "blockpi-sample: BlockPI reports no active package; remaining set to 0");
       } else {
@@ -199,17 +233,19 @@ export async function runBlockpiSample({
           : transition("ok", "blockpi-sample: package sample ok");
       }
     } catch (error) {
-      const reason = error instanceof Error && error.name === "TimeoutError" ? "timeout" : String(error?.message ?? "error").slice(0, 60);
+      const reason = failureCategory(error);
       state.lastFailure = reason;
-      status = planExpired ? "plan_expired" : "sample_failed";
-      // The previous sample is kept as is; it expires in the broker 6 h after it was taken (fail-closed).
-      message = planExpired ? undefined : transition("failing", `blockpi-sample: package check failed (${reason}); keeping previous sample`);
+      status = planExpired ? "plan_expired" : noPackage ? "no_package" : "sample_failed";
+      // The previous sample stays in the state file only; the snapshot drops it, so BlockPI is closed until a sample
+      // succeeds again (an expired or empty package needs no fresh sample to stay closed).
+      message = planExpired || noPackage ? undefined : transition("failing", `blockpi-sample: package check failed (${reason}); BlockPI closed until the next successful sample`);
     }
   } else if (planExpired) {
     message = transition("plan_expired", "blockpi-sample: package expired; asking BlockPI once a day from now on");
   }
 
-  writeJsonAtomic(snapshotPath, buildSnapshot(nowMs, state.since, state.sample));
+  const failing = state.lastFailure != null && !planExpired && !noPackage;
+  writeJsonAtomic(snapshotPath, buildSnapshot(nowMs, state.since, failing ? null : state.sample));
   writeJsonAtomic(statePath, state);
   return { status, wrote: true, message };
 }
@@ -226,7 +262,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exit(out.status === "no_key" ? 1 : 0);
     })
     .catch((error) => {
-      console.error(`blockpi-sample: ${String(error?.message ?? error).slice(0, 120)}`);
+      console.error(`blockpi-sample: unexpected failure (${failureCategory(error)})`);
       process.exit(1);
     });
 }

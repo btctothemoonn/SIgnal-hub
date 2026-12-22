@@ -26,6 +26,10 @@ export async function replayRange(input: {
   onStep?: (tick: ChainTick, nowMs: number) => void;
 }) {
   const { chain, store } = input;
+  // PM #95 R1: a replay always reads the node it names (public node, recording or ONCHAIN_SCAN_<CHAIN>_RPC under the
+  // budget below), never the shared RPC pool: it has no end-of-run lease release and is billed by its own meter.
+  const env: EnvLike = { ...input.env, RPC_POOL_MODE: "off" };
+  input = { ...input, env };
   const spec = CHAIN_SPECS[chain];
   let nowMs = 0;
   const free = input.offline === true || isFreeRpc(scanRpc(chain, input.env).url);

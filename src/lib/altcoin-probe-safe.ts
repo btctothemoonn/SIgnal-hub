@@ -19,7 +19,15 @@ type SafeOptions = {
   rpcUrls?: Partial<Record<ProbeChain, string>>;
   blockTag?: string;
   fetcher?: typeof fetch;
+  /**
+   * PM #95 R1: send the calls through this JSON-RPC function instead (the chain reader's pooled client, which counts
+   * every HTTP attempt against the per-coin budget and uses the shared pool's routing, ceilings and breakers).
+   * A revert (error kind "revert") means "not a Safe"; anything else propagates.
+   */
+  rpc?: (method: string, params: unknown[]) => Promise<unknown>;
 };
+
+const HEX_ANSWER = /^0x([0-9a-f]{2})*$/i;
 
 function decodeSafe(thresholdHex: string, ownersHex: string): SafeInfo | null {
   if (!/^0x[0-9a-f]{64}$/i.test(thresholdHex) || !/^0x(?:[0-9a-f]{64}){2,}$/i.test(ownersHex)) return null;
@@ -46,7 +54,19 @@ export async function probeSafe(chain: ProbeChain, address: string, options: Saf
   const fetcher = options.fetcher ?? fetch;
   const to = address.toLowerCase();
   const signal = AbortSignal.timeout(10_000);
+  const pooled = options.rpc;
   async function call(data: string, id: number) {
+    if (pooled) {
+      let result: unknown;
+      try {
+        result = await pooled("eth_call", [{ to, data }, options.blockTag ?? "latest"]);
+      } catch (error) {
+        if (error && typeof error === "object" && (error as { kind?: unknown }).kind === "revert") return "";
+        throw error;
+      }
+      if (typeof result !== "string" || !HEX_ANSWER.test(result)) throw new Error("Safe RPC bad result");
+      return result;
+    }
     const response = await fetcher(url, {
       method: "POST",
       headers: { "content-type": "application/json" },

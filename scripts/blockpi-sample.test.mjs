@@ -70,7 +70,7 @@ test("key comes from env URLs only; answers are validated strictly", () => {
   assert.deepEqual(parsePackageAnswer(packageAnswer()), { remaining: 42_689_240, total: 50_000_000, expires: EXPIRES });
   assert.deepEqual(parsePackageAnswer({ jsonrpc: "2.0", id: 1, result: { totalCount: 0, details: [] } }), { none: true });
   assert.throws(() => parsePackageAnswer({ error: { code: 401, message: "bad key" } }));
-  assert.throws(() => parsePackageAnswer(packageAnswer(60_000_000)), /bad package/);
+  assert.throws(() => parsePackageAnswer(packageAnswer(60_000_000)), /bad_answer/);
 });
 
 test("success: official sample written in the existing format, atomically, and the broker admits BlockPI", async (t) => {
@@ -112,7 +112,7 @@ test("between hourly checks the file is refreshed without calling BlockPI", asyn
   assert.equal(snapshot(root).checked, NOW + HOUR);
 });
 
-test("failure keeps the old sample; after 6 h without a good sample the broker treats BlockPI as expired (fail-closed)", async (t) => {
+test("failure closes BlockPI at once (snapshot without package fields) until a sample succeeds again", async (t) => {
   const { root, home } = dirs(t);
   let fail = false;
   const { calls, fetchImpl } = api(() => (fail ? new Response("down", { status: 503 }) : packageAnswer()));
@@ -120,19 +120,23 @@ test("failure keeps the old sample; after 6 h without a good sample the broker t
   fail = true;
   const failed = await runBlockpiSample({ root, env: ENV, nowMs: NOW + HOUR, fetchImpl, home });
   assert.equal(failed.status, "sample_failed");
-  assert.match(failed.message, /HTTP 503/);
-  assert.equal(snapshot(root).checked, NOW, "previous sample is kept, never re-dated");
+  assert.match(failed.message, /http_503/);
+  // PM #95 R1: the previous sample stays only in the sampler's state file (diagnosis), never in the snapshot.
+  assert.equal(snapshot(root).checked, undefined);
+  assert.equal(JSON.parse(readFileSync(join(root, "rpc-blockpi-sampler.json"), "utf8")).sample.checked, NOW);
+  assert.equal(acquireBlockpi(root, NOW + HOUR + 1_000).reason, "blockpi_snapshot_stale");
   // Retries are spaced 15 min apart and the journal line is printed once per state change.
   const again = await runBlockpiSample({ root, env: ENV, nowMs: NOW + HOUR + 5 * 60_000, fetchImpl, home });
   assert.equal(calls.length, 2);
   assert.equal(again.message, undefined);
-  for (let m = 20; m <= 360; m += 20) await runBlockpiSample({ root, env: ENV, nowMs: NOW + HOUR + m * 60_000, fetchImpl, home });
-  const at = NOW + 6 * HOUR + 60_000;
-  await runBlockpiSample({ root, env: ENV, nowMs: at, fetchImpl, home });
-  const pi = readBlockpiSnapshotForBroker(root, at);
-  assert.equal(pi.snapshotStale, false);
-  assert.equal(pi.sampleExpired, true);
-  assert.equal(acquireBlockpi(root, at).reason, "blockpi_snapshot_stale");
+  assert.equal(again.status, "sample_failed");
+  assert.equal(acquireBlockpi(root, NOW + HOUR + 5 * 60_000 + 1_000).reason, "blockpi_snapshot_stale");
+  // The next successful sample reopens BlockPI.
+  fail = false;
+  const back = await runBlockpiSample({ root, env: ENV, nowMs: NOW + HOUR + 15 * 60_000, fetchImpl, home });
+  assert.equal(back.status, "sampled");
+  assert.equal(calls.length, 3);
+  assert.equal(acquireBlockpi(root, NOW + HOUR + 15 * 60_000 + 1_000).granted, true);
 });
 
 test("if the sampler stops, the file goes stale after 15 min and the broker closes BlockPI as before", async (t) => {

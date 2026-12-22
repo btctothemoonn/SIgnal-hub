@@ -93,10 +93,14 @@ function decodeSafe(thresholdHex: string, ownersHex: string): SafeInfo | null {
   return new Set(owners).size === owners.length ? { threshold: Number(threshold), owners } : null;
 }
 
+const isHexAnswer = (r: unknown) => typeof r === "string" && /^0x([0-9a-f]{2})*$/i.test(r);
+
 /** Safe signer interface at `blockTag`; null when the contract is not a Safe (reverts or returns nothing usable). */
 export async function readSafe(reader: RpcReader, address: string, blockTag: string): Promise<SafeInfo | null> {
+  // An eth_call answer must be hex ("0x" = nothing returned): null or junk is a node failure (retried), never "not a
+  // Safe" (PM #95 R1).
   const call = async (data: string) => {
-    try { return await reader.rpc<string>("eth_call", [{ to: address, data }, blockTag]); } catch (error) {
+    try { return await reader.rpc<string>("eth_call", [{ to: address, data }, blockTag], isHexAnswer); } catch (error) {
       if (error instanceof RpcError && error.kind === "revert") return "";
       throw error;
     }

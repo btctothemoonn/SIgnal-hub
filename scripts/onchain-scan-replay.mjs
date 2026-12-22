@@ -22,7 +22,8 @@ const chain = arg("chain");
 if (!CHAIN_SPECS[chain]) throw new Error("--chain bsc|ethereum|base");
 const prices = Object.fromEntries((process.argv.flatMap((a, i) => process.argv[i - 1] === "--price" ? [a] : [])).map((p) => { const [s, v] = p.split("="); return [s, Number(v)]; }));
 const key = chain === "ethereum" ? "ETH" : chain.toUpperCase();
-const env = { ...process.env, ALCHEMY_API_KEY: "", ONCHAIN_SCAN_ALCHEMY_KEY_FILE: "/nonexistent", ONCHAIN_SCAN_RPC_ATTEMPTS: "5",
+// RPC_POOL_MODE=off: the replay reads exactly the node named here, never the shared RPC pool (PM #95 R1).
+const env = { ...process.env, RPC_POOL_MODE: "off", ALCHEMY_API_KEY: "", ONCHAIN_SCAN_ALCHEMY_KEY_FILE: "/nonexistent", ONCHAIN_SCAN_RPC_ATTEMPTS: "5",
   [`ONCHAIN_SCAN_${key}_RPC`]: process.env[`ONCHAIN_SCAN_${key}_RPC`] || CHAIN_SPECS[chain].publicUrl };
 const recorded = [];
 let attempts = 0;

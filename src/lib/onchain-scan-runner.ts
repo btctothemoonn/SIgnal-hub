@@ -83,9 +83,11 @@ class PooledScanRpc implements RpcReader {
         if (error.kind === "budget" || error.kind === "degraded") {
           throw new ScanBudgetError("cap", error.message);
         }
-        const category = error.code === 429 || error.kind === "rate_limit" ? "HTTP 429" : error.kind;
-        this.meter.failure(this.chain, [method], category, error.kind);
-        throw new RpcError(error.kind, error.message, error.code);
+        // A lease that kept lapsing before the send is node-side trouble for the scanner (retried next tick).
+        const kind = error.kind === "lease" ? "rpc" : error.kind;
+        const category = error.code === 429 || kind === "rate_limit" ? "HTTP 429" : kind;
+        this.meter.failure(this.chain, [method], category, kind);
+        throw new RpcError(kind, error.message, error.code);
       }
       this.meter.failure(this.chain, [method], "network error", "network");
       throw error;

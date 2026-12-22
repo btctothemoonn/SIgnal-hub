@@ -249,7 +249,12 @@ export class ChainReader {
     return retained.map(t => ({...t,atMs:this.blockTimes.get(t.blockNumber)!})).filter(t=>t.atMs >= fromMs);
   }
 
-  /** A fetch that counts against this reader's request budget (used for Safe probes). */
+  /** True when reads go through the shared RPC pool (Safe probes then use rpc(), not budgetedFetch). */
+  get pooled(): boolean {
+    return this.poolClient !== null;
+  }
+
+  /** A fetch that counts against this reader's request budget (used for Safe probes when the pool is off). */
   readonly budgetedFetch: FetchLike = async (input, init) => {
     if (this.calls >= this.budget) throw new Error(`${this.chain} RPC budget used up`);
     this.calls++;

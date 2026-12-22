@@ -206,6 +206,39 @@ export function ensureRpcLeaseTables(db: DatabaseSync): void {
       v TEXT NOT NULL
     );
   `);
+  // PM #95 R1: units charged up front for a daily-capped provider (dRPC), kept on the lease so a release can refund
+  // the confirmed unused part and an expiry refunds nothing.
+  const columns = db.prepare("PRAGMA table_info(rpc_leases)").all() as { name: string }[];
+  if (!columns.some((c) => c.name === "prepaid_units")) {
+    db.exec("ALTER TABLE rpc_leases ADD COLUMN prepaid_units INTEGER NOT NULL DEFAULT 0");
+  }
+}
+
+/**
+ * Units of a daily-capped provider are charged to the ledger when the lease is granted (the UTC day of the grant), not
+ * when usage is reported. Only a release from a still-active lease refunds what the client confirms was neither used
+ * nor in flight; an expired lease (client crashed, report lost) keeps the whole grant charged. So the ledger can only
+ * over-count what was really sent, never under-count it, whatever a client reports late or never.
+ */
+function chargeUsage(db: DatabaseSync, day: string, provider: RpcPoolProvider, chain: string, priority: string, units: number, nowMs: number): void {
+  if (units === 0) return;
+  db.prepare(
+    `INSERT INTO rpc_pool_usage (day, provider, chain, priority, used_units, calls, failures, limited)
+     VALUES (?, ?, ?, ?, ?, 0, 0, 0)
+     ON CONFLICT (day, provider, chain, priority) DO UPDATE SET used_units = MAX(0, used_units + excluded.used_units)`,
+  ).run(day, provider, chain, priority, units);
+  if (units > 0) {
+    db.prepare("INSERT INTO rpc_pool_usage_deltas (ts_ms, provider, used_units) VALUES (?, ?, ?)").run(nowMs, provider, units);
+  }
+}
+
+/** Latest moment a BlockPI lease may still be used: the earliest of plan expiry, sample expiry and snapshot staleness. */
+function blockpiLeaseDeadline(pi: BrokerBlockpiSnapshot | null): number | null {
+  if (!pi) return null;
+  const limits = [pi.at + BLOCKPI_SNAPSHOT_STALE_MS];
+  if (pi.sample) limits.push(pi.sample.checked + BLOCKPI_SAMPLE_STALE_MS);
+  if (pi.plan) limits.push(pi.plan.expires);
+  return Math.min(...limits);
 }
 
 export function openRpcLeaseDb(path: string = rpcLeaseDbPath()): DatabaseSync {
@@ -569,11 +602,12 @@ function evaluateProvider(input: {
     .prepare(
       `SELECT
         COUNT(*) AS cnt,
-        COALESCE(SUM(MAX(0, granted_units - used_units)), 0) AS outstanding
+        COALESCE(SUM(MAX(0, granted_units - MAX(used_units, prepaid_units))), 0) AS outstanding,
+        COALESCE(SUM(CASE WHEN issued_ms < ? THEN MAX(0, prepaid_units - used_units) ELSE 0 END), 0) AS carried
        FROM rpc_leases
        WHERE provider = ? AND status = 'active' AND expires_ms > ?`,
     )
-    .get(provider, nowMs) as { cnt: number; outstanding: number };
+    .get(Date.parse(`${today}T00:00:00Z`), provider, nowMs) as { cnt: number; outstanding: number; carried: number };
 
   const stateRow = db
     .prepare(
@@ -600,6 +634,9 @@ function evaluateProvider(input: {
   const limitedMonth = Number(usageRow?.lm ?? 0);
   const activeLeaseCount = Number(leaseAgg?.cnt ?? 0);
   const activeLeasedUnits = Number(leaseAgg?.outstanding ?? 0);
+  // Prepaid units of leases granted before today that are still open: they can still be sent today, so they count
+  // against today's ceiling too (charged on both days: over-count, never under-count).
+  const carriedPrepaidUnits = Number(leaseAgg?.carried ?? 0);
   const breakerUntilMs =
     stateRow && Number(stateRow.breaker_until_ms) > nowMs ? Number(stateRow.breaker_until_ms) : null;
   const breakerReason = breakerUntilMs ? stateRow?.breaker_reason ?? "circuit_open" : null;
@@ -696,7 +733,7 @@ function evaluateProvider(input: {
     } else {
       rawRemaining = Math.max(0, effectiveCap - usedMonth);
       allocatableCap = Math.max(0, effectiveCap - reservedUnits);
-      availableUnits = Math.max(0, rawRemaining - reservedUnits - activeLeasedUnits);
+      availableUnits = Math.max(0, rawRemaining - reservedUnits - activeLeasedUnits - carriedPrepaidUnits);
       remainingPct =
         allocatableCap > 0
           ? Math.max(0, Math.min(100, Math.round((availableUnits / allocatableCap) * 1000) / 10))
@@ -707,7 +744,7 @@ function evaluateProvider(input: {
   // PM #95: optional hard daily ceiling (dRPC), counted from reported usage today plus units still out on leases.
   const dailyCap = policy.dailyCap ?? null;
   const dailyAvailableUnits =
-    dailyCap != null ? Math.max(0, dailyCap - usedToday - activeLeasedUnits) : null;
+    dailyCap != null ? Math.max(0, dailyCap - usedToday - activeLeasedUnits - carriedPrepaidUnits) : null;
 
   const allowedPriorities: RpcPriority[] = [];
   let status: ProviderPoolStatus;
@@ -1110,9 +1147,19 @@ export function handleLeaseCommand(input: {
           if (existing.client_id !== clientId) {
             return { status: 400, body: { ok: false, error: "requestId client mismatch" } };
           }
+          // A retried acquire whose first answer was lost gets the same lease, with its TTL counted from now.
+          const stored = JSON.parse(existing.response_json) as Record<string, unknown>;
+          const storedLease = stored.lease as LeaseRecord | undefined;
+          let ttlMs = stored.ttlMs;
+          if (storedLease && typeof storedLease.leaseId === "string") {
+            const live = db
+              .prepare("SELECT status, expires_ms FROM rpc_leases WHERE lease_id = ?")
+              .get(storedLease.leaseId) as { status: string; expires_ms: number } | undefined;
+            ttlMs = live && live.status === "active" ? Math.max(0, Number(live.expires_ms) - nowMs) : 0;
+          }
           return {
             status: 200,
-            body: { ...(JSON.parse(existing.response_json) as Record<string, unknown>), replayed: true },
+            body: { ...stored, ...(storedLease ? { ttlMs } : {}), serverNowMs: nowMs, replayed: true },
           };
         }
       }
@@ -1145,17 +1192,25 @@ export function handleLeaseCommand(input: {
           rejections[provider] = "quota_exhausted";
           continue;
         }
-        const ttlMs = Math.max(
+        let ttlMs = Math.max(
           10_000,
           Math.min(policy.maxLeaseTtlMs, requestedTtlMs ?? policy.defaultLeaseTtlMs),
         );
+        // PM #95 R1: a BlockPI lease never outlives the plan, the sample or the snapshot it was granted on.
+        const deadline = provider === "blockpi" ? blockpiLeaseDeadline(pi) : null;
+        if (deadline != null) ttlMs = Math.min(ttlMs, deadline - nowMs);
+        if (ttlMs <= 0) {
+          rejections[provider] = "blockpi_snapshot_stale";
+          continue;
+        }
         const expiresAtMs = nowMs + ttlMs;
         const leaseId = `ls_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+        const prepaidUnits = policy.dailyCap != null ? grantedUnits : 0;
 
         db.prepare(
           `INSERT INTO rpc_leases
-            (lease_id, client_id, provider, chain, priority, unit, granted_units, used_units, calls, failures, limited, status, issued_ms, expires_ms, updated_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?)`,
+            (lease_id, client_id, provider, chain, priority, unit, granted_units, used_units, calls, failures, limited, status, issued_ms, expires_ms, updated_ms, prepaid_units)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?, ?)`,
         ).run(
           leaseId,
           clientId,
@@ -1167,7 +1222,9 @@ export function handleLeaseCommand(input: {
           nowMs,
           expiresAtMs,
           nowMs,
+          prepaidUnits,
         );
+        chargeUsage(db, utcDay(nowMs), provider, chain, priority, prepaidUnits, nowMs);
         db.prepare(
           "INSERT OR REPLACE INTO rpc_broker_meta (k, v) VALUES ('updated_ms', ?)",
         ).run(String(nowMs));
@@ -1242,6 +1299,12 @@ export function handleLeaseCommand(input: {
     const rateLimited = parsed.rateLimited === true;
     const errorReason =
       typeof parsed.errorReason === "string" ? redactRpcError(parsed.errorReason).slice(0, 160) : null;
+    // PM #95 R1: units the client reserved for calls that may still reach the provider; a release keeps them charged.
+    // Absent (older client): nothing on a prepaid lease is refunded.
+    const inFlightUnits =
+      parsed.inFlightUnits !== undefined && Number.isSafeInteger(Number(parsed.inFlightUnits)) && Number(parsed.inFlightUnits) >= 0
+        ? Number(parsed.inFlightUnits)
+        : null;
     const additionalUnits =
       parsed.additionalUnits !== undefined && Number.isSafeInteger(Number(parsed.additionalUnits))
         ? Math.max(0, Number(parsed.additionalUnits))
@@ -1267,6 +1330,7 @@ export function handleLeaseCommand(input: {
       const prevFailures = Number(row.failures);
       const prevLimited = Number(row.limited);
       const prevGranted = Number(row.granted_units);
+      const prevPrepaid = Number(row.prepaid_units ?? 0);
       const currentStatus = String(row.status);
 
       const nextUsed = Math.max(prevUsed, usedUnits);
@@ -1274,7 +1338,8 @@ export function handleLeaseCommand(input: {
       const nextFailures = Math.max(prevFailures, failures ?? prevFailures);
       const nextLimited = Math.max(prevLimited, limited ?? prevLimited);
 
-      const deltaUsed = nextUsed - prevUsed;
+      // Units already charged up front (prepaid) are not charged again when reported.
+      const deltaUsed = Math.max(0, nextUsed - Math.max(prevUsed, prevPrepaid));
       const deltaCalls = nextCalls - prevCalls;
       const deltaFailures = nextFailures - prevFailures;
       const deltaLimited = nextLimited - prevLimited;
@@ -1341,12 +1406,22 @@ export function handleLeaseCommand(input: {
 
       let nextStatus = currentStatus;
       let nextGranted = prevGranted;
+      let nextPrepaid = Math.max(prevPrepaid, prevPrepaid > 0 ? nextUsed : 0);
       let nextExpires = Number(row.expires_ms);
       let renewed = false;
       let renewReason: LeaseDenialReason | null = null;
 
       if (action === "release") {
         nextStatus = "released";
+        if (currentStatus === "active" && prevPrepaid > 0 && inFlightUnits != null) {
+          // Refund only what the client confirms was neither used nor still in flight, to the day it was charged.
+          const settled = Math.min(nextPrepaid, nextUsed + inFlightUnits);
+          const refund = nextPrepaid - settled;
+          if (refund > 0) {
+            chargeUsage(db, utcDay(Number(row.issued_ms)), provider, chain, priority, -refund, nowMs);
+            nextPrepaid = settled;
+          }
+        }
       } else if (action === "renew" && currentStatus === "active") {
         // P2-2: Always enforce admission checks (breaker, BlockPI expiry/stale, priority watermarks) on renew!
         const pi = readBlockpiSnapshotForBroker(root, nowMs);
@@ -1375,6 +1450,10 @@ export function handleLeaseCommand(input: {
             );
             nextGranted += added;
             nextExpires = Math.max(nextExpires, nowMs + ttlMs);
+            if (policy.dailyCap != null) {
+              nextPrepaid += added;
+              chargeUsage(db, utcDay(nowMs), provider, chain, priority, added, nowMs);
+            }
             renewed = true;
           } else {
             renewed = false;
@@ -1389,13 +1468,15 @@ export function handleLeaseCommand(input: {
           nextExpires = Math.max(nextExpires, nowMs + ttlMs);
           renewed = true;
         }
+        const deadline = provider === "blockpi" ? blockpiLeaseDeadline(pi) : null;
+        if (deadline != null) nextExpires = Math.min(nextExpires, Math.max(nowMs, deadline));
       }
 
       db.prepare(
         `UPDATE rpc_leases
-         SET granted_units = ?, status = ?, expires_ms = ?, updated_ms = ?
+         SET granted_units = ?, status = ?, expires_ms = ?, updated_ms = ?, prepaid_units = ?
          WHERE lease_id = ?`,
-      ).run(nextGranted, nextStatus, nextExpires, nowMs, leaseId);
+      ).run(nextGranted, nextStatus, nextExpires, nowMs, nextPrepaid, leaseId);
       db.prepare("INSERT OR REPLACE INTO rpc_broker_meta (k, v) VALUES ('updated_ms', ?)").run(
         String(nowMs),
       );

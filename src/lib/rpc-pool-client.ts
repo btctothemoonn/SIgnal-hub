@@ -20,7 +20,8 @@ import {
 import type { LeaseRecord } from "./rpc-lease-broker.ts";
 
 export class RpcPoolError extends Error {
-  readonly kind: RpcErrorKind | "budget" | "degraded";
+  /** "lease": the lease lapsed while the call waited for its send slot (retry with a fresh lease, same provider). */
+  readonly kind: RpcErrorKind | "budget" | "degraded" | "lease";
   readonly code: number | null;
   readonly rangeLimit: boolean;
   constructor(
@@ -42,7 +43,8 @@ export class RpcPoolError extends Error {
       this.kind === "network" ||
       this.kind === "timeout" ||
       this.kind === "bad_response" ||
-      this.kind === "rpc"
+      this.kind === "rpc" ||
+      this.kind === "lease"
     );
   }
 }
@@ -86,11 +88,27 @@ const providerNextSlotMs = new Map<RpcPoolProvider, number>();
 /** Latest head seen per chain (from eth_blockNumber), used to tell live reads from historical ones. */
 const knownHeads = new Map<RpcPoolChain, { head: number; atMs: number }>();
 const HEAD_MAX_AGE_MS = 15 * 60_000;
+/** Local rate-limit cooldown per provider: calls queued for a send slot check it before sending (PM #95 R1). */
+const providerCooldownUntilMs = new Map<RpcPoolProvider, number>();
 
 export function resetRpcPoolStateForTests(): void {
   providerNextSlotMs.clear();
   knownHeads.clear();
   p0DegradedWindows.clear();
+  providerCooldownUntilMs.clear();
+}
+
+function noteRateLimit(provider: RpcPoolProvider, cooldownMs: number, nowMs: number): void {
+  providerCooldownUntilMs.set(provider, Math.max(providerCooldownUntilMs.get(provider) ?? 0, nowMs + cooldownMs));
+}
+
+type JsonRpcErrorLike = { code?: unknown; message?: unknown };
+
+/** Classify one JSON-RPC error object the same way for single calls, batch items and HTTP error bodies. */
+function classifyErrorObject(provider: RpcPoolProvider, error: JsonRpcErrorLike): { kind: RpcErrorKind; code: number | null; message: string } {
+  const code = typeof error.code === "number" ? error.code : null;
+  const message = typeof error.message === "string" ? error.message : "";
+  return { kind: classifyPoolRpcError(provider, code, message), code, message };
 }
 
 /** Record a chain head observed elsewhere (e.g. a caller that read the head through another client). */
@@ -332,7 +350,6 @@ export class RpcPoolClient {
   /** Whether a read must use the archive route (requireArchive, or a block older than PublicNode keeps). */
   private wantsArchive(method: string, params: readonly unknown[]): boolean {
     if (this.requireArchive) return true;
-    if (!this.archiveOrder.length) return false;
     const known = knownHeads.get(this.chain);
     const head = known && this.clock() - known.atMs <= HEAD_MAX_AGE_MS ? known.head : null;
     return isHistoricalRead(this.chain, method, params, this.config.liveWindowBlocks[this.chain], head);
@@ -390,10 +407,15 @@ export class RpcPoolClient {
         : valid;
 
     let archive = this.wantsArchive(method, params);
-    const inferredArchive = archive && !this.requireArchive;
     const tried = new Set<RpcPoolProvider>();
     let remainingCandidates: RpcPoolProvider[] = [...this.routeFor(archive)];
     let lastError: RpcPoolError | null = null;
+    let leaseRetries = 0;
+    if (archive && !remainingCandidates.length) {
+      // Older than the live nodes keep and no archive node configured: no reliable source, so a retryable refusal
+      // (never a live node's possibly empty answer).
+      throw new RpcPoolError("history", `${this.chain} ${method}: block outside live retention and no archive provider`);
+    }
 
     const done = <R>(provider: RpcPoolProvider, result: R): R => {
       this.lastUsedProvider = provider;
@@ -410,6 +432,9 @@ export class RpcPoolClient {
       });
 
       if (!leaseRes.ok) {
+        if (leaseRes.closed) {
+          throw new RpcPoolError("degraded", `${this.chain} ${method}: lease client closed (cycle over)`);
+        }
         if (leaseRes.brokerUnreachable) {
           const out = await this.degradedExecute<T>(method, params, check, leaseRes.reason, archive);
           return done(this.lastUsedProvider ?? "publicnode", out);
@@ -455,22 +480,14 @@ export class RpcPoolClient {
         // Request-level answers (revert, range) or hard budget stops propagate immediately.
         if (!poolError.transient) throw poolError;
         lastError = poolError;
+        // The lease lapsed while the call waited to send: same provider again with a fresh lease (bounded).
+        if (poolError.kind === "lease" && leaseRetries++ < 2) continue;
         remainingCandidates = remainingCandidates.filter((p) => p !== provider);
       }
     }
 
-    // A read judged historical by block age still gets one last free try on PublicNode (its retention is measured,
-    // not guaranteed), so an unavailable archive route never does worse than before PM #95.
-    if (inferredArchive && this.endpoints.publicnode && !tried.has("publicnode")) {
-      try {
-        return done("publicnode", await this.callPublicNodeLastResort<T>(method, params, check));
-      } catch (error) {
-        const poolError = this.asPoolError(error, method);
-        if (!poolError.transient && poolError.kind !== "history") throw poolError;
-        lastError = lastError ?? poolError;
-      }
-    }
-
+    // PM #95 R1: no last free PublicNode try for a read judged historical. If every archive node fails the read fails
+    // (retryable), so callers keep their cursor instead of storing a live node's possibly empty answer as complete.
     throw lastError ?? new RpcPoolError("network", `${this.chain} ${method}: all RPC providers failed`);
   }
 
@@ -478,23 +495,6 @@ export class RpcPoolClient {
     return error instanceof RpcPoolError
       ? error
       : new RpcPoolError("network", `${this.chain} ${method}: ${this.sanitize(error)}`);
-  }
-
-  private async callPublicNodeLastResort<T>(
-    method: string,
-    params: unknown[],
-    valid: ((result: unknown) => boolean) | undefined,
-  ): Promise<T> {
-    const leaseRes = await this.leaseClient.ensureLease({
-      chain: this.chain,
-      priority: this.priority,
-      providers: ["publicnode"],
-      methods: [method],
-    });
-    if (leaseRes.ok) {
-      return this.callDirect<T>("publicnode", method, params, valid, leaseRes.lease, false, leaseRes.reservedUnits);
-    }
-    return this.callDirect<T>("publicnode", method, params, valid, null, false);
   }
 
   /** Execute a JSON-RPC batch (used by altcoin-probe block-header loader). */
@@ -511,6 +511,10 @@ export class RpcPoolClient {
       );
     let remainingCandidates: RpcPoolProvider[] = [...this.routeFor(archive)];
     let lastError: RpcPoolError | null = null;
+    let leaseRetries = 0;
+    if (archive && !remainingCandidates.length) {
+      throw new RpcPoolError("history", `${this.chain} batch: block outside live retention and no archive provider`);
+    }
 
     while (remainingCandidates.length > 0) {
       const leaseRes = await this.leaseClient.ensureLease({
@@ -520,6 +524,7 @@ export class RpcPoolClient {
         methods,
       });
       if (!leaseRes.ok) {
+        if (leaseRes.closed) throw new RpcPoolError("degraded", `${this.chain} batch: lease client closed (cycle over)`);
         // P3-2: Align PublicNode live fallback on both broker-unreachable and paid-pool watermark denial.
         if (!archive && this.endpoints.publicnode && remainingCandidates.includes("publicnode")) {
           this.lastUsedProvider = "publicnode";
@@ -555,6 +560,7 @@ export class RpcPoolClient {
         const poolError = this.asPoolError(error, "batch");
         if (!poolError.transient) throw poolError;
         lastError = poolError;
+        if (poolError.kind === "lease" && leaseRetries++ < 2) continue;
         remainingCandidates = remainingCandidates.filter((p) => p !== lease.provider);
       }
     }
@@ -578,7 +584,8 @@ export class RpcPoolClient {
     // or pause archive backfill gracefully so cursor stays intact.
     // A live client's read that only looks historical by block age keeps PublicNode as its free fallback (as before
     // PM #95); only requireArchive clients (backfills) pause.
-    const publicNodeAllowed = !this.requireArchive && Boolean(this.endpoints.publicnode);
+    // PM #95 R1: a read judged historical never falls back to PublicNode (it may answer an old range with []).
+    const publicNodeAllowed = !archive && Boolean(this.endpoints.publicnode);
     if (this.priority !== "P0") {
       if (publicNodeAllowed) {
         this.lastUsedProvider = "publicnode";
@@ -592,9 +599,11 @@ export class RpcPoolClient {
 
     // P2-1: P0 degraded fallback explicitly EXCLUDES BlockPI (protects btw-shadow 2x reserve when broker is down).
     // PublicNode is tried first for live calls; any paid fallback (ankr/drpc) is strictly bounded per actual HTTP attempt.
-    const safeProviders = this.routeFor(archive).filter((p) => p !== "blockpi");
+    // PM #95 R1: dRPC is excluded too: its daily/monthly ceiling exists only in the broker's ledger, so without the
+    // control plane dRPC is off (no offline allowance).
+    const safeProviders = this.routeFor(archive).filter((p) => p !== "blockpi" && p !== "drpc");
     const fallbackOrder: RpcPoolProvider[] = archive
-      ? [...safeProviders, ...(publicNodeAllowed && !safeProviders.includes("publicnode") ? (["publicnode"] as const) : [])]
+      ? safeProviders.filter((p) => p !== "publicnode")
       : [
           ...safeProviders.filter((p) => p === "publicnode"),
           ...safeProviders.filter((p) => p !== "publicnode"),
@@ -717,6 +726,22 @@ export class RpcPoolClient {
     }
     const wait = reservePacingSlot(provider, this.config.providers[provider]?.minIntervalMs ?? 0, this.clock());
     if (wait > 0) await this.sleep(wait);
+    // PM #95 R1: re-check after the wait. A rate limit seen meanwhile (local cooldown) or a lease that lapsed, was
+    // released or was rate limited stops this send; the reservation is given back and the caller moves on.
+    const nowMs = this.clock();
+    if ((providerCooldownUntilMs.get(provider) ?? 0) > nowMs) {
+      if (lease) await this.leaseClient.unreserve(lease, units);
+      throw new RpcPoolError("rate_limit", `${this.chain} ${method}: ${provider} cooling down after a rate limit`, 429);
+    }
+    if (lease && !this.leaseClient.canSend(lease)) {
+      await this.leaseClient.unreserve(lease, units);
+      throw new RpcPoolError("lease", `${this.chain} ${method}: ${provider} lease lapsed before send`);
+    }
+  }
+
+  private noteRateLimited(provider: RpcPoolProvider): void {
+    const policy = this.config.providers[provider];
+    noteRateLimit(provider, policy?.rateLimitCooldownMs ?? this.config.breakerCooldownMs, this.clock());
   }
 
   private async singleHttpRpc<T>(
@@ -794,6 +819,7 @@ export class RpcPoolClient {
         }
       }
       const is429 = httpRateLimited;
+      if (is429) this.noteRateLimited(provider);
       if (lease) {
         await this.leaseClient.recordUsage(lease, {
           units,
@@ -823,6 +849,7 @@ export class RpcPoolClient {
       const detail = this.sanitize(rawMsg).slice(0, 120);
       if (kind === "rate_limit" || kind === "rpc") {
         const isRate = kind === "rate_limit";
+        if (isRate) this.noteRateLimited(provider);
         if (lease) {
           await this.leaseClient.recordUsage(lease, {
             units,
@@ -880,47 +907,47 @@ export class RpcPoolClient {
       if (lease) await this.leaseClient.recordUsage(lease, { units, calls: 1, failures: 1, errorReason: timeout ? "timeout" : "network" });
       throw new RpcPoolError(timeout ? "timeout" : "network", `${this.chain} batch ${timeout ? "timeout" : "network error"}`);
     }
-    if (!res.ok) {
-      const is429 = res.status === 429;
-      if (lease) {
-        await this.leaseClient.recordUsage(lease, {
-          units, calls: 1, failures: 1, limited: is429 ? 1 : 0, rateLimited: is429, errorReason: `HTTP ${res.status}`,
-        });
-      }
-      throw new RpcPoolError(is429 ? "rate_limit" : "http", `${this.chain} batch HTTP ${res.status}`, res.status);
-    }
-    let json: unknown;
+    // PM #95 R1: the body is read whatever the HTTP status, and every error in it (HTTP error body, top-level object,
+    // each array item) is classified exactly like a single call: rate limit (15/429) and node failure (19, HTTP 5xx)
+    // fail the batch over, missing history (27) is a history error, any other item error is returned to the caller.
+    let json: unknown = null;
+    let parsed = true;
     try {
       json = await res.json();
     } catch {
-      if (lease) await this.leaseClient.recordUsage(lease, { units, calls: 1, failures: 1, errorReason: "bad JSON" });
-      throw new RpcPoolError("bad_response", `${this.chain} batch bad JSON`);
+      parsed = false;
     }
-    if (!Array.isArray(json)) {
-      if (lease) await this.leaseClient.recordUsage(lease, { units, calls: 1, failures: 1, errorReason: "not array" });
-      throw new RpcPoolError("bad_response", `${this.chain} batch response is not an array`);
-    }
-    const anyRateLimit = json.some(
-      (item) =>
-        item &&
-        typeof item === "object" &&
-        "error" in item &&
-        item.error &&
-        typeof item.error === "object" &&
-        classifyPoolRpcError(
-          provider,
-          typeof (item.error as { code?: unknown }).code === "number" ? (item.error as { code: number }).code : null,
-          typeof (item.error as { message?: unknown }).message === "string" ? (item.error as { message: string }).message : "",
-        ) === "rate_limit",
-    );
-    if (anyRateLimit) {
+    const errors: { kind: RpcErrorKind; code: number | null; message: string }[] = [];
+    const collect = (item: unknown) => {
+      if (item && typeof item === "object" && "error" in item && (item as { error: unknown }).error && typeof (item as { error: unknown }).error === "object") {
+        errors.push(classifyErrorObject(provider, (item as { error: JsonRpcErrorLike }).error));
+      }
+    };
+    if (Array.isArray(json)) json.forEach(collect);
+    else collect(json);
+    const rateLimited = res.status === 429 || errors.some((e) => e.kind === "rate_limit");
+    const fail = async (kind: RpcPoolError["kind"], reason: string, code: number | null, extra: { failures?: number; limited?: number } = {}) => {
+      if (kind === "rate_limit") this.noteRateLimited(provider);
       if (lease) {
         await this.leaseClient.recordUsage(lease, {
-          units, calls: 1, failures: 1, limited: 1, rateLimited: true, errorReason: "batch rate_limit",
+          units,
+          calls: 1,
+          failures: extra.failures ?? 1,
+          limited: extra.limited ?? 0,
+          rateLimited: kind === "rate_limit",
+          errorReason: reason,
         });
       }
-      throw new RpcPoolError("rate_limit", `${this.chain} batch rate limited`, 429);
-    }
+      return new RpcPoolError(kind, `${this.chain} batch ${reason}`, code);
+    };
+    if (rateLimited) throw await fail("rate_limit", res.status === 429 ? "HTTP 429" : "rate limited", 429, { limited: 1 });
+    const history = errors.find((e) => e.kind === "history");
+    if (history) throw await fail("history", `history: ${this.sanitize(history.message).slice(0, 80)}`, history.code, { failures: 0 });
+    const nodeError = errors.find((e) => e.kind === "rpc");
+    if (nodeError) throw await fail("rpc", `rpc ${nodeError.code ?? "error"}`, nodeError.code);
+    if (!res.ok) throw await fail("http", `HTTP ${res.status}`, res.status);
+    if (!parsed) throw await fail("bad_response", "bad JSON", null);
+    if (!Array.isArray(json)) throw await fail("bad_response", "response is not an array", null);
     if (lease) await this.leaseClient.recordUsage(lease, { units, calls: 1 });
     return json as T;
   }

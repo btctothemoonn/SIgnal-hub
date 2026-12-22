@@ -160,6 +160,17 @@ async function getLogs(
   }
 }
 
+/**
+ * Like Promise.all, but waits until every branch has settled before rejecting with the first failure, so no RPC branch
+ * is still running (failing over, taking a new lease) after the step ends and the cycle releases its leases (PM #95 R1).
+ */
+export async function allSettledOrThrow<T>(promises: readonly Promise<T>[]): Promise<T[]> {
+  const settled = await Promise.allSettled(promises);
+  const failed = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");
+  if (failed) throw failed.reason;
+  return settled.map(s => (s as PromiseFulfilledResult<T>).value);
+}
+
 /** Live polling may fall back to the free node; old ranges must not, because it answers them with an empty list. */
 type Chain = { live: Rpc; archive: Rpc | null };
 
@@ -255,7 +266,7 @@ async function probeAddresses(store: WatchCoinStore, rpc: Rpc, addresses: Iterab
     if (book.has(address)) continue;
     const known = store.readProbe(address);
     if (known && nowMs - known.checkedAt < WATCH_RULES.probeRefreshMs) continue;
-    const [nonce, code] = await Promise.all([
+    const [nonce, code] = await allSettledOrThrow([
       rpc<string>("eth_getTransactionCount", [address, "latest"]),
       rpc<string>("eth_getCode", [address, "latest"]),
     ]);
@@ -603,12 +614,12 @@ async function refreshLockups(coin: WatchCoinConfig, rpc: Rpc): Promise<LockupSt
   const eth = coin.ethereum!;
   const call = (to: string, data: string) => rpc<string>("eth_call", [{ to, data }, "latest"]);
   const balanceCall = (address: string) => call(eth.token, `0x70a08231${address.replace(/^0x/, "").padStart(64, "0")}`);
-  return Promise.all(eth.lockups.map(async lockup => {
+  return allSettledOrThrow(eth.lockups.map(async lockup => {
     if (lockup.kind === "safe") {
       const balance = units(await balanceCall(lockup.address), coin.decimals);
       return { ...lockup, kind: "safe" as const, locked: 0, withdrawn: 0, available: 0, balance, startTime: 0 };
     }
-    const [locked, withdrawn, available, startTime, balance] = await Promise.all([
+    const [locked, withdrawn, available, startTime, balance] = await allSettledOrThrow([
       call(lockup.address, LOCKUP_CALLS.locked), call(lockup.address, LOCKUP_CALLS.withdrawn),
       call(lockup.address, LOCKUP_CALLS.available), call(lockup.address, LOCKUP_CALLS.startTime),
       call(eth.token, `0x70a08231${lockup.address.replace(/^0x/, "").padStart(64, "0")}`),
@@ -666,7 +677,7 @@ async function runReserves(input: { coin: WatchCoinConfig; store: WatchCoinStore
   const balances: Record<string, number> = {};
   for (let i = 0; i < wallets.length; i += 8) {
     const batch = wallets.slice(i, i + 8);
-    const values = await Promise.all(batch.map(address => balanceOf(rpc, coin, address)));
+    const values = await allSettledOrThrow(batch.map(address => balanceOf(rpc, coin, address)));
     batch.forEach((address, index) => { balances[address] = values[index]; });
   }
   const atMs = Math.floor(nowMs / 60_000) * 60_000;

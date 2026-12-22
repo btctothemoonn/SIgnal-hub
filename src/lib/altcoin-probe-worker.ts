@@ -156,12 +156,16 @@ function safeCandidates(trace: TraceResult) {
 }
 
 /** Wrap the label DB with Safe probing for the few source addresses that matter. */
-async function enrichSources(chain: ProbeChain, base: LabelLookup, trace: TraceResult, fetchImpl: FetchLike, env: EnvLike): Promise<LabelLookup> {
-  // Safe probes go through the chain reader's budgeted fetch, so they count against its request budget.
+export async function enrichSources(chain: ProbeChain, base: LabelLookup, trace: TraceResult, reader: ChainReader, env: EnvLike): Promise<LabelLookup> {
+  // Safe probes count against the chain reader's request budget: with the shared pool on they go through the reader's
+  // pooled client (same routing, ceilings and breakers; every HTTP attempt counted), otherwise its budgeted fetch.
   const safes = new Map<string, SafeInfo>();
+  const via = reader.pooled
+    ? { rpc: (method: string, params: unknown[]) => reader.rpc<unknown>(method, params) }
+    : { rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: reader.budgetedFetch };
   for (const a of safeCandidates(trace)) {
     try {
-      const info = await probeSafe(chain, a, { env, rpcUrls: { [chain]: probeRpcUrls(chain, env)[0] }, fetcher: fetchImpl });
+      const info = await probeSafe(chain, a, { env, ...via });
       if (info) safes.set(a, info);
     } catch { /* not decisive; leave unlabelled */ }
   }
@@ -233,7 +237,7 @@ async function buildCard(row: CaseRow, ctx: {
       if (!transfers.length) continue;
       const labelled = ctx.lookup;
       const first = traceTransfers(chain, transfers, labelled);
-      const lookup = await enrichSources(chain, labelled, first, reader.budgetedFetch, ctx.env);
+      const lookup = await enrichSources(chain, labelled, first, reader, ctx.env);
       const trace = lookup === labelled ? first : traceTransfers(chain, transfers, lookup);
       const source = trace.flows[0]?.sources[0];
       const hl = source ? await hyperliquidPosition(source, asset, ctx.fetchImpl) : null;

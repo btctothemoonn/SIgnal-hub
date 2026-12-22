@@ -200,9 +200,10 @@ function blockpi(root: string, now: number) {
     p.total > 0 &&
     p.total <= 50_000_000 &&
     p.total >= sample.remaining &&
-    time(p.expires) &&
-    p.expires > sample.checked
-      ? { total: p.total, expires: p.expires }
+    time(p.expires)
+      ? // PM #95 R1: an already expired plan is kept (as in the lease broker), so the page shows it as expired
+        // instead of dropping it and showing the leftover balance as usable.
+        { total: p.total, expires: p.expires }
       : null;
   const grant =
     sample && count(p.ceiling) && p.ceiling <= 50_000_000 && time(p.until)

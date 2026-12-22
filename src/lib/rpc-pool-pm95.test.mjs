@@ -218,7 +218,7 @@ test("altcoin-probe ChainReader and onchain-scan readers mark historical reads a
   assert.deepEqual(upBsc.providers(), ["publicnode", "blockpi"]);
 });
 
-test("a read judged historical still gets a last free try on PublicNode when every archive provider fails", async (t) => {
+test("a read judged historical fails (retryable) when every archive provider fails: no last try on PublicNode (PM #95 R1)", async (t) => {
   const { db, dir, env } = setup(t);
   const head = 26_683_405;
   const up = upstream({
@@ -228,9 +228,12 @@ test("a read judged historical still gets a last free try on PublicNode when eve
   });
   const client = newClient({ clientId: "altcoin-probe", chain: "ethereum", priority: "P1", env, fetchImpl: up.fetchImpl, leaseClient: localLease(db, dir, env) });
   await client.latest();
-  const logs = await client.rpc("eth_getLogs", [{ address: ADDR, fromBlock: hex(head - 20_000), toBlock: hex(head - 19_950) }]);
-  assert.equal(logs.length, 1);
-  assert.deepEqual(up.providers(), ["publicnode", "drpc", "ankr", "publicnode"]);
+  // PublicNode may answer an old range with [] (it would be stored as "no transfers"): the read must fail instead.
+  await assert.rejects(
+    () => client.rpc("eth_getLogs", [{ address: ADDR, fromBlock: hex(head - 20_000), toBlock: hex(head - 19_950) }]),
+    (err) => err instanceof RpcPoolError && err.transient,
+  );
+  assert.deepEqual(up.providers(), ["publicnode", "drpc", "ankr"]);
 });
 
 // ── 3. dRPC error codes ──

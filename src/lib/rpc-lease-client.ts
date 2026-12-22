@@ -33,6 +33,13 @@ const EXPIRY_FLUSH_MARGIN_MS = 10_000;
 const MAX_ENSURE_ROUNDS = 64;
 /** Finished leases are forgotten this long after their local expiry (late reports are no longer expected). */
 const FINISHED_LEASE_MEMORY_MS = 10 * 60_000;
+/** Release attempts per lease inside one releaseAll (the broker treats a repeated release as a no-op). */
+const RELEASE_ATTEMPTS = 3;
+const RELEASE_RETRY_MS = 250;
+/** A provider the broker just refused for this route is not preferred over a cached later provider for this long. */
+const REFUSED_PROVIDER_SKIP_MS = 30_000;
+/** An acquire whose answer was lost is retried with the same requestId within this window (broker keeps 10 min). */
+const ACQUIRE_REPLAY_WINDOW_MS = 4 * 60_000;
 
 type CachedLease = {
   lease: LeaseRecord;
@@ -53,8 +60,12 @@ type CachedLease = {
   reportedLimited: number;
   /** Removed from the cache (replaced, exhausted, near expiry or rate limited); released once reservations settle. */
   retired: boolean;
-  /** A release was sent to the broker; any later usage is sent as a plain report against the same lease. */
+  /** The broker confirmed the release; any later usage is sent as a plain report against the same lease. */
   released: boolean;
+  /** A release request is on its way (not yet confirmed). */
+  releasing: boolean;
+  /** A rate limit was seen on this lease: no further sends on it. */
+  rateLimited: boolean;
   /** Rate-limit signal still to be delivered with the final release. */
   pendingRateLimit: boolean;
   pendingErrorReason?: string;
@@ -66,7 +77,9 @@ export type EnsureLeaseResult =
       ok: false;
       brokerUnreachable: boolean;
       authError?: boolean;
-      reason: LeaseDenialReason | "broker_unreachable" | "broker_auth_error";
+      reason: LeaseDenialReason | "broker_unreachable" | "broker_auth_error" | "client_closed";
+      /** The client is closing (end of cycle): no new lease, no fallback; the caller must stop. */
+      closed?: boolean;
       rejections?: Record<string, string>;
     };
 
@@ -107,9 +120,15 @@ export class RpcLeaseClient {
   /** Every lease this client still owes a report or release for, by lease id (cached and retired alike). */
   private leases = new Map<string, CachedLease>();
   /** One broker acquire per (chain, priority, provider list) at a time; concurrent callers wait for it. */
-  private inflight = new Map<string, Promise<EnsureLeaseResult>>();
+  private inflight = new Map<string, Promise<EnsureLeaseResult | null>>();
   private brokerDownUntilMs = 0;
   private lastBrokerError: string | null = null;
+  /** Set by releaseAll: no lease is acquired after the cycle ends (late callers would leave orphan leases). */
+  private closing = false;
+  /** requestId of an acquire whose answer was lost, by flight key: the retry reuses it so the broker deduplicates. */
+  private pendingAcquire = new Map<string, { requestId: string; sinceMs: number }>();
+  /** provider:chain:priority the broker refused recently (cached later providers may be used meanwhile). */
+  private refusedUntil = new Map<string, number>();
 
   constructor(options: RpcLeaseClientOptions) {
     this.clientId = options.clientId;
@@ -168,7 +187,18 @@ export class RpcLeaseClient {
     const entry = this.leases.get(lease.leaseId);
     if (!entry) return;
     entry.reservedUnits = Math.max(0, entry.reservedUnits - Math.max(0, units));
-    if (entry.retired && entry.reservedUnits === 0 && !entry.released) await this.finishEntry(entry);
+    if (entry.retired && entry.reservedUnits === 0 && !entry.released && !this.closing) await this.finishEntry(entry);
+  }
+
+  /**
+   * Re-check right before an upstream send (after any pacing wait): the lease must still be ours, unexpired on the
+   * local clock (the broker caps BlockPI leases at plan/sample expiry), not released and not rate limited.
+   */
+  canSend(lease: LeaseRecord): boolean {
+    const entry = this.leases.get(lease.leaseId);
+    return Boolean(
+      entry && !entry.released && !entry.releasing && !entry.rateLimited && entry.localExpiresAtMs > this.clock(),
+    );
   }
 
   /** Lease counts reserved but not yet recorded (tests and diagnostics). */
@@ -285,6 +315,7 @@ export class RpcLeaseClient {
     const flightKey = `${input.chain}:${input.priority}:${input.providers.join(",")}`;
 
     for (let round = 0; round < MAX_ENSURE_ROUNDS; round++) {
+      if (this.closing) return { ok: false, brokerUnreachable: false, reason: "client_closed", closed: true };
       // 1. Cached leases in routing priority order (synchronous check-and-reserve: no await between them).
       const { hit, retired } = this.takeCached(input, minUnitsByProvider);
       for (const entry of retired) await this.retireEntry(entry);
@@ -294,7 +325,7 @@ export class RpcLeaseClient {
       const pending = this.inflight.get(flightKey);
       if (pending) {
         const shared = await pending;
-        if (!shared.ok) return shared;
+        if (shared !== null && !shared.ok) return shared;
         continue;
       }
 
@@ -304,15 +335,19 @@ export class RpcLeaseClient {
       }
 
       // 4. Acquire (this caller's units are reserved on the new lease before anyone else can see it).
-      const own = this.acquire(input, minUnitsByProvider, requestedUnitsByProvider);
-      const shared: Promise<EnsureLeaseResult> = own.then((r) => (r.ok ? { ...r, reservedUnits: 0 } : r));
+      const own = this.acquire(input, flightKey, minUnitsByProvider, requestedUnitsByProvider);
+      // Waiters only need to know whether to look at the cache again (ok or null) or to give up (the failure).
+      const shared: Promise<EnsureLeaseResult | null> = own.then((r) => (r !== null && r.ok ? { ...r, reservedUnits: 0 } : r));
       shared.catch(() => undefined); // waiters see the rejection; with no waiter it must not go unhandled
       this.inflight.set(flightKey, shared);
+      let mine: EnsureLeaseResult | null;
       try {
-        return await own;
+        mine = await own;
       } finally {
         if (this.inflight.get(flightKey) === shared) this.inflight.delete(flightKey);
       }
+      // null: the lease came back unusable (replayed after expiry): look again with a fresh request.
+      if (mine !== null) return mine;
     }
     return { ok: false, brokerUnreachable: false, reason: "quota_exhausted" };
   }
@@ -348,12 +383,19 @@ export class RpcLeaseClient {
     for (const provider of input.providers) {
       const key = this.cacheKey(provider, input.chain, input.priority);
       const entry = this.cache.get(key);
-      if (!entry) continue;
+      // A later provider's cached lease is used only while every provider before it was refused just now by the
+      // broker: otherwise the broker is asked first, so a cache never moves reads off the first choice (PM #95 R1).
+      const refused = (this.refusedUntil.get(key) ?? 0) > nowMs;
+      if (!entry) {
+        if (refused) continue;
+        break;
+      }
       // P0-2: Flush unreported usage BEFORE evicting a near-expired lease (never silently drop consumed units!).
       if (entry.localExpiresAtMs <= nowMs + EXPIRY_FLUSH_MARGIN_MS) {
         this.detach(entry);
         retired.push(entry);
-        continue;
+        if (refused) continue;
+        break;
       }
       const needed = minUnitsByProvider[provider] ?? 1;
       const free = entry.lease.grantedUnits - entry.usedUnits - entry.reservedUnits;
@@ -364,19 +406,26 @@ export class RpcLeaseClient {
       // Fully used (or fully promised): retire it; it is released with its usage once in-flight calls settle.
       this.detach(entry);
       retired.push(entry);
+      if (!refused) break;
     }
     return { hit: null, retired };
   }
 
   private async acquire(
     input: EnsureLeaseInput,
+    flightKey: string,
     minUnitsByProvider: Partial<Record<RpcPoolProvider, number>>,
     requestedUnitsByProvider: Partial<Record<RpcPoolProvider, number>>,
-  ): Promise<EnsureLeaseResult> {
-    // Request new lease from control plane (with per-provider units + replay-protection requestId)
+  ): Promise<EnsureLeaseResult | null> {
+    // Request new lease from control plane (with per-provider units + replay-protection requestId). An earlier acquire
+    // whose answer was lost may have been granted: retry it under the same requestId so the broker returns that lease.
     const firstProvider = input.providers[0];
-    const requestId = `req_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const sentAtMs = this.clock();
+    const pending = this.pendingAcquire.get(flightKey);
+    const requestId =
+      pending && sentAtMs - pending.sinceMs < ACQUIRE_REPLAY_WINDOW_MS
+        ? pending.requestId
+        : `req_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const response = await this.send({
       action: "acquire",
       requestId,
@@ -392,6 +441,8 @@ export class RpcLeaseClient {
 
     if (!response.ok) {
       if (response.unreachable) {
+        // The request may have reached the broker: keep its id for the retry.
+        if (!response.authError) this.pendingAcquire.set(flightKey, { requestId, sinceMs: pending?.requestId === requestId ? pending.sinceMs : sentAtMs });
         return {
           ok: false,
           brokerUnreachable: true,
@@ -399,7 +450,16 @@ export class RpcLeaseClient {
           reason: response.authError ? "broker_auth_error" : "broker_unreachable",
         };
       }
+      this.pendingAcquire.delete(flightKey);
       return { ok: false, brokerUnreachable: false, reason: "no_eligible_provider" };
+    }
+    this.pendingAcquire.delete(flightKey);
+    const rejections =
+      response.body.rejections && typeof response.body.rejections === "object"
+        ? (response.body.rejections as Record<string, string>)
+        : undefined;
+    for (const provider of Object.keys(rejections ?? {}) as RpcPoolProvider[]) {
+      this.refusedUntil.set(this.cacheKey(provider, input.chain, input.priority), sentAtMs + REFUSED_PROVIDER_SKIP_MS);
     }
 
     if (response.body.granted === true && response.body.lease && typeof response.body.lease === "object") {
@@ -412,7 +472,9 @@ export class RpcLeaseClient {
       // P0-2: Compute expiry on the client's own clock using relative TTL so cross-machine clock skew never breaks caching.
       const localExpiresAtMs = sentAtMs + relativeTtlMs;
       const key = this.cacheKey(lease.provider, lease.chain, lease.priority);
+      this.refusedUntil.delete(key);
       const enough = lease.grantedUnits >= neededForGranted;
+      const unusable = localExpiresAtMs <= this.clock() + EXPIRY_FLUSH_MARGIN_MS;
       const entry: CachedLease = {
         lease,
         localExpiresAtMs,
@@ -427,9 +489,22 @@ export class RpcLeaseClient {
         reportedLimited: 0,
         retired: false,
         released: false,
+        releasing: false,
+        rateLimited: false,
         pendingRateLimit: false,
       };
+      if (this.leases.has(lease.leaseId)) {
+        // Replayed answer for a lease this client already holds (should not happen): never count it twice.
+        return null;
+      }
       this.leases.set(lease.leaseId, entry);
+      if (unusable || this.closing) {
+        // A replayed lease that has (nearly) expired, or the client closed meanwhile: hand it straight back.
+        entry.reservedUnits = 0;
+        entry.retired = true;
+        await this.finishEntry(entry);
+        return this.closing ? { ok: false, brokerUnreachable: false, reason: "client_closed", closed: true } : null;
+      }
       // Never overwrite a cached lease silently: retire the previous one (released with its usage).
       const previous = this.cache.get(key);
       this.cache.set(key, entry);
@@ -449,10 +524,7 @@ export class RpcLeaseClient {
       ok: false,
       brokerUnreachable: false,
       reason: (response.body.reason as LeaseDenialReason) ?? "no_eligible_provider",
-      rejections:
-        response.body.rejections && typeof response.body.rejections === "object"
-          ? (response.body.rejections as Record<string, string>)
-          : undefined,
+      rejections,
     };
   }
 
@@ -469,7 +541,7 @@ export class RpcLeaseClient {
    * broker would reclaim it within seconds, and usage recorded later is still sent as a report on the same lease.
    */
   private async retireEntry(entry: CachedLease): Promise<void> {
-    if (entry.released) return;
+    if (entry.released || entry.releasing) return;
     if (entry.reservedUnits === 0 || entry.localExpiresAtMs <= this.clock() + EXPIRY_FLUSH_MARGIN_MS) {
       await this.finishEntry(entry);
       return;
@@ -477,12 +549,25 @@ export class RpcLeaseClient {
     await this.reportEntry(entry, false, false);
   }
 
-  private async finishEntry(entry: CachedLease): Promise<void> {
-    if (entry.released) return;
-    entry.released = true;
+  /**
+   * Send the release. It counts as done only once the broker confirms it (or no longer knows the lease); on failure the
+   * entry stays owed and releaseAll retries it (bounded). Units still reserved by in-flight calls are sent along, so
+   * the broker keeps them charged.
+   */
+  private async finishEntry(entry: CachedLease): Promise<boolean> {
+    if (entry.released) return true;
+    if (entry.releasing) return false;
+    entry.releasing = true;
     const rateLimited = entry.pendingRateLimit;
-    entry.pendingRateLimit = false;
-    await this.reportEntry(entry, true, rateLimited, entry.pendingErrorReason);
+    try {
+      const outcome = await this.reportEntry(entry, true, rateLimited, entry.pendingErrorReason);
+      if (outcome === "failed") return false;
+      entry.released = true;
+      entry.pendingRateLimit = false;
+      return true;
+    } finally {
+      entry.releasing = false;
+    }
   }
 
   private forgetFinished(nowMs: number): void {
@@ -490,6 +575,8 @@ export class RpcLeaseClient {
       if (
         entry.released &&
         entry.reservedUnits === 0 &&
+        entry.usedUnits === entry.reportedUsedUnits &&
+        entry.calls === entry.reportedCalls &&
         entry.localExpiresAtMs + FINISHED_LEASE_MEMORY_MS < nowMs
       ) {
         this.leases.delete(id);
@@ -526,7 +613,8 @@ export class RpcLeaseClient {
     if (delta.rateLimited) {
       // Immediately report 429 to broker so shared circuit breaker protects all machines, then stop using the lease.
       this.detach(entry);
-      if (entry.released || entry.reservedUnits > 0) {
+      entry.rateLimited = true;
+      if (entry.released || entry.releasing || entry.reservedUnits > 0 || this.closing) {
         await this.reportEntry(entry, false, true, delta.errorReason);
       } else {
         entry.pendingRateLimit = true;
@@ -536,9 +624,10 @@ export class RpcLeaseClient {
       return;
     }
 
-    if (entry.released) {
-      // Late usage on a lease already released (e.g. by releaseAll while a call was in flight).
-      await this.reportEntry(entry, false, false);
+    if (entry.released || entry.releasing || this.closing) {
+      // Late usage on a lease already released (e.g. by releaseAll while a call was in flight), or while the client
+      // is closing (releaseAll releases it).
+      if (entry.released) await this.reportEntry(entry, false, false);
       return;
     }
     if (entry.retired) {
@@ -558,7 +647,7 @@ export class RpcLeaseClient {
     release: boolean,
     rateLimited: boolean,
     errorReason?: string,
-  ): Promise<void> {
+  ): Promise<"sent" | "gone" | "failed" | "skipped"> {
     if (
       !release &&
       !rateLimited &&
@@ -567,7 +656,7 @@ export class RpcLeaseClient {
       entry.failures === entry.reportedFailures &&
       entry.limited === entry.reportedLimited
     ) {
-      return;
+      return "skipped";
     }
     const res = await this.send({
       action: release ? "release" : "report",
@@ -578,6 +667,7 @@ export class RpcLeaseClient {
       failures: entry.failures,
       limited: entry.limited,
       rateLimited,
+      ...(release ? { inFlightUnits: entry.reservedUnits } : {}),
       ...(errorReason ? { errorReason } : {}),
     });
     if (res.ok) {
@@ -585,10 +675,14 @@ export class RpcLeaseClient {
       entry.reportedCalls = entry.calls;
       entry.reportedFailures = entry.failures;
       entry.reportedLimited = entry.limited;
-    } else if (res.status === 404) {
+      return "sent";
+    }
+    if (res.status === 404) {
       // P2-3: Stale lease ID on broker -> remove from local cache without tripping broker cooldown.
       this.detach(entry);
+      return "gone";
     }
+    return "failed";
   }
 
   /**
@@ -596,10 +690,31 @@ export class RpcLeaseClient {
    * end of a cycle; usage that a straggling call records afterwards is still sent as a report on the released lease.
    */
   async releaseAll(): Promise<void> {
-    for (const entry of [...this.leases.values()]) {
-      this.detach(entry);
-      await this.finishEntry(entry);
+    // No new lease from here on; an acquire already on its way is awaited so its lease is released too.
+    this.closing = true;
+    await Promise.allSettled([...this.inflight.values()]);
+    for (let attempt = 0; attempt < RELEASE_ATTEMPTS; attempt++) {
+      let owed = 0;
+      for (const entry of [...this.leases.values()]) {
+        this.detach(entry);
+        if (!(await this.finishEntry(entry))) owed++;
+        // Usage recorded after the release went out is still sent as a report.
+        else if (entry.usedUnits !== entry.reportedUsedUnits || entry.calls !== entry.reportedCalls) {
+          if ((await this.reportEntry(entry, false, false)) === "failed") owed++;
+        }
+      }
+      if (owed === 0) return;
+      if (attempt < RELEASE_ATTEMPTS - 1) await new Promise((resolve) => setTimeout(resolve, RELEASE_RETRY_MS * (attempt + 1)));
     }
+    // Still owed after the retries: the entries stay here (a later releaseAll on this client retries them); a lease the
+    // broker never hears back from expires, and for prepaid providers its whole grant stays charged.
+  }
+
+  /** Leases whose release the broker has not confirmed yet (diagnostics and tests). */
+  get unreleasedCount(): number {
+    let n = 0;
+    for (const entry of this.leases.values()) if (!entry.released) n++;
+    return n;
   }
 
   close(): void {

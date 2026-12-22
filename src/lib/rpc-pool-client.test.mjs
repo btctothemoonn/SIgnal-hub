@@ -147,7 +147,8 @@ test("dRPC eth_getLogs strictly enforces 100-block max range segmentation and me
     priority: "P1",
     requireArchive: true,
     env,
-    leaseClient,
+    // PM #95 R1: releaseAll ends a lease client's cycle (no new leases after it), so a new cycle gets a new client.
+    leaseClient: new RpcLeaseClient({ clientId: "onchain-scan", env, localDb: db, runtimeRoot: dir, clock: () => NOW + 2_000 }),
     clock: () => NOW + 2_000,
     fetchImpl: async (url) => {
       return Response.json({
@@ -449,8 +450,13 @@ test("R1 P0-2: near-expired cached lease flushes 70% consumed usage before evict
   assert.equal(second.ok, true);
   assert.notEqual(second.lease.leaseId, first.lease.leaseId);
 
+  // PM #95 R1: dRPC grants are charged up front; the near-expiry release settles the first lease at the 7,000 CU it
+  // used plus the 60 CU the `stillCached` caller reserved and never settled (refunding the rest), and the second,
+  // still open lease stays charged in full.
+  const firstRow = db.prepare("SELECT status, used_units, prepaid_units FROM rpc_leases WHERE lease_id = ?").get(first.lease.leaseId);
+  assert.deepEqual({ ...firstRow }, { status: "released", used_units: 7_000, prepaid_units: 7_060 }, "7,000 CU consumed before near-expiry eviction must be reconciled");
   const snap = readRpcLeaseSnapshot(dir, serverNow, env);
-  assert.equal(snap.providers.drpc.usedMonth, 7_000, "7,000 CU consumed before near-expiry eviction must be reconciled");
+  assert.equal(snap.providers.drpc.usedMonth, 7_060 + second.lease.grantedUnits);
   assert.equal(snap.providers.drpc.callsMonth, 100);
   await client.releaseAll();
 });
@@ -766,9 +772,24 @@ test("R1 P2-1, P2-3 & P3-2: P0 degraded fallback excludes BlockPI and bounds cal
   assert.equal(got.ok, true);
   await leaseClient404.releaseAll(); // triggers 404
   assert.equal(leaseClient404.brokerUnreachableUntilMs, 0, "HTTP 404 must NEVER trip broker-unreachable cooldown");
-  const nextGot = await leaseClient404.ensureLease({ chain: "bsc", priority: "P0", providers: ["ankr"], methods: ["eth_blockNumber"] });
+  // PM #95 R1: releaseAll closes the client for its cycle: a later acquire is refused as closed (never as a broker
+  // outage), and the next cycle's client acquires immediately.
+  const closedGot = await leaseClient404.ensureLease({ chain: "bsc", priority: "P0", providers: ["ankr"], methods: ["eth_blockNumber"] });
+  assert.equal(closedGot.ok, false);
+  assert.equal(closedGot.reason, "client_closed");
+  assert.equal(closedGot.brokerUnreachable, false);
+  const nextClient = new RpcLeaseClient({
+    clientId: "client-404",
+    env: p23Env,
+    clock: () => now,
+    fetchImpl: async (_url, init) => {
+      const out = handleLeaseCommand({ db, body: String(init?.body ?? "{}"), nowMs: now, root: dir, env: p23Env });
+      return Response.json(out.body, { status: out.status });
+    },
+  });
+  const nextGot = await nextClient.ensureLease({ chain: "bsc", priority: "P0", providers: ["ankr"], methods: ["eth_blockNumber"] });
   assert.equal(nextGot.ok, true, "next acquire after 404 must succeed immediately");
-  await leaseClient404.releaseAll();
+  await nextClient.releaseAll();
 
   // P3-2: batch() defensively refuses >100-block eth_getLogs on dRPC
   const batchEnv = {
