@@ -2,6 +2,8 @@
 # 洛杉矶 X 读取器定时采集：root 离线安装（不启用、不联网、不碰会话）。只从独立核验过的 root 暂存目录、在 env -i 下运行。
 # 结果：/usr/local/libexec/x-reader-la-cycle（root 持有、只读）、两个 systemd 单元（已安装未启用）、
 # /etc/x-reader-la-cycle/cycle.json（若不存在则写入 enabled=false 的样例）。推送密钥由运维另行放到 /etc/x-reader-la-cycle/push.key。
+# 升级（PM #98）：本脚本仍拒绝覆盖已有制品和单元。按 docs/x-mutual-backup.md 的执行单先停 timer、把旧制品和单元挪到
+# 带日期的备份位置，再运行本脚本；已有的 cycle.json、push.key 与 /var/lib/xreader-la 下的会话、检查点、队列都不动。
 set -euo pipefail
 umask 022
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
@@ -55,7 +57,7 @@ mkdir -p "$bundle/scripts" "$bundle/src/lib"
 install -m 0555 node "$bundle/node"
 [[ $("$bundle/node" --version) == v24.22.3 ]]
 install -m 0444 scripts/x-reader-la-cycle.mjs scripts/x-owned-reader-bridge{,-core}.py "$bundle/scripts/"
-install -m 0444 src/lib/x-owned-reader-{config,protocol,reasons}.ts src/lib/x-reader-la-{cycle,push,store}.ts "$bundle/src/lib/"
+install -m 0444 src/lib/x-owned-reader-{config,protocol,reasons}.ts src/lib/x-reader-la-{cycle,push,store,backup}.ts "$bundle/src/lib/"
 /usr/bin/python3.12 -I -m venv --copies "$bundle/venv"
 if [[ -L $bundle/venv/lib64 ]]; then unlink "$bundle/venv/lib64"; fi
 python=$bundle/venv/bin/python3.12
@@ -65,7 +67,7 @@ python=$bundle/venv/bin/python3.12
 "$python" -I -B -m pip --isolated --disable-pip-version-check check >/dev/null
 cd "$bundle"
 TWS_TELEMETRY=0 "$python" -I -B -c 'import twscrape, httpx, importlib.metadata as m; assert m.version("twscrape") == "0.20.1"'
-./node --experimental-strip-types --experimental-transform-types --input-type=module -e 'import "./src/lib/x-reader-la-cycle.ts"; import "./src/lib/x-reader-la-store.ts"'
+./node --experimental-strip-types --experimental-transform-types --input-type=module -e 'import "./src/lib/x-reader-la-cycle.ts"; import "./src/lib/x-reader-la-store.ts"; import "./src/lib/x-reader-la-backup.ts"'
 trusted .
 chmod -R a+rX,go-w scripts src venv
 manifest > SHA256SUMS
@@ -90,7 +92,7 @@ fi
 import { readFileSync } from "node:fs";
 import { parseLaCycleConfig } from "/usr/local/libexec/x-reader-la-cycle/src/lib/x-reader-la-cycle.ts";
 const c = parseLaCycleConfig(JSON.parse(readFileSync("/etc/x-reader-la-cycle/cycle.json", "utf8")));
-console.log(`cycle.json enabled=${c.enabled} authors=${c.authors.length}`);'
+console.log(`cycle.json enabled=${c.enabled} authors=${c.authors.length} backup=${c.backup?.enabled ? "on" : "off"} backupAuthors=${c.backup?.authors.length ?? 0} priority=${c.backup?.priority.length ?? 0}`);'
 key=/etc/x-reader-la-cycle/push.key
 if [[ -e $key || -L $key ]]; then
   [[ ! -L $key && -f $key ]]

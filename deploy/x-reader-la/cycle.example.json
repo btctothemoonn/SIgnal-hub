@@ -9,5 +9,10 @@
   "maxAuthorsPerRound": 10,
   "initialLookbackMs": 7200000,
   "sessionDbPath": "/var/lib/xreader-la/accounts.db",
-  "cooldownFilePath": "/var/lib/xreader-la/cooldown.json"
+  "cooldownFilePath": "/var/lib/xreader-la/cooldown.json",
+  "backup": {
+    "enabled": false,
+    "authors": [],
+    "priority": []
+  }
 }

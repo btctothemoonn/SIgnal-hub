@@ -73,6 +73,13 @@ export async function runXOwnedReaderDoctor(config=getXOwnedReaderConfig(),bridg
   return summary;
 }
 
+// PM #98: one-time mutual-backup notices go into the existing ops push queue (deduplicated by event ID).
+async function mutualBackupNotify(event) {
+  const { openOpsPushOutbox } = await import("../src/lib/ops-watchdog-push.ts");
+  const outbox=openOpsPushOutbox();
+  try { outbox.appendEvent(event); } finally { outbox.close(); }
+}
+
 async function main() {
   await loadEnvFile(resolve(process.cwd(),".env.local"));await loadEnvFile(resolve(process.cwd(),".env"));
   const config=getXOwnedReaderConfig();
@@ -82,7 +89,7 @@ async function main() {
   const once=process.argv.includes("--once");let translationInFlight=false;
   const scheduler=createXOwnedReaderScheduler({intervalMs:config.intervalMs,runCycle:async()=>{
     const accounts=getXPipelineConfiguredAccounts(await loadRuntimeConfig());
-    const result=await runXOwnedReaderCycle({accounts,config});
+    const result=await runXOwnedReaderCycle({accounts,config,...(config.mutualBackup ? {notify:mutualBackupNotify} : {})});
     log("x_owned_reader_cycle",result);
     if(result.ingested>0 && !translationInFlight) {
       translationInFlight=true;

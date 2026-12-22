@@ -25,6 +25,10 @@ export type XOwnedReaderConfig = {
   auditEnabled: boolean;
   activityTiers: boolean;
   failoverEnabled: boolean;
+  /** PM #98 香港与洛杉矶互相顶班（X_MUTUAL_BACKUP_ENABLED，默认关）。关闭时与没有这项功能时完全一致。 */
+  mutualBackup: boolean;
+  /** 洛杉矶节点名（与收件端 X_READER_LA_NODE 一致，默认 la-1）。 */
+  laNode: string;
 };
 export type XOwnedReaderEnv = Record<string, string | undefined>;
 
@@ -137,6 +141,8 @@ export function getXOwnedReaderConfig(env: XOwnedReaderEnv = process.env): XOwne
     auditEnabled: ["1", "true", "yes", "on"].includes(env.X_985_AUDIT_ENABLED?.trim().toLowerCase() || ""),
     activityTiers: enabledFlag(env.X_OWNED_READER_ACTIVITY_TIERS, false),
     failoverEnabled: enabledFlag(env.X_985_FAILOVER_ENABLED, true) && enabledFlag(env.MONITOR985_ENABLED, false),
+    mutualBackup: enabledFlag(env.X_MUTUAL_BACKUP_ENABLED, false),
+    laNode: env.X_READER_LA_NODE?.trim() || "la-1",
   };
 }
 

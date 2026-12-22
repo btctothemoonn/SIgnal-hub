@@ -643,6 +643,41 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operations,[('Owned','posts'),('Owned','replies'),('Backup','posts')])
         backup=next(r for r in completed if r['username']=='Backup')
         self.assertTrue(backup['complete']); self.assertFalse(backup['replyCoverageComplete'])
+    async def test_cover_runs_after_owned_replies_failover_and_retries_posts_only_two_pages(self):
+        # PM #98: another collector's authors only use what is left; posts only, at most 2 pages each.
+        window={'userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        accounts=[{'username':'Cover',**window,'purpose':'cover'},{'username':'Backup',**window,'purpose':'failover'},
+                  {'username':'Again',**window,'purpose':'retry'},{'username':'Owned',**window}]
+        operations=[]; completed=[]
+        async def resolve(account): return account
+        async def fetch(account,kind,cur):
+            operations.append((account['username'],kind))
+            return page([item(tweet(str(100+len(operations)),username=account['username'])),cursor('more'+str(len(operations)))]) if account['username']=='Cover' else page([cursor('')])
+        await self.c.scan_cycle(accounts,resolve,fetch,max_pages=5,on_complete=completed.append)
+        self.assertEqual(operations[:2],[('Owned','posts'),('Owned','replies')])
+        self.assertEqual(operations.index(('Backup','posts')),2)
+        self.assertEqual(operations[-2:],[('Cover','posts'),('Cover','posts')])
+        self.assertLess(max(i for i,op in enumerate(operations) if op[0]=='Again'),len(operations)-2)
+        cover=next(r for r in completed if r['username']=='Cover')
+        self.assertEqual(cover['purpose'],'cover'); self.assertEqual(cover['pages'],2); self.assertFalse(cover['complete'])
+        self.assertFalse(cover['replyCoverageComplete'])
+    async def test_cover_budget_stop_propagates_after_owned_complete_without_counting_cover_as_required(self):
+        window={'userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        accounts=[{'username':'Owned',**window},{'username':'Cover',**window,'purpose':'cover'}]
+        completed=[]
+        async def resolve(account): return account
+        async def fetch(account,kind,cur):
+            if account['username']=='Cover': raise self.c.ReaderStop('request_budget_reached')
+            return page([cursor('')])
+        with self.assertRaises(self.c.ReaderStop) as stopped:
+            await self.c.scan_cycle(accounts,resolve,fetch,on_complete=completed.append)
+        self.assertEqual(stopped.exception.reason,'request_budget_reached')
+        self.assertEqual([r['username'] for r in completed if r['complete']],['Owned'])
+        required=self.c.required_owned(accounts)
+        self.assertEqual(required,{'owned'})
+        self.assertFalse(self.c.budget_stop_is_pause(1,required,'request_budget_reached'))
+        self.assertTrue(self.c.budget_stop_is_pause(0,required,'request_budget_reached'))
+        self.assertTrue(self.c.budget_stop_is_pause(1,required,'rate_limited'))
     async def test_audit_gets_a_turn_before_busy_owned_windows_exhaust_budget(self):
         window={'userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
         accounts=[{'username':name,**window} for name in ('First','Busy')]
@@ -741,6 +776,13 @@ class Protocol(unittest.TestCase):
         except ValueError as error: self.fail('One hundred distinct task authors should be accepted: '+str(error))
         for invalid in ([],accounts+[{'username':'Extra','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}],accounts+[accounts[0]]):
             with self.subTest(size=len(invalid)), self.assertRaises(ValueError): self.c.validate_task({**task,'accounts':invalid})
+    def test_cover_purpose_is_accepted_and_an_author_twice_is_still_rejected(self):
+        window={'fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        task={'version':1,'runId':'r','sessionDbPath':'/private/db','cooldownFilePath':'/private/cooldown','maxRequests':80,'deadlineMs':180000,'minIntervalMs':2000,'maxPages':5,
+              'accounts':[{'username':'Alice',**window},{'username':'Bob',**window,'purpose':'cover'}]}
+        self.assertEqual(self.c.validate_task(task)['accounts'][1]['purpose'],'cover')
+        duplicate={**task,'accounts':[{'username':'Alice',**window},{'username':'Bob',**window,'purpose':'audit'},{'username':'bob',**window,'purpose':'cover'}]}
+        with self.assertRaisesRegex(ValueError,'duplicate_account'): self.c.validate_task(duplicate)
     def test_unknown_account_purpose_is_rejected(self):
         account={'username':'Alice','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
         task={'version':1,'runId':'r','sessionDbPath':'/private/db','cooldownFilePath':'/private/cooldown','maxRequests':80,'deadlineMs':180000,'minIntervalMs':2000,'maxPages':5,'accounts':[account]}
@@ -1140,6 +1182,32 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         primary=[e for e in events if e['type']=='account_complete' and e.get('purpose')!='failover']
         self.assertEqual(len(primary),7); self.assertTrue(all(e['complete'] for e in primary))
         self.assertFalse(any(e['type']=='paused' for e in events))
+        self.assertEqual(events[-1]['type'],'cycle_complete')
+
+    async def test_bridge_cover_budget_stop_never_pauses_completed_primary(self):
+        # PM #98: the real bridge.run; the cover author runs last and exhausting the budget there is no pause.
+        try: import twscrape
+        except ImportError: self.skipTest('requires pinned twscrape Linux venv')
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        bridge=load_bridge(); operations=[]; events=[]
+        window={'fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+        accounts=[{'username':'Cover','userId':'20','purpose':'cover',**window}]+[{'username':'Alice'+str(i),'userId':str(7+i),**window} for i in range(3)]
+        task={'version':1,'runId':'fixture','sessionDbPath':str(Path(self.temp.name)/'offline-unused.db'),'cooldownFilePath':str(self.path),'maxRequests':80,'deadlineMs':180000,'minIntervalMs':2000,'maxPages':5,'accounts':accounts}
+        class FixtureAPI:
+            def __init__(self,*args,**kwargs): pass
+            async def _gql_item(self,operation,variables):
+                kind='posts' if operation.endswith('/UserTweets') else 'replies'
+                operations.append((variables['userId'],kind))
+                if variables['userId']=='20': raise bridge.core.ReaderStop('request_budget_reached','2026-10-04T02:00:00Z')
+                return SimpleNamespace(json=lambda:page([cursor('')]))
+        def emit(kind,**fields): events.append({'type':kind,**fields})
+        with patch.object(bridge,'session_status',lambda _: {'sessionAvailable':True,'until':None}),patch.object(bridge,'sdk_version',lambda:'0.20.1'),patch.object(twscrape,'API',FixtureAPI):
+            await bridge.run(task,emit)
+        self.assertEqual(operations,[(str(7+i),'posts') for i in range(3)]+[(str(7+i),'replies') for i in range(3)]+[('20','posts')])
+        self.assertFalse(any(e['type']=='paused' for e in events))
+        primary=[e for e in events if e['type']=='account_complete' and e.get('purpose')!='cover']
+        self.assertEqual(len(primary),3); self.assertTrue(all(e['complete'] for e in primary))
         self.assertEqual(events[-1]['type'],'cycle_complete')
 
     async def test_bridge_failover_rate_limit_still_pauses_globally(self):

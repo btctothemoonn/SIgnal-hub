@@ -16,6 +16,7 @@ const PUBLIC_PATHS = new Set([
 export const SIGNED_INGEST_PATHS = new Set([
   "/api/onchain-scan/ingest",
   "/api/x-reader-la/ingest",
+  "/api/x-reader-la/takeover",
   "/api/rpc-quota/lease",
 ]);
 

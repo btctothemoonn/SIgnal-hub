@@ -23,6 +23,16 @@ def instant(value):
     if result.tzinfo is None: raise ValueError('invalid_date')
     return result.timestamp()
 
+# 'cover' (PM #98) = another collector's authors read on its behalf: posts only, after everything else.
+TASK_PURPOSES=('audit','failover','retry','cover')
+
+def required_owned(accounts):
+    """Authors whose completion decides whether a budget/deadline stop is a pause."""
+    return {account['username'].lower() for account in accounts if account.get('purpose') not in TASK_PURPOSES}
+
+def budget_stop_is_pause(completed_owned,required,reason):
+    return completed_owned!=len(required) or reason not in ('request_budget_reached','cycle_deadline_reached')
+
 def validate_task(task):
     if not isinstance(task, dict) or task.get('version') != 1: raise ValueError('invalid_protocol')
     if not isinstance(task.get('runId'), str) or not 1 <= len(task['runId']) <= 128: raise ValueError('invalid_run_id')
@@ -37,7 +47,7 @@ def validate_task(task):
     names = set()
     for account in accounts:
         if not isinstance(account, dict) or not USERNAME.fullmatch(account.get('username', '')): raise ValueError('invalid_account')
-        if 'purpose' in account and account['purpose'] not in ('audit','failover','retry'): raise ValueError('invalid_account_purpose')
+        if 'purpose' in account and account['purpose'] not in TASK_PURPOSES: raise ValueError('invalid_account_purpose')
         name = account['username'].lower()
         if name in names: raise ValueError('duplicate_account')
         names.add(name)
@@ -627,7 +637,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
         record_subscriber_exclusions(result,[])
         return result
     try:
-        owned=[account for account in accounts if account.get('purpose') not in ('audit','failover','retry')]
+        owned=[account for account in accounts if account.get('purpose') not in TASK_PURPOSES]
         audits=[account for account in accounts if account.get('purpose')=='audit']
         for requested in [*owned[:1],*audits,*owned[1:]]:
             account=dict(requested)
@@ -704,6 +714,23 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
                 if stopped.account_result and stopped.account_result.get('pages') and on_complete:
                     on_complete(shape(stopped.account_result))
                 raise
+        if on_complete: on_complete(shape(result))
+    # PM #98 cover: only what is left after posts, replies, audit, failover and retries; posts only,
+    # at most 2 pages each. Running out of budget here ends the round like any budget stop; these
+    # authors never count as required owned authors, so it is never a pause.
+    for requested in (a for a in accounts if a.get('purpose')=='cover'):
+        account=dict(requested)
+        async def cover_detail(identifier): return await fetch_detail(account,identifier)
+        async def cover_posts(cursor): return await fetch_timeline(account,'posts',cursor)
+        try:
+            account=await resolve_account(account)
+            if account.get('_skip_reason'):
+                result=skipped(account)
+            else:
+                result=await scan_account(cover_posts,account,min(max_pages,2),emit,cover_detail if fetch_detail else None,{})
+        except ReaderStop as stopped:
+            if stopped.account_result is not None and on_complete: on_complete(shape(stopped.account_result))
+            raise
         if on_complete: on_complete(shape(result))
     return [context['result'] for context in contexts]
 
