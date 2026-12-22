@@ -452,9 +452,10 @@ test("R1 P0-2: near-expired cached lease flushes 70% consumed usage before evict
 
   // PM #95 R1: dRPC grants are charged up front; the near-expiry release settles the first lease at the 7,000 CU it
   // used plus the 60 CU the `stillCached` caller reserved and never settled (refunding the rest), and the second,
-  // still open lease stays charged in full.
-  const firstRow = db.prepare("SELECT status, used_units, prepaid_units FROM rpc_leases WHERE lease_id = ?").get(first.lease.leaseId);
-  assert.deepEqual({ ...firstRow }, { status: "released", used_units: 7_000, prepaid_units: 7_060 }, "7,000 CU consumed before near-expiry eviction must be reconciled");
+  // still open lease stays charged in full. R2: that unsettled 60 CU keeps the first lease open (shrunk to 7,060)
+  // until the call settles or the lease expires.
+  const firstRow = db.prepare("SELECT status, granted_units, used_units, prepaid_units FROM rpc_leases WHERE lease_id = ?").get(first.lease.leaseId);
+  assert.deepEqual({ ...firstRow }, { status: "active", granted_units: 7_060, used_units: 7_000, prepaid_units: 7_060 }, "7,000 CU consumed before near-expiry eviction must be reconciled");
   const snap = readRpcLeaseSnapshot(dir, serverNow, env);
   assert.equal(snap.providers.drpc.usedMonth, 7_060 + second.lease.grantedUnits);
   assert.equal(snap.providers.drpc.callsMonth, 100);

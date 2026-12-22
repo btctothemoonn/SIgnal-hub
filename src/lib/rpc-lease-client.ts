@@ -64,6 +64,11 @@ type CachedLease = {
   released: boolean;
   /** A release request is on its way (not yet confirmed). */
   releasing: boolean;
+  /**
+   * PM #95 R2: the confirmed release still had units in flight, so the broker kept the lease open for them; a final
+   * release goes out once they settle (recorded or given back).
+   */
+  finalReleaseOwed: boolean;
   /** A rate limit was seen on this lease: no further sends on it. */
   rateLimited: boolean;
   /** Rate-limit signal still to be delivered with the final release. */
@@ -187,7 +192,11 @@ export class RpcLeaseClient {
     const entry = this.leases.get(lease.leaseId);
     if (!entry) return;
     entry.reservedUnits = Math.max(0, entry.reservedUnits - Math.max(0, units));
-    if (entry.retired && entry.reservedUnits === 0 && !entry.released && !this.closing) await this.finishEntry(entry);
+    if (entry.released) {
+      await this.settleReleased(entry);
+      return;
+    }
+    if (entry.retired && entry.reservedUnits === 0 && !this.closing) await this.finishEntry(entry);
   }
 
   /**
@@ -490,6 +499,7 @@ export class RpcLeaseClient {
         retired: false,
         released: false,
         releasing: false,
+        finalReleaseOwed: false,
         rateLimited: false,
         pendingRateLimit: false,
       };
@@ -559,21 +569,51 @@ export class RpcLeaseClient {
     if (entry.releasing) return false;
     entry.releasing = true;
     const rateLimited = entry.pendingRateLimit;
+    let inFlight = 0;
     try {
+      inFlight = entry.reservedUnits;
       const outcome = await this.reportEntry(entry, true, rateLimited, entry.pendingErrorReason);
       if (outcome === "failed") return false;
       entry.released = true;
       entry.pendingRateLimit = false;
-      return true;
+      if (outcome === "sent" && inFlight > 0) entry.finalReleaseOwed = true;
     } finally {
       entry.releasing = false;
     }
+    // Calls that finished while the release was on its way: their usage is not in what the broker confirmed.
+    await this.settleReleased(entry);
+    return true;
+  }
+
+  /** Whether a released entry still owes the broker usage recorded after the release, or its final release. */
+  private owesAfterRelease(entry: CachedLease): boolean {
+    return (
+      entry.usedUnits !== entry.reportedUsedUnits ||
+      entry.calls !== entry.reportedCalls ||
+      entry.failures !== entry.reportedFailures ||
+      entry.limited !== entry.reportedLimited ||
+      (entry.finalReleaseOwed && entry.reservedUnits === 0)
+    );
+  }
+
+  /**
+   * After a confirmed release: send usage recorded since (cumulative, so a repeat is harmless), as the final release
+   * once nothing is in flight any more. Returns false when the broker could not be reached.
+   */
+  private async settleReleased(entry: CachedLease): Promise<boolean> {
+    if (!entry.released || entry.releasing || !this.owesAfterRelease(entry)) return true;
+    const final = entry.finalReleaseOwed && entry.reservedUnits === 0;
+    const outcome = await this.reportEntry(entry, final, false);
+    if (outcome === "failed") return false;
+    if (final) entry.finalReleaseOwed = false;
+    return true;
   }
 
   private forgetFinished(nowMs: number): void {
     for (const [id, entry] of this.leases) {
       if (
         entry.released &&
+        !entry.finalReleaseOwed &&
         entry.reservedUnits === 0 &&
         entry.usedUnits === entry.reportedUsedUnits &&
         entry.calls === entry.reportedCalls &&
@@ -616,6 +656,7 @@ export class RpcLeaseClient {
       entry.rateLimited = true;
       if (entry.released || entry.releasing || entry.reservedUnits > 0 || this.closing) {
         await this.reportEntry(entry, false, true, delta.errorReason);
+        if (entry.released) await this.settleReleased(entry);
       } else {
         entry.pendingRateLimit = true;
         entry.pendingErrorReason = delta.errorReason;
@@ -627,7 +668,7 @@ export class RpcLeaseClient {
     if (entry.released || entry.releasing || this.closing) {
       // Late usage on a lease already released (e.g. by releaseAll while a call was in flight), or while the client
       // is closing (releaseAll releases it).
-      if (entry.released) await this.reportEntry(entry, false, false);
+      if (entry.released) await this.settleReleased(entry);
       return;
     }
     if (entry.retired) {
@@ -658,23 +699,28 @@ export class RpcLeaseClient {
     ) {
       return "skipped";
     }
-    const res = await this.send({
-      action: release ? "release" : "report",
-      leaseId: entry.lease.leaseId,
-      clientId: this.clientId,
+    // PM #95 R2: what the broker confirms is exactly this payload. Usage recorded while it is on its way stays
+    // unreported and goes out in a later (cumulative, idempotent) report.
+    const sent = {
       usedUnits: entry.usedUnits,
       calls: entry.calls,
       failures: entry.failures,
       limited: entry.limited,
+    };
+    const res = await this.send({
+      action: release ? "release" : "report",
+      leaseId: entry.lease.leaseId,
+      clientId: this.clientId,
+      ...sent,
       rateLimited,
       ...(release ? { inFlightUnits: entry.reservedUnits } : {}),
       ...(errorReason ? { errorReason } : {}),
     });
     if (res.ok) {
-      entry.reportedUsedUnits = entry.usedUnits;
-      entry.reportedCalls = entry.calls;
-      entry.reportedFailures = entry.failures;
-      entry.reportedLimited = entry.limited;
+      entry.reportedUsedUnits = Math.max(entry.reportedUsedUnits, sent.usedUnits);
+      entry.reportedCalls = Math.max(entry.reportedCalls, sent.calls);
+      entry.reportedFailures = Math.max(entry.reportedFailures, sent.failures);
+      entry.reportedLimited = Math.max(entry.reportedLimited, sent.limited);
       return "sent";
     }
     if (res.status === 404) {
@@ -698,10 +744,8 @@ export class RpcLeaseClient {
       for (const entry of [...this.leases.values()]) {
         this.detach(entry);
         if (!(await this.finishEntry(entry))) owed++;
-        // Usage recorded after the release went out is still sent as a report.
-        else if (entry.usedUnits !== entry.reportedUsedUnits || entry.calls !== entry.reportedCalls) {
-          if ((await this.reportEntry(entry, false, false)) === "failed") owed++;
-        }
+        // Usage recorded after the release went out (and a final release owed) is still sent.
+        else if (!(await this.settleReleased(entry))) owed++;
       }
       if (owed === 0) return;
       if (attempt < RELEASE_ATTEMPTS - 1) await new Promise((resolve) => setTimeout(resolve, RELEASE_RETRY_MS * (attempt + 1)));

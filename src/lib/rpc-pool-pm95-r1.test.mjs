@@ -315,6 +315,7 @@ test("R1 #3 an acquire whose answer was lost is retried with the same requestId:
   clock += 120_000; // past the local broker-unreachable cooldown, still inside the broker's dedup window
   const second = await leaseClient.ensureLease(input);
   assert.equal(second.ok, true);
+  await leaseClient.unreserve(second.lease, second.reservedUnits); // the caller's reservation settles (no call made)
   await leaseClient.releaseAll();
   assert.equal(leaseRows(db).length, 1, `one lease only: ${JSON.stringify(leaseRows(db))}`);
   assert.equal(activeLeases(db), 0);

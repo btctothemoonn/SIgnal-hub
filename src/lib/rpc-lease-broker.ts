@@ -232,6 +232,18 @@ function chargeUsage(db: DatabaseSync, day: string, provider: RpcPoolProvider, c
   }
 }
 
+/**
+ * PM #95 R2: a lease of a daily-capped provider (dRPC) is only valid on the UTC day it was granted and charged, so no
+ * unit charged to one day can be sent on the next. Within this long of midnight no lease is granted at all: clients
+ * drop a lease 10 s before its local expiry (EXPIRY_FLUSH_MARGIN_MS), and a shorter one would only be handed back and
+ * asked for again; the caller moves on to its next provider until the new day.
+ */
+const DAY_LEASE_MIN_TTL_MS = 15_000;
+
+function utcDayEndMs(ms: number): number {
+  return Date.parse(`${utcDay(ms)}T00:00:00Z`) + DAY_MS;
+}
+
 /** Latest moment a BlockPI lease may still be used: the earliest of plan expiry, sample expiry and snapshot staleness. */
 function blockpiLeaseDeadline(pi: BrokerBlockpiSnapshot | null): number | null {
   if (!pi) return null;
@@ -472,6 +484,7 @@ export type LeaseDenialReason =
   | "btw_shadow_reserved"
   | "quota_exhausted"
   | "daily_cap_reached"
+  | "day_rollover"
   | "watermark_p1_protected"
   | "watermark_p2_protected"
   | "no_eligible_provider";
@@ -1203,6 +1216,14 @@ export function handleLeaseCommand(input: {
           rejections[provider] = "blockpi_snapshot_stale";
           continue;
         }
+        if (policy.dailyCap != null) {
+          const dayLeft = utcDayEndMs(nowMs) - nowMs;
+          if (dayLeft < DAY_LEASE_MIN_TTL_MS) {
+            rejections[provider] = "day_rollover";
+            continue;
+          }
+          ttlMs = Math.min(ttlMs, dayLeft);
+        }
         const expiresAtMs = nowMs + ttlMs;
         const leaseId = `ls_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
         const prepaidUnits = policy.dailyCap != null ? grantedUnits : 0;
@@ -1413,6 +1434,13 @@ export function handleLeaseCommand(input: {
 
       if (action === "release") {
         nextStatus = "released";
+        if (currentStatus === "active" && inFlightUnits != null && inFlightUnits > 0) {
+          // PM #95 R2: calls still in flight. The lease stays active, shrunk to what is used plus in flight, so those
+          // units stay counted as out on a lease for every provider (BlockPI included) until the client reports them
+          // and sends the final release (or the lease expires). Nothing beyond them is held any longer.
+          nextStatus = "active";
+          nextGranted = Math.min(prevGranted, nextUsed + inFlightUnits);
+        }
         if (currentStatus === "active" && prevPrepaid > 0 && inFlightUnits != null) {
           // Refund only what the client confirms was neither used nor still in flight, to the day it was charged.
           const settled = Math.min(nextPrepaid, nextUsed + inFlightUnits);
@@ -1470,6 +1498,10 @@ export function handleLeaseCommand(input: {
         }
         const deadline = provider === "blockpi" ? blockpiLeaseDeadline(pi) : null;
         if (deadline != null) nextExpires = Math.min(nextExpires, Math.max(nowMs, deadline));
+        // PM #95 R2: a renewal never carries a daily-capped lease past the end of the UTC day it was granted on.
+        if (config.providers[provider].dailyCap != null) {
+          nextExpires = Math.min(nextExpires, Math.max(nowMs, utcDayEndMs(Number(row.issued_ms))));
+        }
       }
 
       db.prepare(
@@ -1490,7 +1522,7 @@ export function handleLeaseCommand(input: {
           status: nextStatus,
           grantedUnits: nextGranted,
           usedUnits: nextUsed,
-          releasedUnits: action === "release" ? Math.max(0, prevGranted - nextUsed) : 0,
+          releasedUnits: action === "release" ? Math.max(0, prevGranted - (nextStatus === "active" ? nextGranted : nextUsed)) : 0,
           expiresAtMs: nextExpires,
           ttlMs: Math.max(0, nextExpires - nowMs),
           renewed,

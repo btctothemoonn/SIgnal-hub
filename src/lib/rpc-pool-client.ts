@@ -85,9 +85,13 @@ function consumeP0DegradedPaidAttempt(
 
 /** Next free send slot per provider: spaces upstream HTTP attempts (dRPC free plan answers bursts with code 15). */
 const providerNextSlotMs = new Map<RpcPoolProvider, number>();
-/** Latest head seen per chain (from eth_blockNumber), used to tell live reads from historical ones. */
+/**
+ * Highest head seen per chain (from eth_blockNumber), used to tell live reads from historical ones. PM #95 R2: it is
+ * never dropped for age. Heads only grow, so an old head is still a lower bound of the real one: a block judged older
+ * than the live window against it stays historical however long a catch-up runs or whether a later head read fails.
+ * An old head can only under-classify (treat a read as live), never send a live read to the archive route wrongly.
+ */
 const knownHeads = new Map<RpcPoolChain, { head: number; atMs: number }>();
-const HEAD_MAX_AGE_MS = 15 * 60_000;
 /** Local rate-limit cooldown per provider: calls queued for a send slot check it before sending (PM #95 R1). */
 const providerCooldownUntilMs = new Map<RpcPoolProvider, number>();
 
@@ -115,7 +119,7 @@ function classifyErrorObject(provider: RpcPoolProvider, error: JsonRpcErrorLike)
 export function noteChainHead(chain: RpcPoolChain, head: number, nowMs: number = Date.now()): void {
   if (!Number.isSafeInteger(head) || head <= 0) return;
   const prev = knownHeads.get(chain);
-  if (!prev || head >= prev.head || nowMs - prev.atMs > HEAD_MAX_AGE_MS) knownHeads.set(chain, { head, atMs: nowMs });
+  if (!prev || head >= prev.head) knownHeads.set(chain, { head, atMs: nowMs });
 }
 
 /** Reserve the next send slot for `provider`; returns how long the caller must wait before sending. */
@@ -350,8 +354,7 @@ export class RpcPoolClient {
   /** Whether a read must use the archive route (requireArchive, or a block older than PublicNode keeps). */
   private wantsArchive(method: string, params: readonly unknown[]): boolean {
     if (this.requireArchive) return true;
-    const known = knownHeads.get(this.chain);
-    const head = known && this.clock() - known.atMs <= HEAD_MAX_AGE_MS ? known.head : null;
+    const head = knownHeads.get(this.chain)?.head ?? null;
     return isHistoricalRead(this.chain, method, params, this.config.liveWindowBlocks[this.chain], head);
   }
 
