@@ -240,6 +240,9 @@ test("985 同时断线：985 临时接管照常（每轮 ≤4 位），但不再
   assert.equal(failover.length, 4);
   assert.ok(failover.every(n => OTHER985.includes(n)), "985 接管只排其他 985 作者");
   assert.deepEqual(task.accounts.filter(a => !a.purpose).map(a => a.username), [...OWNED, ...LA]);
+  const names = task.accounts.map(a => a.username);
+  const lastFailover = Math.max(...failover.map(n => names.indexOf(n)));
+  assert.ok(LA.every(n => names.indexOf(n) > lastFailover), "洛杉矶作者排在 985 接管之后，只用剩余预算");
   assert.equal(new Set(task.accounts.map(a => a.username)).size, task.accounts.length, "无重复");
   assert.ok(task.accounts.length <= 40);
 });

@@ -112,7 +112,8 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
       .map(account=>({...account,purpose:'failover' as const}));
     result.failoverAttempted=fallbackAccounts.length;
     fallbackAccounts.forEach(account=>{failoverNames.add(account.username);failoverPending.add(account.username);});
-    // At most 40 authors per round in total; Hong Kong's own authors are never displaced.
+    // At most 40 authors per round in total. LA's authors are queued after everything main already
+    // schedules (own, audit, 985 takeover, retries), so they only use the request budget left over.
     const laSlots=Math.max(0,XMB.maxAuthorsPerRound-(queryAccounts.length+auditAccounts.length+fallbackAccounts.length+retries.length));
     const laChosen=laCoverDue.slice(0,laSlots);
     const laCoverAccounts=laChosen.length ? prepareXOwnedReaderAccounts(laChosen,{...config,allowlist:laChosen},db,nowMs) : [];
@@ -121,7 +122,7 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     laCoverAccounts.forEach(account=>{laCoverNames.add(account.username);laCoverPending.add(account.username);});
     if(mutual) result.laCoverAttempted=laCoverAccounts.length;
     if(!prepared.length && !auditAccounts.length && !fallbackAccounts.length && !laCoverAccounts.length) {result.reason='quiet_authors_not_due';return result;}
-    task={version:1,runId:result.runId,sessionDbPath:config.sessionDbPath,cooldownFilePath:config.cooldownFilePath,maxRequests:config.maxRequests,deadlineMs:config.deadlineMs,minIntervalMs:config.minIntervalMs,maxPages:config.maxPages,accounts:[...queryAccounts,...laCoverMain,...auditAccounts,...fallbackAccounts,...retries,...laCoverRetries]};
+    task={version:1,runId:result.runId,sessionDbPath:config.sessionDbPath,cooldownFilePath:config.cooldownFilePath,maxRequests:config.maxRequests,deadlineMs:config.deadlineMs,minIntervalMs:config.minIntervalMs,maxPages:config.maxPages,accounts:[...queryAccounts,...auditAccounts,...fallbackAccounts,...retries,...laCoverMain,...laCoverRetries]};
     setXPipelineHealth({scope:"owned-reader",status:"connecting",detail:`checking ${queryAccounts.length} trial accounts`},db);
     await bridgeRunner(task,config,async(raw)=>{
       const event=validateXOwnedReaderEvent(raw,task);
