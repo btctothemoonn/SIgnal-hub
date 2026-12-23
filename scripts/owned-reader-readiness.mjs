@@ -86,12 +86,55 @@ function globalCooldown(assigned) {
     && !PROCESS_REASONS.has(account.reason));
 }
 
-function samplePassed(eligible, activatedAt) {
-  const passed = eligible.filter(account => checkedAfterActivation(account, activatedAt));
+// Activity tiers (PM #100): a quiet author the post-activation round did not have to check keeps its earlier,
+// still-fresh check. Only complete, non-stale, multi-round authors not attempted since activation qualify.
+function deferredQuiet(account, activatedAt) {
+  if (!(Number(account.checkRounds) > 1) || account.status !== "complete" || account.stale !== false) return false;
+  const checkedAt = Date.parse(account.lastSuccessfulCheckAt || "");
+  const attemptedAt = Date.parse(account.lastAttemptAt || "");
+  return Number.isFinite(checkedAt) && Number.isFinite(attemptedAt) && attemptedAt < activatedAt;
+}
+
+function ratioOrSeeds(eligible, passes) {
+  const passed = eligible.filter(passes);
   const ratioMet = passed.length * 5 >= eligible.length * 4;
   const seeds = eligible.filter(account => SEED_USERNAMES.has(normalizeUsername(account.username)));
-  const seedMet = seeds.length > 0 && seeds.every(account => checkedAfterActivation(account, activatedAt));
-  return { passed: passed.length, eligible: eligible.length, ratioMet, seedMet, met: ratioMet || seedMet };
+  const seedMet = seeds.length > 0 && seeds.every(passes);
+  return { passed: passed.length, eligible: eligible.length, ratioMet, seedMet, met: eligible.length > 0 && (ratioMet || seedMet) };
+}
+
+function scheduleTimes(snapshot) {
+  const schedule = snapshot?.schedule;
+  if (!schedule || typeof schedule !== "object") return null;
+  return {
+    generated: Date.parse(snapshot.generatedAt || ""), processStarted: Date.parse(schedule.processStartedAt || ""),
+    lastStarted: Date.parse(schedule.lastStartedAt || ""), lastFinished: Date.parse(schedule.lastFinishedAt || ""),
+    nextStart: Date.parse(schedule.nextStartAt || ""), interval: Number(schedule.intervalMs), lastStatus: schedule.lastStatus,
+  };
+}
+
+// The worker keeps its start-to-start schedule across restarts (PM #100), so right after a deploy it may wait
+// for the next scheduled round instead of reading at once. Like a rate-limit cooldown, that wait passes only when
+// the restarted worker has recorded it (process started after activation, last round started by an earlier process,
+// next start in the future and within one interval) and 80% of eligible authors (or every seed author) hold a
+// fresh check. Session, configuration and process failures were already handled as fatal before this point.
+function scheduledWait(snapshot, eligible, activatedAt) {
+  const times = scheduleTimes(snapshot);
+  if (!times || !(times.interval > 0) || ![times.generated, times.processStarted, times.lastStarted, times.nextStart].every(Number.isFinite)) return null;
+  if (times.processStarted < activatedAt || times.lastStarted >= times.processStarted) return null;
+  if (times.nextStart <= times.generated || times.nextStart - times.generated > times.interval + 60_000) return null;
+  const fresh = ratioOrSeeds(eligible, account => account.stale === false && ["complete", "connecting"].includes(account.status)
+    && Number.isFinite(Date.parse(account.lastSuccessfulCheckAt || "")));
+  return { ...fresh, nextStartAt: snapshot.schedule.nextStartAt };
+}
+
+function postActivationRoundFinished(snapshot, activatedAt) {
+  const times = scheduleTimes(snapshot);
+  return Boolean(times && times.lastStarted >= activatedAt && times.lastFinished >= times.lastStarted && times.lastStatus === "live");
+}
+
+function samplePassed(eligible, activatedAt) {
+  return ratioOrSeeds(eligible, account => checkedAfterActivation(account, activatedAt));
 }
 
 export function evaluateOwnedReaderReadiness(snapshot, startedAt) {
@@ -124,7 +167,12 @@ export function evaluateOwnedReaderReadiness(snapshot, startedAt) {
     return outcome(true, false, assigned.every(isUnavailable) ? "account_unavailable" : "structural_isolated", warnings);
   }
 
-  const sample = samplePassed(eligible, Date.parse(startedAt));
+  const activatedAt = Date.parse(startedAt);
+  const sampled = eligible.filter(account => !deferredQuiet(account, activatedAt));
+  const sample = samplePassed(sampled, activatedAt);
   if (sample.met) return outcome(true, false, "authors_checked", warnings);
+  if (!sampled.length && postActivationRoundFinished(snapshot, activatedAt)) return outcome(true, false, "quiet_authors_not_due", warnings);
+  const wait = scheduledWait(snapshot, eligible, activatedAt);
+  if (wait?.met) return outcome(true, false, "scheduled_wait", [...warnings, `next_round:${wait.nextStartAt}`, `fresh:${wait.passed}/${wait.eligible}`]);
   return outcome(false, false, "waiting_for_first_checks", [...warnings, `sample:${sample.passed}/${sample.eligible}`]);
 }

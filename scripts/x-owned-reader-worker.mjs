@@ -9,6 +9,8 @@ import { safeXOwnedReason } from "../src/lib/x-owned-reader-state.ts";
 import { getXPipelineConfiguredAccounts } from "../src/lib/x-pipeline-accounts.ts";
 import { loadRuntimeConfig } from "../src/lib/runtime-config.ts";
 import { backfillMissingXTranslations } from "../src/lib/x-translation-backfill.ts";
+import { getXPipelineDb } from "../src/lib/x-pipeline-store.ts";
+import { recordXOwnedReaderNextStart, recordXOwnedReaderRoundEnd, recordXOwnedReaderRoundStart, restoreXOwnedReaderSchedule } from "../src/lib/x-owned-reader-schedule.ts";
 
 function log(event,data={}) { console.log(JSON.stringify({at:new Date().toISOString(),event,...data})); }
 async function loadEnvFile(path) {
@@ -23,8 +25,10 @@ async function loadEnvFile(path) {
   } catch { /* A service may supply its environment without local env files. */ }
 }
 
-export function createXOwnedReaderScheduler({intervalMs=300000,now=Date.now,runCycle,cooldownJitterMs=1000}) {
-  let lastStartedAt=null;let inFlight=false;let cooldownUntil=null;
+// lastStartedAt: the previous round's start restored after a restart (PM #100); null runs at once.
+// onStart/onFinish persist the schedule; they must not throw.
+export function createXOwnedReaderScheduler({intervalMs=300000,now=Date.now,runCycle,cooldownJitterMs=1000,lastStartedAt:restoredStartedAt=null,onStart,onFinish}) {
+  let lastStartedAt=restoredStartedAt;let inFlight=false;let cooldownUntil=null;
   const jitter=Math.max(0,cooldownJitterMs);
   const nextStartAt=()=>{
     if(lastStartedAt===null) return null;
@@ -44,13 +48,15 @@ export function createXOwnedReaderScheduler({intervalMs=300000,now=Date.now,runC
       if(inFlight)return {status:"skipped",reason:"in_progress"};
       const startAt=nextStartAt();
       if(startAt!==null && now()<startAt) return {status:"skipped",reason:waitReason()==="waiting_cooldown" ? "waiting_cooldown" : "not_due"};
-      inFlight=true;lastStartedAt=now();
+      inFlight=true;lastStartedAt=now();onStart?.(lastStartedAt);
+      let status="error";
       try {
         const result=await runCycle();
         const retry=result?.status==="paused" && result.nextRetryAt ? Date.parse(result.nextRetryAt) : Number.NaN;
         cooldownUntil=Number.isFinite(retry) ? retry+jitter : null;
+        status=typeof result?.status==="string" ? result.status : null;
         return result;
-      } finally {inFlight=false;}
+      } finally {inFlight=false;onFinish?.(now(),status);}
     },
   };
 }
@@ -87,7 +93,18 @@ async function main() {
     const summary=await runXOwnedReaderDoctor(config);console.log(JSON.stringify(summary));if(!summary.ok)process.exitCode=1;return;
   }
   const once=process.argv.includes("--once");let translationInFlight=false;
-  const scheduler=createXOwnedReaderScheduler({intervalMs:config.intervalMs,runCycle:async()=>{
+  // PM #100: only the long-running service keeps a saved schedule; --once and a disabled reader run at once as before.
+  const daemon=!once && config.enabled;
+  let scheduleDb=null;let restored=null;
+  const persist=(write)=>{if(!scheduleDb)return;try {write(scheduleDb);} catch {log("x_owned_reader_schedule_write_failed",{reason:"schedule_write_failed"});}};
+  if(daemon) {
+    try {
+      scheduleDb=getXPipelineDb();restored=restoreXOwnedReaderSchedule(scheduleDb,Date.now());
+      log("x_owned_reader_schedule_restored",{source:restored.source,lastStartedAt:restored.lastStartedAt===null ? null : new Date(restored.lastStartedAt).toISOString(),interruptedAt:restored.interruptedAt});
+    } catch {log("x_owned_reader_schedule_restore_failed",{reason:"schedule_unavailable"});}
+  }
+  const scheduler=createXOwnedReaderScheduler({intervalMs:config.intervalMs,lastStartedAt:restored?.lastStartedAt ?? null,
+    onStart:startedMs=>persist(db=>recordXOwnedReaderRoundStart(db,startedMs)),onFinish:(endedMs,status)=>persist(db=>recordXOwnedReaderRoundEnd(db,endedMs,status)),runCycle:async()=>{
     const accounts=getXPipelineConfiguredAccounts(await loadRuntimeConfig());
     const result=await runXOwnedReaderCycle({accounts,config,...(config.mutualBackup ? {notify:mutualBackupNotify} : {})});
     log("x_owned_reader_cycle",result);
@@ -97,11 +114,11 @@ async function main() {
     }
     return result;
   }});
-  const result=await scheduler.run();
-  if(once || !config.enabled) {if(result.status==="error")process.exitCode=1;return;}
+  if(!daemon) {const result=await scheduler.run();if(result.status==="error")process.exitCode=1;return;}
   const schedule=()=>{
     const delayMs=scheduler.delayUntilNextStart();
     const reason=scheduler.waitReason();
+    persist(db=>recordXOwnedReaderNextStart(db,Date.now()+delayMs));
     if(reason!=="due") log("x_owned_reader_schedule",{delayMs,reason});
     setTimeout(()=>{void scheduler.run().then(result=>{if(result?.status==="skipped") log("x_owned_reader_cycle",{status:result.status,reason:result.reason});}).catch(()=>log("x_owned_reader_worker_failed",{reason:"bridge_failed"})).finally(schedule);},delayMs);
   };

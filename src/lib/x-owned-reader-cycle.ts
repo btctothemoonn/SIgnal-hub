@@ -11,9 +11,8 @@ import { get985FailoverStatus, select985FailoverAccounts } from './x-985-failove
 import { bothStopped, decideHkCoversLa, laCoverLookbackFrom, notices, readHkEvidence, recordHkRound, sendNotice, XMB, type HkCoversLa, type HkEvidence, type HkRoundResult, type Notify } from './x-mutual-backup.ts';
 
 let inFlight=false;
-// The first round after a process start checks every author so deploy readiness
-// sees fresh checks for the whole sample; later rounds defer quiet authors.
-let fullRoundCompleted=false;
+// PM #100: activity tiers apply from the first round of a process. Tiers come from SQLite (posts and last
+// successful checks), so a restart keeps them; deploy readiness leaves deferred quiet authors out of its sample.
 type BridgeRunner=(task:XOwnedReaderTask,config:XOwnedReaderConfig,onEvent:(event:XOwnedReaderEvent)=>unknown|Promise<unknown>)=>Promise<void>;
 type CycleOptions={accounts:readonly (string|{username:string})[];config:XOwnedReaderConfig;db?:DatabaseSync;nowMs?:number;clock?:()=>number;bridgeRunner?:BridgeRunner;auditEvidenceProvider?:()=>Promise<X985AuditEvidence>;notify?:Notify};
 type LaCoverCounts={laCoverActive:boolean;laCoverAttempted:number;laCoverCompleted:number;laCoverIncomplete:number};
@@ -65,8 +64,8 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     result.deferredUnavailable=owned.length-available.length;
     const rounds=new Map(owned.map(name=>{const key=normalizeXOwnedUsername(name);return [key,config.activityTiers ? xOwnedReaderCheckRounds(key,db,nowMs,mutual) : 1] as const;}));
     const dueFlags=available.map(name=>{const key=normalizeXOwnedUsername(name);const state=getXOwnedReaderAccountState(key,db);return {name,key,rounds:rounds.get(key) ?? 1,due:isXOwnedReaderCheckDue(state,rounds.get(key) ?? 1,config.intervalMs,nowMs),checkedMs:Date.parse(state?.lastSuccessfulCheckAt || "")};});
-    const early=fullRoundCompleted ? xOwnedReaderSpreadQuietChecks(dueFlags,config.intervalMs,nowMs) : new Set<string>();
-    const due=fullRoundCompleted ? dueFlags.filter(item=>item.due || early.has(item.key)).map(item=>item.name) : available;
+    const early=xOwnedReaderSpreadQuietChecks(dueFlags,config.intervalMs,nowMs);
+    const due=dueFlags.filter(item=>item.due || early.has(item.key)).map(item=>item.name);
     result.deferredQuiet=available.length-due.length;
     let laCoverDue:string[]=[];
     if(mutual) {
@@ -233,7 +232,6 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     if(!cycleComplete) throw new Error("bridge_missing_completion");
     if(pending.size && !globalPaused) {result.incomplete+=pending.size;if(result.status!=="error")result.status="incomplete";result.reason ||= "account_missing_completion";}
     if(result.incomplete && result.status==="live")result.status="incomplete";
-    if(result.status==="live" && !result.deferredQuiet && result.attempted>0 && result.completed+result.unavailable===result.attempted)fullRoundCompleted=true;
     const softMs=xOwnedReaderSoftCooldownMs(config);
     if(softMs && !globalPaused && (result.status==="live" || result.status==="incomplete") && typeof result.requests==="number" && result.requests>=config.maxRequests*X_OWNED_SOFT_COOLDOWN_REQUEST_RATIO) {
       const endMs=Math.max(nowMs,clock());

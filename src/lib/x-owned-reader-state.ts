@@ -7,6 +7,7 @@ import { xOwnedReaderCheckRounds, xOwnedReaderStaleAfterForRounds } from "./x-ow
 import { get985FailoverStatus } from './x-985-failover.ts';
 import { readHkCoversLa } from './x-mutual-backup.ts';
 import { isUnavailableReason, safeXOwnedReason, type UnavailableReason } from "./x-owned-reader-reasons.ts";
+import { readXOwnedReaderSchedule } from "./x-owned-reader-schedule.ts";
 export { isUnavailableReason, safeXOwnedReason, X_OWNED_SAFE_REASONS } from "./x-owned-reader-reasons.ts";
 
 type Row = Record<string, unknown>;
@@ -249,6 +250,11 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
   const mutual=config.mutualBackup && config.enabled;
   const laCover=mutual ? readHkCoversLa(db,config.laNode) : null;
   const laCoverSet=new Set(laCover?.authors ?? []);
+  // PM #100: a restart that cut a round off waits for the saved schedule instead of re-running it. Until the next
+  // round finishes (at most two intervals), authors the cut-off round missed get one interval of slack, like a cooldown.
+  const schedule=readXOwnedReaderSchedule(db);
+  const interruptedMs=Date.parse(schedule?.interruptedAt || "");
+  const restartWait=Number.isFinite(interruptedMs) && !(Date.parse(schedule?.lastFinishedAt || "")>=interruptedMs) && nowMs<interruptedMs+2*config.intervalMs;
   const accounts=usernames.flatMap((username) => {
     const key=normalizeXOwnedUsername(username); if (!key || seen.has(key)) return []; seen.add(key);
     const route=owned.has(key) ? "owned-reader" : "monitor985";
@@ -268,7 +274,7 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
     const baseStale=route === "owned-reader" && !unavailable && freshnessAgeMs>staleAfterMs;
     const rateLimitPause=Boolean(pauseActive && pause && X_OWNED_RATE_LIMIT_LIKE_REASONS.has(pause.reason));
     const cooling=route === "owned-reader" && !unavailable && rateLimitPause && checkAgeMs !== null;
-    const stale=baseStale && (!cooling || freshnessAgeMs>staleAfterMs+config.intervalMs);
+    const stale=baseStale && (!(cooling || (restartWait && checkAgeMs !== null)) || freshnessAgeMs>staleAfterMs+config.intervalMs);
     const structuralIncomplete=route === "owned-reader" && isStructuralOwnedFailure(state);
     const structuralIsolated=Boolean(structuralIncomplete && shouldIsolateOwnedReaderAccount(state, config, nowMs));
     const paused=route === "owned-reader" && (!config.enabled || (pauseActive && !(unavailable && rateLimitPause)));
@@ -281,5 +287,5 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
       unavailableReason:state?.unavailableReason ?? null, unavailableSinceAt:state?.unavailableSinceAt ?? null,
       temporaryCollector:route==='monitor985' && (failover.active || laCoverSet.has(key)) ? 'owned-reader' : null,routeReason:routeReason(key,route==='owned-reader',db),audit:get985AuditSnapshot(key,db),...evidence,checkRounds,bootstrapFromAt:state?.bootstrapFromAt || null,pendingThroughAt:state?.pendingThroughAt || null,coveredThroughAt:state?.coveredThroughAt || null,historyGapFromAt:state?.historyGapFromAt ?? null,historyGapThroughAt:state?.historyGapThroughAt ?? null,lastAttemptAt:state?.lastAttemptAt || null,lastSuccessfulCheckAt:state?.lastSuccessfulCheckAt || null,lastIngestedAt,checkAgeMs,stale,cooling,structuralIncomplete,structuralIsolated,status:paused ? "paused" : invalidTimestamp ? "error" : state?.status || (route === "owned-reader" ? "starting" : "primary"),reason:paused ? config.enabled ? pause?.reason || "session_cooldown" : "disabled" : invalidTimestamp ? "invalid_check_timestamp" : state?.reason || (route === "owned-reader" ? "never_checked" : null),nextRetryAt:pauseActive && !unavailable ? pause?.nextRetryAt || null : state?.nextRetryAt || null,lastIncompleteReason:state?.lastIncompleteReason ?? null,incompleteCount:state?.incompleteCount || 0,coverageKind:state?.coverageKind || null,replyCoverageComplete:state?.replyCoverageComplete ?? null,replyReason:state?.replyReason || null,subscriberContentExcluded:state?.subscriberContentExcluded || 0,subscriberExcludedTweetIds:state?.subscriberExcludedTweetIds || []}];
   });
-  return {generatedAt:new Date(nowMs).toISOString(),enabled:config.enabled,trial:true,failover,...(mutual ? {laCover:laCover ? {active:true,since:laCover.since,reason:laCover.reason,authors:laCover.authors} : {active:false}} : {}),counts:{total:accounts.length,monitor985:accounts.filter(a=>a.route === "monitor985").length,ownedReader:accounts.filter(a=>a.route === "owned-reader").length,unavailable:accounts.filter(a=>a.route === "owned-reader" && a.unavailable).length,covered:accounts.filter(a=>!a.unavailable && a.evidence === "covered").length,unmonitored:accounts.filter(a=>a.evidence === "unmonitored").length,unverified:accounts.filter(a=>a.evidence === "unverified").length,stale:accounts.filter(a=>a.stale).length,cooling:accounts.filter(a=>a.cooling).length,incomplete:accounts.filter(a=>a.route === "owned-reader" && a.status === "incomplete" && !a.structuralIncomplete).length,structuralIncomplete:accounts.filter(a=>a.structuralIncomplete).length,paused:accounts.filter(a=>a.route === "owned-reader" && a.status === "paused").length,replyIncomplete:accounts.filter(a=>a.route === "owned-reader" && !a.unavailable && a.replyCoverageComplete===false).length},accounts};
+  return {generatedAt:new Date(nowMs).toISOString(),enabled:config.enabled,trial:true,failover,schedule:schedule ? {...schedule,intervalMs:config.intervalMs} : null,...(mutual ? {laCover:laCover ? {active:true,since:laCover.since,reason:laCover.reason,authors:laCover.authors} : {active:false}} : {}),counts:{total:accounts.length,monitor985:accounts.filter(a=>a.route === "monitor985").length,ownedReader:accounts.filter(a=>a.route === "owned-reader").length,unavailable:accounts.filter(a=>a.route === "owned-reader" && a.unavailable).length,covered:accounts.filter(a=>!a.unavailable && a.evidence === "covered").length,unmonitored:accounts.filter(a=>a.evidence === "unmonitored").length,unverified:accounts.filter(a=>a.evidence === "unverified").length,stale:accounts.filter(a=>a.stale).length,cooling:accounts.filter(a=>a.cooling).length,incomplete:accounts.filter(a=>a.route === "owned-reader" && a.status === "incomplete" && !a.structuralIncomplete).length,structuralIncomplete:accounts.filter(a=>a.structuralIncomplete).length,paused:accounts.filter(a=>a.route === "owned-reader" && a.status === "paused").length,replyIncomplete:accounts.filter(a=>a.route === "owned-reader" && !a.unavailable && a.replyCoverageComplete===false).length},accounts};
 }
