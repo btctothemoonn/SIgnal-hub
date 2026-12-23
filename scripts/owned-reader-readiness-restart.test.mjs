@@ -9,7 +9,7 @@ const INTERVAL = 16 * MIN;
 // Authors are not seed authors, so only the 80% rule applies.
 const author = (name, overrides = {}) => ({ username: name, route: "owned-reader", status: "complete", stale: false, checkRounds: 1, lastAttemptAt: at(-2 * MIN), lastSuccessfulCheckAt: at(-MIN), ...overrides });
 const authors = (count, overrides = {}) => Array.from({ length: count }, (_, index) => author(`restart_author_${index}`, overrides));
-const waitSchedule = (overrides = {}) => ({ processStartedAt: at(5_000), lastStartedAt: at(-2 * MIN), lastFinishedAt: at(-MIN), lastStatus: "live", nextStartAt: at(14 * MIN), interruptedAt: null, intervalMs: INTERVAL, ...overrides });
+const waitSchedule = (overrides = {}) => ({ processStartedAt: at(5_000), lastStartedAt: at(-2 * MIN), lastFinishedAt: at(-MIN), lastStatus: "live", lastKind: "ok", nextStartAt: at(14 * MIN), interruptedAt: null, intervalMs: INTERVAL, ...overrides });
 const evaluate = (accounts, schedule, generatedOffset = 30_000) => evaluateOwnedReaderReadiness({ enabled: true, trial: true, generatedAt: at(generatedOffset), accounts, ...(schedule === undefined ? {} : { schedule }) }, at(0));
 
 // 1. The restarted worker waits for its saved schedule and the earlier checks are fresh: ready, with a warning.

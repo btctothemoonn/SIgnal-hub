@@ -95,12 +95,16 @@ function deferredQuiet(account, activatedAt) {
   return Number.isFinite(checkedAt) && Number.isFinite(attemptedAt) && attemptedAt < activatedAt;
 }
 
-function ratioOrSeeds(eligible, passes) {
+// allowSeeds: the seed rule may stand in for 80% only when every eligible seed author is in this sample.
+function ratioOrSeeds(eligible, passes, allowSeeds = true) {
   const passed = eligible.filter(passes);
   const ratioMet = passed.length * 5 >= eligible.length * 4;
-  const seeds = eligible.filter(account => SEED_USERNAMES.has(normalizeUsername(account.username)));
-  const seedMet = seeds.length > 0 && seeds.every(passes);
+  const seeds = eligible.filter(isSeed);
+  const seedMet = allowSeeds && seeds.length > 0 && seeds.every(passes);
   return { passed: passed.length, eligible: eligible.length, ratioMet, seedMet, met: eligible.length > 0 && (ratioMet || seedMet) };
+}
+function isSeed(account) {
+  return SEED_USERNAMES.has(normalizeUsername(account.username));
 }
 
 function scheduleTimes(snapshot) {
@@ -110,21 +114,26 @@ function scheduleTimes(snapshot) {
     generated: Date.parse(snapshot.generatedAt || ""), processStarted: Date.parse(schedule.processStartedAt || ""),
     lastStarted: Date.parse(schedule.lastStartedAt || ""), lastFinished: Date.parse(schedule.lastFinishedAt || ""),
     nextStart: Date.parse(schedule.nextStartAt || ""), interval: Number(schedule.intervalMs), lastStatus: schedule.lastStatus,
+    lastKind: schedule.lastKind,
   };
 }
 
 // The worker keeps its start-to-start schedule across restarts (PM #100), so right after a deploy it may wait
 // for the next scheduled round instead of reading at once. Like a rate-limit cooldown, that wait passes only when
 // the restarted worker has recorded it (process started after activation, last round started by an earlier process,
-// next start in the future and within one interval) and 80% of eligible authors (or every seed author) hold a
-// fresh check. Session, configuration and process failures were already handled as fatal before this point.
+// next start in the future and within one interval), the last finished round succeeded ("ok" as PM #98 counts it),
+// no author is left incomplete by a process failure, and at least 80% of eligible authors hold a fresh check that
+// does not lean on the restart slack (no seed shortcut here). Session, configuration and process-down failures
+// were already handled as fatal before this point.
 function scheduledWait(snapshot, eligible, activatedAt) {
   const times = scheduleTimes(snapshot);
   if (!times || !(times.interval > 0) || ![times.generated, times.processStarted, times.lastStarted, times.nextStart].every(Number.isFinite)) return null;
   if (times.processStarted < activatedAt || times.lastStarted >= times.processStarted) return null;
   if (times.nextStart <= times.generated || times.nextStart - times.generated > times.interval + 60_000) return null;
-  const fresh = ratioOrSeeds(eligible, account => account.stale === false && ["complete", "connecting"].includes(account.status)
-    && Number.isFinite(Date.parse(account.lastSuccessfulCheckAt || "")));
+  if (times.lastKind !== "ok") return null;
+  if (eligible.some(account => ["incomplete", "error", "failed"].includes(account.status) && PROCESS_REASONS.has(account.reason))) return null;
+  const fresh = ratioOrSeeds(eligible, account => account.stale === false && account.restartGrace !== true
+    && ["complete", "connecting"].includes(account.status) && Number.isFinite(Date.parse(account.lastSuccessfulCheckAt || "")), false);
   return { ...fresh, nextStartAt: snapshot.schedule.nextStartAt };
 }
 
@@ -133,8 +142,8 @@ function postActivationRoundFinished(snapshot, activatedAt) {
   return Boolean(times && times.lastStarted >= activatedAt && times.lastFinished >= times.lastStarted && times.lastStatus === "live");
 }
 
-function samplePassed(eligible, activatedAt) {
-  return ratioOrSeeds(eligible, account => checkedAfterActivation(account, activatedAt));
+function samplePassed(eligible, activatedAt, allowSeeds) {
+  return ratioOrSeeds(eligible, account => checkedAfterActivation(account, activatedAt), allowSeeds);
 }
 
 export function evaluateOwnedReaderReadiness(snapshot, startedAt) {
@@ -169,7 +178,8 @@ export function evaluateOwnedReaderReadiness(snapshot, startedAt) {
 
   const activatedAt = Date.parse(startedAt);
   const sampled = eligible.filter(account => !deferredQuiet(account, activatedAt));
-  const sample = samplePassed(sampled, activatedAt);
+  // When tiers defer a seed author, the seed rule no longer covers the whole seed set: require 80% instead.
+  const sample = samplePassed(sampled, activatedAt, eligible.filter(isSeed).every(account => sampled.includes(account)));
   if (sample.met) return outcome(true, false, "authors_checked", warnings);
   if (!sampled.length && postActivationRoundFinished(snapshot, activatedAt)) return outcome(true, false, "quiet_authors_not_due", warnings);
   const wait = scheduledWait(snapshot, eligible, activatedAt);

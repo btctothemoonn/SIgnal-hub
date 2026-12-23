@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url";
 import { getXOwnedReaderConfig } from "../src/lib/x-owned-reader-config.ts";
 import { runXOwnedReaderCycle } from "../src/lib/x-owned-reader-cycle.ts";
 import { runOwnedReaderBridge } from "../src/lib/x-owned-reader-protocol.ts";
-import { safeXOwnedReason } from "../src/lib/x-owned-reader-state.ts";
+import { getXOwnedReaderPause, readOwnedReaderCooldown, safeXOwnedReason } from "../src/lib/x-owned-reader-state.ts";
+import { classifyHkRound } from "../src/lib/x-mutual-backup.ts";
 import { getXPipelineConfiguredAccounts } from "../src/lib/x-pipeline-accounts.ts";
 import { loadRuntimeConfig } from "../src/lib/runtime-config.ts";
 import { backfillMissingXTranslations } from "../src/lib/x-translation-backfill.ts";
@@ -26,7 +27,7 @@ async function loadEnvFile(path) {
 }
 
 // lastStartedAt: the previous round's start restored after a restart (PM #100); null runs at once.
-// onStart/onFinish persist the schedule; they must not throw.
+// runCycle receives the round's start time. onStart/onFinish persist the schedule; they must not throw.
 export function createXOwnedReaderScheduler({intervalMs=300000,now=Date.now,runCycle,cooldownJitterMs=1000,lastStartedAt:restoredStartedAt=null,onStart,onFinish}) {
   let lastStartedAt=restoredStartedAt;let inFlight=false;let cooldownUntil=null;
   const jitter=Math.max(0,cooldownJitterMs);
@@ -49,14 +50,14 @@ export function createXOwnedReaderScheduler({intervalMs=300000,now=Date.now,runC
       const startAt=nextStartAt();
       if(startAt!==null && now()<startAt) return {status:"skipped",reason:waitReason()==="waiting_cooldown" ? "waiting_cooldown" : "not_due"};
       inFlight=true;lastStartedAt=now();onStart?.(lastStartedAt);
-      let status="error";
+      let finished=null;
       try {
-        const result=await runCycle();
+        const result=await runCycle(lastStartedAt);
         const retry=result?.status==="paused" && result.nextRetryAt ? Date.parse(result.nextRetryAt) : Number.NaN;
         cooldownUntil=Number.isFinite(retry) ? retry+jitter : null;
-        status=typeof result?.status==="string" ? result.status : null;
+        finished=result ?? null;
         return result;
-      } finally {inFlight=false;onFinish?.(now(),status);}
+      } finally {inFlight=false;onFinish?.(now(),finished);}
     },
   };
 }
@@ -99,14 +100,20 @@ async function main() {
   const persist=(write)=>{if(!scheduleDb)return;try {write(scheduleDb);} catch {log("x_owned_reader_schedule_write_failed",{reason:"schedule_write_failed"});}};
   if(daemon) {
     try {
-      scheduleDb=getXPipelineDb();restored=restoreXOwnedReaderSchedule(scheduleDb,Date.now());
-      log("x_owned_reader_schedule_restored",{source:restored.source,lastStartedAt:restored.lastStartedAt===null ? null : new Date(restored.lastStartedAt).toISOString(),interruptedAt:restored.interruptedAt});
+      scheduleDb=getXPipelineDb();restored=restoreXOwnedReaderSchedule(scheduleDb,Date.now(),config.intervalMs);
+      // An indefinite stop (403, login challenge) is reported by a round that returns before any request, so run it
+      // at once as before: PM #98 then asks LA to take over without waiting for the schedule.
+      const pause=getXOwnedReaderPause(scheduleDb);const cooldown=config.cooldownFilePath ? readOwnedReaderCooldown(config.cooldownFilePath) : null;
+      const stopped=Boolean((pause && !pause.nextRetryAt) || (cooldown && !cooldown.nextRetryAt));
+      log("x_owned_reader_schedule_restored",{source:restored.source,lastStartedAt:restored.lastStartedAt===null ? null : new Date(restored.lastStartedAt).toISOString(),interruptedAt:restored.interruptedAt,stopped});
+      if(stopped) restored={...restored,lastStartedAt:null};
     } catch {log("x_owned_reader_schedule_restore_failed",{reason:"schedule_unavailable"});}
   }
   const scheduler=createXOwnedReaderScheduler({intervalMs:config.intervalMs,lastStartedAt:restored?.lastStartedAt ?? null,
-    onStart:startedMs=>persist(db=>recordXOwnedReaderRoundStart(db,startedMs)),onFinish:(endedMs,status)=>persist(db=>recordXOwnedReaderRoundEnd(db,endedMs,status)),runCycle:async()=>{
+    onStart:startedMs=>persist(db=>recordXOwnedReaderRoundStart(db,startedMs)),onFinish:(endedMs,result)=>persist(db=>recordXOwnedReaderRoundEnd(db,endedMs,result?.status ?? "error",result ? classifyHkRound(result) : "fail")),runCycle:async(startedMs)=>{
     const accounts=getXPipelineConfiguredAccounts(await loadRuntimeConfig());
-    const result=await runXOwnedReaderCycle({accounts,config,...(config.mutualBackup ? {notify:mutualBackupNotify} : {})});
+    // The round's start doubles as each author's attempt time, so a restart reads the same start from both places.
+    const result=await runXOwnedReaderCycle({accounts,config,...(Number.isFinite(startedMs) ? {nowMs:startedMs} : {}),...(config.mutualBackup ? {notify:mutualBackupNotify} : {})});
     log("x_owned_reader_cycle",result);
     if(result.ingested>0 && !translationInFlight) {
       translationInFlight=true;

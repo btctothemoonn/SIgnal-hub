@@ -31,6 +31,8 @@ export const XMB = {
   maxAuthorsPerRound: 40,
   /** 洛杉矶最近查询在这么久以内才算「洛杉矶在线」。 */
   laQueryFreshMs: 95 * 60_000,
+  /** PM #100：重启等待的宽限到「排定的下一轮开始 + 5 分钟」为止（一轮最多 180 秒）。 */
+  restartRoundSlackMs: 5 * 60_000,
 } as const;
 
 type Env = Record<string, string | undefined>;
@@ -127,7 +129,7 @@ export function classifyHkRound(result: HkRoundResult): HkRoundKind | null {
  * 香港自有读者本身（main 的表，开关关闭时也照常更新）留下的证据：最近一次有作者读完的时间、是否无限期停采。
  * 用来发现本表的记录过期（开关关过一段时间、首轮还没记录、启动前已经 403）。
  */
-export type HkEvidence = { lastSuccessMs: number | null; stoppedSince: string | null; stoppedReason: string | null; rateLimited: boolean };
+export type HkEvidence = { lastSuccessMs: number | null; stoppedSince: string | null; stoppedReason: string | null; rateLimited: boolean; restartWaitUntil?: number | null };
 export function readHkEvidence(db: DatabaseSync): HkEvidence {
   const has = (name: string) => !!db.prepare("select 1 from sqlite_master where type='table' and name=?").get(name);
   let lastSuccessMs: number | null = null;
@@ -142,9 +144,30 @@ export function readHkEvidence(db: DatabaseSync): HkEvidence {
     if (c && !c.next_retry_at) { stoppedSince = c.updated_at; stoppedReason = c.reason; }
     else if (c && RL_REASONS.has(c.reason ?? "")) rateLimited = true;
   }
-  return { lastSuccessMs, stoppedSince, stoppedReason, rateLimited };
+  return { lastSuccessMs, stoppedSince, stoppedReason, rateLimited, restartWaitUntil: restartWaitUntil(db, lastSuccessMs, stoppedSince) };
 }
 const NO_EVIDENCE: HkEvidence = { lastSuccessMs: null, stoppedSince: null, stoppedReason: null, rateLimited: false };
+
+/**
+ * PM #100：worker 重启后不重跑被打断的那一轮，而是等到原定的下一轮（香港间隔 30 分钟），上次成功到下一轮跑完可能接近
+ * 60 分钟。只对一次有效的重启等待给宽限，到「排定的下一轮开始 + 5 分钟」为止：被打断时上次成功不到 45 分钟、没有无限期
+ * 停采、下一轮排在被打断那一轮开始后一个间隔内、被打断之后还没有任何一轮跑完。下一轮失败、又被打断（上次成功已超过 45
+ * 分钟）或 worker 到点没跑完，宽限都随之失效。
+ */
+function restartWaitUntil(db: DatabaseSync, lastSuccessMs: number | null, stoppedSince: string | null): number | null {
+  if (stoppedSince || lastSuccessMs === null) return null;
+  if (!db.prepare("select 1 from sqlite_master where type='table' and name='x_owned_reader_schedule'").get()) return null;
+  const columns = new Set(db.prepare("pragma table_info(x_owned_reader_schedule)").all().map(row => String(row.name)));
+  if (!columns.has("interval_ms")) return null;
+  const row = db.prepare("select interrupted_at, last_finished_at, next_start_at, interval_ms from x_owned_reader_schedule where id=1").get() as
+    { interrupted_at: string | null; last_finished_at: string | null; next_start_at: string | null; interval_ms: number | null } | undefined;
+  const interrupted = Date.parse(row?.interrupted_at ?? ""), next = Date.parse(row?.next_start_at ?? ""), interval = Number(row?.interval_ms);
+  if (!Number.isFinite(interrupted) || !Number.isFinite(next) || !(interval > 0)) return null;
+  if (Date.parse(row?.last_finished_at ?? "") >= interrupted) return null;
+  if (interrupted - lastSuccessMs >= XMB.hkNoSuccessMs) return null;
+  if (next <= interrupted || next > interrupted + interval + 60_000) return null;
+  return next + XMB.restartRoundSlackMs;
+}
 
 /**
  * 本表记录是否已过期：香港读者在本表最后一轮之后又成功读了很久（超过一个间隔加 15 分钟），说明这期间没在记录
@@ -154,10 +177,12 @@ function hkRowStale(row: HkSelfState, ev: HkEvidence) {
   return ev.lastSuccessMs !== null && ev.lastSuccessMs > Date.parse(row.lastRoundAt ?? row.armedAt) + row.intervalMs + XMB.workerSilentSlackMs;
 }
 
+const inRestartWait = (ev: HkEvidence | null, nowMs: number) => typeof ev?.restartWaitUntil === "number" && nowMs < ev.restartWaitUntil;
+
 /** 只看 main 的表：无限期停采就需要；最近一次成功超过 45 分钟（限流冷却中再多给一个间隔）也需要。 */
 function needFromEvidence(ev: HkEvidence, nowMs: number, intervalMs: number) {
   if (ev.stoppedSince) return { needed: true, reason: "stopped" as const, since: ev.stoppedSince };
-  if (ev.lastSuccessMs === null) return { needed: false, reason: "none" as const, since: null };
+  if (ev.lastSuccessMs === null || inRestartWait(ev, nowMs)) return { needed: false, reason: "none" as const, since: null };
   const since = ev.lastSuccessMs + XMB.hkNoSuccessMs;
   return nowMs >= since + (ev.rateLimited ? intervalMs : 0) ? { needed: true, reason: "no_success" as const, since: isoAt(since) } : { needed: false, reason: "none" as const, since: null };
 }
@@ -170,6 +195,7 @@ export function evaluateHkNeed(row: HkSelfState | null, nowMs: number, ev: HkEvi
   if (!row) return ev ? needFromEvidence(ev, nowMs, intervalMs) : { needed: false, reason: "none", since: null };
   if (ev && hkRowStale(row, ev)) return needFromEvidence(ev, nowMs, row.intervalMs);
   if (row.need) return { needed: true, reason: row.need.reason, since: row.need.since };
+  if (inRestartWait(ev, nowMs)) return { needed: false, reason: "none", since: null };
   const base = Math.max(Date.parse(row.lastSuccessAt ?? row.armedAt), ev?.lastSuccessMs ?? -Infinity);
   const lastRound = Date.parse(row.lastRoundAt ?? row.armedAt);
   const workerSilent = nowMs - lastRound > row.intervalMs + XMB.workerSilentSlackMs;
@@ -201,7 +227,8 @@ export function recordHkRound(db: DatabaseSync, input: { result: HkRoundResult; 
   let ended: HkNeed | null = null;
   if (kind === "ok") {
     // 本轮开始前是否已经断了 45 分钟（例如 worker 停了一阵）：断过就从这一轮起重新数 2 轮。
-    const before = evaluateHkNeed(row, input.startedMs);
+    // 只带重启等待宽限（PM #100），不带其它证据，其余判断与原来相同。
+    const before = evaluateHkNeed(row, input.startedMs, { ...NO_EVIDENCE, restartWaitUntil: ev.restartWaitUntil ?? null });
     if (!row.need && before.needed) { row.need = { since: before.since!, reason: "no_success" }; started = row.need; row.consecutiveOk = 1; }
     else row.consecutiveOk = row.lastKind === "ok" ? row.consecutiveOk + 1 : 1;
     if (row.need && row.consecutiveOk >= XMB.handbackRounds) { ended = row.need; row.need = null; }
