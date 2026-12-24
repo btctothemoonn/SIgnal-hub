@@ -83,7 +83,7 @@ test("extractSummaryTargetCandidates respects section boundaries, explicit xyz: 
   assert.deepEqual(extractSummaryTargetCandidates("xyz:stx", "stocks"), ["xyz:STX"]);
   assert.deepEqual(extractSummaryTargetCandidates("xyz:NVDA（英伟达）", "stocks"), ["xyz:NVDA"]);
   assert.deepEqual(extractSummaryTargetCandidates("希捷（xyz:STX）", "stocks"), ["xyz:STX"]);
-  assert.deepEqual(extractSummaryTargetCandidates("希捷", "stocks"), ["xyz:STX"]);
+  assert.deepEqual(extractSummaryTargetCandidates("希捷", "stocks"), ["xyz:STX", "xyz:STXX"]);
   assert.deepEqual(extractSummaryTargetCandidates("三星电子（SAMSUNGEM）", "stocks"), ["xyz:SAMSUNGEM"]);
   assert.deepEqual(extractSummaryTargetCandidates("英伟达（NVDA）", "stocks"), ["xyz:NVDA"]);
   assert.deepEqual(extractSummaryTargetCandidates("英伟达（NVIDIA）", "stocks"), ["xyz:NVIDIA", "xyz:NVDA"]);

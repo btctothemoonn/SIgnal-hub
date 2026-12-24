@@ -47,6 +47,18 @@ export const LEVERAGED: Record<string, { base: string; multiple: number }> = {
   // INTC leveraged ETF, folded by the owner's call (2026-12-08); not in the correlation study.
   INTWUSDT: { base: "INTCUSDT", multiple: 2 },
 };
+/**
+ * Leveraged and inverse products on the watchlist that are not folded into a name (no correlation study, or an
+ * index/basket underlying). They stay off the day-change ranking and category tiles, while keeping normal
+ * breakdown/strong and holding-risk evaluation.
+ */
+export const UNFOLDED_LEVERAGED: ReadonlySet<string> = new Set(["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT"]);
+/**
+ * Leveraged and inverse products kept as their own row on the board and day-change ranking instead of folding
+ * into an underlying stock (owner call, 2026-12-24). They do not enter category averages/counts, while keeping
+ * normal breakdown/strong and holding-risk evaluation.
+ */
+export const STANDALONE_LEVERAGED: ReadonlySet<string> = new Set(["ANUUUSDT", "ANDDUSDT"]);
 /** Decaying volatility and rate products: listed for moves, never as breakdowns or strong names. */
 const NO_SIGNAL = new Set(["UVXYUSDT", "TMFUSDT", "TBTUSDT"]);
 

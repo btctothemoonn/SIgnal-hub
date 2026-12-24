@@ -50,21 +50,33 @@ test("a +30% pump that closes 15% off its peak below the prior 3 closes is a bre
   assert.equal(classifyEquity("OKLOUSDT", bars([...pump, 115, 120]), NOW).breakdown.triggerSession, SESSIONS.at(-2).key);
   // A +20% pump, or a close still above the prior lows, is not one.
   assert.equal(classifyEquity("XUSDT", bars([...flat(20), 105, 110, 115, 120, 112, 110, 101]), NOW).breakdown, undefined);
-  // Leveraged and volatility products never are.
+  // Folded leveraged (LEVERAGED) and decaying volatility/rate (NO_SIGNAL) products never produce breakdowns.
   assert.equal(classifyEquity("NVDLUSDT", bars([...pump, 100]), NOW).breakdown, undefined);
   assert.equal(classifyEquity("UVXYUSDT", bars([...pump, 100]), NOW).breakdown, undefined);
+  // Unfolded (NVD, DAMD, RAM, KORU) and standalone (ANUU, ANDD) leveraged products, plus 1x STXX, keep normal breakdown evaluation.
+  for (const sym of ["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT", "ANUUUSDT", "ANDDUSDT", "STXXUSDT"]) {
+    assert.equal(classifyEquity(sym, bars([...pump, 100]), NOW).breakdown?.strong, true, `${sym} must produce strong breakdown`);
+  }
 });
 
 test("+15% over 5 sessions within 3% of the 20-session high is a strong (watch) name", () => {
-  const state = classifyEquity("BEUSDT", bars([...flat(22), 104, 108, 112, 116, 120]), NOW);
+  const strongBars = bars([...flat(22), 104, 108, 112, 116, 120]);
+  const state = classifyEquity("BEUSDT", strongBars, NOW);
   assert.deepEqual(state.strong, { gainPct: 20, high: 120 });
   assert.equal(classifyEquity("BEUSDT", bars([...flat(22), 104, 108, 112, 116, 113]), NOW).strong, undefined, "13% is not enough");
+  assert.equal(classifyEquity("NVDLUSDT", strongBars, NOW).strong, undefined);
+  for (const sym of ["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT", "ANUUUSDT", "ANDDUSDT", "STXXUSDT"]) {
+    assert.deepEqual(classifyEquity(sym, strongBars, NOW).strong, { gainPct: 20, high: 120 }, `${sym} must produce strong state`);
+  }
 });
 
 test("the board lists off-hours moves, the last gap, breakdowns and strong names, folding leveraged products", () => {
   const series = new Map([
     ["MRVLUSDT", bars([...flat(20), 100, 100])],
     ["MVLLUSDT", bars([...flat(20), 50, 50])],
+    ["ANTUSDT", bars([...flat(20), 100, 100])],
+    ["ANUUUSDT", bars([...flat(20), 20, 20])],
+    ["ANDDUSDT", bars([...flat(20), 20, 20])],
     ["CBRSUSDT", bars([...flat(20), 100, 126])],
     ["OKLOUSDT", bars([...flat(20), 110, 120, 130, 140, 130, 125, 115])],
     ["THINUSDT", bars([...flat(20), 100, 100]).map(bar => ({ ...bar, quoteVolume: bar.quoteVolume / 10 }))],
@@ -73,11 +85,14 @@ test("the board lists off-hours moves, the last gap, breakdowns and strong names
   assert.equal(snapshot.lastSession, "2026-12-01");
   const quote = price => ({ price, updatedAt: new Date(NOW).toISOString() });
   const lists = equityBoardLists(snapshot, new Map([
-    ["MRVLUSDT", quote(92)], ["MVLLUSDT", quote(42)], ["CBRSUSDT", quote(127)], ["OKLOUSDT", quote(114)], ["THINUSDT", quote(80)],
+    ["MRVLUSDT", quote(92)], ["MVLLUSDT", quote(42)], ["ANTUSDT", quote(105)], ["ANUUUSDT", quote(22)], ["ANDDUSDT", quote(18)],
+    ["CBRSUSDT", quote(127)], ["OKLOUSDT", quote(114)], ["THINUSDT", quote(80)],
   ]), NOW);
   assert.equal(lists.market.phase, "closed", "before 23/5 trading began (2026-12-06) a weeknight had no session");
-  // MRVL -8% with its 2x product folded in; MVLL itself and the illiquid THIN are not listed.
-  assert.deepEqual(lists.offHours.map(row => [row.symbol, Math.round(row.movePct), row.leveraged.map(l => l.symbol)]), [["MRVLUSDT", -8, ["MVLLUSDT"]]]);
+  // MRVL -8% with its 2x product folded in; ANUU/ANDD stay standalone (not folded into ANT); MVLL and THIN are excluded.
+  assert.deepEqual(lists.offHours.map(row => [row.symbol, Math.round(row.movePct), row.leveraged.map(l => l.symbol)]), [
+    ["ANUUUSDT", 10, []], ["ANDDUSDT", -10, []], ["MRVLUSDT", -8, ["MVLLUSDT"]], ["ANTUSDT", 5, []],
+  ]);
   assert.equal(lists.offHours[0].thin, true, "450k traded since the close is under the 1M thin line");
   // CBRS opened 26% up; OKLO's breakdown session also gapped 8% down (125 -> 115).
   assert.deepEqual(lists.gaps.map(row => [row.symbol, Math.round(row.gapPct), row.live]), [["CBRSUSDT", 26, false], ["OKLOUSDT", -8, false]]);

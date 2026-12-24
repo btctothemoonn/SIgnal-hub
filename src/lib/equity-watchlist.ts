@@ -2,7 +2,9 @@
 // Source: the 2026-12-08 review of the 212 EQUITY contracts (AI chain kept, non-AI removed), the owner's
 // calls on the edge cases, the US top 20 by market cap, and Asian AI contracts shown as 24h markets.
 // Pure and browser-safe. Symbols are tickers without the USDT suffix. See docs/market-equities.md.
-import { LEVERAGED } from "./market-equities.ts";
+import { LEVERAGED, STANDALONE_LEVERAGED, UNFOLDED_LEVERAGED } from "./market-equities.ts";
+
+export { STANDALONE_LEVERAGED, UNFOLDED_LEVERAGED };
 
 export type WatchCategory =
   | "AI 芯片" | "代工设备" | "存储 HBM/DRAM" | "NAND/SSD" | "硬盘" | "网络光模块" | "服务器电力散热"
@@ -24,29 +26,29 @@ export const US_WATCHLIST: Record<WatchCategory, readonly Entry[]> = {
   "存储 HBM/DRAM": [["MU", "美光"], ["SKHY", "SK海力士 ADR"], ["DRAM", "Roundhill 存储 ETF"], ["RAM", "DRAM 2x"], ["PENG", "Penguin Solutions"],
     ["MUU", "美光 2x"], ["SKUU", "海力士 2x"], ["SKDD", "海力士 反向 2x"]],
   "NAND/SSD": [["SNDK", "闪迪"], ["SNXX", "闪迪 2x"]],
-  "硬盘": [["WDC", "西部数据"], ["STX", "希捷"], ["STXX", "希捷相关"]],
+  "硬盘": [["WDC", "西部数据"], ["STX", "希捷"], ["STXX", "希捷"]],
   "网络光模块": [["ANET", "Arista"], ["CRDO", "Credo"], ["COHR", "Coherent"], ["LITE", "Lumentum"], ["ALAB", "Astera Labs"],
-    ["AAOI", "应用光电"], ["CIEN", "Ciena"], ["GLW", "康宁"], ["CSCO", "思科"], ["NOK", "诺基亚"]],
+    ["AAOI", "应用光电"], ["CIEN", "Ciena"], ["GLW", "康宁"], ["CSCO", "思科"], ["NOK", "诺基亚"], ["LYTE", "Roundhill 光通信 ETF"]],
   "服务器电力散热": [["SMCI", "超微"], ["DELL", "戴尔"], ["HPE", "HPE"], ["VRT", "维谛"], ["FLEX", "伟创力"], ["GEV", "GE Vernova"],
     ["ETN", "伊顿"], ["CEG", "Constellation 核电"], ["VST", "Vistra"], ["OKLO", "Oklo"], ["SMR", "NuScale"], ["BE", "Bloom Energy"],
     ["CCJ", "Cameco 铀"], ["FLNC", "Fluence 储能"], ["URNM", "铀矿 ETF"], ["EQT", "EQT 天然气"]],
   "云厂商": [["MSFT", "微软"], ["GOOGL", "谷歌"], ["AMZN", "亚马逊"], ["ORCL", "甲骨文"], ["CRWV", "CoreWeave"], ["NBIS", "Nebius"],
-    ["IREN", "IREN"], ["APLD", "Applied Digital"], ["IBM", "IBM"], ["BABA", "阿里巴巴"], ["HUT", "Hut 8"]],
+    ["IREN", "IREN"], ["APLD", "Applied Digital"], ["IBM", "IBM"], ["BABA", "阿里巴巴"], ["HUT", "Hut 8"], ["SHAZ", "SharonAI"], ["AGPU", "Axe Compute"]],
   "自建算力大客户": [["META", "Meta"], ["TSLA", "特斯拉"], ["TSLL", "特斯拉 2x"], ["AAPL", "苹果"]],
-  "AI 软件": [["ANT", "Anthropic"], ["PLTR", "Palantir"], ["APP", "AppLovin"], ["NOW", "ServiceNow"], ["CRM", "Salesforce"], ["SNOW", "Snowflake"],
+  "AI 软件": [["ANT", "Anthropic"], ["ANUU", "Anthropic 2x"], ["ANDD", "Anthropic 反向 2x"], ["PLTR", "Palantir"], ["APP", "AppLovin"], ["NOW", "ServiceNow"], ["CRM", "Salesforce"], ["SNOW", "Snowflake"],
     ["DDOG", "Datadog"], ["MDB", "MongoDB"], ["PATH", "UiPath"], ["TEM", "Tempus AI"], ["ADBE", "Adobe"], ["NET", "Cloudflare"],
     ["CRWD", "CrowdStrike"], ["PANW", "Palo Alto"], ["ZS", "Zscaler"], ["TEAM", "Atlassian"], ["GTLB", "GitLab"], ["AKAM", "Akamai"], ["ACN", "埃森哲"]],
   "ETF": [["SOXX", "半导体 ETF"], ["SMH", "半导体 ETF"], ["SOXL", "半导体 3x"], ["SOXS", "半导体 反向 3x"], ["NVDL", "英伟达 2x"],
-    ["NVD", "英伟达 反向 2x"], ["AMDL", "AMD 2x"], ["DAMD", "AMD 反向"], ["MVLL", "Marvell 2x"], ["IGV", "软件 ETF"], ["ARTY", "AI ETF"],
-    ["AGPU", "GPU 主题"], ["EWY", "韩国 ETF"], ["KORU", "韩国 3x"], ["EWT", "台湾 ETF"], ["QQQ", "纳指 100"], ["TQQQ", "纳指 3x"], ["SQQQ", "纳指 反向 3x"]],
+    ["NVD", "英伟达 反向 2x"], ["AMDL", "AMD 2x"], ["DAMD", "AMD 反向 2x"], ["MVLL", "Marvell 2x"], ["IGV", "软件 ETF"], ["ARTY", "AI ETF"],
+    ["KSTR", "科创50 ETF"], ["EWY", "韩国 ETF"], ["KORU", "韩国 3x"], ["EWT", "台湾 ETF"], ["QQQ", "纳指 100"], ["TQQQ", "纳指 3x"], ["SQQQ", "纳指 反向 3x"]],
   "市值前 20 非 AI": [["LLY", "礼来"], ["BRKB", "伯克希尔 B"], ["WMT", "沃尔玛"], ["JPM", "摩根大通"], ["V", "Visa"], ["XOM", "埃克森美孚"],
     ["JNJ", "强生"], ["ABBV", "艾伯维"]],
   "加密股": [["MSTR", "Strategy 比特币财库"], ["MSTU", "MSTR 2x"], ["COIN", "Coinbase"], ["MARA", "MARA 矿企"], ["BMNR", "ETH 财库"],
-    ["CRCL", "Circle"], ["HOOD", "Robinhood"]],
+    ["CRCL", "Circle"], ["HOOD", "Robinhood"], ["CYPH", "Cypherpunk ZEC 财库"], ["FWDI", "Forward SOL 财库"], ["SECZ", "Securitize"],
+    ["BNC", "BNB Standard 财库"], ["ZCSH", "灰度 Zcash ETF"], ["USDEX", "StablecoinX ENA 财库"]],
   "航天": [["SPCX", "SpaceX 相关"], ["ASTS", "AST 卫星通信"], ["RKLB", "Rocket Lab"]],
-  "量子": [["IONQ", "IonQ"], ["QNTX", "量子相关"]],
-  "其他": [["SHAZ", "SHAZ"], ["KSTR", "KSTR"], ["BOT", "BOT"], ["CYPH", "CYPH"], ["LYTE", "LYTE"], ["ANDD", "ANDD"], ["ANUU", "ANUU"],
-    ["CRML", "CRML"], ["FWDI", "FWDI"], ["SECZ", "SECZ"], ["BBX", "BBX"], ["BSP", "BSP"], ["BNC", "BNC"], ["ZCSH", "ZCSH"], ["USDEX", "USDEX"], ["WEN", "WEN"]],
+  "量子": [["IONQ", "IonQ"], ["QNTX", "Quantinuum"]],
+  "其他": [["BOT", "RoboStrategy 机器人"], ["CRML", "Critical Metals"], ["BBX", "黑莓"], ["BSP", "Bending Spoons"], ["WEN", "温迪汉堡"]],
 };
 
 /**
@@ -72,12 +74,6 @@ export const ASIA_AI_WATCHLIST: readonly (readonly [ticker: string, name: string
   ["MOONSHOT", "月之暗面", "AI 软件"], ["ZHIPU", "智谱", "AI 软件"], ["MINIMAX", "MiniMax", "AI 软件"],
   ["CSOPSKHYNIX2L", "海力士 2x", "存储 HBM/DRAM"], ["CSOPSAMSUNG2L", "三星 2x", "存储 HBM/DRAM"],
 ];
-/**
- * Leveraged and inverse products on the watchlist that are not folded into a name (no correlation study, or an
- * index/basket underlying). They still list for moves, but stay off the day-change ranking and category tiles.
- */
-export const UNFOLDED_LEVERAGED: ReadonlySet<string> = new Set(["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT"]);
-
 /** Asian leveraged products folded into their stock on the 24h block. */
 export const ASIA_LEVERAGED: Record<string, { base: string; multiple: number }> = {
   CSOPSKHYNIX2LUSDT: { base: "SKHYNIXUSDT", multiple: 2 },

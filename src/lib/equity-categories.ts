@@ -1,6 +1,6 @@
 // The board's 「分类涨跌」 tiles, from the view's movers and Asian rows (all changes from 00:00 SGT). Pure and browser-safe.
-import { LEVERAGED } from "./market-equities.ts";
-import { UNFOLDED_LEVERAGED, WATCH_CATEGORIES, watchInfo, type WatchCategory } from "./equity-watchlist.ts";
+import { LEVERAGED, STANDALONE_LEVERAGED, UNFOLDED_LEVERAGED } from "./market-equities.ts";
+import { WATCH_CATEGORIES, watchInfo, type WatchCategory } from "./equity-watchlist.ts";
 
 type Mover = { symbol: string; price: number; changePct: number | null; sessionVolume: number };
 type AsiaRow = { symbol: string; dayPct: number | null };
@@ -17,17 +17,20 @@ export type CategoryStat = {
 export function categoryStats(movers: readonly Mover[], asia: readonly AsiaRow[]): CategoryStat[] {
   return WATCH_CATEGORIES.flatMap(category => {
     const rows = movers.filter(m => watchInfo(m.symbol).category === category);
+    // Standalone leveraged products stay on the ranking list, but never enter category averages,
+    // up/down counts, or leader/laggard.
+    const statsRows = rows.filter(m => !STANDALONE_LEVERAGED.has(m.symbol));
     // A category shows whenever it has a name, even with no quote yet, so every row stays filterable.
     const inAsia = asia.filter(a => watchInfo(a.symbol).category === category);
     const asiaRows = inAsia.filter(a => a.dayPct !== null);
     if (!rows.length && !inAsia.length) return [];
-    const live = rows.filter(m => m.changePct !== null).sort((a, b) => b.changePct! - a.changePct!);
+    const live = statsRows.filter(m => m.changePct !== null).sort((a, b) => b.changePct! - a.changePct!);
     const weight = live.reduce((sum, m) => sum + m.sessionVolume, 0);
     const changePct = !live.length ? null : weight > 0
       ? live.reduce((sum, m) => sum + m.changePct! * m.sessionVolume, 0) / weight
       : live.reduce((sum, m) => sum + m.changePct!, 0) / live.length;
     return [{
-      category, n: rows.length + inAsia.length, changePct,
+      category, n: statsRows.length + inAsia.length, changePct,
       up: live.filter(m => m.changePct! > 0).length, down: live.filter(m => m.changePct! < 0).length,
       // Only a rising name leads and only a falling one lags.
       leader: live[0] && live[0].changePct! > 0 ? live[0] : null,
