@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { classifyEquity } from "./market-equities.ts";
+import { usSessionsBetween } from "./us-market-calendar.ts";
 import {
   BTC_BENCHMARK,
   EQUITY_BENCHMARK,
@@ -176,6 +178,31 @@ const long = (over = {}) => ({ symbol: "AAAUSDT", side: "LONG", amount: 10, mark
   assert.match(gap.body, /低 5\.6%/);
   assert.equal(HOLDING_RISK_RULES.equityGapDownPct, 4);
   assert.equal(holdingRiskObservations({ positions: [stock], runner: [], equities: [{ ...equities[0], breakdown: undefined, liveOpen30: 175 }], observedAt: at }).length, 0, "a 2.8% gap is not pushed");
+
+  // Unfolded (NVD, DAMD, RAM, KORU) and standalone (ANUU, ANDD) leveraged contracts keep classifyEquity breakdown
+  // evaluation so long holders continue receiving holding breakdown alerts (matching origin/main).
+  const now = Date.UTC(2026, 11, 2, 6, 35);
+  const sessions = usSessionsBetween(now - 50 * 24 * H, now);
+  const closes = [...Array.from({ length: 20 }, () => 100), 110, 120, 130, 140, 130, 125, 100];
+  const recent = sessions.slice(sessions.length - closes.length);
+  const breakdownBars = [];
+  let k = 0;
+  for (let t = recent[0].close - 24 * H; t + H <= now; t += H) {
+    while (k < recent.length && recent[k].close < t + H) k++;
+    const inSession = k < recent.length && t + H > recent[k].open;
+    const close = k < recent.length ? closes[k] : 100;
+    breakdownBars.push({ hourMs: t, close, quoteVolume: k >= recent.length ? 50_000 : inSession ? 500_000 : 0 });
+  }
+  const sixLeveraged = ["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT", "ANUUUSDT", "ANDDUSDT"];
+  const states = sixLeveraged.map(symbol => classifyEquity(symbol, breakdownBars, now));
+  for (const st of states) assert.equal(st?.breakdown?.strong, true, `${st?.symbol} must classify as strong breakdown`);
+  const longPositions = sixLeveraged.map(symbol => position({ symbol, markPrice: 100, favorablePrice: 100 }));
+  const alerts = holdingRiskObservations({ positions: longPositions, runner: [], equities: states, observedAt: new Date(now).toISOString() });
+  for (const symbol of sixLeveraged) {
+    const hit = alerts.find(o => o.id === `risk:equity-breakdown:${symbol}:2026-12-01`);
+    assert.ok(hit, `${symbol} long position must receive holding breakdown alert`);
+    assert.deepEqual([hit.side, hit.important, hit.title], ["LONG", true, "美股：大涨后破位 · 强"]);
+  }
 }
 
 console.log("holding-risk tests passed");

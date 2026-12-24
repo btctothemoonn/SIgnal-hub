@@ -49,13 +49,14 @@ export const LEVERAGED: Record<string, { base: string; multiple: number }> = {
 };
 /**
  * Leveraged and inverse products on the watchlist that are not folded into a name (no correlation study, or an
- * index/basket underlying). They stay off the day-change ranking, category tiles, and breakdown/strong signals.
+ * index/basket underlying). They stay off the day-change ranking and category tiles, while keeping normal
+ * breakdown/strong and holding-risk evaluation.
  */
 export const UNFOLDED_LEVERAGED: ReadonlySet<string> = new Set(["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT"]);
 /**
  * Leveraged and inverse products kept as their own row on the board and day-change ranking instead of folding
- * into an underlying stock (owner call, 2026-12-24). They do not enter category averages/counts and never
- * produce breakdown or strong signals.
+ * into an underlying stock (owner call, 2026-12-24). They do not enter category averages/counts, while keeping
+ * normal breakdown/strong and holding-risk evaluation.
  */
 export const STANDALONE_LEVERAGED: ReadonlySet<string> = new Set(["ANUUUSDT", "ANDDUSDT"]);
 /** Decaying volatility and rate products: listed for moves, never as breakdowns or strong names. */
@@ -132,7 +133,7 @@ export function classifyEquity(symbol: string, bars: readonly EquityBar[], nowMs
     open30: last.open30 ?? null, liveOpen30, sessionVolume: Math.round(last.volume), regularVolume: Math.round(last.regular), offVolume: Math.round(offVolume),
     spark: closes.slice(-R.sparkSessions).map(round),
   };
-  if (NO_SIGNAL.has(symbol) || symbol in LEVERAGED || UNFOLDED_LEVERAGED.has(symbol) || STANDALONE_LEVERAGED.has(symbol)) return state;
+  if (NO_SIGNAL.has(symbol) || symbol in LEVERAGED) return state;
 
   for (let i = Math.max(R.pumpSessions, n - (R.breakdownShowSessions - 1)); i <= n; i++) {
     let peakIdx = i - R.peakSessions;

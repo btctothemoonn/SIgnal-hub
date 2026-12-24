@@ -50,12 +50,13 @@ test("a +30% pump that closes 15% off its peak below the prior 3 closes is a bre
   assert.equal(classifyEquity("OKLOUSDT", bars([...pump, 115, 120]), NOW).breakdown.triggerSession, SESSIONS.at(-2).key);
   // A +20% pump, or a close still above the prior lows, is not one.
   assert.equal(classifyEquity("XUSDT", bars([...flat(20), 105, 110, 115, 120, 112, 110, 101]), NOW).breakdown, undefined);
-  // Leveraged (folded, unfolded, standalone) and volatility products never produce breakdowns.
-  for (const sym of ["NVDLUSDT", "UVXYUSDT", "ANUUUSDT", "ANDDUSDT", "DAMDUSDT", "NVDUSDT"]) {
-    assert.equal(classifyEquity(sym, bars([...pump, 100]), NOW).breakdown, undefined, sym);
+  // Folded leveraged (LEVERAGED) and decaying volatility/rate (NO_SIGNAL) products never produce breakdowns.
+  assert.equal(classifyEquity("NVDLUSDT", bars([...pump, 100]), NOW).breakdown, undefined);
+  assert.equal(classifyEquity("UVXYUSDT", bars([...pump, 100]), NOW).breakdown, undefined);
+  // Unfolded (NVD, DAMD, RAM, KORU) and standalone (ANUU, ANDD) leveraged products, plus 1x STXX, keep normal breakdown evaluation.
+  for (const sym of ["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT", "ANUUUSDT", "ANDDUSDT", "STXXUSDT"]) {
+    assert.equal(classifyEquity(sym, bars([...pump, 100]), NOW).breakdown?.strong, true, `${sym} must produce strong breakdown`);
   }
-  // STXXUSDT tracks 1x Seagate stock on Binance, so it produces normal breakdown signals.
-  assert.equal(classifyEquity("STXXUSDT", bars([...pump, 100]), NOW).breakdown.strong, true);
 });
 
 test("+15% over 5 sessions within 3% of the 20-session high is a strong (watch) name", () => {
@@ -63,10 +64,10 @@ test("+15% over 5 sessions within 3% of the 20-session high is a strong (watch) 
   const state = classifyEquity("BEUSDT", strongBars, NOW);
   assert.deepEqual(state.strong, { gainPct: 20, high: 120 });
   assert.equal(classifyEquity("BEUSDT", bars([...flat(22), 104, 108, 112, 116, 113]), NOW).strong, undefined, "13% is not enough");
-  for (const sym of ["ANUUUSDT", "ANDDUSDT", "DAMDUSDT", "NVDUSDT"]) {
-    assert.equal(classifyEquity(sym, strongBars, NOW).strong, undefined, `${sym} must not produce strong signal`);
+  assert.equal(classifyEquity("NVDLUSDT", strongBars, NOW).strong, undefined);
+  for (const sym of ["NVDUSDT", "DAMDUSDT", "RAMUSDT", "KORUUSDT", "ANUUUSDT", "ANDDUSDT", "STXXUSDT"]) {
+    assert.deepEqual(classifyEquity(sym, strongBars, NOW).strong, { gainPct: 20, high: 120 }, `${sym} must produce strong state`);
   }
-  assert.deepEqual(classifyEquity("STXXUSDT", strongBars, NOW).strong, { gainPct: 20, high: 120 });
 });
 
 test("the board lists off-hours moves, the last gap, breakdowns and strong names, folding leveraged products", () => {

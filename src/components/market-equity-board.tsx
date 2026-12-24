@@ -138,7 +138,7 @@ function duration(ms: number) {
   return hours >= 24 ? `${Math.floor(hours / 24)} 天 ${hours % 24} 小时` : `${hours} 小时 ${minutes} 分`;
 }
 
-function SymbolCell({ symbol, leveraged }: { symbol: string; leveraged: Leveraged }) {
+function SymbolCell({ symbol, leveraged, wrapName = false }: { symbol: string; leveraged: Leveraged; wrapName?: boolean }) {
   const { events, nowMs, holdings } = useContext(CalendarContext);
   const held = holdingsFor(symbol, holdings);
   return (
@@ -148,7 +148,7 @@ function SymbolCell({ symbol, leveraged }: { symbol: string; leveraged: Leverage
       ))}</span> : null}
       <Link href={`/news?symbol=${encodeURIComponent(symbol)}`} prefetch={false} aria-label={`查看 ${base(symbol)} 实时行情`}
         className="block truncate font-extrabold text-foreground hover:text-accent hover:underline">{base(symbol)}</Link>
-      <span data-category-tag className="block truncate text-[10.5px] text-muted">{watchInfo(symbol).name} · {watchInfo(symbol).category}</span>
+      <span data-category-tag className={wrapName ? "block whitespace-normal break-words text-[10.5px] leading-tight text-muted" : "block truncate text-[10.5px] text-muted"}>{watchInfo(symbol).name} · {watchInfo(symbol).category}</span>
       {leveraged.length ? <span className="block truncate text-[10.5px] font-bold text-info">
         {leveraged.map(l => `${base(l.symbol)} ${l.multiple > 0 ? `${l.multiple}x` : `反向 ${-l.multiple}x`}`).join(" · ")}
       </span> : null}
@@ -212,7 +212,7 @@ function GapList({ rows, live, idPrefix = "" }: { rows: GapRow[]; live: boolean;
       {rows.map(row => (
         <li key={row.symbol} id={`${idPrefix}equity-gap-${row.symbol}`} data-symbol={row.symbol}
           className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-x-2 gap-y-0.5 border-t border-line py-2 sm:gap-x-2.5">
-          <SymbolCell symbol={row.symbol} leveraged={row.leveraged} />
+          <SymbolCell symbol={row.symbol} leveraged={row.leveraged} wrapName />
           <span data-gap-price className="shrink-0 text-right">
             <b className="block font-mono text-[12.5px] font-extrabold tabular-nums text-foreground">{price(row.price)}</b>
             <small className="text-[10.5px] text-muted">{row.priceIsLive ? "现价" : "收盘价"}</small>

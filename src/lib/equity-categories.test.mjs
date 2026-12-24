@@ -116,3 +116,36 @@ assert.deepEqual(equityMovers([
   assert.deepEqual(onlyStandalone.map(s => [s.category, s.n, s.changePct, s.up, s.down, s.leader, s.laggard]),
     [["AI 软件", 0, null, 0, 0, null, null]]);
 }
+
+// Reclassified normal contracts count in their new categories' stats.
+{
+  const moved = equityMovers([
+    { symbol: "AGPUUSDT", lastClose: 10, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "SHAZUSDT", lastClose: 20, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "LYTEUSDT", lastClose: 25, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "KSTRUSDT", lastClose: 18, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "ZCSHUSDT", lastClose: 30, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "CYPHUSDT", lastClose: 15, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "FWDIUSDT", lastClose: 12, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "BNCUSDT", lastClose: 14, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "USDEXUSDT", lastClose: 16, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "SECZUSDT", lastClose: 22, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+  ], new Map([
+    ["AGPUUSDT", { price: 10.6, dayPct: 6 }],
+    ["SHAZUSDT", { price: 20.4, dayPct: 2 }],
+    ["LYTEUSDT", { price: 26.25, dayPct: 5 }],
+    ["KSTRUSDT", { price: 18.54, dayPct: 3 }],
+    ["ZCSHUSDT", { price: 31.2, dayPct: 4 }],
+    ["CYPHUSDT", { price: 14.7, dayPct: -2 }],
+    ["FWDIUSDT", { price: 12.24, dayPct: 2 }],
+    ["BNCUSDT", { price: 14.56, dayPct: 4 }],
+    ["USDEXUSDT", { price: 16.32, dayPct: 2 }],
+    ["SECZUSDT", { price: 22.44, dayPct: 2 }],
+  ]));
+  assert.equal(moved.length, 10);
+  const byCat = new Map(categoryStats(moved, []).map(s => [s.category, s]));
+  assert.deepEqual([byCat.get("云厂商").n, byCat.get("云厂商").changePct, byCat.get("云厂商").up, byCat.get("云厂商").down], [2, 4, 2, 0]);
+  assert.deepEqual([byCat.get("网络光模块").n, byCat.get("网络光模块").changePct, byCat.get("网络光模块").up, byCat.get("网络光模块").down], [1, 5, 1, 0]);
+  assert.deepEqual([byCat.get("ETF").n, byCat.get("ETF").changePct, byCat.get("ETF").up, byCat.get("ETF").down], [1, 3, 1, 0]);
+  assert.deepEqual([byCat.get("加密股").n, byCat.get("加密股").changePct, byCat.get("加密股").up, byCat.get("加密股").down], [6, 2, 5, 1]);
+}

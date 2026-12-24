@@ -33,17 +33,27 @@ assert.ok(STANDALONE_LEVERAGED.has("ANUUUSDT") && STANDALONE_LEVERAGED.has("ANDD
 // STXXUSDT tracks 1x Seagate ordinary shares on Binance (Nasdaq: STX), not a leveraged ETF.
 assert.deepEqual(watchInfo("STXXUSDT"), { name: "希捷", category: "硬盘" });
 assert.ok(!("STXXUSDT" in LEVERAGED) && !UNFOLDED_LEVERAGED.has("STXXUSDT") && !STANDALONE_LEVERAGED.has("STXXUSDT"));
-// Verified names keep their original categories.
+// Verified names and owner-approved categories (2026-12-24).
 assert.deepEqual(watchInfo("DAMDUSDT"), { name: "AMD 反向 2x", category: "ETF" });
 assert.ok(UNFOLDED_LEVERAGED.has("DAMDUSDT"));
-assert.deepEqual(watchInfo("AGPUUSDT"), { name: "Axe Compute", category: "ETF" });
 assert.deepEqual(watchInfo("QNTXUSDT"), { name: "Quantinuum", category: "量子" });
-for (const [ticker, expected] of [
-  ["SHAZ", "SharonAI"], ["KSTR", "科创50 ETF"], ["BOT", "RoboStrategy 机器人"], ["CYPH", "Cypherpunk ZEC 财库"],
-  ["LYTE", "Roundhill 光通信 ETF"], ["CRML", "Critical Metals"], ["FWDI", "Forward SOL 财库"], ["SECZ", "Securitize"],
-  ["BBX", "黑莓"], ["BSP", "Bending Spoons"], ["BNC", "BNB Standard 财库"], ["ZCSH", "灰度 Zcash ETF"],
-  ["USDEX", "StablecoinX ENA 财库"], ["WEN", "温迪汉堡"],
-]) assert.deepEqual(watchInfo(`${ticker}USDT`), { name: expected, category: "其他" }, ticker);
+for (const [ticker, name, category] of [
+  ["AGPU", "Axe Compute", "云厂商"],
+  ["SHAZ", "SharonAI", "云厂商"],
+  ["LYTE", "Roundhill 光通信 ETF", "网络光模块"],
+  ["KSTR", "科创50 ETF", "ETF"],
+  ["ZCSH", "灰度 Zcash ETF", "加密股"],
+  ["CYPH", "Cypherpunk ZEC 财库", "加密股"],
+  ["FWDI", "Forward SOL 财库", "加密股"],
+  ["BNC", "BNB Standard 财库", "加密股"],
+  ["USDEX", "StablecoinX ENA 财库", "加密股"],
+  ["SECZ", "Securitize", "加密股"],
+  ["BOT", "RoboStrategy 机器人", "其他"],
+  ["CRML", "Critical Metals", "其他"],
+  ["BBX", "黑莓", "其他"],
+  ["BSP", "Bending Spoons", "其他"],
+  ["WEN", "温迪汉堡", "其他"],
+]) assert.deepEqual(watchInfo(`${ticker}USDT`), { name, category }, ticker);
 
 // The board takes listed names plus holdings; removed names are dropped unless held.
 assert.deepEqual(usWatchSymbols(["NVDAUSDT", "SONYUSDT", "COSTUSDT", "STXXUSDT"], new Set(["COSTUSDT"])), ["NVDAUSDT", "COSTUSDT", "STXXUSDT"]);
