@@ -1,8 +1,9 @@
 // PM #95: standalone BlockPI sampler — success, failure, staleness (fail-closed in the broker), plan expiry.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { handleLeaseCommand, openRpcLeaseDb, readBlockpiSnapshotForBroker } from "../src/lib/rpc-lease-broker.ts";
 import {
@@ -28,6 +29,37 @@ function dirs(t) {
   });
   return { root, home };
 }
+
+for (const viaLink of [false, true]) {
+  test(`CLI reaches the missing-config check via ${viaLink ? "the current release symlink" : "the real path"}`, (t) => {
+    const { root, home } = dirs(t);
+    const repo = dirname(import.meta.dirname);
+    const release = viaLink ? join(home, "signal-hub-current") : repo;
+    if (viaLink) symlinkSync(repo, release, "dir");
+    const result = spawnSync(process.execPath, [join(release, "scripts", "blockpi-sample.mjs"), root], {
+      cwd: release, env: { HOME: home }, encoding: "utf8", timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /^blockpi-sample: no BlockPI BSC URL in env/);
+    assert.deepEqual(readdirSync(root), []);
+  });
+}
+
+test("import stays idle with another entry, missing argv[1] or a nonexistent path", (t) => {
+  const { home } = dirs(t);
+  const url = new URL("./blockpi-sample.mjs", import.meta.url);
+  const code = `await import(${JSON.stringify(url.href)}); console.log("imported");`;
+  for (const args of [[import.meta.filename], [], [join(home, "missing.mjs")]]) {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", code, ...args], {
+      cwd: home, env: { HOME: home }, encoding: "utf8", timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "imported");
+    assert.equal(result.stderr, "");
+  }
+});
 
 function packageAnswer(left = 42_689_240, expireTime = EXPIRES) {
   return {
