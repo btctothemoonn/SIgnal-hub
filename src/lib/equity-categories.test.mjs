@@ -73,5 +73,46 @@ const mover = (symbol, changePct, sessionVolume) => ({ symbol, price: 1, changeP
 
 console.log("ok - equity categories and reference closes");
 
-// Unfolded leveraged products (NVD, KORU…) never enter the movers either.
-assert.deepEqual(equityMovers([{ symbol: "NVDUSDT", lastClose: 10, sessionVolume: 1 }, { symbol: "KORUUSDT", lastClose: 10, sessionVolume: 1 }], new Map()), []);
+// Unfolded leveraged products (NVD, DAMD, KORU…) never enter the movers either.
+assert.deepEqual(equityMovers([
+  { symbol: "NVDUSDT", lastClose: 10, sessionVolume: 1 },
+  { symbol: "DAMDUSDT", lastClose: 10, sessionVolume: 1 },
+  { symbol: "KORUUSDT", lastClose: 10, sessionVolume: 1 },
+], new Map()), []);
+
+// Standalone leveraged products (ANUU, ANDD) DO appear in movers with their own price and day change,
+// but NEVER skew category averages, up/down counts, n, or leader/laggard.
+{
+  const movers = equityMovers([
+    { symbol: "ANTUSDT", lastClose: 100, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "PLTRUSDT", lastClose: 50, sessionVolume: 1_000_000, regularVolume: 1_000_000 },
+    { symbol: "ANUUUSDT", lastClose: 20, sessionVolume: 50_000_000, regularVolume: 50_000_000 },
+    { symbol: "ANDDUSDT", lastClose: 20, sessionVolume: 50_000_000, regularVolume: 50_000_000 },
+    { symbol: "STXXUSDT", lastClose: 500, sessionVolume: 2_000_000, regularVolume: 2_000_000 },
+  ], new Map([
+    ["ANTUSDT", { price: 102, dayPct: 2 }],
+    ["PLTRUSDT", { price: 49, dayPct: -2 }],
+    ["ANUUUSDT", { price: 28, dayPct: 40 }],
+    ["ANDDUSDT", { price: 12, dayPct: -40 }],
+    ["STXXUSDT", { price: 550, dayPct: 10 }],
+  ]));
+  assert.deepEqual(movers.map(m => [m.symbol, m.price, m.changePct]), [
+    ["ANTUSDT", 102, 2],
+    ["PLTRUSDT", 49, -2],
+    ["ANUUUSDT", 28, 40],
+    ["ANDDUSDT", 12, -40],
+    ["STXXUSDT", 550, 10],
+  ]);
+  const stats = categoryStats(movers, []);
+  const aiSoft = stats.find(s => s.category === "AI 软件");
+  assert.deepEqual([aiSoft.n, aiSoft.changePct, aiSoft.up, aiSoft.down, aiSoft.leader?.symbol, aiSoft.laggard?.symbol],
+    [2, 0, 1, 1, "ANTUSDT", "PLTRUSDT"], "ANUU/ANDD must not affect AI 软件 category stats");
+  // STXX is 1x Seagate stock: counts normally in 硬盘 category stats.
+  const hdd = stats.find(s => s.category === "硬盘");
+  assert.deepEqual([hdd.n, hdd.changePct, hdd.up, hdd.down, hdd.leader?.symbol, hdd.laggard],
+    [1, 10, 1, 0, "STXXUSDT", null], "STXX counts in 硬盘 category stats");
+  // A category with only a standalone leveraged mover still keeps a filterable tile without stats.
+  const onlyStandalone = categoryStats([mover("ANUUUSDT", 25, 10_000_000)], []);
+  assert.deepEqual(onlyStandalone.map(s => [s.category, s.n, s.changePct, s.up, s.down, s.leader, s.laggard]),
+    [["AI 软件", 0, null, 0, 0, null, null]]);
+}

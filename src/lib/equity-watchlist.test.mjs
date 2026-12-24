@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   ASIA_WATCH_SYMBOLS, US_TOP20_BY_MARKET_CAP, US_WATCH_SYMBOLS, US_WATCHLIST, WATCH_CATEGORIES,
-  ASIA_LEVERAGED, UNFOLDED_LEVERAGED, asiaWatchSymbols, usWatchSymbols, watchInfo,
+  ASIA_LEVERAGED, STANDALONE_LEVERAGED, UNFOLDED_LEVERAGED, asiaWatchSymbols, usWatchSymbols, watchInfo,
 } from "./equity-watchlist.ts";
 import { LEVERAGED } from "./market-equities.ts";
 
@@ -26,6 +26,24 @@ assert.equal(watchInfo("SKUUUSDT").category, "存储 HBM/DRAM");
 assert.equal(watchInfo("CSOPSKHYNIX2LUSDT").category, "存储 HBM/DRAM");
 assert.deepEqual(watchInfo("SKHYNIXUSDT"), { name: "SK海力士", category: "存储 HBM/DRAM" });
 assert.deepEqual(watchInfo("COSTUSDT"), { name: "COST", category: "其他" }, "an unlisted holding falls to 其他");
+// Standalone leveraged products keep their own name/category and are not folded into ANT.
+assert.deepEqual(watchInfo("ANUUUSDT"), { name: "Anthropic 2x", category: "AI 软件" });
+assert.deepEqual(watchInfo("ANDDUSDT"), { name: "Anthropic 反向 2x", category: "AI 软件" });
+assert.ok(STANDALONE_LEVERAGED.has("ANUUUSDT") && STANDALONE_LEVERAGED.has("ANDDUSDT"));
+// STXXUSDT tracks 1x Seagate ordinary shares on Binance (Nasdaq: STX), not a leveraged ETF.
+assert.deepEqual(watchInfo("STXXUSDT"), { name: "希捷", category: "硬盘" });
+assert.ok(!("STXXUSDT" in LEVERAGED) && !UNFOLDED_LEVERAGED.has("STXXUSDT") && !STANDALONE_LEVERAGED.has("STXXUSDT"));
+// Verified names keep their original categories.
+assert.deepEqual(watchInfo("DAMDUSDT"), { name: "AMD 反向 2x", category: "ETF" });
+assert.ok(UNFOLDED_LEVERAGED.has("DAMDUSDT"));
+assert.deepEqual(watchInfo("AGPUUSDT"), { name: "Axe Compute", category: "ETF" });
+assert.deepEqual(watchInfo("QNTXUSDT"), { name: "Quantinuum", category: "量子" });
+for (const [ticker, expected] of [
+  ["SHAZ", "SharonAI"], ["KSTR", "科创50 ETF"], ["BOT", "RoboStrategy 机器人"], ["CYPH", "Cypherpunk ZEC 财库"],
+  ["LYTE", "Roundhill 光通信 ETF"], ["CRML", "Critical Metals"], ["FWDI", "Forward SOL 财库"], ["SECZ", "Securitize"],
+  ["BBX", "黑莓"], ["BSP", "Bending Spoons"], ["BNC", "BNB Standard 财库"], ["ZCSH", "灰度 Zcash ETF"],
+  ["USDEX", "StablecoinX ENA 财库"], ["WEN", "温迪汉堡"],
+]) assert.deepEqual(watchInfo(`${ticker}USDT`), { name: expected, category: "其他" }, ticker);
 
 // The board takes listed names plus holdings; removed names are dropped unless held.
 assert.deepEqual(usWatchSymbols(["NVDAUSDT", "SONYUSDT", "COSTUSDT", "STXXUSDT"], new Set(["COSTUSDT"])), ["NVDAUSDT", "COSTUSDT", "STXXUSDT"]);
@@ -34,10 +52,19 @@ assert.deepEqual(asiaWatchSymbols(["SKHYNIXUSDT", "TENCENTUSDT", "XIAOMIUSDT"], 
 
 console.log("ok - equity watchlist");
 
-// Every watchlist name labelled as leveraged or inverse is either folded or listed as unfolded, so none shows up
-// as its own row on the day-change ranking.
+// Every watchlist name labelled as leveraged or inverse must belong to exactly one explicit leveraged bucket:
+// folded (LEVERAGED / ASIA_LEVERAGED), unfolded-hidden (UNFOLDED_LEVERAGED), or standalone-shown (STANDALONE_LEVERAGED).
+for (const symbol of STANDALONE_LEVERAGED) {
+  assert.ok(!(symbol in LEVERAGED) && !UNFOLDED_LEVERAGED.has(symbol), `${symbol} must not sit in multiple leveraged sets`);
+}
+for (const symbol of UNFOLDED_LEVERAGED) {
+  assert.ok(!(symbol in LEVERAGED), `${symbol} must not sit in both LEVERAGED and UNFOLDED_LEVERAGED`);
+}
 for (const category of WATCH_CATEGORIES) for (const [ticker, name] of US_WATCHLIST[category]) {
   if (!/\d+(\.\d+)?x|反向|杠杆/.test(name)) continue;
   const symbol = `${ticker}USDT`;
-  assert.ok(symbol in LEVERAGED || symbol in ASIA_LEVERAGED || UNFOLDED_LEVERAGED.has(symbol), `${symbol} (${name}) must be folded or unfolded-leveraged`);
+  assert.ok(
+    symbol in LEVERAGED || symbol in ASIA_LEVERAGED || UNFOLDED_LEVERAGED.has(symbol) || STANDALONE_LEVERAGED.has(symbol),
+    `${symbol} (${name}) must be folded, unfolded-leveraged, or standalone-leveraged`,
+  );
 }

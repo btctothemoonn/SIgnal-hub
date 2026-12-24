@@ -542,7 +542,7 @@ export function MarketEquityBoard({ initialData }: { initialData: MarketEquityBo
   const renderMovers = (idPrefix = "") => (
     <Section label="美股涨跌排行 · 今日" dot="bg-success" count={`${view.movers.length} 个`}
       action={<SortToggle label="美股排行排序" value={moverSort} onChange={setMoverSort} />}
-      rule="监控名单和持仓里的美股、ETF 合约，按今日涨跌排序（新加坡时间 0 点起算，含盘外）；杠杆 ETF 不单列。"
+      rule="监控名单和持仓里的美股、ETF 合约，按今日涨跌排序（新加坡时间 0 点起算，含盘外）；已归并或隐藏的杠杆 ETF 不单列。"
       empty={hasSearch ? `没有匹配「${trimmedQuery}」的美股` : category ? "这个分类没有美股合约" : "暂无美股行情"}>
       {view.movers.length ? <>
         <SinceHeader nowMs={nowMs} extra="含盘外" />

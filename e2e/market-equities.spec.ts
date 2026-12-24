@@ -15,7 +15,7 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
   const market = usMarketState(now);
   const last = market.lastClosed.key;
   try {
-    const symbols = ["MRVLUSDT", "MVLLUSDT", "OKLOUSDT", "BEUSDT", "THINUSDT", "SKHYUSDT", "NVDUSDT"];
+    const symbols = ["MRVLUSDT", "MVLLUSDT", "OKLOUSDT", "BEUSDT", "THINUSDT", "SKHYUSDT", "NVDUSDT", "ANTUSDT", "ANUUUSDT", "ANDDUSDT", "STXXUSDT"];
     signals.replaceSymbolClasses([
       ...symbols.map(symbol => ({ symbol, underlyingType: "EQUITY", activeUsdtPerpetual: true })),
       { symbol: "SKHYNIXUSDT", underlyingType: "KR_EQUITY", activeUsdtPerpetual: true },
@@ -46,12 +46,28 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
       // The SK hynix ADR (same company as the held SKHYNIX contract) and an unfolded inverse ETF.
       state("SKHYUSDT", 128),
       state("NVDUSDT", 10),
+      // Standalone leveraged ETFs (ANUU/ANDD stay on their own row in movers without skewing AI 软件 stats)
+      // and STXX (1x Seagate stock on Binance).
+      state("ANTUSDT", 100),
+      state("ANUUUSDT", 20, { sessionVolume: 50_000_000 }),
+      state("ANDDUSDT", 20, { sessionVolume: 50_000_000 }),
+      state("STXXUSDT", 500),
     ] });
     const quote = (symbol: string, price: number) => ({ symbol, price, pct24h: 0, quoteVolume: 5_000_000, updatedAt: new Date(now).toISOString(), quotedAt: new Date(now).toISOString() });
-    store.upsertMarketTickers([quote("MRVLUSDT", 92), quote("MVLLUSDT", 42), quote("OKLOUSDT", 105), quote("BEUSDT", 121), quote("THINUSDT", 5), quote("SKHYNIXUSDT", 936.01), quote("SKHYUSDT", 128.05), quote("NVDUSDT", 10)]);
+    store.upsertMarketTickers([
+      quote("MRVLUSDT", 92), quote("MVLLUSDT", 42), quote("OKLOUSDT", 105), quote("BEUSDT", 121), quote("THINUSDT", 5),
+      quote("SKHYNIXUSDT", 936.01), quote("SKHYUSDT", 128.05), quote("NVDUSDT", 10),
+      quote("ANTUSDT", 102), quote("ANUUUSDT", 24.5), quote("ANDDUSDT", 15.5), quote("STXXUSDT", 555),
+    ]);
     // PM #34: today's change from the 00:00 SGT open (900 → 936.01 = +4.0%).
     const dayStart = Math.floor((now + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000;
-    store.upsertDayOpens([{ symbol: "SKHYNIXUSDT", dayStartMs: dayStart, open: 900, openTimeMs: dayStart }]);
+    store.upsertDayOpens([
+      { symbol: "SKHYNIXUSDT", dayStartMs: dayStart, open: 900, openTimeMs: dayStart },
+      { symbol: "ANTUSDT", dayStartMs: dayStart, open: 100, openTimeMs: dayStart },
+      { symbol: "ANUUUSDT", dayStartMs: dayStart, open: 20, openTimeMs: dayStart },
+      { symbol: "ANDDUSDT", dayStartMs: dayStart, open: 20, openTimeMs: dayStart },
+      { symbol: "STXXUSDT", dayStartMs: dayStart, open: 500, openTimeMs: dayStart },
+    ]);
     // An alert on the 2x product is a move of MRVL in the flow.
     store.insertMarketAlertEvent({
       id: "equity-flow-mvll", symbol: "MVLLUSDT", type: "volatility", side: "SHORT", level: 2, stage: "暴跌升级", trigger: "A趋势·实时",
@@ -135,9 +151,35 @@ test("the equities board shows off-hours moves or today's gaps, breakdowns and s
     await expect(moverSection.locator("[data-since-header]")).toContainText("涨跌起算");
     await expect(moverSection.locator('[data-symbol="MRVLUSDT"]')).toBeVisible();
     await expect(moverSection.locator('[data-symbol="SKHYUSDT"]')).toBeVisible();
-    // Leveraged products never get their own ranking row, folded or not.
+    // Folded and hidden-unfolded leveraged products never get their own ranking row.
     await expect(moverSection.locator('[data-symbol="NVDUSDT"]')).toHaveCount(0);
     await expect(moverSection.locator('[data-symbol="MVLLUSDT"]')).toHaveCount(0);
+    // Standalone leveraged ETFs (ANUU/ANDD) and 1x STXX keep their own ranking rows with real names, prices and dayPct.
+    const anuuRow = moverSection.locator('[data-symbol="ANUUUSDT"]');
+    await expect(anuuRow).toBeVisible();
+    await expect(anuuRow).toContainText("Anthropic 2x · AI 软件");
+    await expect(anuuRow).toContainText("24.500");
+    await expect(anuuRow).toContainText("+22.5%");
+    const anddRow = moverSection.locator('[data-symbol="ANDDUSDT"]');
+    await expect(anddRow).toBeVisible();
+    await expect(anddRow).toContainText("Anthropic 反向 2x · AI 软件");
+    await expect(anddRow).toContainText("15.500");
+    await expect(anddRow).toContainText("-22.5%");
+    const stxxRow = moverSection.locator('[data-symbol="STXXUSDT"]');
+    await expect(stxxRow).toBeVisible();
+    await expect(stxxRow).toContainText("希捷 · 硬盘");
+    await expect(stxxRow).toContainText("555.00");
+    await expect(stxxRow).toContainText("+11.0%");
+    await expect(moverSection.locator('[data-symbol="ANTUSDT"]')).not.toContainText("ANUU");
+    // AI 软件 category tile reflects ANT (+2.00%, ↑1 ↓0) only, unaffected by ANUU/ANDD; 硬盘 reflects STXX (+11.00%).
+    const catRegion = scope.getByRole("region", { name: "分类涨跌", exact: true });
+    const aiSoftTile = catRegion.locator("li", { hasText: "AI 软件" });
+    await expect(aiSoftTile).toContainText("+2.00%");
+    await expect(aiSoftTile).toContainText("↑1 ↓0");
+    await expect(aiSoftTile).not.toContainText("ANUU");
+    const hddTile = catRegion.locator("li", { hasText: "硬盘" });
+    await expect(hddTile).toContainText("+11.00%");
+    await expect(hddTile).toContainText("↑1 ↓0");
 
     const categoryBox = await scope.getByRole("region", { name: "分类涨跌", exact: true }).boundingBox();
     const asiaBox = await asiaSection.boundingBox();
