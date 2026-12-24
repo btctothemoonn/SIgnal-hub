@@ -158,6 +158,18 @@ X 明确返回目标作者 `UserUnavailable`、受保护、停用或不存在时
 
 解析器隔离 `unknown_conversation_module` 时，同一文件还会写一行 `kind: conversation_module_quarantined`，只记录结构：`username`（被扫描的作者）、`site`（`module_shape` 或 `focal_match`）、`displayType`、`hasFocal`、`allTweetIdCount`、`itemCount`、`itemTypes`（最多 8 个类型名）、`metadataKeys`（最多 10 个键名）、`focalCandidates`。不含推文正文、推文 ID、链接或媒体。
 
+### 未确认组结构诊断（PM #102，2026-12-24）
+
+为 @kawzinvests 连续 `unparsed_entry` 补充：每个时间线页在详情核实结束后，对**最终仍未确认**的每个组（每次隔离计数一组；能走详情的组按核实结果判定，不能走详情的直接算未确认），在同一文件写一行 `kind: unconfirmed_group`，把来源条目的形态和该组的详情核实结果放在同一行。已确认的组不写，只计入 `pageConfirmedGroups`。
+
+- 页级：`timeline`（posts/replies）、`purpose`（owned/audit/failover/retry/cover）、`page`、`pageEntries`、`pageReason`（核实后的页原因）、`pageQuarantined`、`pageConfirmedGroups`、`pageGroups`、`pageShapes`、`unattributed`（隔离计数中没有对应组的部分，应为 0）、`interrupted`（详情核实中途因预算/暂停停止）、`precedingRecords`、`pageRecordIndex`、`count`、`firstEntryIndex`。
+- 来源条目：`source`（`module_unfocused` 无焦点可核实模块、`module_unrecognized`、`module_focal_missing`、`module_focal_multiple`、`standalone_result_unusable` 独立项结果不可用、`standalone_entry_id_unmatched`、`focal_result_unusable`、`feed_invalid`、`feed_author_mismatch`、`cursor_invalid`、`entry_type_unknown`、`entry_not_object`、`content_not_object`、指令级与 `profile_mismatch`）、`groupReason`、`selection`、`entryType`、`itemType`、`tweetResults`/`resultShape`（missing/null/not_object/object/parent_not_object）、`resultType`、`innerType`、`displayType`、`hasFocal`、`itemsShape`、`inlineCount`、`itemTypes`、`candidateCount`、`inlineCandidates`、`feedError`、`requireAuthor`、`requiredCount`。
+- 详情核实：`detailPath`（completed/interrupted/not_requested/not_applicable）、`lookups`、`cacheHits`（回复扫描复用主帖缓存时只有命中数，没有失败形态）、`outcomes`（固定键计数：feed_in_window、feed_outside_window、feed_other_author、no_feed、excluded_deleted、excluded_recorded_delete、excluded_subscriber、unconfirmed）、`failures`（最多 3 种：error、exactEntry、entryCount、itemType、tweetResults、resultShape、resultType、hasTombstone、recordedDelete、count）。
+
+全部是固定枚举、布尔和封顶计数（≤50 或 ≤100），未知值记 `other`，缺失记 `missing`。同页相同形态合并为一行并计 `count`，每页最多 6 行。新记录**不含**作者名、正文、墓碑文字、推文 ID、entryId、URL、游标值、原始键名、请求头、cookie、令牌和异常原文。已有的 `conversation_module_quarantined`、`canonical_unresolved`、`deleted_by_recorded_evidence` 格式不变（仍带 `username`，后者仍带墓碑文字）。
+
+对应作者：`precedingRecords` 是本页解析和核实期间写入的旧格式记录数。往上跳过本页更早的 `unconfirmed_group` 行（共 `pageRecordIndex` 行），再往上 `precedingRecords` 行就是同一作者同一页的带 `username` 记录。为 0 时（没有模块或新详情查询）按时间落在哪一轮，再对照该轮 `x_owned_reader_state` 里哪些作者不完整来定。只观察，不改解析结果、完整性判定、隔离计数、请求次数、预算、间隔或调度；写入失败直接忽略。
+
 首条暂停证据（2026-12-01 16:02 CST）：`check: http_status, status: 503, operation: UserTweets`，即 X 服务端暂时不可用。当前的 5 分钟退避符合预期。
 
 ## 已删除父帖的证据规则（2026-12-01）

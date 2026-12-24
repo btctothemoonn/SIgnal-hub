@@ -88,10 +88,170 @@ def nested(obj, *keys):
 # Optional operator-evidence sink, set by the bridge to RequestGate.record_structure.
 DIAGNOSTIC_SINK=None
 
+# Records handed to the sink so far (PM #102: lets a group record point at the username-bearing records before it).
+_DIAGNOSTIC_WRITES=[0]
+
 def record_diagnostic(kind,detail):
     sink=DIAGNOSTIC_SINK
     if sink is None: return
-    try: sink(kind,detail)
+    try:
+        _DIAGNOSTIC_WRITES[0]+=1
+        sink(kind,detail)
+    except Exception: pass
+
+# PM #102: one record per final unconfirmed group of a timeline page, so the source entry's shape and what the
+# TweetDetail check found sit in the same line. Fixed enums, booleans and bounded counts only: never text, tombstone
+# wording, usernames, tweet or entry IDs, URLs, cursor values, raw keys or exception text. Unknown values become
+# 'other', absent ones 'missing'. Pure observation: nothing here may change parsing, verification or requests.
+GROUP_DIAGNOSTIC_KIND='unconfirmed_group'
+GROUP_RECORDS_PER_PAGE=6
+GROUP_FAILURES_PER_RECORD=3
+_ENTRY_TYPES=frozenset({'TimelineTimelineItem','TimelineTimelineModule','TimelineTimelineCursor'})
+_ITEM_TYPES=frozenset({'TimelineTweet','TimelineTombstone','TimelineTimelineCursor','TimelineUser','TimelineTimelineModule'})
+_RESULT_TYPES=frozenset({'Tweet','TweetWithVisibilityResults','TweetTombstone','TweetUnavailable','TweetPreviewDisplay'})
+_DISPLAY_TYPES=frozenset({'VerticalConversation','Vertical','VerticalGrid','Carousel'})
+_REASONS=frozenset({'unparsed_entry','unknown_conversation_module','timeline_structure_unrecognized','author_mismatch','protected_account'})
+_ERRORS=frozenset({'unparsed_entry','author_mismatch','incomplete_content','invalid_date','invalid_media','protected_account',
+    'canonical_focal_unconfirmed','canonical_structure_unrecognized'})
+_SOURCES=frozenset({'profile_mismatch','instruction_invalid','instruction_entries_invalid','instruction_unknown','entry_not_object',
+    'content_not_object','cursor_invalid','entry_type_unknown','module_unfocused','module_unrecognized','module_focal_missing',
+    'module_focal_multiple','standalone_result_unusable','standalone_entry_id_unmatched','focal_result_unusable','feed_invalid',
+    'feed_author_mismatch'})
+_OUTCOMES=('feed_in_window','feed_outside_window','feed_other_author','no_feed','excluded_deleted','excluded_recorded_delete',
+    'excluded_subscriber','unconfirmed')
+_TIMELINES=frozenset({'posts','replies'})
+_PURPOSES=frozenset({'owned',*TASK_PURPOSES})
+
+def _enum(value,allowed):
+    if value is None: return 'missing'
+    return value if isinstance(value,str) and value in allowed else 'other'
+
+def _bounded(value,cap=50):
+    return min(max(int(value),0),cap)
+
+def _field_shape(container,key):
+    if not isinstance(container,dict): return 'parent_not_object'
+    if key not in container: return 'missing'
+    value=container[key]
+    return 'null' if value is None else 'object' if isinstance(value,dict) else 'not_object'
+
+def _item_digest(item_content):
+    """itemContent shape down to tweet_results.result (and a wrapper's inner tweet), as enums."""
+    if not isinstance(item_content,dict): return {'itemType':'missing' if item_content is None else 'other','tweetResults':'parent_not_object'}
+    tweet_results=item_content.get('tweet_results')
+    digest={'itemType':_enum(item_content.get('itemType') or item_content.get('__typename'),_ITEM_TYPES),
+            'tweetResults':_field_shape(item_content,'tweet_results'),'resultShape':_field_shape(tweet_results,'result')}
+    raw=tweet_results.get('result') if isinstance(tweet_results,dict) else None
+    if isinstance(raw,dict):
+        digest['resultType']=_enum(raw.get('__typename'),_RESULT_TYPES)
+        if raw.get('__typename') in ('TweetWithVisibilityResults','TweetPreviewDisplay'):
+            inner=raw.get('tweet'); shape=_field_shape(raw,'tweet')
+            digest['innerType']=('untyped' if '__typename' not in inner else _enum(inner.get('__typename'),_RESULT_TYPES)) if isinstance(inner,dict) else shape
+    return digest
+
+def _module_digest(content,metadata,values):
+    items=values if isinstance(values,list) else []
+    identifiers=metadata.get('allTweetIds') if isinstance(metadata,dict) else None
+    inline=set()
+    for module_item in items:
+        raw=nested(module_item,'item','itemContent','tweet_results','result')
+        if isinstance(raw,dict) and raw.get('__typename') in ('TweetWithVisibilityResults','TweetPreviewDisplay'): raw=raw.get('tweet')
+        if isinstance(raw,dict) and isinstance(raw.get('rest_id'),str): inline.add(raw['rest_id'])
+    digest={'displayType':_enum(content.get('displayType'),_DISPLAY_TYPES),
+            'hasFocal':isinstance(metadata,dict) and isinstance(metadata.get('focalTweetId'),str),
+            'itemsShape':'list' if isinstance(values,list) else 'missing' if values is None else 'other',
+            'inlineCount':_bounded(len(items)),
+            'itemTypes':sorted({_enum(nested(item,'item','itemContent','itemType') or nested(item,'item','itemContent','__typename'),_ITEM_TYPES) for item in items})[:4]}
+    if isinstance(identifiers,list):
+        digest['candidateCount']=_bounded(len(identifiers))
+        digest['inlineCandidates']=_bounded(sum(1 for value in dict.fromkeys(str(value) for value in identifiers) if value in inline))
+    return digest
+
+def _trace_quarantine(trace,source,reason,index=None,group=None,entry_type=None,item_content=None,module=None,error=None,selection=None):
+    """Note one quarantine increment of parse_timeline_page (never raises, never touches the page)."""
+    if trace is None: return
+    try:
+        note={'source':_enum(source,_SOURCES),'groupReason':_enum(reason,_REASONS),'_group':group}
+        if index is not None: note['firstEntryIndex']=_bounded(index,100)
+        if entry_type is not None or source not in ('profile_mismatch','instruction_invalid','instruction_entries_invalid','instruction_unknown','entry_not_object','content_not_object'):
+            note['entryType']=_enum(entry_type,_ENTRY_TYPES)
+        if selection is not None: note['selection']='focal' if selection=='focal' else 'standalone'
+        if item_content is not None or source in ('standalone_result_unusable','standalone_entry_id_unmatched','focal_result_unusable','feed_invalid','feed_author_mismatch'):
+            note.update(_item_digest(item_content))
+        if module is not None: note.update(_module_digest(*module))
+        if error is not None: note['feedError']=_enum(str(error),_ERRORS)
+        if group is not None:
+            note['requireAuthor']=bool(group.get('requireAuthor')); note['requiredCount']=_bounded(len(group.get('identifiers') or ()))
+        trace['groups'].append(note)
+    except Exception: pass
+
+def _detail_failure_digest(body,identifier,error,recorded_delete):
+    """Why TweetDetail could not confirm one requested tweet, as enums (no tombstone wording, no IDs)."""
+    digest={'error':_enum(str(error),_ERRORS),'exactEntry':False,'entryCount':0,'hasTombstone':False,'recordedDelete':bool(recorded_delete)}
+    instructions=nested(body,'data','threaded_conversation_with_injections_v2','instructions')
+    for instruction in instructions if isinstance(instructions,list) else []:
+        entries=instruction.get('entries') if isinstance(instruction,dict) and instruction.get('type')=='TimelineAddEntries' else [instruction.get('entry')] if isinstance(instruction,dict) else []
+        for entry in entries if isinstance(entries,list) else []:
+            if not isinstance(entry,dict): continue
+            digest['entryCount']+=1
+            if entry.get('entryId')!='tweet-'+identifier: continue
+            digest['exactEntry']=True
+            item_content=nested(entry,'content','itemContent')
+            digest.update(_item_digest(item_content))
+            raw=nested(item_content,'tweet_results','result')
+            digest['hasTombstone']=isinstance(nested(item_content,'tombstoneInfo'),dict) or (isinstance(raw,dict) and isinstance(raw.get('tombstone'),dict))
+    digest['entryCount']=_bounded(digest['entryCount'])
+    return digest
+
+def _detail_note(report,group):
+    if report is None: return None
+    try: return report.setdefault(id(group),{'lookups':0,'cacheHits':0,'outcomes':{},'failures':[],'confirmed':False,'done':False})
+    except Exception: return None
+
+def _detail_tag(note,outcome):
+    if note is None: return
+    try: note['outcomes'][outcome]=note['outcomes'].get(outcome,0)+1
+    except Exception: pass
+
+def _emit_group_records(trace,report,page,quarantined_before,page_number,timeline,purpose,writes_before,interrupted=False):
+    """Write one merged record per distinct shape of the page's final unconfirmed groups (never raises)."""
+    sink=DIAGNOSTIC_SINK
+    if trace is None or sink is None: return
+    try:
+        report=report or {}
+        confirmed_groups=sum(1 for group in page.get('resolutions') or () if (report.get(id(group)) or {}).get('confirmed'))
+        merged={}
+        for note in trace['groups']:
+            group=note.get('_group'); detail=report.get(id(group)) if group is not None else None
+            if detail is not None and detail.get('confirmed'): continue
+            record={key:value for key,value in note.items() if key not in ('_group','firstEntryIndex')}
+            if group is None: record['detailPath']='not_applicable'
+            elif detail is None: record['detailPath']='interrupted' if interrupted else 'not_requested'
+            else:
+                record['detailPath']='completed' if detail.get('done') else 'interrupted'
+                record['lookups']=_bounded(detail['lookups']); record['cacheHits']=_bounded(detail['cacheHits'])
+                record['outcomes']={key:_bounded(detail['outcomes'][key]) for key in _OUTCOMES if detail['outcomes'].get(key)}
+                failures={}
+                for failure in detail['failures']:
+                    key=json.dumps(failure,sort_keys=True)
+                    if key in failures: failures[key]['count']+=1
+                    else: failures[key]={**failure,'count':1}
+                record['failures']=[{**value,'count':_bounded(value['count'])} for value in list(failures.values())[:GROUP_FAILURES_PER_RECORD]]
+            key=json.dumps(record,sort_keys=True)
+            if key in merged: merged[key]['count']+=1
+            else: merged[key]={**record,'count':1,'firstEntryIndex':note.get('firstEntryIndex')}
+        if not merged: return
+        groups=sum(value['count'] for value in merged.values())
+        common={'timeline':_enum(timeline,_TIMELINES),'purpose':_enum(purpose or 'owned',_PURPOSES),'page':_bounded(page_number,10),
+                'pageEntries':_bounded(trace.get('entries',0),100),'pageReason':_enum(page.get('reason'),_REASONS) if page.get('reason') is not None else None,
+                'pageQuarantined':_bounded(page.get('quarantined',0),100),'pageConfirmedGroups':_bounded(confirmed_groups),
+                'pageGroups':_bounded(groups,100),'pageShapes':_bounded(len(merged)),
+                'unattributed':_bounded(max(0,quarantined_before-len(trace['groups'])),100),'interrupted':bool(interrupted),
+                'precedingRecords':_bounded(_DIAGNOSTIC_WRITES[0]-writes_before,100)}
+        for index,record in enumerate(list(merged.values())[:GROUP_RECORDS_PER_PAGE]):
+            if record.get('firstEntryIndex') is None: record.pop('firstEntryIndex',None)
+            record['count']=_bounded(record['count'],100)
+            sink(GROUP_DIAGNOSTIC_KIND,{**common,**record,'pageRecordIndex':index})
     except Exception: pass
 
 def conversation_module_shape(username,content,metadata,values):
@@ -295,10 +455,12 @@ def tweet_feed(result, parents=None, depth=0):
         output['contentVersion']=identifier
     return output
 
-def parse_timeline_page(body, username, user_id, from_at, through_at):
+def parse_timeline_page(body, username, user_id, from_at, through_at, trace=None):
+    # trace (PM #102, optional): receives a sanitized note per quarantine; the returned page never depends on it.
     output = {'tweets':[],'quarantined':0,'complete':False,'cursor':None,'reason':None,'boundary':False,'terminated':False,'resolutions':[],'subscriberExcludedTweetIds':[]}
     unavailable=target_user_status(body,username,user_id)
     if unavailable=='author_mismatch':
+        _trace_quarantine(trace,'profile_mismatch','author_mismatch')
         return {**output,'reason':'author_mismatch','quarantined':1}
     if unavailable:
         return {**output,'reason':'account_unavailable','unavailableReason':unavailable}
@@ -307,25 +469,26 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
         output['reason']='timeline_structure_unrecognized'; return output
     entries, terminated, cursor_seen = [], False, False
     for instruction in instructions:
-        if not isinstance(instruction,dict): output['reason']='timeline_structure_unrecognized'; output['quarantined']+=1; continue
+        if not isinstance(instruction,dict): output['reason']='timeline_structure_unrecognized'; output['quarantined']+=1; _trace_quarantine(trace,'instruction_invalid','timeline_structure_unrecognized'); continue
         kind=instruction.get('type')
         if kind=='TimelineTerminateTimeline' and instruction.get('direction')=='Bottom': terminated=True
         elif kind in ('TimelineAddEntries','TimelinePinEntry','TimelineReplaceEntry'):
             values=instruction.get('entries') if kind=='TimelineAddEntries' else [instruction.get('entry')]
-            if not isinstance(values,list): output['quarantined']+=1; output['reason']='timeline_structure_unrecognized'; continue
+            if not isinstance(values,list): output['quarantined']+=1; output['reason']='timeline_structure_unrecognized'; _trace_quarantine(trace,'instruction_entries_invalid','timeline_structure_unrecognized'); continue
             entries.extend((value, kind=='TimelinePinEntry') for value in values)
         elif kind in ('TimelineClearCache','TimelineShowAlert','TimelineShowCover'): continue
-        else: output['quarantined']+=1; output['reason']='timeline_structure_unrecognized'
+        else: output['quarantined']+=1; output['reason']='timeline_structure_unrecognized'; _trace_quarantine(trace,'instruction_unknown','timeline_structure_unrecognized')
     lower, upper = instant(from_at), instant(through_at)
-    for entry, pin_instruction in entries:
-        if not isinstance(entry,dict): output['quarantined']+=1; output['reason']='unparsed_entry'; continue
+    if trace is not None: trace['entries']=len(entries)
+    for entry_index, (entry, pin_instruction) in enumerate(entries):
+        if not isinstance(entry,dict): output['quarantined']+=1; output['reason']='unparsed_entry'; _trace_quarantine(trace,'entry_not_object','unparsed_entry',entry_index); continue
         entry_id, content = str(entry.get('entryId','')),entry.get('content') or {}
-        if not isinstance(content,dict): output['quarantined']+=1; output['reason']='unparsed_entry'; continue
+        if not isinstance(content,dict): output['quarantined']+=1; output['reason']='unparsed_entry'; _trace_quarantine(trace,'content_not_object','unparsed_entry',entry_index); continue
         entry_type = content.get('entryType') or content.get('__typename')
         if entry_type=='TimelineTimelineCursor':
             if content.get('cursorType')=='Bottom':
                 value=content.get('value')
-                if not isinstance(value,str): output['quarantined']+=1; output['reason']='unparsed_entry'
+                if not isinstance(value,str): output['quarantined']+=1; output['reason']='unparsed_entry'; _trace_quarantine(trace,'cursor_invalid','unparsed_entry',entry_index,entry_type=entry_type)
                 else: output['cursor']=value or None; cursor_seen=True; terminated |= value==''
             continue
         if entry_id.startswith(('who-to-follow-','promoted-','messageprompt-')): continue
@@ -355,6 +518,8 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
                     required=[identifier for identifier in dict.fromkeys(identifiers) if identifier not in inline_deleted and not candidate_outside_window(inline.get(identifier),identifier,user_id,lower,upper) and not (identifier not in inline and snowflake_outside_window(identifier,lower,upper))]
                     if not required: continue
                     output['resolutions'].append({'entryId':entry_id,'identifiers':required})
+                    _trace_quarantine(trace,'module_unfocused','unknown_conversation_module',entry_index,output['resolutions'][-1],entry_type,module=(content,metadata,values))
+                else: _trace_quarantine(trace,'module_unrecognized','unknown_conversation_module',entry_index,None,entry_type,module=(content,metadata,values))
                 record_diagnostic('conversation_module_quarantined',{**conversation_module_shape(username,content,metadata,values),'site':'module_shape'})
                 output['quarantined']+=1; output['reason']='unknown_conversation_module'; continue
             selection='focal'
@@ -367,9 +532,11 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
             if len(candidates)!=1:
                 if not candidates:
                     output['resolutions'].append({'entryId':entry_id,'identifiers':[focal],'requireAuthor':True})
+                    _trace_quarantine(trace,'module_focal_missing','unknown_conversation_module',entry_index,output['resolutions'][-1],entry_type,module=(content,metadata,values))
+                else: _trace_quarantine(trace,'module_focal_multiple','unknown_conversation_module',entry_index,None,entry_type,module=(content,metadata,values))
                 record_diagnostic('conversation_module_quarantined',{**conversation_module_shape(username,content,metadata,values),'site':'focal_match','focalCandidates':len(candidates)})
                 output['quarantined']+=1; output['reason']='unknown_conversation_module'; continue
-        else: output['quarantined']+=1; output['reason']='unparsed_entry'; continue
+        else: output['quarantined']+=1; output['reason']='unparsed_entry'; _trace_quarantine(trace,'entry_type_unknown','unparsed_entry',entry_index,entry_type=entry_type); continue
         for result, item_content in candidates:
             raw_result=result
             result=unwrap(result)
@@ -379,6 +546,8 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
                     if deleted_tombstone_exclusion(item_content,match[1]) is not None: continue
                     if candidate_outside_window(raw_result,match[1],user_id,lower,upper): continue
                     output['resolutions'].append({'entryId':entry_id,'identifiers':[match[1]]})
+                    _trace_quarantine(trace,'standalone_result_unusable','unparsed_entry',entry_index,output['resolutions'][-1],entry_type,item_content,selection=selection)
+                else: _trace_quarantine(trace,'focal_result_unusable' if selection=='focal' else 'standalone_entry_id_unmatched','unparsed_entry',entry_index,None,entry_type,item_content,selection=selection)
                 output['quarantined']+=1; output['reason']='unparsed_entry'; continue
             legacy=result.get('legacy') or {}
             if legacy.get('retweeted_status_result') or result.get('retweeted_status_result') or legacy.get('retweeted_status_id_str'):
@@ -391,10 +560,13 @@ def parse_timeline_page(body, username, user_id, from_at, through_at):
                         and matches_profile(profile,username,user_id,require_identity=True)
                         and legacy.get('user_id_str',str(user_id))==str(user_id)):
                     output['reason']=output['reason'] or 'protected_account'
-                else: output['reason']='unparsed_entry'
+                    _trace_quarantine(trace,'feed_invalid','protected_account',entry_index,None,entry_type,item_content,error=error,selection=selection)
+                else:
+                    output['reason']='unparsed_entry'
+                    _trace_quarantine(trace,'feed_invalid','unparsed_entry',entry_index,None,entry_type,item_content,error=error,selection=selection)
                 continue
             if feed['userId']!=str(user_id) or feed['username'].lower()!=username.lower():
-                output['quarantined']+=1; output['reason']='author_mismatch'; continue
+                output['quarantined']+=1; output['reason']='author_mismatch'; _trace_quarantine(trace,'feed_author_mismatch','author_mismatch',entry_index,None,entry_type,item_content,selection=selection); continue
             pinned=pin_instruction or nested(item_content,'socialContext','contextType')=='Pin'
             timestamp=instant(feed['createdAt'])
             if timestamp < lower:
@@ -504,12 +676,15 @@ def canonical_failure_shape(body,identifier,error):
             shape['tombstoneText']=' '.join(text.split())[:100] if isinstance(text,str) else None
     return shape
 
-async def resolve_timeline_page(page,account,fetch_detail,cache):
+async def resolve_timeline_page(page,account,fetch_detail,cache,report=None):
+    # report (PM #102, optional): per-group outcome notes for the diagnostics only; never read back here.
     for group in page['resolutions']:
         events=[]; confirmed=True
+        note=_detail_note(report,group); recorded=None
         for identifier in group['identifiers']:
             if identifier not in cache:
                 body=None
+                if note is not None: note['lookups']+=1
                 try:
                     body=await fetch_detail(identifier)
                     cache[identifier]=canonical_tweet(body,identifier)
@@ -521,31 +696,40 @@ async def resolve_timeline_page(page,account,fetch_detail,cache):
                     if (shape['exactEntry'] and shape['itemType']=='TimelineTweet' and shape['resultType'] is None
                             and shape['tombstoneText'] is None and identifier in set(account.get('deletedTweetIds') or ())):
                         cache[identifier]={'_excluded':'deleted_tweet','id':identifier}
+                        recorded=identifier
                         record_diagnostic('deleted_by_recorded_evidence',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
                     else:
                         cache[identifier]=False
+                        if note is not None:
+                            try: note['failures'].append(_detail_failure_digest(body,identifier,error,identifier in set(account.get('deletedTweetIds') or ())))
+                            except Exception: pass
                         record_diagnostic('canonical_unresolved',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
+            elif note is not None: note['cacheHits']+=1
             feed=cache[identifier]
-            if feed is False or (feed is None and group.get('requireAuthor')): confirmed=False; continue
-            if feed is None: continue
-            if feed.get('_excluded')=='deleted_tweet': continue
+            if feed is False or (feed is None and group.get('requireAuthor')): confirmed=False; _detail_tag(note,'unconfirmed' if feed is False else 'no_feed'); continue
+            if feed is None: _detail_tag(note,'no_feed'); continue
+            if feed.get('_excluded')=='deleted_tweet': _detail_tag(note,'excluded_recorded_delete' if recorded==identifier else 'excluded_deleted'); continue
             if feed['userId']!=str(account['userId']) or feed['username'].lower()!=account['username'].lower():
                 if group.get('requireAuthor'): confirmed=False
+                _detail_tag(note,'feed_other_author')
                 continue
             timestamp=instant(feed['createdAt'])
-            if not instant(account['fromAt'])<=timestamp<=instant(account['throughAt']): continue
+            if not instant(account['fromAt'])<=timestamp<=instant(account['throughAt']): _detail_tag(note,'feed_outside_window'); continue
             if feed.get('_excluded')=='subscriber_content_excluded':
+                _detail_tag(note,'excluded_subscriber')
                 if identifier not in page['subscriberExcludedTweetIds']: page['subscriberExcludedTweetIds'].append(identifier)
                 continue
+            _detail_tag(note,'feed_in_window')
             events.append({'account':{'username':account['username'],'userId':str(account['userId'])},'feedItem':feed,
               'evidence':{'entryId':'tweet-'+identifier,'entryType':'TimelineTimelineItem','selection':'focal','tweetId':identifier,'userId':str(account['userId']),'pinned':False,'requestKind':'TweetDetail','requestedTweetId':identifier,'sourceEntryId':group['entryId']}})
         page['tweets'].extend(events)
         if confirmed: page['quarantined']-=1
+        if note is not None: note['confirmed']=confirmed; note['done']=True
     if page['quarantined']==0:
         page['reason']=None; page['complete']=page['boundary'] or page['terminated']
     return page
 
-async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_detail=None,detail_cache=None):
+async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_detail=None,detail_cache=None,timeline=None):
     output={**account,'complete':False,'pages':0,'accepted':0,'quarantined':0,'reason':None,'checkedAt':iso_now(),'tweets':[],'subscriberContentExcluded':0,'subscriberExcludedTweetIds':[]}
     if detail_cache is None: detail_cache={}
     current=None; cursors=set(); ids=set(); incomplete_reason=None
@@ -561,7 +745,11 @@ async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_det
         except ReaderStop as stopped:
             stopped.account_result=output; output['reason']=stopped.reason; output['checkedAt']=iso_now(); raise
         output['pages']+=1
-        page=parse_timeline_page(body,account['username'],account['userId'],account['fromAt'],account['throughAt'])
+        # PM #102 diagnostics (only with a sink): trace/report are side notes, the page itself is unchanged.
+        trace={'groups':[],'entries':0} if DIAGNOSTIC_SINK is not None else None
+        report={} if trace is not None else None; writes_before=_DIAGNOSTIC_WRITES[0]
+        page=parse_timeline_page(body,account['username'],account['userId'],account['fromAt'],account['throughAt'],trace)
+        quarantined_before=page['quarantined']
         unavailable=page.get('unavailableReason')
         if page['reason']=='protected_account' and account.get('purpose')!='audit':
             unavailable='protected'
@@ -574,10 +762,12 @@ async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_det
             break
         consume(page['tweets'])
         if fetch_detail and page['resolutions']:
-            try: page=await resolve_timeline_page(page,account,fetch_detail,detail_cache)
+            try: page=await resolve_timeline_page(page,account,fetch_detail,detail_cache,report)
             except ReaderStop as stopped:
+                _emit_group_records(trace,report,page,quarantined_before,output['pages'],timeline,account.get('purpose'),writes_before,interrupted=True)
                 record_subscriber_exclusions(output,page['subscriberExcludedTweetIds'])
                 output['quarantined']+=page['quarantined']; output['reason']=stopped.reason; output['checkedAt']=iso_now(); stopped.account_result=output; raise
+        _emit_group_records(trace,report,page,quarantined_before,output['pages'],timeline,account.get('purpose'),writes_before)
         record_subscriber_exclusions(output,page['subscriberExcludedTweetIds'])
         output['quarantined']+=page['quarantined']
         if page['quarantined'] or page['reason']: incomplete_reason=incomplete_reason or page['reason']
@@ -601,12 +791,12 @@ async def scan_coverage(fetch_page,account,max_pages=5,on_tweet=None,fetch_detai
             seen.add(identifier)
             if on_tweet: on_tweet(event)
     async def posts(cursor): return await fetch_page('posts',cursor)
-    main=await scan_account(posts,account,max_pages,emit,fetch_detail,detail_cache)
+    main=await scan_account(posts,account,max_pages,emit,fetch_detail,detail_cache,timeline='posts')
     main.update({'coverageKind':'posts-and-quotes','replyCoverageComplete':False,'replyReason':'reply_page_budget_unavailable','replyQuarantined':0})
     remaining=max_pages-main['pages']
     if remaining and main['reason']!='account_unavailable':
         async def replies(cursor): return await fetch_page('replies',cursor)
-        try: reply=await scan_account(replies,account,remaining,emit,fetch_detail,detail_cache)
+        try: reply=await scan_account(replies,account,remaining,emit,fetch_detail,detail_cache,timeline='replies')
         except ReaderStop as stopped:
             partial=stopped.account_result or {}
             record_subscriber_exclusions(main,partial.get('subscriberExcludedTweetIds',[]))
@@ -650,7 +840,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
                     if account.get('_skip_reason'):
                         result=skipped(account)
                     else:
-                        result=await scan_account(posts,account,max_pages,emit,detail if fetch_detail else None,cache)
+                        result=await scan_account(posts,account,max_pages,emit,detail if fetch_detail else None,cache,timeline='posts')
             except ReaderStop as stopped:
                 if stopped.account_result is not None:
                     contexts.append({'account':account,'cache':cache,'result':shape(stopped.account_result)})
@@ -664,7 +854,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
             if not remaining or result['reason']=='account_unavailable' or account.get('_skip_reason') or account.get('purpose')=='audit': continue
             async def detail(identifier): return await fetch_detail(account,identifier)
             async def replies(cursor): return await fetch_timeline(account,'replies',cursor)
-            try: reply=await scan_account(replies,account,remaining,emit,detail if fetch_detail else None,cache)
+            try: reply=await scan_account(replies,account,remaining,emit,detail if fetch_detail else None,cache,timeline='replies')
             except ReaderStop as stopped:
                 partial=stopped.account_result or {}
                 record_subscriber_exclusions(result,partial.get('subscriberExcludedTweetIds',[]))
@@ -694,7 +884,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
                 if account.get('_skip_reason'):
                     result=skipped(account)
                 else:
-                    result=await scan_account(posts,account,min(max_pages,2),emit,detail if fetch_detail else None,{})
+                    result=await scan_account(posts,account,min(max_pages,2),emit,detail if fetch_detail else None,{},timeline='posts')
             except ReaderStop as stopped:
                 if stopped.account_result is not None and on_complete: on_complete(shape(stopped.account_result))
                 if stopped.reason=='failover_request_budget_reached': break
@@ -727,7 +917,7 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
             if account.get('_skip_reason'):
                 result=skipped(account)
             else:
-                result=await scan_account(cover_posts,account,min(max_pages,2),emit,cover_detail if fetch_detail else None,{})
+                result=await scan_account(cover_posts,account,min(max_pages,2),emit,cover_detail if fetch_detail else None,{},timeline='posts')
         except ReaderStop as stopped:
             if stopped.account_result is not None and on_complete: on_complete(shape(stopped.account_result))
             raise
@@ -768,6 +958,12 @@ class RequestGate:
     @staticmethod
     def to_iso(value): return datetime.fromtimestamp(value,timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z') if value is not None else None
     PAUSE_DIAGNOSTIC_KEYS=('check','status','operation','codes','hasData')
+    # PM #102 group records: no username/tombstone text; values were already reduced to enums/booleans/counts.
+    GROUP_DIAGNOSTIC_KEYS=('timeline','purpose','page','pageEntries','pageReason','pageQuarantined','pageConfirmedGroups','pageGroups',
+        'pageShapes','unattributed','interrupted','precedingRecords','pageRecordIndex','count','firstEntryIndex','source','groupReason',
+        'selection','entryType','itemType','tweetResults','resultShape','resultType','innerType','displayType','hasFocal','itemsShape',
+        'inlineCount','itemTypes','candidateCount','inlineCandidates','feedError','requireAuthor','requiredCount','detailPath','lookups',
+        'cacheHits','outcomes','failures')
     STRUCTURE_DIAGNOSTIC_KEYS=('username','site','displayType','hasFocal','allTweetIdCount','itemCount','itemTypes','metadataKeys','focalCandidates','requireAuthor','error','exactEntry','itemType','resultType','tombstoneText','entryCount')
     def append_diagnostic(self,record):
         try:
@@ -788,8 +984,9 @@ class RequestGate:
     def record_structure(self,kind,detail):
         # Shape of timeline structures the parser quarantined (see conversation_module_shape).
         record={'at':self.to_iso(time.time()),'kind':str(kind)[:64]}
+        keys=self.GROUP_DIAGNOSTIC_KEYS if kind==GROUP_DIAGNOSTIC_KIND else self.STRUCTURE_DIAGNOSTIC_KEYS
         if isinstance(detail,dict):
-            record.update({key:detail[key] for key in self.STRUCTURE_DIAGNOSTIC_KEYS if key in detail})
+            record.update({key:detail[key] for key in keys if key in detail})
         self.append_diagnostic(record)
     def stop(self,reason,until=None,persist=True,detail=None):
         if self.stopped: raise ReaderStop(self.stopped,self.next_retry_at)
