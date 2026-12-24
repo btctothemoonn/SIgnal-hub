@@ -20,10 +20,9 @@
 // If the btw-shadow ledger is back (~/.hermes/btw-shadow/muse-gap/bsc.sqlite3), its own exporter owns the file and
 // this sampler writes nothing. The API key is read from env (never printed): BLOCKPI_SAMPLE_URL, RPC_BLOCKPI_BSC_URL
 // or the BlockPI entry of WATCH_COIN_BSC_RPC (https://bsc.blockpi.network/v1/rpc/<key>).
-import { existsSync, closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { existsSync, closeSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 export const BLOCKPI_OPENAPI_URL = "https://api.blockpi.io/openapi/v1/rpc";
 export const SAMPLE_EVERY_MS = 60 * 60_000;
@@ -250,7 +249,18 @@ export async function runBlockpiSample({
   return { status, wrote: true, message };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isMain() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    // systemd passes an absolute path through the signal-hub-current symlink.
+    return realpathSync(entry) === realpathSync(import.meta.filename);
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const root = process.argv[2];
   if (!root) {
     console.error("usage: blockpi-sample.mjs <runtime dir>");
