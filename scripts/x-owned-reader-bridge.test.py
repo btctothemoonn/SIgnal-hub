@@ -746,6 +746,181 @@ class Scanning(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(emitted[0]['feedItem']['createdAt'],'2026-10-04T00:00:00Z')
         self.assertEqual(emitted[0]['feedItem']['quotedTweet']['id'],'99')
 
+# PM #102 (@kawzinvests): two inputs with different final unconfirmed entries that the older records cannot tell apart.
+WINDOW={'username':'Alice','userId':'7','fromAt':'2026-10-03T00:00:00Z','throughAt':'2026-10-04T01:00:00Z'}
+GROUP_ENUM_STRINGS={'posts','replies','other','missing','owned','audit','failover','retry','cover','focal','standalone',
+    'unparsed_entry','unknown_conversation_module','timeline_structure_unrecognized','author_mismatch','protected_account',
+    'incomplete_content','invalid_date','invalid_media','canonical_focal_unconfirmed','canonical_structure_unrecognized',
+    'TimelineTimelineItem','TimelineTimelineModule','TimelineTimelineCursor','TimelineTweet','TimelineTombstone','TimelineUser',
+    'Tweet','TweetWithVisibilityResults','TweetTombstone','TweetUnavailable','TweetPreviewDisplay','untyped',
+    'VerticalConversation','Vertical','VerticalGrid','Carousel','list','object','null','not_object','parent_not_object',
+    'not_applicable','not_requested','completed','interrupted',
+    'profile_mismatch','instruction_invalid','instruction_entries_invalid','instruction_unknown','entry_not_object',
+    'content_not_object','cursor_invalid','entry_type_unknown','module_unfocused','module_unrecognized','module_focal_missing',
+    'module_focal_multiple','standalone_result_unusable','standalone_entry_id_unmatched','focal_result_unusable','feed_invalid',
+    'feed_author_mismatch','feed_in_window','feed_outside_window','feed_other_author','no_feed','excluded_deleted',
+    'excluded_recorded_delete','excluded_subscriber','unconfirmed'}
+
+def empty_detail(identifier, extra):
+    return {'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':'TimelineAddEntries','entries':[
+        {'entryId':'tweet-'+identifier,'content':{'entryType':'TimelineTimelineItem','itemContent':{'itemType':'TimelineTweet','tweetDisplayType':'Tweet','tweet_results':{}}}},
+        item(extra)]}]}}}
+
+def kawz_inputs():
+    reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
+    module=conversation([reply]); module['content']['metadata']['conversationMetadata']['allTweetIds']=['90','100']
+    timeline=page([module,subscriber_item(tweet('110')),cursor('')])
+    # A: the module's missing candidate stays unconfirmed; the standalone preview is confirmed subscriber content.
+    module_fails={'90':empty_detail('90',reply),'100':detail(reply),'110':subscriber_detail(tweet('110'))}
+    # B: the module's missing candidate is confirmed subscriber content; the standalone entry stays unconfirmed.
+    standalone_fails={'90':subscriber_detail(tweet('90')),'100':detail(reply),'110':empty_detail('110',reply)}
+    return timeline,module_fails,standalone_fails
+
+class GroupDiagnostics(unittest.IsolatedAsyncioTestCase):
+    def setUp(self): self.c=load_core()
+    async def run_scan(self,timeline,details,sink=True,coverage=False,account=None,timelines=None):
+        requests=[]; account=account or WINDOW
+        async def fetch(*args):
+            requests.append(('page',)+tuple(args)); return deepcopy(timelines.pop(0) if timelines else timeline)
+        async def canonical(identifier): requests.append(('detail',identifier)); return deepcopy(details[identifier])
+        with tempfile.TemporaryDirectory() as directory:
+            gate=self.c.RequestGate(Path(directory)/'cooldown.json')
+            previous=self.c.DIAGNOSTIC_SINK; self.c.DIAGNOSTIC_SINK=gate.record_structure if sink is True else sink
+            try:
+                if coverage: result=await self.c.scan_coverage(fetch,account,5,fetch_detail=canonical)
+                else: result=await self.c.scan_account(fetch,account,5,fetch_detail=canonical,timeline='posts')
+            finally: self.c.DIAGNOSTIC_SINK=previous
+            path=Path(directory)/'owned-reader-pause-diagnostics.jsonl'
+            text=path.read_text(encoding='utf-8') if path.exists() else ''
+        result.pop('checkedAt',None)
+        return result,requests,[json.loads(line) for line in text.splitlines()],text
+    def groups(self,records): return [record for record in records if record['kind']=='unconfirmed_group']
+    def old(self,records):
+        return [{key:value for key,value in record.items() if key!='at'} for record in records if record['kind']!='unconfirmed_group']
+    def assert_sanitized(self,records,text):
+        for secret in ('Alice','alice','"90"','"100"','"110"','body','subscriber','x.com','Subscribe','tweet-','profile-conversation','pbs.twimg','http'):
+            self.assertNotIn(secret,json.dumps(self.groups(records),ensure_ascii=False))
+        allowed=set(self.c.RequestGate.GROUP_DIAGNOSTIC_KEYS)|{'at','kind'}
+        def walk(value):
+            if isinstance(value,dict):
+                for key,child in value.items():
+                    self.assertIsInstance(key,str); walk(child)
+            elif isinstance(value,list):
+                for child in value: walk(child)
+            elif isinstance(value,str): self.assertIn(value,GROUP_ENUM_STRINGS)
+            elif isinstance(value,bool) or value is None: pass
+            else: self.assertIsInstance(value,int); self.assertLessEqual(value,100)
+        for record in self.groups(records):
+            self.assertLessEqual(set(record),allowed)
+            walk({key:value for key,value in record.items() if key not in ('at','kind')})
+            self.assertNotIn('username',record); self.assertNotIn('tombstoneText',record)
+
+    async def test_kawzinvests_inputs_are_identical_in_old_records_but_distinct_in_group_records(self):
+        timeline,module_fails,standalone_fails=kawz_inputs()
+        a,requests_a,records_a,text_a=await self.run_scan(timeline,module_fails)
+        b,requests_b,records_b,text_b=await self.run_scan(timeline,standalone_fails)
+        for result in (a,b):
+            self.assertFalse(result['complete']); self.assertEqual(result['reason'],'unparsed_entry')
+            self.assertEqual((result['quarantined'],result['accepted'],result['subscriberContentExcluded']),(1,1,1))
+        self.assertEqual(self.old(records_a),self.old(records_b),'the pre-PM #102 records cannot tell the two apart')
+        group_a,group_b=self.groups(records_a),self.groups(records_b)
+        self.assertEqual(len(group_a),1); self.assertEqual(len(group_b),1)
+        self.assertNotEqual(group_a[0],group_b[0])
+        self.assertEqual(group_a[0]['source'],'module_unfocused'); self.assertEqual(group_a[0]['entryType'],'TimelineTimelineModule')
+        self.assertEqual((group_a[0]['candidateCount'],group_a[0]['inlineCount'],group_a[0]['inlineCandidates'],group_a[0]['hasFocal']),(2,1,1,False))
+        self.assertEqual(group_a[0]['outcomes'],{'feed_in_window':1,'unconfirmed':1})
+        self.assertEqual(group_b[0]['source'],'standalone_result_unusable'); self.assertEqual(group_b[0]['entryType'],'TimelineTimelineItem')
+        self.assertEqual((group_b[0]['itemType'],group_b[0]['resultType'],group_b[0]['innerType']),('TimelineTweet','TweetPreviewDisplay','untyped'))
+        self.assertEqual(group_b[0]['outcomes'],{'unconfirmed':1})
+        for record in (group_a[0],group_b[0]):
+            self.assertEqual(record['pageReason'],'unparsed_entry'); self.assertEqual(record['pageConfirmedGroups'],1)
+            self.assertEqual((record['timeline'],record['purpose'],record['page'],record['detailPath'],record['count']),('posts','owned',1,'completed',1))
+            self.assertEqual(record['failures'],[{'error':'canonical_focal_unconfirmed','exactEntry':True,'entryCount':2,'hasTombstone':False,
+                'recordedDelete':False,'itemType':'TimelineTweet','tweetResults':'object','resultShape':'missing','count':1}])
+            # The username-bearing records written for this page sit right before the group record.
+            self.assertEqual(record['precedingRecords'],2)
+        self.assertEqual([r['kind'] for r in records_a],['conversation_module_quarantined','canonical_unresolved','unconfirmed_group'])
+        self.assert_sanitized(records_a,text_a); self.assert_sanitized(records_b,text_b)
+        self.assertEqual(requests_a,requests_b)
+
+    async def test_diagnostics_change_neither_results_nor_requests(self):
+        timeline,module_fails,standalone_fails=kawz_inputs()
+        def broken_sink(kind,detail): raise OSError('disk full')
+        for details in (module_fails,standalone_fails):
+            for coverage in (False,True):
+                with self.subTest(coverage=coverage):
+                    plain=await self.run_scan(timeline,details,sink=None,coverage=coverage)
+                    traced=await self.run_scan(timeline,details,coverage=coverage)
+                    broken=await self.run_scan(timeline,details,sink=broken_sink,coverage=coverage)
+                    self.assertEqual(plain[2],[]); self.assertTrue(self.groups(traced[2]))
+                    self.assertEqual(plain[0],traced[0]); self.assertEqual(plain[1],traced[1])
+                    self.assertEqual(plain[0],broken[0]); self.assertEqual(plain[1],broken[1])
+
+    async def test_reply_scan_reuses_cache_and_says_so(self):
+        timeline,module_fails,_=kawz_inputs()
+        result,requests,records,text=await self.run_scan(timeline,module_fails,coverage=True)
+        self.assertEqual([r for r in requests if r[0]=='detail'],[('detail','90'),('detail','100'),('detail','110')])
+        posts,replies=[record for record in self.groups(records)]
+        self.assertEqual((posts['timeline'],posts['lookups'],posts['cacheHits']),('posts',2,0))
+        self.assertEqual((replies['timeline'],replies['lookups'],replies['cacheHits'],replies['failures']),('replies',0,2,[]))
+        self.assertEqual(replies['outcomes'],{'feed_in_window':1,'unconfirmed':1}); self.assertEqual(replies['precedingRecords'],1)
+        self.assert_sanitized(records,text)
+
+    async def test_tombstone_wording_cursor_values_and_feed_errors_never_reach_group_records(self):
+        reply=tweet('100',in_reply_to_status_id_str='90',in_reply_to_screen_name='Alice')
+        module=conversation([reply]); module['content']['metadata']['conversationMetadata']['allTweetIds']=['90','100']
+        bad=tweet('120'); bad['legacy']['truncated']=True
+        timeline=page([module,item(bad),cursor('secret-cursor-value')])
+        details={'90':tombstone_detail('90','此帖已被作者删除。了解更多','timeline'),'100':detail(reply)}
+        result,requests,records,text=await self.run_scan(timeline,details,timelines=[timeline,page([cursor('')])])
+        self.assertFalse(result['complete'])
+        self.assertIn('此帖已被作者删除',json.dumps(self.old(records),ensure_ascii=False),'the older canonical_unresolved record keeps its tombstone text unchanged')
+        groups=self.groups(records)
+        dumped=json.dumps(groups,ensure_ascii=False)
+        for secret in ('此帖','secret-cursor','"120"'): self.assertNotIn(secret,dumped)
+        module_record=next(record for record in groups if record['source']=='module_unfocused')
+        self.assertTrue(module_record['failures'][0]['hasTombstone']); self.assertEqual(module_record['failures'][0]['itemType'],'TimelineTombstone')
+        feed_record=next(record for record in groups if record['source']=='feed_invalid')
+        self.assertEqual((feed_record['feedError'],feed_record['selection'],feed_record['detailPath'],feed_record['resultType']),('incomplete_content','standalone','not_applicable','Tweet'))
+        self.assert_sanitized(records,text)
+
+    async def test_same_shapes_merge_and_each_page_is_capped(self):
+        modules=[]
+        for index in range(12):
+            content={'entryType':'TimelineTimelineModule','displayType':'Carousel' if index<4 else 'VerticalConversation',
+                     'metadata':{'conversationMetadata':{}},'items':[{'entryId':'x','item':{'itemContent':{'itemType':'TimelineTweet'}}}]*(index if index>=4 else 1)}
+            modules.append({'entryId':'profile-conversation-'+str(index),'content':content})
+        timeline=page([*modules,cursor('')])
+        result,requests,records,text=await self.run_scan(timeline,{})
+        groups=self.groups(records)
+        self.assertEqual(len(groups),self.c.GROUP_RECORDS_PER_PAGE)
+        self.assertEqual(groups[0]['count'],4); self.assertEqual(groups[0]['displayType'],'Carousel'); self.assertEqual(groups[0]['firstEntryIndex'],0)
+        self.assertEqual((groups[0]['pageGroups'],groups[0]['pageShapes'],groups[0]['pageQuarantined'],groups[0]['unattributed']),(12,9,12,0))
+        self.assertEqual([record['pageRecordIndex'] for record in groups],list(range(6)))
+        self.assertEqual(result['quarantined'],12)
+        self.assert_sanitized(records,text)
+
+    async def test_detail_pause_writes_interrupted_records_and_keeps_the_stop(self):
+        timeline,module_fails,_=kawz_inputs()
+        calls=[]
+        async def fetch(cursor): return deepcopy(timeline)
+        async def canonical(identifier):
+            calls.append(identifier)
+            if len(calls)==2: raise self.c.ReaderStop('request_budget_reached')
+            return deepcopy(module_fails[identifier])
+        with tempfile.TemporaryDirectory() as directory:
+            gate=self.c.RequestGate(Path(directory)/'cooldown.json')
+            previous=self.c.DIAGNOSTIC_SINK; self.c.DIAGNOSTIC_SINK=gate.record_structure
+            try:
+                with self.assertRaises(self.c.ReaderStop) as stopped:
+                    await self.c.scan_account(fetch,WINDOW,5,fetch_detail=canonical,timeline='posts')
+            finally: self.c.DIAGNOSTIC_SINK=previous
+            records=[json.loads(line) for line in (Path(directory)/'owned-reader-pause-diagnostics.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(stopped.exception.reason,'request_budget_reached'); self.assertEqual(stopped.exception.account_result['quarantined'],2)
+        groups=self.groups(records)
+        self.assertEqual([(record['source'],record['detailPath'],record['interrupted']) for record in groups],
+                         [('module_unfocused','interrupted',True),('standalone_result_unusable','interrupted',True)])
+
 class Protocol(unittest.TestCase):
     def setUp(self): self.c = load_core()
     def test_deleted_evidence_must_be_unique_bounded_identifiers(self):
