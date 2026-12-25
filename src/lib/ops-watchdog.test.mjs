@@ -1,80 +1,156 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluateWatchdog } from './ops-watchdog.ts';
+import { evaluateWatchdog, watchdogUrgency } from './ops-watchdog.ts';
 
 const minute = 60000;
-const item = (id, status = 'error', meta) => ({ id, status, label: id, detail: '原因', meta });
-const round = (state, time, items, deploying = false) =>
-  evaluateWatchdog({ state, nowMs: time * minute, items, deploying });
+const item = (id, status = 'error', meta, extra = {}) => ({ id, status, label: id, detail: '原因', meta, updatedAt: null, stale: false, ...extra });
+const ok = (id, meta) => item(id, 'ok', meta);
 
-test('first run merges, reminds at six hours and reports recovery', () => {
-  const bad = [item('storage'), item('publishing', 'warning')];
-  const first = round(null, 1, bad);
-  assert.deepEqual(first.alerts.map(x => x.id), ['storage', 'publishing']);
-  assert.equal(round(first.state, 360, bad).alerts.length, 0);
-  assert.equal(round(first.state, 361, bad).alerts.length, 2);
-  assert.deepEqual(round(first.state, 2, [item('storage','ok'), item('publishing','ok')]).recovered.map(x => x.id), ['storage','publishing']);
-});
-test('errors require three consecutive samples and warnings require thirty minutes', () => {
-  const bad = [item('disk'), item('news','warning')];
-  let state = round(null, 1, []).state;
-  for (const time of [2, 3]) {
-    const next = round(state, time, bad);
-    assert.equal(next.alerts.length, 0);
-    state = next.state;
-  }
-  let next = round(state, 4, bad);
-  assert.deepEqual(next.alerts.map(x => x.id), ['disk']);
-  next = round(next.state, 32, bad);
-  assert.deepEqual(next.alerts.map(x => x.id), ['news']);
-  state = round(null, 1, []).state;
-  state = round(state, 2, bad).state;
-  state = round(state, 3, []).state;
-  assert.equal(round(round(state, 4, bad).state, 5, bad).alerts.length, 0);
-});
-test('suppresses service exits during deployment but keeps other errors and long deployments', () => {
-  const exited = item('service-web', 'error', { service: 'web' });
-  const disk = item('disk');
-  const long = item('ops-deploy-duration');
-  const r = round(null, 1, [exited, disk], true);
-  assert.deepEqual(r.alerts.map(x => x.id), ['disk']);
-  assert.deepEqual(round(r.state, 32, [exited, disk, long], true).alerts.map(x => x.id), ['ops-deploy-duration']);
-  assert.equal(round(r.state, 33, [exited], false).alerts.length, 0);
-});
-test('a reported warning that becomes a confirmed error is reported again', () => {
-  let state = round(null, 1, []).state;
-  state = round(state, 2, [item('disk', 'warning')]).state;
-  const warned = round(state, 32, [item('disk', 'warning')]);
-  assert.deepEqual(warned.alerts.map(x => x.id), ['disk']);
-  state = warned.state;
-  for (const time of [33, 34]) {
-    const next = round(state, time, [item('disk')]);
-    assert.equal(next.alerts.length, 0);
-    state = next.state;
-  }
-  const escalated = round(state, 35, [item('disk')]);
-  assert.deepEqual(escalated.alerts.map(x => x.id), ['disk']);
-  assert.equal(round(escalated.state, 36, [item('disk')]).alerts.length, 0);
-  // Back to a warning: no new alert until the reminder is due.
-  assert.equal(round(escalated.state, 37, [item('disk', 'warning')]).alerts.length, 0);
-});
-test('a check that flaps after a reported recovery must stay down thirty minutes before it is reported again', () => {
-  // Production 12-10: holding-monitor failed 3 minutes every half hour and sent an alert plus a recovery each time.
-  const down = [item('holding')];
-  const up = [item('holding', 'ok')];
-  let state = round(null, 0, []).state;
+/** Runs one sample a minute; `at(time)` returns the items. State goes through JSON like the real file. */
+function run(at, { from = 1, to, state = null, deploying = () => false, down = () => false } = {}) {
   const sent = [];
-  for (let time = 1; time <= 150; time += 1) {
-    // Fails 3 minutes every half hour until minute 120, then stays down.
-    const result = round(state, time, time >= 120 || time % 30 < 3 ? down : up);
-    sent.push(...result.alerts.map(() => `alert@${time}`), ...result.recovered.map(() => `recovered@${time}`));
-    state = result.state;
+  for (let time = from; time <= to; time += 1) {
+    if (down(time)) continue;
+    const result = evaluateWatchdog({ state, nowMs: time * minute, items: at(time), deploying: deploying(time) });
+    state = JSON.parse(JSON.stringify(result.state));
+    sent.push(...result.alerts.map(x => `alert ${x.id}@${time}`), ...result.recovered.map(x => `ok ${x.id}@${time}`));
   }
-  assert.deepEqual(sent, ['alert@32', 'recovered@33', 'alert@150'],
-    'later flaps stay silent; a failure that lasts thirty minutes is still reported');
-  // Two hours after the last recovery a new failure is again reported after three samples.
-  state = round(round(null, 0, []).state, 1, up).state;
-  state = { ...state, recoveries: [{ id: 'holding', at: 0 }] };
-  for (const time of [121, 122]) state = round(state, time, down).state;
-  assert.deepEqual(round(state, 123, down).alerts.map(x => x.id), ['holding']);
+  return { sent, state };
+}
+
+test('ordinary errors wait ten minutes, warnings thirty, and short ones leave no trace', () => {
+  assert.deepEqual(run(() => [item('disk'), item('news', 'warning')], { to: 40 }).sent, ['alert disk@11', 'alert news@31']);
+  assert.deepEqual(run(t => [t <= 9 ? item('disk') : ok('disk')], { to: 60 }).sent, [], 'no recovery without an alert');
+  // The first run follows the same rules instead of reporting everything at once.
+  assert.deepEqual(run(() => [item('disk')], { to: 1 }).sent, []);
+});
+
+test('a reported problem recovers once, after ten steady minutes', () => {
+  assert.deepEqual(run(t => [t < 20 ? item('disk') : ok('disk')], { to: 60 }).sent, ['alert disk@11', 'ok disk@30']);
+});
+
+test('flapping is one incident', () => {
+  // Down 20 minutes, then up 5 / down 5 for two hours, then healthy.
+  const sent = run(t => [t < 20 || (t < 140 && t % 10 < 5) ? item('disk') : ok('disk')], { to: 200 }).sent;
+  assert.deepEqual(sent, ['alert disk@11', 'ok disk@145']);
+  // Production 12-10: the holding monitor failed 3 minutes every half hour.
+  assert.deepEqual(run(t => [t % 30 < 3 ? item('holding') : ok('holding')], { to: 600 }).sent, []);
+});
+
+test('an ordinary problem that comes back stays silent for six hours, recovery included', () => {
+  const down = t => t < 20 || (t >= 60 && t < 90) || t >= 300;
+  const sent = run(t => [down(t) ? item('disk') : ok('disk')], { to: 380 }).sent;
+  assert.deepEqual(sent, ['alert disk@11', 'ok disk@30', 'alert disk@371']);
+});
+
+test('an ongoing ordinary problem is repeated once a day', () => {
+  assert.deepEqual(run(() => [item('disk')], { to: 11 + 1440 }).sent, ['alert disk@11', 'alert disk@1451']);
+});
+
+test('a reported warning that becomes a lasting error is reported again', () => {
+  const sent = run(t => [item('disk', t < 40 ? 'warning' : 'error')], { to: 120 }).sent;
+  assert.deepEqual(sent, ['alert disk@31', 'alert disk@50']);
+});
+
+test('switching between warning and error does not restart the timer', () => {
+  assert.deepEqual(run(t => [item('disk', t % 2 ? 'warning' : 'error')], { to: 31 }).sent, ['alert disk@31']);
+});
+
+test('a check refreshed every N minutes is confirmed by its next refresh', () => {
+  const summary = status => item('summary-signals', status, { refreshIntervalMs: 35 * minute });
+  assert.deepEqual(run(t => [summary(t <= 35 ? 'error' : 'ok')], { to: 100 }).sent, [], 'one failed refresh');
+  assert.deepEqual(run(() => [summary('error')], { to: 100 }).sent, ['alert summary-signals@46'], 'the next one failed too');
+});
+
+test('urgent problems need two samples', () => {
+  const urgent = [
+    item('service-signal-hub-web', 'error', { service: 'signal-hub-web' }),
+    item('x-owned-reader', 'error', { stopReason: 'login_or_access_challenge', refreshIntervalMs: 30 * minute }),
+    item('x-mutual-backup', 'error', { bothStopped: true }),
+    item('x-reader-la', 'error', { pauseReason: 'http_403' }),
+    item('ops-release', 'error', { failedCommit: 'a' }),
+    item('ops-deploy-duration', 'error', { deploying: true }),
+    item('web-push', 'warning', undefined, { stale: true }),
+  ];
+  const { sent } = run(() => urgent, { to: 30 });
+  assert.deepEqual(sent.sort(), urgent.map(x => `alert ${x.id}@2`).sort());
+  const { alerts } = evaluateWatchdog({ state: run(() => urgent, { to: 1 }).state, nowMs: 2 * minute, items: urgent, deploying: false });
+  assert.match(alerts.find(x => x.id === 'x-owned-reader').detail, /403/);
+});
+
+test('everything else is ordinary', () => {
+  for (const id of ['telegram', 'x', 'summary-signals', 'tiger-holdings', 'market-squeeze', 'holding-monitor', 'eqn-news', 'apewire-news', 'ops-disk']) {
+    assert.equal(watchdogUrgency(item(id)).urgent, false, id);
+  }
+  assert.equal(watchdogUrgency(item('x-owned-reader', 'error', { failedCount: 1 })).urgent, false, 'one author failing');
+  assert.equal(watchdogUrgency(item('x-owned-reader')).urgent, true, 'unreadable state');
+});
+
+test('an ordinary incident that turns urgent is reported at once, and its end too', () => {
+  const x = stop => item('x-owned-reader', 'error', { failedCount: 1, ...(stop ? { stopReason: 'http_403' } : {}) });
+  const { sent, state } = run(t => [x(t >= 60 && t < 100)], { to: 130 });
+  assert.deepEqual(sent, ['alert x-owned-reader@11', 'alert x-owned-reader@61', 'ok x-owned-reader@110']);
+  // The end of the first stop was announced, so a second stop is news again.
+  assert.deepEqual(run(() => [x(true)], { from: 131, to: 135, state }).sent, ['alert x-owned-reader@132']);
+});
+
+test('a lasting urgent problem is repeated every six hours', () => {
+  const web = () => [item('service-web', 'error', { service: 'web' })];
+  assert.deepEqual(run(web, { to: 730 }).sent, ['alert service-web@2', 'alert service-web@362', 'alert service-web@722']);
+});
+
+test('a service that keeps crashing is not reported on every crash', () => {
+  // Down 3 minutes, up 12, over and over.
+  const { sent } = run(t => [t % 15 < 3 ? item('service-web', 'error', { service: 'web' }) : ok('service-web')], { from: 15, to: 134 });
+  assert.deepEqual(sent.filter(x => x.startsWith('alert')), ['alert service-web@16', 'alert service-web@76']);
+  // Back within the hour and staying down: reported after ten minutes.
+  assert.deepEqual(run(t => [t < 5 || t >= 30 ? item('service-web', 'error', { service: 'web' }) : ok('service-web')], { to: 50 }).sent,
+    ['alert service-web@2', 'ok service-web@15', 'alert service-web@39']);
+});
+
+test('one failed commit is reported once, however often it is retried', () => {
+  const release = commit => commit ? item('ops-release', 'error', { failedCommit: commit }) : ok('ops-release');
+  const deploying = t => t >= 30 && t < 50;
+  const at = t => [deploying(t) ? item('ops-release', 'unknown', { deploying: true })
+    : t >= 2000 && t < 2020 ? release(null) : release(t < 3000 ? 'a' : 'b')];
+  assert.deepEqual(run(at, { to: 4500, deploying }).sent,
+    ['alert ops-release@2', 'ok ops-release@2010', 'alert ops-release@3000']);
+});
+
+test('suppresses service exits during deployment but keeps other errors and long deployments', () => {
+  const at = t => [item('service-web', t < 40 ? 'error' : 'ok', { service: 'web' }), item('web-push', 'warning', undefined, { stale: true }),
+    item('disk'), item('ops-deploy-duration', t >= 30 ? 'error' : 'ok')];
+  assert.deepEqual(run(at, { to: 39, deploying: () => true }).sent, ['alert disk@11', 'alert ops-deploy-duration@31']);
+});
+
+test('restarts keep running timers and never report a false recovery', () => {
+  // A short restart changes nothing.
+  assert.deepEqual(run(() => [item('disk')], { to: 30, down: t => t >= 5 && t < 8 }).sent, ['alert disk@11']);
+  // After a long stop the timer is kept, but one more sample confirms it.
+  assert.deepEqual(run(() => [item('disk')], { to: 200, down: t => t >= 5 && t < 100 }).sent, ['alert disk@101']);
+  // A reported problem that is still there after the restart is not announced again or cleared.
+  assert.deepEqual(run(() => [item('disk')], { to: 200, down: t => t >= 20 && t < 100 }).sent, ['alert disk@11']);
+  // Unknown readings neither clear nor confirm.
+  assert.deepEqual(run(t => [item('disk', t >= 5 && t < 60 ? 'unknown' : 'error')], { to: 90 }).sent, ['alert disk@61']);
+  // A check that recovered while the watchdog was stopped is confirmed for ten minutes first.
+  assert.deepEqual(run(t => [t < 20 ? item('disk') : ok('disk')], { to: 200, down: t => t >= 15 && t < 100 }).sent, ['alert disk@11', 'ok disk@110']);
+});
+
+test('disabled checks close silently; an unreadable market database is one incident', () => {
+  assert.deepEqual(run(t => t < 20 ? [item('eqn-news')] : [], { to: 60 }).sent, ['alert eqn-news@11']);
+  const market = status => [item('market-volatility-ws', status), item('market-squeeze', 'ok')];
+  const at = t => t >= 5 && t < 30 ? [item('market-alerts')] : market(t < 5 ? 'error' : 'ok');
+  assert.deepEqual(run(at, { to: 60 }).sent, ['alert market-alerts@15', 'ok market-alerts@40']);
+  // The hidden check keeps its timer.
+  const hidden = t => t >= 5 && t < 8 ? [item('market-alerts')] : market('error');
+  assert.deepEqual(run(hidden, { to: 12 }).sent, ['alert market-volatility-ws@11']);
+});
+
+test('state of the previous release is taken over without new alerts', () => {
+  const old = (id, status, lastAlert) => ({ id, label: id, detail: '', status, since: 0, rounds: 200, lastAlert, alertedStatus: lastAlert === null ? undefined : status });
+  const state = { observations: [old('ops-release', 'error', 190 * minute), old('service-web', 'error', 190 * minute),
+    old('x-owned-reader', 'warning', 190 * minute), old('x', 'warning', null)], recoveries: [{ id: 'disk', at: 1 }], pending: [] };
+  const at = () => [item('ops-release', 'error', { failedCommit: 'a' }), item('service-web', 'error', { service: 'web' }),
+    item('x-owned-reader', 'warning', { staleCount: 1 }), item('x', 'warning')];
+  assert.deepEqual(run(at, { from: 201, to: 260, state }).sent, ['alert x@201']);
 });

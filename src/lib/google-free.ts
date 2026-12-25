@@ -18,6 +18,11 @@ export function freeRouting(env: Env, baseUrl: string) {
   return env.GOOGLE_AI_FREE_ROUTING === "true" && baseUrl === GEMINI_BASE_URL;
 }
 
+/** Gemma as translation fallback, off by default (docs/translation-health.md). */
+export function gemmaFallback(env: Env) {
+  return env.GOOGLE_AI_GEMMA_FALLBACK?.trim().toLowerCase() === "true";
+}
+
 // Leave headroom for calls outside Signal Hub. Each model has a separate budget.
 const gemma = { rpm: 24, tpm: 15_000, daily: 13_800 };
 const lite = { rpm: 12, tpm: 240_000, daily: 480 };

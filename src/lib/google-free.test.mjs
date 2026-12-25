@@ -182,7 +182,37 @@ try {
   });
   assert.deepEqual((await Promise.all([race(), race(), race()])).sort(), [0, 5000, 5000]);
 
-  // Translation order: 3.1 Flash-Lite first, then the pipeline's own Gemma, then the other.
+  // Gemma is off by default: Flash-Lite is the only model asked and its own failure decides the backoff.
+  {
+    process.env = { ...originalEnv, ...sub("tr-solo") };
+    delete process.env.GOOGLE_AI_GEMMA_FALLBACK;
+    for (const namespace of ["x-pipeline", "telegram-pipeline"]) {
+      assert.deepEqual(getTranslationProvider(namespace).fallbacks, []);
+    }
+    const source = "US spot Ether funds reported net inflows of $200 million this week.";
+    const asked = [];
+    let reply = () => Response.json({ choices: [{message:{content:"以太"}}] });
+    globalThis.fetch = async (_url, init) => { asked.push(JSON.parse(init.body).model); return reply(); };
+    assert.equal(await translateText(source + " A"), null);
+    assert.equal(isTranslationDeferred(source + " A"), true, "an unusable answer backs off this text");
+    assert.equal(await translateText(source + " A"), null);
+    assert.deepEqual(asked, [models.news], "a deferred text sends nothing");
+    // A 503 pauses the model, not the text; other texts are skipped without a request.
+    setCalls(process.env, models.news, 1);
+    { const d = db(process.env); d.exec("DELETE FROM recent"); d.close(); }
+    reply = () => Response.json([{error:{message:"busy"}}], {status:503});
+    assert.equal(await translateText(source + " B"), null);
+    assert.equal(isTranslationDeferred(source + " B"), false);
+    assert.ok(blockedUntil(process.env, models.news) > Date.now());
+    assert.equal(await translateText(source + " C"), null);
+    assert.equal(isTranslationDeferred(source + " C"), false);
+    assert.deepEqual(asked, [models.news, models.news], "a paused primary gets no extra requests and nothing else is asked");
+    process.env.GOOGLE_AI_GEMMA_FALLBACK = "false";
+    assert.deepEqual(getTranslationProvider("x-pipeline").fallbacks, []);
+  }
+
+  // With GOOGLE_AI_GEMMA_FALLBACK=true: 3.1 Flash-Lite first, then the pipeline's own Gemma, then the other.
+  originalEnv.GOOGLE_AI_GEMMA_FALLBACK = "true";
   process.env = { ...originalEnv, ...env };
   assert.deepEqual(getTranslationProvider("x-pipeline").fallbacks, [models.x, models.telegram]);
   assert.deepEqual(getTranslationProvider("telegram-pipeline").fallbacks, [models.telegram, models.x]);

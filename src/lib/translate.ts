@@ -1,4 +1,4 @@
-import { chatFetch, freeRouting, GOOGLE_MODELS, GoogleCapacityError } from "./google-free.ts";
+import { chatFetch, freeRouting, gemmaFallback, GOOGLE_MODELS, GoogleCapacityError } from "./google-free.ts";
 import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -181,11 +181,12 @@ export function getTranslationProvider(namespace = "x-pipeline") {
     const baseUrl = id === "gemini" ? GEMINI_BASE_URL : OPENAI_BASE_URL;
     // Only reuse the homepage credential when it belongs to this exact endpoint.
     const summaryBase = process.env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "");
-    // With free routing, 3.1 Flash-Lite translates first (it leaves a daily share to
-    // news coin identification); the Gemma models, each with its own daily budget,
-    // are fallbacks. The pipeline's own Gemma model is tried before the other one.
+    // With free routing, 3.1 Flash-Lite translates alone (it leaves a daily share to
+    // news coin identification). The Gemma fallbacks answered about 2% of calls (503 or
+    // over 15 s), and their failures hid the primary's own per-text backoff, so they
+    // are off unless GOOGLE_AI_GEMMA_FALLBACK=true.
     const telegram = namespace === "telegram" || namespace === "telegram-pipeline";
-    const fallbacks: string[] = id === "gemini" && freeRouting(process.env, baseUrl)
+    const fallbacks: string[] = id === "gemini" && freeRouting(process.env, baseUrl) && gemmaFallback(process.env)
       ? (telegram ? [GOOGLE_MODELS.telegram, GOOGLE_MODELS.x] : [GOOGLE_MODELS.x, GOOGLE_MODELS.telegram])
       : [];
     return {

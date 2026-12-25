@@ -31,6 +31,7 @@ test("reports failed releases, accepts deployed ancestors, and flags long deploy
     writeFileSync(join(current, ".release-commit"), older);
     writeFileSync(join(app, ".signal-hub-auto-update-attempt"), newer);
     assert.equal(release().status, "error");
+    assert.equal(release().meta.failedCommit, newer);
     assert.equal(release("activating").status, "unknown");
     assert.equal(duration("activating", 29).status, "ok");
     assert.equal(duration("activating", 30).status, "error");

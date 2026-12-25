@@ -17,6 +17,11 @@ assert.equal(mixed.status, "warning", "another author's fresh check cannot hide 
 assert.equal(mixed.stale, true);
 assert.equal(mixed.updatedAt, old);
 assert.equal(summarize([account("a", recent, { status: "paused", reason: "rate_limited", nextRetryAt: "2026-10-04T02:30:00Z" })]).status, "error", "a pause without fresh-cooling evidence is still a failure");
+const stopped = summarize([account("a", recent, { status: "paused", reason: "login_or_access_challenge", nextRetryAt: null }), account("b", recent)]);
+assert.equal(stopped.meta.stopReason, "login_or_access_challenge", "an indefinite stop is marked for the watchdog");
+for (const other of [{ status: "paused", reason: "rate_limited", nextRetryAt: "2026-10-04T02:30:00Z" }, { status: "paused", reason: "disabled", nextRetryAt: null }, { status: "error", reason: "http_error" }]) {
+  assert.equal("stopReason" in summarize([account("a", recent, other)]).meta, false);
+}
 const coolingFresh = summarize([account("a", recent, { status: "paused", reason: "rate_limited", cooling: true, stale: false, nextRetryAt: "2026-10-04T02:30:00Z" })]);
 assert.equal(coolingFresh.status, "ok", "a rate-limit cooldown with fresh checks is not an outage");
 assert.equal(coolingFresh.meta.failedCount, 0);

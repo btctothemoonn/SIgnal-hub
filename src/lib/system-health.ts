@@ -354,6 +354,8 @@ export function summarizeXOwnedReaderCoverage({
   const replyIncomplete = assigned.filter(account => account.replyCoverageComplete !== true).length;
   const subscriberContentExcluded = assigned.reduce((sum, account) => sum + Math.max(0, account.subscriberContentExcluded || 0), 0);
   const successfulTimes = assigned.map(account => account.lastSuccessfulCheckAt).filter((value): value is string => Boolean(value));
+  // A pause without a retry time (login challenge, 403) lasts until someone steps in; same rule as x-mutual-backup.ts.
+  const stopReason = owned.find(account => account.status === "paused" && !account.nextRetryAt && account.reason && account.reason !== "disabled")?.reason ?? null;
   const oldest = successfulTimes.sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
   const detail = failedCount ? `自有补采异常或暂停：${failedCount}/${assigned.length} 位`
     : !owned.length ? "自有补采已启用，尚未分配博主"
@@ -371,7 +373,7 @@ export function summarizeXOwnedReaderCoverage({
     detail: detail + structuralNote + coolingNote + unavailableNote + (failedCount && staleCount ? ` · ${staleCount} 位检查逾期` : "") + (historyGapCount ? ` · ${historyGapCount} 位有未核实历史缺口` : "") + (replyIncomplete ? ` · ${replyIncomplete} 位回复覆盖待确认` : "") + (subscriberContentExcluded ? ` · ${subscriberContentExcluded} 条付费订阅正文未覆盖` : ""),
     updatedAt: successfulTimes.length === assigned.length ? oldest : null,
     stale: staleCount > 0,
-    meta: { trial: true, accountCount: owned.length, unavailableCount: unavailable.length, staleCount, failedCount, coolingCount: cooling.length, incompleteCount, structuralIncomplete: structuralCount, historyGapCount, replyIncomplete, subscriberContentExcluded },
+    meta: { trial: true, accountCount: owned.length, unavailableCount: unavailable.length, staleCount, failedCount, coolingCount: cooling.length, incompleteCount, structuralIncomplete: structuralCount, historyGapCount, replyIncomplete, subscriberContentExcluded, ...(stopReason ? { stopReason } : {}) },
   };
 }
 
@@ -488,7 +490,9 @@ async function ownedReaderHealthItem(env: EnvLike, now: Date) {
     ]);
     const accounts = getXPipelineConfiguredAccounts(await loadRuntimeConfig(), env as NodeJS.ProcessEnv);
     const snapshot = getXAccountCoverageSnapshot(accounts.map(account => account.username), undefined, env, now.getTime());
-    return summarizeXOwnedReaderCoverage({ snapshot, now });
+    const item = summarizeXOwnedReaderCoverage({ snapshot, now });
+    // The reader updates its state once per round, so the watchdog waits for the next round to confirm a failure.
+    return item && { ...item, meta: { ...item.meta, refreshIntervalMs: getXOwnedReaderConfig(env).intervalMs } };
   } catch {
     return { id: "x-owned-reader", label: "X VPS 采集", status: "error" as const, detail: "无法读取 VPS 采集状态", updatedAt: null, stale: true };
   }
@@ -578,6 +582,7 @@ export function summaryHealthItem({
       itemCount: checks.reduce((sum, check) => sum + numberValue(check.row?.item_count), 0),
       healthyScopes: checks.filter((check) => check.status === "ok").length,
       requiredScopes: scopes.length,
+      refreshIntervalMs: getAlphaSummaryPrewarmIntervalMs(env),
     },
   };
 }
