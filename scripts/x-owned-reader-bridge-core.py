@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 from urllib.parse import urljoin, urlparse
 
@@ -118,7 +119,7 @@ _SOURCES=frozenset({'profile_mismatch','instruction_invalid','instruction_entrie
     'module_focal_multiple','standalone_result_unusable','standalone_entry_id_unmatched','focal_result_unusable','feed_invalid',
     'feed_author_mismatch'})
 _OUTCOMES=('feed_in_window','feed_outside_window','feed_other_author','no_feed','excluded_deleted','excluded_recorded_delete',
-    'excluded_subscriber','unconfirmed')
+    'excluded_subscriber','excluded_empty_result','unconfirmed')
 _TIMELINES=frozenset({'posts','replies'})
 _PURPOSES=frozenset({'owned',*TASK_PURPOSES})
 
@@ -505,19 +506,24 @@ def parse_timeline_page(body, username, user_id, from_at, through_at, trace=None
             if content.get('displayType')!='VerticalConversation' or not isinstance(focal,str) or not IDENTIFIER.fullmatch(focal) or not isinstance(values,list):
                 identifiers=metadata.get('allTweetIds') if isinstance(metadata,dict) else None
                 if content.get('displayType')=='VerticalConversation' and isinstance(identifiers,list) and identifiers and len(identifiers)<=50 and all(isinstance(value,str) and IDENTIFIER.fullmatch(value) for value in identifiers):
-                    inline={}; inline_deleted=set()
+                    inline={}; inline_deleted=set(); referenced=set()
                     for module_item in values if isinstance(values,list) else []:
                         item_content=nested(module_item,'item','itemContent') or {}
                         raw=nested(item_content,'tweet_results','result')
                         unwrapped=raw.get('tweet') if isinstance(raw,dict) and raw.get('__typename')=='TweetPreviewDisplay' else unwrap(raw)
                         if isinstance(unwrapped,dict): inline[str(unwrapped.get('rest_id',''))]=raw
+                        if isinstance(raw,dict) and raw.get('rest_id') is not None: referenced.add(str(raw.get('rest_id')))
+                        if isinstance(unwrapped,dict) and unwrapped.get('rest_id') is not None: referenced.add(str(unwrapped.get('rest_id')))
                         item_entry_id=str(module_item.get('entryId','')) if isinstance(module_item,dict) else ''
                         match=re.search(r'-tweet-([1-9][0-9]{0,24})$',item_entry_id)
+                        if match: referenced.add(match[1])
                         if match and deleted_tombstone_exclusion(item_content,match[1]) is not None:
                             inline_deleted.add(match[1])
                     required=[identifier for identifier in dict.fromkeys(identifiers) if identifier not in inline_deleted and not candidate_outside_window(inline.get(identifier),identifier,user_id,lower,upper) and not (identifier not in inline and snowflake_outside_window(identifier,lower,upper))]
                     if not required: continue
-                    output['resolutions'].append({'entryId':entry_id,'identifiers':required})
+                    # notInline (PM #102 skip): candidates a module without a focal tweet names but carries no item for at
+                    # all. Only these can ever be passed over by the empty-result skip; nothing else reads this key.
+                    output['resolutions'].append({'entryId':entry_id,'identifiers':required,'notInline':[identifier for identifier in required if identifier not in referenced] if focal is None else []})
                     _trace_quarantine(trace,'module_unfocused','unknown_conversation_module',entry_index,output['resolutions'][-1],entry_type,module=(content,metadata,values))
                 else: _trace_quarantine(trace,'module_unrecognized','unknown_conversation_module',entry_index,None,entry_type,module=(content,metadata,values))
                 record_diagnostic('conversation_module_quarantined',{**conversation_module_shape(username,content,metadata,values),'site':'module_shape'})
@@ -676,36 +682,205 @@ def canonical_failure_shape(body,identifier,error):
             shape['tombstoneText']=' '.join(text.split())[:100] if isinstance(text,str) else None
     return shape
 
-async def resolve_timeline_page(page,account,fetch_detail,cache,report=None):
+# PM #102 empty-result skip. X answers TweetDetail for one of @kawzinvests's conversation-module candidates with the
+# exact entry whose tweet_results is an empty object: no result, no tombstone, no recorded DELETE. Only that exact
+# shape, for a candidate the module names but carries no item for, can ever be passed over, and only after it was the
+# shape in EMPTY_SKIP_ROUNDS consecutive counted rounds. The decision is made once a whole round has been seen and
+# takes effect from the next round. It is never a deletion: nothing is emitted, the post is only not waited for.
+EMPTY_SKIP_FILE='owned-reader-empty-skips.json'
+EMPTY_SKIP_REASON='detail_result_missing'
+EMPTY_SKIP_ROUNDS=3
+# A round counts only if its fresh observations of the shape are at most this many posts from at most this many
+# authors. One author's conversation can hold two such posts; two authors at once looks like an X change.
+EMPTY_SKIP_ROUND_MAX_POSTS=2
+EMPTY_SKIP_ROUND_MAX_AUTHORS=1
+EMPTY_SKIP_MAX_RECORDS=200
+EMPTY_SKIP_MAX_BYTES=128_000
+# A skipped post unseen this long is far outside any scan window (48 hours at most) and can never be required again.
+EMPTY_SKIP_EXPIRE_SECONDS=7*24*3600
+EMPTY_SKIP_RECORD_KEYS=frozenset({'tweetId','username','firstSeenAt','lastSeenAt','count','status','reason','skippedAt','skippedRounds'})
+EMPTY_SKIP_DIAGNOSTIC_KIND='empty_result_skip'
+
+def empty_result_shape(body,identifier,error):
+    """True only for: exactly one entry tweet-<id>, a TimelineTimelineItem TimelineTweet, no tombstone, and a
+    tweet_results object without a result key. Every other failure (entry missing, tweet_results missing or not an
+    object, an unparsable or unknown result, a tombstone) is something else."""
+    if str(error)!='canonical_focal_unconfirmed' or not IDENTIFIER.fullmatch(str(identifier)): return False
+    instructions=nested(body,'data','threaded_conversation_with_injections_v2','instructions')
+    if not isinstance(instructions,list): return False
+    matches=[]
+    for instruction in instructions:
+        if not isinstance(instruction,dict): continue
+        entries=instruction.get('entries') if instruction.get('type')=='TimelineAddEntries' else [instruction.get('entry')]
+        for entry in entries if isinstance(entries,list) else []:
+            if isinstance(entry,dict) and entry.get('entryId')=='tweet-'+identifier: matches.append(entry)
+    if len(matches)!=1: return False
+    content=matches[0].get('content')
+    if not isinstance(content,dict) or content.get('entryType')!='TimelineTimelineItem': return False
+    item_content=content.get('itemContent')
+    if not isinstance(item_content,dict) or (item_content.get('itemType') or item_content.get('__typename'))!='TimelineTweet': return False
+    if 'tombstoneInfo' in item_content: return False
+    tweet_results=item_content.get('tweet_results')
+    return isinstance(tweet_results,dict) and 'result' not in tweet_results
+
+def _skip_iso(value):
+    if not isinstance(value,str): return False
+    try: instant(value); return True
+    except ValueError: return False
+
+class EmptyResultSkips:
+    """Skip records for the empty-result shape, in a private 0600 JSON file next to the cooldown file. A missing file
+    is an empty store. A file that cannot be read or does not validate disables the whole feature for the round: no
+    skip is applied, nothing is counted and the file is left untouched, so every author reports exactly as before."""
+    def __init__(self,path):
+        self.path=Path(path); self.records={}; self.usable=False; self.error=None
+        self.exact={}; self.cleared=set(); self.released={}; self.closed=False
+    @classmethod
+    def load(cls,path):
+        store=cls(path)
+        try:
+            if not store.path.exists(): store.usable=True; return store
+            if store.path.stat().st_size>EMPTY_SKIP_MAX_BYTES: raise ValueError('too_large')
+            data=json.loads(store.path.read_text(encoding='utf-8'))
+            if not isinstance(data,dict) or data.get('version')!=1 or not isinstance(data.get('records'),list) or len(data['records'])>EMPTY_SKIP_MAX_RECORDS: raise ValueError('invalid')
+            for record in data['records']:
+                if not isinstance(record,dict) or set(record)!=EMPTY_SKIP_RECORD_KEYS: raise ValueError('invalid')
+                if not IDENTIFIER.fullmatch(str(record['tweetId'])) or not isinstance(record['tweetId'],str) or record['tweetId'] in store.records: raise ValueError('invalid')
+                if not isinstance(record['username'],str) or not USERNAME.fullmatch(record['username']): raise ValueError('invalid')
+                if not _skip_iso(record['firstSeenAt']) or not _skip_iso(record['lastSeenAt']) or record['reason']!=EMPTY_SKIP_REASON: raise ValueError('invalid')
+                if type(record['count']) is not int or type(record['skippedRounds']) is not int or record['count']<1 or record['skippedRounds']<0: raise ValueError('invalid')
+                if record['status']=='skipped':
+                    if record['count']<EMPTY_SKIP_ROUNDS or not _skip_iso(record['skippedAt']): raise ValueError('invalid')
+                elif record['status']!='counting' or record['count']>=EMPTY_SKIP_ROUNDS or record['skippedAt'] is not None or record['skippedRounds']: raise ValueError('invalid')
+                store.records[record['tweetId']]=dict(record)
+            store.usable=True
+        except Exception as error:
+            store.records={}; store.usable=False; store.error='store_too_large' if str(error)=='too_large' else 'store_unreadable'
+            record_diagnostic(EMPTY_SKIP_DIAGNOSTIC_KIND,{'event':store.error})
+        return store
+    def skipped_for(self,identifier,username):
+        record=self.records.get(identifier) if self.usable else None
+        return bool(record and record['status']=='skipped' and record['username'].lower()==str(username).lower())
+    def observe_exact(self,identifier,username):
+        # One post can sit in two authors' conversations: every author is kept, so the round guard sees them all.
+        if self.usable and not self.closed: self.exact.setdefault(identifier,{})[str(username).lower()]=str(username)
+    def observe_cleared(self,identifier):
+        if self.usable and not self.closed: self.cleared.add(identifier)
+    def note_released(self,identifier,username):
+        if self.usable and not self.closed: self.released[identifier]=str(username)
+    def close_round(self,completed,now=None):
+        """Apply one round. completed=False (stopped, cut off, failed): nothing is counted or marked, clears still
+        apply. Returns a small summary for tests; never raises."""
+        if not self.usable or self.closed: return None
+        self.closed=True
+        summary={'completed':bool(completed),'cleared':0,'counted':0,'marked':0,'guard':False,'expired':0,'evicted':0,'dropped':0,'released':len(self.released)}
+        try:
+            now=now or iso_now(); now_ts=instant(now); changed=False
+            for identifier in self.cleared:
+                if self.records.pop(identifier,None) is not None: summary['cleared']+=1; changed=True
+            for identifier,username in self.released.items():
+                record=self.records.get(identifier)
+                if record and record['status']=='skipped' and record['username'].lower()==username.lower():
+                    record['lastSeenAt']=now; record['skippedRounds']=min(record['skippedRounds']+1,1_000_000); changed=True
+            for identifier,record in list(self.records.items()):
+                if now_ts-instant(record['lastSeenAt'])>EMPTY_SKIP_EXPIRE_SECONDS:
+                    del self.records[identifier]; summary['expired']+=1; changed=True
+            fresh={identifier:users for identifier,users in self.exact.items() if identifier not in self.cleared}
+            authors={key for users in fresh.values() for key in users}
+            if completed and fresh:
+                if len(fresh)>EMPTY_SKIP_ROUND_MAX_POSTS or len(authors)>EMPTY_SKIP_ROUND_MAX_AUTHORS:
+                    summary['guard']=True
+                else:
+                    for identifier,users in fresh.items():
+                        username=next(iter(users.values()))
+                        record=self.records.get(identifier)
+                        if record and record['username'].lower()!=username.lower(): del self.records[identifier]; record=None
+                        if record is None:
+                            if len(self.records)>=EMPTY_SKIP_MAX_RECORDS:
+                                counting=[key for key,value in self.records.items() if value['status']=='counting' and key not in fresh]
+                                if not counting: summary['dropped']+=1; continue
+                                del self.records[min(counting,key=lambda key:(self.records[key]['lastSeenAt'],key))]; summary['evicted']+=1
+                            record=self.records[identifier]={'tweetId':identifier,'username':username,'firstSeenAt':now,'lastSeenAt':now,
+                                'count':0,'status':'counting','reason':EMPTY_SKIP_REASON,'skippedAt':None,'skippedRounds':0}
+                        record['lastSeenAt']=now
+                        if record['status']=='counting':
+                            record['count']+=1; summary['counted']+=1
+                            if record['count']>=EMPTY_SKIP_ROUNDS:
+                                record['status']='skipped'; record['skippedAt']=now; summary['marked']+=1
+                        changed=True
+            if changed: self.save()
+            if summary['guard'] or summary['marked'] or summary['expired'] or summary['evicted'] or summary['dropped'] or summary['cleared']:
+                record_diagnostic(EMPTY_SKIP_DIAGNOSTIC_KIND,{'event':'round','posts':min(len(fresh),100),'authors':min(len(authors),100),
+                    **{key:min(summary[key],100) for key in ('completed','guard','counted','marked','cleared','expired','evicted','dropped')},
+                    'records':len(self.records),'skipped':sum(1 for value in self.records.values() if value['status']=='skipped')})
+        except Exception:
+            summary['error']=True
+            record_diagnostic(EMPTY_SKIP_DIAGNOSTIC_KIND,{'event':'store_update_failed'})
+        return summary
+    def save(self):
+        records=sorted(self.records.values(),key=lambda value:(value['firstSeenAt'],value['tweetId']))
+        text=json.dumps({'version':1,'records':records},separators=(',',':'),sort_keys=True)+'\n'
+        if len(text.encode('utf-8'))>EMPTY_SKIP_MAX_BYTES: raise ValueError('too_large')
+        self.path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        descriptor,temporary=tempfile.mkstemp(prefix='.'+self.path.name+'.',suffix='.tmp',dir=str(self.path.parent))
+        try:
+            os.fchmod(descriptor,0o600)
+            with os.fdopen(descriptor,'w',encoding='utf-8') as handle:
+                handle.write(text); handle.flush(); os.fsync(handle.fileno())
+            os.replace(temporary,self.path)
+        except BaseException:
+            try: os.unlink(temporary)
+            except OSError: pass
+            raise
+
+async def resolve_timeline_page(page,account,fetch_detail,cache,report=None,skips=None):
     # report (PM #102, optional): per-group outcome notes for the diagnostics only; never read back here.
+    # skips (PM #102 empty-result skip, optional): owned authors' posts and replies only.
     for group in page['resolutions']:
         events=[]; confirmed=True
         note=_detail_note(report,group); recorded=None
+        # Only a module candidate without any item of its own, in a group that does not require the author.
+        eligible=set(group.get('notInline') or ()) if skips is not None and not group.get('requireAuthor') else set()
         for identifier in group['identifiers']:
             if identifier not in cache:
                 body=None
-                if note is not None: note['lookups']+=1
-                try:
-                    body=await fetch_detail(identifier)
-                    cache[identifier]=canonical_tweet(body,identifier)
-                except ValueError as error:
-                    shape=canonical_failure_shape(body,identifier,error)
-                    # X sometimes answers TweetDetail for a deleted post with the exact entry and an
-                    # empty result, without a tombstone. That alone is never proof of deletion; accept
-                    # it only when our own pipeline recorded a DELETE for this exact tweet by this author.
-                    if (shape['exactEntry'] and shape['itemType']=='TimelineTweet' and shape['resultType'] is None
-                            and shape['tombstoneText'] is None and identifier in set(account.get('deletedTweetIds') or ())):
-                        cache[identifier]={'_excluded':'deleted_tweet','id':identifier}
-                        recorded=identifier
-                        record_diagnostic('deleted_by_recorded_evidence',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
-                    else:
-                        cache[identifier]=False
-                        if note is not None:
-                            try: note['failures'].append(_detail_failure_digest(body,identifier,error,identifier in set(account.get('deletedTweetIds') or ())))
-                            except Exception: pass
-                        record_diagnostic('canonical_unresolved',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
+                if identifier in eligible and skips.skipped_for(identifier,account['username']):
+                    # Marked in an earlier complete round: no TweetDetail request is spent on it.
+                    cache[identifier]={'_excluded':'empty_result_skip','id':identifier}
+                    skips.note_released(identifier,account['username'])
+                else:
+                    if note is not None: note['lookups']+=1
+                    try:
+                        body=await fetch_detail(identifier)
+                        cache[identifier]=canonical_tweet(body,identifier)
+                        if skips is not None: skips.observe_cleared(identifier)
+                    except ValueError as error:
+                        shape=canonical_failure_shape(body,identifier,error)
+                        deleted=set(account.get('deletedTweetIds') or ())
+                        # X sometimes answers TweetDetail for a deleted post with the exact entry and an
+                        # empty result, without a tombstone. That alone is never proof of deletion; accept
+                        # it only when our own pipeline recorded a DELETE for this exact tweet by this author.
+                        if (shape['exactEntry'] and shape['itemType']=='TimelineTweet' and shape['resultType'] is None
+                                and shape['tombstoneText'] is None and identifier in deleted):
+                            cache[identifier]={'_excluded':'deleted_tweet','id':identifier}
+                            recorded=identifier
+                            if skips is not None: skips.observe_cleared(identifier)
+                            record_diagnostic('deleted_by_recorded_evidence',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
+                        else:
+                            cache[identifier]=False
+                            if skips is not None:
+                                if identifier in eligible and identifier not in deleted and empty_result_shape(body,identifier,error): skips.observe_exact(identifier,account['username'])
+                                else: skips.observe_cleared(identifier)
+                            if note is not None:
+                                try: note['failures'].append(_detail_failure_digest(body,identifier,error,identifier in deleted))
+                                except Exception: pass
+                            record_diagnostic('canonical_unresolved',{'username':str(account.get('username'))[:32],'requireAuthor':bool(group.get('requireAuthor')),**shape})
             elif note is not None: note['cacheHits']+=1
             feed=cache[identifier]
+            if isinstance(feed,dict) and feed.get('_excluded')=='empty_result_skip':
+                # A cached skip passes over this candidate only where it is eligible too.
+                if identifier in eligible: _detail_tag(note,'excluded_empty_result'); continue
+                confirmed=False; _detail_tag(note,'unconfirmed'); continue
             if feed is False or (feed is None and group.get('requireAuthor')): confirmed=False; _detail_tag(note,'unconfirmed' if feed is False else 'no_feed'); continue
             if feed is None: _detail_tag(note,'no_feed'); continue
             if feed.get('_excluded')=='deleted_tweet': _detail_tag(note,'excluded_recorded_delete' if recorded==identifier else 'excluded_deleted'); continue
@@ -729,13 +904,15 @@ async def resolve_timeline_page(page,account,fetch_detail,cache,report=None):
         page['reason']=None; page['complete']=page['boundary'] or page['terminated']
     return page
 
-async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_detail=None,detail_cache=None,timeline=None):
+async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_detail=None,detail_cache=None,timeline=None,skips=None):
     output={**account,'complete':False,'pages':0,'accepted':0,'quarantined':0,'reason':None,'checkedAt':iso_now(),'tweets':[],'subscriberContentExcluded':0,'subscriberExcludedTweetIds':[]}
     if detail_cache is None: detail_cache={}
     current=None; cursors=set(); ids=set(); incomplete_reason=None
     def consume(events):
         for event in events:
             identifier=event['feedItem']['id']
+            # Normal content for this post, from the timeline or TweetDetail, ends any empty-result skip record.
+            if skips is not None: skips.observe_cleared(identifier)
             if identifier in ids: continue
             ids.add(identifier); output['accepted']+=1; output['tweets'].append(event)
             if on_tweet: on_tweet(event)
@@ -762,7 +939,7 @@ async def scan_account(fetch_page, account, max_pages=5, on_tweet=None,fetch_det
             break
         consume(page['tweets'])
         if fetch_detail and page['resolutions']:
-            try: page=await resolve_timeline_page(page,account,fetch_detail,detail_cache,report)
+            try: page=await resolve_timeline_page(page,account,fetch_detail,detail_cache,report,skips)
             except ReaderStop as stopped:
                 _emit_group_records(trace,report,page,quarantined_before,output['pages'],timeline,account.get('purpose'),writes_before,interrupted=True)
                 record_subscriber_exclusions(output,page['subscriberExcludedTweetIds'])
@@ -808,9 +985,11 @@ async def scan_coverage(fetch_page,account,max_pages=5,on_tweet=None,fetch_detai
         main['replyCoverageComplete']=reply['complete']; main['replyReason']=reply['reason']; main['checkedAt']=reply['checkedAt']
     return main
 
-async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_tweet=None,on_complete=None,fetch_detail=None,audit_scope=nullcontext,failover_scope=nullcontext):
-    """Give a bounded audit turn after the first owned author, before replies."""
-    contexts=[]; seen=set(); stopped_reason=None
+async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_tweet=None,on_complete=None,fetch_detail=None,audit_scope=nullcontext,failover_scope=nullcontext,empty_skips=None):
+    """Give a bounded audit turn after the first owned author, before replies.
+    empty_skips (PM #102, optional EmptyResultSkips): applies to owned authors' posts and replies only. The round is
+    closed once those are done: counted only when none of them was stopped or cut off."""
+    contexts=[]; seen=set(); stopped_reason=None; owned_done=False
     def emit(event):
         key=(event['account']['username'].lower(),event['feedItem']['id'])
         if key not in seen:
@@ -840,7 +1019,8 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
                     if account.get('_skip_reason'):
                         result=skipped(account)
                     else:
-                        result=await scan_account(posts,account,max_pages,emit,detail if fetch_detail else None,cache,timeline='posts')
+                        result=await scan_account(posts,account,max_pages,emit,detail if fetch_detail else None,cache,timeline='posts',
+                            skips=empty_skips if requested.get('purpose') not in TASK_PURPOSES else None)
             except ReaderStop as stopped:
                 if stopped.account_result is not None:
                     contexts.append({'account':account,'cache':cache,'result':shape(stopped.account_result)})
@@ -854,7 +1034,8 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
             if not remaining or result['reason']=='account_unavailable' or account.get('_skip_reason') or account.get('purpose')=='audit': continue
             async def detail(identifier): return await fetch_detail(account,identifier)
             async def replies(cursor): return await fetch_timeline(account,'replies',cursor)
-            try: reply=await scan_account(replies,account,remaining,emit,detail if fetch_detail else None,cache,timeline='replies')
+            try: reply=await scan_account(replies,account,remaining,emit,detail if fetch_detail else None,cache,timeline='replies',
+                    skips=empty_skips if account.get('purpose') not in TASK_PURPOSES else None)
             except ReaderStop as stopped:
                 partial=stopped.account_result or {}
                 record_subscriber_exclusions(result,partial.get('subscriberExcludedTweetIds',[]))
@@ -863,11 +1044,15 @@ async def scan_cycle(accounts,resolve_account,fetch_timeline,max_pages=5,on_twee
             result['pages']+=reply['pages']; result['replyQuarantined']=reply['quarantined']
             record_subscriber_exclusions(result,reply['subscriberExcludedTweetIds'])
             result['replyCoverageComplete']=reply['complete']; result['replyReason']=reply['reason']; result['checkedAt']=reply['checkedAt']
+        owned_done=True
     except ReaderStop as stopped:
         stopped_reason=stopped.reason; raise
     except asyncio.CancelledError:
         stopped_reason='cycle_deadline_reached'; raise
     finally:
+        if empty_skips is not None:
+            try: empty_skips.close_round(owned_done)
+            except Exception: pass
         for context in contexts:
             result=context['result']; username=context['account']['username'].lower()
             result['accepted']=sum(name==username for name,_ in seen)
@@ -964,6 +1149,8 @@ class RequestGate:
         'selection','entryType','itemType','tweetResults','resultShape','resultType','innerType','displayType','hasFocal','itemsShape',
         'inlineCount','itemTypes','candidateCount','inlineCandidates','feedError','requireAuthor','requiredCount','detailPath','lookups',
         'cacheHits','outcomes','failures')
+    # PM #102 empty-result skip: counts and fixed words only; post IDs and authors stay in the skip file.
+    EMPTY_SKIP_DIAGNOSTIC_KEYS=('event','posts','authors','completed','guard','counted','marked','cleared','expired','evicted','dropped','records','skipped')
     STRUCTURE_DIAGNOSTIC_KEYS=('username','site','displayType','hasFocal','allTweetIdCount','itemCount','itemTypes','metadataKeys','focalCandidates','requireAuthor','error','exactEntry','itemType','resultType','tombstoneText','entryCount')
     def append_diagnostic(self,record):
         try:
@@ -984,7 +1171,7 @@ class RequestGate:
     def record_structure(self,kind,detail):
         # Shape of timeline structures the parser quarantined (see conversation_module_shape).
         record={'at':self.to_iso(time.time()),'kind':str(kind)[:64]}
-        keys=self.GROUP_DIAGNOSTIC_KEYS if kind==GROUP_DIAGNOSTIC_KIND else self.STRUCTURE_DIAGNOSTIC_KEYS
+        keys=self.GROUP_DIAGNOSTIC_KEYS if kind==GROUP_DIAGNOSTIC_KIND else self.EMPTY_SKIP_DIAGNOSTIC_KEYS if kind==EMPTY_SKIP_DIAGNOSTIC_KIND else self.STRUCTURE_DIAGNOSTIC_KEYS
         if isinstance(detail,dict):
             record.update({key:detail[key] for key in keys if key in detail})
         self.append_diagnostic(record)

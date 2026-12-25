@@ -170,6 +170,28 @@ X 明确返回目标作者 `UserUnavailable`、受保护、停用或不存在时
 
 对应作者：`precedingRecords` 是本页解析和核实期间写入的旧格式记录数。往上跳过本页更早的 `unconfirmed_group` 行（共 `pageRecordIndex` 行），再往上 `precedingRecords` 行就是同一作者同一页的带 `username` 记录。为 0 时（没有模块或新详情查询）按时间落在哪一轮，再对照该轮 `x_owned_reader_state` 里哪些作者不完整来定。只观察，不改解析结果、完整性判定、隔离计数、请求次数、预算、间隔或调度；写入失败直接忽略。
 
+### 空结果帖子连续 3 轮后跳过（PM #102，2026-12-24）
+
+@kawzinvests 的对话模块（`VerticalConversation`，无焦点）列了 2 个候选，只带了 1 条。去详情查另一条时，X 返回精确条目，但 `tweet_results` 是空对象，没有 `result`、没有墓碑，也不在我们记录的删除里。于是整组每轮被隔离，作者一直不完整。
+
+- **只认这一种形态**：详情里恰好一个 `tweet-<ID>` 条目，类型为 `TimelineTimelineItem` / `TimelineTweet`，没有 `tombstoneInfo`，`tweet_results` 是对象且没有 `result` 键。并且这条候选在模块里**没有任何条目**（不是内联了但内容为空），所在组也不要求焦点作者。独立条目、焦点模块、找不到条目、`tweet_results` 缺失或不是对象、`result` 为 null、未知类型、不可解析等情况，一律照旧报不完整。只对自有作者的主帖和回复生效。audit、failover、retry、cover 不计数，也不跳过。
+- **按轮计数**：bridge 每轮是一个新进程。同一轮里这条帖子不论在 posts、replies 还是多个模块里出现，都只算 1 次。
+  - 本轮没查到它（预算、超时、403、限流、请求失败，或时间窗里没有它）：次数不变。
+  - 查到别的形态或正常内容：记录删除，从头计数。
+  - 时间线里直接出现它的正常内容：照常入库，并删除记录。
+- **整轮判断**：自有作者的主帖和回复全部扫完后，才对这一轮统一判断。达到 3 次的那一轮结束时标为 `skipped`，**从下一轮起**才放行：不再为它发详情请求，组里其他帖子照常核实和入库。
+  - 一轮被停止或截断（任何 `ReaderStop`、超时），这一轮看到的形态一律不计数，但删除记录照常生效。
+  - 同一轮里新出现这种形态的帖子超过 2 条，或者涉及超过 1 个作者，这一轮不计数也不标记，诊断文件写 `guard: true`。这样防止 X 改版时大面积误跳过。已经标记的跳过不受影响。
+- **存储**：`owned-reader-empty-skips.json`，和冷却文件放在同一个私有目录（香港 `/home/ubuntu/signal-hub-owned-reader-pilot/`）。权限 600，先写临时文件再改名。
+  - 每条记录只有 `tweetId`、`username`、`firstSeenAt`、`lastSeenAt`、`count`、`status`（counting 或 skipped）、`reason`（`detail_result_missing`）、`skippedAt`、`skippedRounds`，不存正文。
+  - 最多 200 条，文件不超过 128KB。存满时先挤掉最久没见的计数中记录。全是已跳过的记录时，新帖不记，诊断文件写 `dropped`。已跳过的记录**只有一种情况会被移除**：连续 7 天没再遇到，这时它早已在 48 小时窗口之外。移除时诊断文件写 `expired`。
+  - 文件缺失视为没有记录。文件读不了、格式不对或过大时，整个功能这一轮停用：不放行、不计数，文件保持原样（诊断写 `store_unreadable` / `store_too_large`），采集照旧。写入失败时，诊断写 `store_update_failed`，计数不前进。
+  - 发布只替换 release 目录，不碰这个私有目录。冷却文件的读写和格式都没有改。
+- **不是删除**：放行只表示不再等这条帖子，不发 DELETE，也不在网站上隐藏任何内容。worker、协议和数据库都没有改。
+- 诊断（同一 jsonl，`kind: empty_result_skip`）只记计数：`event`、`posts`、`authors`、`completed`、`guard`、`counted`、`marked`、`cleared`、`expired`、`evicted`、`dropped`、`records`、`skipped`。不记帖子 ID 和作者。只在有变化时写，放行本身不写。
+- 只读查看（以 ubuntu 登录）：`python3 -m json.tool /home/ubuntu/signal-hub-owned-reader-pilot/owned-reader-empty-skips.json`。
+- 手动撤销某条：在两轮之间操作，因为一轮结束时会写回内存里的记录。删掉对应记录后原子写回，下一轮就会重新查详情、从头计数（脚本见 PM #102 跳过报告）。删除整个文件等于撤销全部记录。
+
 首条暂停证据（2026-12-01 16:02 CST）：`check: http_status, status: 503, operation: UserTweets`，即 X 服务端暂时不可用。当前的 5 分钟退避符合预期。
 
 ## 已删除父帖的证据规则（2026-12-01）
