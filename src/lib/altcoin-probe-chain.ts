@@ -44,31 +44,41 @@ export type StoredTransfer = {
 };
 
 /**
- * What is stored per chain and token: `first` is the window start block found for `fromMs`, and the stored transfers
- * cover every block of [first, to] completely (each block read in one successful, validated eth_getLogs).
- * `overflow`: the token has more transfers than the store keeps; it is read in full every cycle (as before).
+ * What is stored per chain and token (PM #95 base-route). One invariant: the stored rows are every transfer of the
+ * blocks [first, anchor.block], read from the fork whose block anchor.block has the hash anchor.hash. A reorg replaces
+ * a suffix of the chain, so while that block still has that hash, every stored block below it is still the chain's;
+ * the reader skips stored blocks only after checking the anchor's hash in the same cycle, and re-reads everything
+ * above it. `anchor` null: nothing usable is stored. `overflow`: the token has more transfers than the store keeps;
+ * it is read in full every cycle (as before).
  */
 export type TransferScanState = {
-  first: number; fromMs: number; to: number; rows: number; overflow: boolean;
-  /**
-   * Hash of one block read before the overlap (normally `to − INCREMENTAL_OVERLAP_BLOCKS`), read when the last cycle
-   * ended. A reorg replaces a suffix of the chain, so if this block is unchanged, so is everything below it.
-   */
+  first: number; fromMs: number; rows: number; overflow: boolean;
   anchor: { block: number; hash: string } | null;
 };
 
+/** The stored state changed since this cycle read it (another run, e.g. two overlapping cycles): nothing written. */
+export class ScanStateConflict extends Error {
+  constructor(message = "stored transfer state changed by another run") {
+    super(message);
+    this.name = "ScanStateConflict";
+  }
+}
+
+/** Every write and the final read are conditional on the state the caller last saw (`expected`; null: none stored). */
 export type TransferScanStore = {
   load(chain: ProbeChain, token: string): TransferScanState | null;
-  /** Stored transfers of [from, to], ordered by block and log index. */
-  rows(chain: ProbeChain, token: string, from: number, to: number): StoredTransfer[];
+  /** Stored transfers of [from, to] in block and log order, read in one transaction while the state equals `expected`. */
+  read(chain: ProbeChain, token: string, expected: TransferScanState, from: number, to: number): StoredTransfer[];
   /**
-   * One transaction: drop stored rows below `state.first` and inside [chunkFrom, chunkTo], insert `rows` (all inside
-   * that chunk) and save the state. Returns the stored row count afterwards.
+   * One transaction while the state equals `expected`: with `fresh` every stored row of the token is dropped, else the
+   * rows below `next.first` and above `expected.anchor.block`; then `rows` (all in the new part up to
+   * `next.anchor.block`) are inserted and `next` saved. A token past MAX_STORED_TRANSFERS is switched to full reads
+   * (rows dropped, overflow set). Returns the state as saved.
    */
-  commit(chain: ProbeChain, token: string, chunkFrom: number, chunkTo: number, rows: StoredTransfer[], state: Pick<TransferScanState, "first" | "fromMs" | "to">, nowMs: number): number;
-  setAnchor(chain: ProbeChain, token: string, anchor: { block: number; hash: string }): void;
-  reset(chain: ProbeChain, token: string): void;
-  markOverflow(chain: ProbeChain, token: string, nowMs: number): void;
+  commit(chain: ProbeChain, token: string, expected: TransferScanState | null, next: { first: number; fromMs: number; anchor: { block: number; hash: string } },
+    rows: StoredTransfer[], fresh: boolean, nowMs: number): TransferScanState;
+  /** Drops the token's rows and state if the state still equals `expected`; false (nothing dropped) otherwise. */
+  reset(chain: ProbeChain, token: string, expected: TransferScanState | null): boolean;
 };
 
 /**
@@ -81,6 +91,8 @@ export const INCREMENTAL_OVERLAP_BLOCKS: Record<ProbeChain, number> = {
   bsc: Math.max(64, Math.ceil(120_000 / CHAIN_BLOCK_MS.bsc)),
   base: Math.max(64, Math.ceil(120_000 / CHAIN_BLOCK_MS.base)),
 };
+/** Most chunks read between two commits (a commit costs one or two header reads). */
+const INCREMENTAL_COMMIT_CHUNKS = 20;
 /** Most stored transfers per chain and token (about 30 MB); a busier token is read in full each cycle as before. */
 export const MAX_STORED_TRANSFERS = 200_000;
 
@@ -104,7 +116,29 @@ export type ChainReaderOptions = {
   /** Clock and wait of the pooled client (tests and simulations). */
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Least time between two upstream requests of altcoin-probe (all its readers in this process; default 0). The worker
+   * sets it (ALTCOIN_PROBE_RPC_MIN_INTERVAL_MS, default 175 ms) so a first fill does not burst 200 requests at
+   * PublicNode; the wait is asynchronous, other tasks of the process keep running.
+   */
+  minIntervalMs?: number;
 };
+
+/** Next free send time of altcoin-probe's upstream requests in this process (see ChainReaderOptions.minIntervalMs). */
+let probeNextSendMs = 0;
+export function resetProbePacingForTests() { probeNextSendMs = 0; }
+const defaultProbeSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+function pacedFetch(fetchImpl: FetchLike, intervalMs: number, clock: () => number, sleep: (ms: number) => Promise<void>): FetchLike {
+  if (!(intervalMs > 0)) return fetchImpl;
+  return (async (url: Parameters<FetchLike>[0], init?: Parameters<FetchLike>[1]) => {
+    const now = clock();
+    const at = Math.max(now, probeNextSendMs);
+    probeNextSendMs = at + intervalMs;
+    if (at > now) await sleep(at - now);
+    return fetchImpl(url, init);
+  }) as FetchLike;
+}
 
 export class ChainReader {
   private headers?: VerifiedHeaderCache;
@@ -122,7 +156,8 @@ export class ChainReader {
     this.env = env;
     this.headers = headers;
     // Usage meter (rpc-local-meter.ts) around every RPC attempt, Safe probes included; results pass through unchanged.
-    this.chain = chain; this.urls = urls; this.fetchImpl = meterRpcFetch(fetchImpl, { consumer: "altcoin-probe", chain }); this.budget = budget;
+    const paced = pacedFetch(fetchImpl, options.minIntervalMs ?? 0, options.clock ?? Date.now, options.sleep ?? defaultProbeSleep);
+    this.chain = chain; this.urls = urls; this.fetchImpl = meterRpcFetch(paced, { consumer: "altcoin-probe", chain }); this.budget = budget;
     // P1-3: Pass raw unmetered fetchImpl as leaseFetchImpl so /api/rpc-quota/lease control-plane calls are NEVER
     // metered as custom upstream RPCs; count every actual upstream HTTP attempt (including segmented getLogs) against budget.
     this.poolClient = isRpcPoolEnabled(env)
@@ -206,7 +241,10 @@ export class ChainReader {
     // Reuse only a timestamp verified against the very same chain, height and hash.
     const missing = [...blocks].filter(([n, hash]) => {
       const observed = this.blockHashes.get(n);
-      if (observed && observed !== hash) throw new Error(`${this.chain} changed block ${n}`);
+      if (observed && observed !== hash) {
+        this.changedBlock = n;
+        throw new Error(`${this.chain} changed block ${n}`);
+      }
       if (observed === hash) return false;
       const at = this.headers?.get(this.chain, n, hash);
       if (at === undefined) return true;
@@ -259,7 +297,7 @@ export class ChainReader {
    * between the two bounding blocks. Correct for any block interval; a wrong typical interval only costs a probe.
    */
   async blockAt(ms: number, latest: number, latestMs: number) {
-    if (ms > latestMs) return latest;
+    if (ms > latestMs || latest <= 0) return Math.max(0, latest);
     const floor = Math.max(0, latest - this.liveWindowBlocks());
     const typical = CHAIN_BLOCK_MS[this.chain];
     const estimate = Math.ceil((latestMs - ms) / typical);
@@ -411,91 +449,128 @@ export class ChainReader {
     return error instanceof Error && classifyRpcError(null, error.message) === "range";
   }
 
+  /** The hash the node reports now for `block` (never from this reader's cache); throws when it has no such block yet. */
+  private async hashNow(block: number): Promise<string> {
+    const header = await this.rpc<BlockHeader | null>("eth_getBlockByNumber", [`0x${block.toString(16)}`, false]);
+    if (!header || Number(header.number) !== block || typeof header.hash !== "string") throw new Error(`node has no block ${block} yet`);
+    return header.hash.toLowerCase();
+  }
+
   /**
-   * PM #95 base-route: the same result as transfers(), reading only blocks not read before. The transfers of every
-   * block already read completely are kept in `store` (per chain and token); each call re-reads the last
-   * INCREMENTAL_OVERLAP_BLOCKS stored blocks (reorgs) and the new blocks up to the head, drops what fell out of the
-   * window, and computes the window from the stored rows. Progress is committed per validated eth_getLogs chunk, so a
-   * failure, a spent budget or a restart resumes where it stopped; until the head is reached the call throws
-   * IncompleteScanError (never a partial list). A block whose stored hash no longer matches the chain resets the token.
+   * PM #95 base-route: the same result as transfers(), reading only blocks not read before (invariant: see
+   * TransferScanState). Each call:
+   * 1. notes the hash of the guard block (INCREMENTAL_OVERLAP_BLOCKS below the head; nothing above it is ever stored);
+   * 2. checks the stored anchor's hash on the chain now: another hash = a reorg deeper than the overlap, the token
+   *    starts over; no such block yet (the node is behind) = incomplete, nothing dropped;
+   * 3. finds the window start (after 2, so a token that starts over looks it up from scratch);
+   * 4. reads from the block after the anchor (else the window start) to the head in eth_getLogs chunks. What was read
+   *    up to the guard block is committed at the end, every INCREMENTAL_COMMIT_CHUNKS chunks, while the request budget
+   *    still pays for it and before giving up on a failed chunk, so a first fill over several cycles resumes where it stopped. Before each commit the guard block
+   *    must still have the hash of step 1: then no block below it changed in between, and everything read this cycle
+   *    (anchor check included) is one fork. Blocks above the guard are used for this cycle only and read again next cycle;
+   * 5. reads the stored rows in one transaction that checks the state is still the one this cycle built on.
+   * Any failure, a spent budget, a node behind or another run changing the stored state: IncompleteScanError (the
+   * caller keeps its previous card; never a partial list).
    */
   async transfersIncremental(token: string, decimals: number, fromMs: number, minTokens: number, store: TransferScanStore, nowMs: number = Date.now()): Promise<ProbeTransfer[]> {
-    let state = store.load(this.chain, token);
-    if (state?.overflow) return this.transfers(token, decimals, fromMs, minTokens);
-    const latest = await this.latest();
-    const latestMs = await this.blockTime(latest);
-    const hinted = state && fromMs >= state.fromMs && state.first >= 1 && state.first <= latest;
-    const first = hinted ? await this.blockAfter(fromMs, latest, latestMs, state!.first) : await this.blockAt(fromMs, latest, latestMs);
-    // Stored rows are reused only while they cover every block from the window start onwards without a gap, and
-    // while the anchor block below the overlap still has the hash it had (no reorg deeper than the overlap).
-    if (state && !(state.first <= first && state.to >= first - 1)) {
-      store.reset(this.chain, token);
-      state = null;
+    const progress = { reached: null as number | null, latest: null as number | null };
+    try {
+      return await this.readIncremental(token.toLowerCase(), decimals, fromMs, minTokens, store, nowMs, progress);
+    } catch (error) {
+      const at = progress.latest === null ? "" : `（已读到 ${progress.reached ?? "—"}，链头 ${progress.latest}）`;
+      throw new IncompleteScanError(`${this.chain} 链上转账未读完${at}，本轮保留上一版卡片：${error instanceof Error ? error.message : String(error)}`.slice(0, 300));
     }
-    if (state?.anchor && state.anchor.block >= first && state.anchor.block <= latest) {
-      await this.blockTime(state.anchor.block);
-      if (this.blockHashes.get(state.anchor.block) !== state.anchor.hash) {
-        store.reset(this.chain, token);
-        state = null;
+  }
+
+  private async readIncremental(token: string, decimals: number, fromMs: number, minTokens: number, store: TransferScanStore, nowMs: number,
+    progress: { reached: number | null; latest: number | null }): Promise<ProbeTransfer[]> {
+    const chain = this.chain;
+    let expected = store.load(chain, token);
+    if (expected?.overflow) return this.transfers(token, decimals, fromMs, minTokens);
+    const latest = progress.latest = await this.latest();
+    const latestMs = await this.blockTime(latest);
+    // 1. The guard block.
+    const guard = latest - INCREMENTAL_OVERLAP_BLOCKS[chain];
+    const guardHash = guard >= 0 ? await this.hashNow(guard) : null;
+    // 2. Stored blocks may be skipped only at or below an anchor whose hash is checked now.
+    let anchor = expected?.anchor ?? null;
+    if (anchor) {
+      progress.reached = anchor.block;
+      if (anchor.block > latest) throw new Error(`node behind the stored progress (block ${anchor.block})`);
+      if (await this.hashNow(anchor.block) !== anchor.hash) {
+        if (!store.reset(chain, token, expected)) throw new ScanStateConflict();
+        expected = anchor = null;
       }
     }
-    let to = state ? state.to : first - 1;
-    let start = state ? Math.max(first, Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS[this.chain] + 1) : first;
-    let size = CHAIN_SPEC[this.chain].span;
+    // 3. Window start; the stored coverage [first, anchor] must reach it, else nothing stored is usable.
+    const first = anchor && expected && fromMs >= expected.fromMs
+      ? await this.blockAfter(fromMs, latest, latestMs, expected.first)
+      : await this.blockAt(fromMs, latest, latestMs);
+    if (anchor && expected && !(expected.first <= first && anchor.block >= first - 1)) anchor = null;
+    // 4. Read the rest. `pending`: read this cycle, not stored; `done`: last block read.
+    let fresh = !anchor;
+    let pending: RawTransfer[] = [];
+    let start = anchor ? anchor.block + 1 : first;
+    let done = progress.reached = start - 1;
+    let uncommitted = 0;
+    const commit = async () => {
+      uncommitted = 0;
+      const upTo = Math.min(done, guard);
+      if (guardHash === null || upTo < first) return;
+      const hash = upTo === guard ? guardHash : await this.hashNow(upTo);
+      if (await this.hashNow(guard) !== guardHash) throw new Error(`block ${guard} changed during the read`);
+      if (anchor && upTo <= anchor.block) return; // nothing new to store (a repeated cycle or a node slightly behind)
+      const rows = pending.filter(r => r.blockNumber <= upTo).map((r): StoredTransfer => ({
+        block: r.blockNumber, logIndex: r.logIndex, txIndex: r.transactionIndex, blockHash: r.blockHash, tx: r.tx, from: r.from, to: r.to, raw: r.rawAmount,
+      }));
+      expected = store.commit(chain, token, expected, { first, fromMs, anchor: { block: upTo, hash } }, rows, fresh, nowMs);
+      anchor = expected.anchor;
+      fresh = false;
+      pending = pending.filter(r => r.blockNumber > upTo);
+    };
     const seen = new Map<string, string>();
     const hashes = new Map<number, string>();
+    let size = CHAIN_SPEC[chain].span;
     while (start <= latest) {
       // A chunk answered through dRPC costs one request per 100 blocks: keep chunks small there so a spent budget
       // loses little work (the result does not depend on the chunk size).
       const chunk = this.poolClient?.activeProvider === "drpc" ? Math.min(size, 1_000) : size;
       const end = Math.min(latest, start + chunk - 1);
-      let rows: RawTransfer[];
+      const callsBefore = this.calls;
       try {
-        rows = this.collectLogs(await this.getLogs(token, start, end), start, end, seen, hashes);
+        pending.push(...this.collectLogs(await this.getLogs(token, start, end), start, end, seen, hashes));
       } catch (error) {
         if (this.isRangeError(error) && chunk > 1) {
           size = Math.ceil(chunk / 2); // node limit on results per call: smaller chunks, same blocks
           continue;
         }
-        throw new IncompleteScanError(
-          `${this.chain} 链上转账未读完（已读到 ${Math.max(to, first - 1)}，链头 ${latest}），本轮保留上一版卡片：${error instanceof Error ? error.message : String(error)}`.slice(0, 300),
-        );
+        await commit().catch(() => undefined); // keep what was read; the chunk's own error is the one to report
+        throw error;
       }
-      to = Math.max(to, end);
-      const count = store.commit(this.chain, token, start, end, rows.map(r => ({
-        block: r.blockNumber, logIndex: r.logIndex, txIndex: r.transactionIndex, blockHash: r.blockHash, tx: r.tx, from: r.from, to: r.to, raw: r.rawAmount,
-      })), { first, fromMs, to }, nowMs);
-      if (count > MAX_STORED_TRANSFERS) {
-        // Too busy to keep: read in full every cycle, exactly as before this store existed.
-        store.markOverflow(this.chain, token, nowMs);
-        return this.transfers(token, decimals, fromMs, minTokens);
-      }
+      done = progress.reached = end;
       start = end + 1;
+      // Another chunk like this one and a commit (2 requests) must still fit the budget, else commit now.
+      const lastCall = this.budget - this.calls < this.calls - callsBefore + 2;
+      if (++uncommitted >= INCREMENTAL_COMMIT_CHUNKS || lastCall || start > latest) await commit();
+      // Too busy to keep: read in full every cycle, exactly as before this store existed.
+      if (expected?.overflow) return this.transfers(token, decimals, fromMs, minTokens);
     }
-    // The block just below the next cycle's overlap: its hash now (one header read) is the next cycle's reorg check.
-    const anchor = Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS[this.chain];
-    if (anchor >= first) {
-      await this.blockTime(anchor);
-      const hash = this.blockHashes.get(anchor);
-      if (hash) store.setAnchor(this.chain, token, { block: anchor, hash });
-    }
-    const stored = store.rows(this.chain, token, first, latest);
-    const blockHashes = new Map<number, string>();
+    // 5. Stored rows [first, anchor] (checked to be the state this cycle built on) and this cycle's rows above.
+    const stored = anchor && expected ? store.read(chain, token, expected, first, anchor.block) : [];
+    const all: RawTransfer[] = [
+      ...stored.map((r): RawTransfer => ({
+        chain, from: r.from, to: r.to, raw: BigInt(r.raw), blockNumber: r.block, blockHash: r.blockHash,
+        transactionIndex: r.txIndex, logIndex: r.logIndex, rawAmount: r.raw, tx: r.tx,
+      })),
+      ...pending,
+    ];
     this.changedBlock = null;
     try {
-      for (const r of stored) {
-        const known = blockHashes.get(r.block) ?? this.blockHashes.get(r.block);
-        if (known && known !== r.blockHash) throw new Error(`${this.chain} inconsistent block hashes at ${r.block}`);
-        blockHashes.set(r.block, r.blockHash);
-      }
-      return await this.finish(stored.map(r => ({
-        chain: this.chain, from: r.from, to: r.to, raw: BigInt(r.raw), blockNumber: r.block, blockHash: r.blockHash,
-        transactionIndex: r.txIndex, logIndex: r.logIndex, rawAmount: r.raw, tx: r.tx,
-      })), decimals, fromMs, minTokens);
+      return await this.finish(all, decimals, fromMs, minTokens);
     } catch (error) {
-      // A stored block the chain no longer has (deeper reorg than the overlap): start this token over next cycle. A
-      // header that is only missing (a node behind the head) keeps the stored rows.
-      if (this.changedBlock !== null || (error instanceof Error && /inconsistent block hashes/.test(error.message))) store.reset(this.chain, token);
+      // A stored block the chain does not have: start this token over next cycle. A header that is only missing (a
+      // node behind) or a changed block above the anchor (not stored) keeps the stored rows.
+      if (this.changedBlock !== null && anchor && this.changedBlock <= anchor.block) store.reset(chain, token, expected);
       throw error;
     }
   }

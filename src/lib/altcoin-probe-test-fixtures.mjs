@@ -29,7 +29,7 @@ const tr = (from, to, i, amount) => ({
 export { addr, baseMs, binance, chain, dep, hot, iby, infer, real, real2, token, tr, u, v, ws };
 
 async function runRound(dir, nowMs, { txs, safes = [], ownersUnavailable = false, price = 1, model, prepare }, rewritesHistory = false) {
-  const env = { MARKET_SIGNALS_DB: join(dir, "signals.sqlite"), ALTCOIN_PROBE_PUSH: "1" };
+  const env = { MARKET_SIGNALS_DB: join(dir, "signals.sqlite"), ALTCOIN_PROBE_PUSH: "1", ALTCOIN_PROBE_RPC_MIN_INTERVAL_MS: "0" };
   // A round that changes blocks an earlier round already read (no chain does that beyond a reorg) reads the whole
   // window, as the worker did before it kept read blocks (PM #95 base-route); every other round reads incrementally.
   if (rewritesHistory) env.ALTCOIN_PROBE_INCREMENTAL = "0";
