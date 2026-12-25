@@ -119,6 +119,8 @@ async def run(task,emit):
         from twscrape import API
         import twscrape.api as api_module
         logger.remove()
+        # PM #102: empty-result skip records live next to the cooldown file (same private directory, kept across deploys).
+        empty_skips=core.EmptyResultSkips.load(Path(task['cooldownFilePath']).with_name(core.EMPTY_SKIP_FILE))
         with sdk_guards(gate):
             api=API(task['sessionDbPath'],raise_when_no_account=True,wait_timeout=0,debug=False)
             async with asyncio.timeout(task['deadlineMs']/1000):
@@ -158,7 +160,7 @@ async def run(task,emit):
                     completed+=int(result['complete'])
                     completed_owned+=int((result['complete'] or result['reason']=='account_unavailable') and result['username'].lower() in required_owned)
                 await core.scan_cycle(task['accounts'],resolve,fetch,task['maxPages'],lambda event:emit('tweet',**event),finish,detail,
-                    lambda:gate.limit_requests(6),lambda:gate.limit_requests(12,'failover_request_budget_reached'))
+                    lambda:gate.limit_requests(6),lambda:gate.limit_requests(12,'failover_request_budget_reached'),empty_skips)
     except core.ReaderStop as stopped:
         if core.budget_stop_is_pause(completed_owned,required_owned,stopped.reason):
             emit('paused',reason=stopped.reason,nextRetryAt=stopped.next_retry_at)
