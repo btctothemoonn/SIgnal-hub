@@ -8,7 +8,7 @@ import { classifyRpcError } from "./onchain-scan-rpc.ts";
 import { redactedRpcException } from "./rpc-error.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
 import { RpcPoolClient, RpcPoolError } from "./rpc-pool-client.ts";
-import { isRpcPoolEnabled, type RpcPoolProvider } from "./rpc-pool-config.ts";
+import { CHAIN_BLOCK_MS, DEFAULT_LIVE_WINDOW_BLOCKS, isRpcPoolEnabled, type RpcPoolProvider } from "./rpc-pool-config.ts";
 
 export type FetchLike = typeof fetch;
 
@@ -22,12 +22,14 @@ export function probeRpcUrls(chain: ProbeChain, env: EnvLike): string[] {
   return [...extra("PROBE_BSC_RPC"), "https://bsc-rpc.publicnode.com", ...extra("WATCH_COIN_BSC_RPC")];
 }
 
-/** Max blocks per eth_getLogs. */
-const CHAIN_SPEC: Record<ProbeChain, { span: number; typicalBlockMs: number }> = {
-  ethereum: { span: 2_000, typicalBlockMs: 12_000 },
-  base: { span: 5_000, typicalBlockMs: 2_000 },
-  bsc: { span: 5_000, typicalBlockMs: 450 },
+/** Max blocks per eth_getLogs (PublicNode answers up to 20,000 logs per call; more is a range error, then halved). */
+const CHAIN_SPEC: Record<ProbeChain, { span: number }> = {
+  ethereum: { span: 2_000 },
+  base: { span: 5_000 },
+  bsc: { span: 5_000 },
 };
+/** Pace sample for the window-start search: about one hour back at the typical block interval. */
+const PACE_SAMPLE_MS = 3_600_000;
 
 type BlockHeader = { number: string; timestamp: string; hash: string };
 
@@ -69,8 +71,16 @@ export type TransferScanStore = {
   markOverflow(chain: ProbeChain, token: string, nowMs: number): void;
 };
 
-/** Blocks re-read under the stored tail on every incremental read (reorg overlap; then de-duplicated by replacement). */
-export const INCREMENTAL_OVERLAP_BLOCKS = 64;
+/**
+ * Blocks re-read under the stored tail on every incremental read (reorg overlap; then de-duplicated by replacement):
+ * about two minutes of blocks and never fewer than 64, i.e. Ethereum 64 (12.8 min, two epochs), BSC 267, Base 600.
+ * A deeper reorg is caught by the anchor block below the overlap (the token then starts over).
+ */
+export const INCREMENTAL_OVERLAP_BLOCKS: Record<ProbeChain, number> = {
+  ethereum: Math.max(64, Math.ceil(120_000 / CHAIN_BLOCK_MS.ethereum)),
+  bsc: Math.max(64, Math.ceil(120_000 / CHAIN_BLOCK_MS.bsc)),
+  base: Math.max(64, Math.ceil(120_000 / CHAIN_BLOCK_MS.base)),
+};
 /** Most stored transfers per chain and token (about 30 MB); a busier token is read in full each cycle as before. */
 export const MAX_STORED_TRANSFERS = 200_000;
 
@@ -234,23 +244,58 @@ export class ChainReader {
     }
   }
 
-  /** Find the inclusive lower bound by block timestamp; retained logs reuse the header cache. */
+  /** Blocks behind the head that still read on the live route (headers and logs). */
+  private liveWindowBlocks(): number {
+    return this.poolClient?.liveWindow.logs ?? DEFAULT_LIVE_WINDOW_BLOCKS[this.chain].logs;
+  }
+
+  /**
+   * The first block at or after `ms` (the window start). PM #95 base-route: the old search stepped back by a fixed
+   * block interval (Base 2 s) and doubled the step until it passed `ms`; with Base at 200 ms its 4th probe was 648,000
+   * blocks back, beyond the 302,400-block live window, so every Base 24 h read went to the paid archive route. Now the
+   * chain's actual pace is measured from block timestamps (a sample about an hour back), the next probe is
+   * extrapolated from it with 5 % margin, and probes never pass the live-route floor (head − live window) unless that
+   * floor itself is still newer than `ms` (the window really is older than the live nodes keep). Then interpolation
+   * between the two bounding blocks. Correct for any block interval; a wrong typical interval only costs a probe.
+   */
   async blockAt(ms: number, latest: number, latestMs: number) {
     if (ms > latestMs) return latest;
-    // Keep historical header queries near the requested window on pruned public nodes.
-    let step = Math.max(1, Math.ceil((latestMs - ms) / CHAIN_SPEC[this.chain].typicalBlockMs));
-    let hi = latest, lo = Math.max(0, hi - step);
-    while (lo > 0 && await this.blockTime(lo) >= ms) {
-      hi = lo;
-      step *= 2;
-      lo = Math.max(0, hi - step);
+    const floor = Math.max(0, latest - this.liveWindowBlocks());
+    const typical = CHAIN_BLOCK_MS[this.chain];
+    const estimate = Math.ceil((latestMs - ms) / typical);
+    let hi = latest, tHi = latestMs;
+    let probe = latest - Math.min(estimate, Math.ceil(PACE_SAMPLE_MS / typical), Math.max(1, latest - floor));
+    for (let round = 0; ; round++) {
+      probe = Math.min(hi - 1, Math.max(0, probe));
+      const t = await this.blockTime(probe);
+      if (t < ms) return this.searchBetween(ms, probe, t, hi, tHi);
+      hi = probe; tHi = t;
+      if (probe === 0) return 0;
+      // Blocks per ms between this probe and the head, measured; extrapolate to `ms` with 5 % (and 16 blocks) margin.
+      const pace = latestMs > t ? (latest - probe) / (latestMs - t) : 1 / typical;
+      let distance = Math.max(16, Math.ceil((t - ms) * pace * 1.05) + 16);
+      if (round >= 6) distance = Math.max(distance, latest - probe); // irregular timestamps: at least double the reach
+      let next = probe - distance;
+      if (probe > floor && next < floor) next = floor; // stay on the live route while that can still bound `ms`
+      probe = next;
     }
-    while (lo < hi) {
-      const mid = lo + Math.floor((hi - lo) / 2);
-      if (await this.blockTime(mid) < ms) lo = mid + 1;
-      else hi = mid;
+  }
+
+  /**
+   * Interpolation search for the first block at or after `ms`, given time(lo) < ms <= time(hi) (answer in (lo, hi]);
+   * a step that does not halve the range is followed by a bisection, so bad guesses cost at most a log factor.
+   */
+  private async searchBetween(ms: number, lo: number, tLo: number, hi: number, tHi: number) {
+    let interpolate = true;
+    while (hi - lo > 1) {
+      const width = hi - lo;
+      let mid = interpolate && tHi > tLo ? lo + Math.ceil(((ms - tLo) / (tHi - tLo)) * width) : lo + Math.floor(width / 2);
+      mid = Math.min(hi - 1, Math.max(lo + 1, mid));
+      const t = await this.blockTime(mid);
+      if (t >= ms) { hi = mid; tHi = t; } else { lo = mid; tLo = t; }
+      interpolate = !interpolate || hi - lo <= width / 2;
     }
-    return lo;
+    return hi;
   }
 
   async decimals(token: string) {
@@ -270,20 +315,9 @@ export class ChainReader {
   async blockAfter(ms: number, latest: number, latestMs: number, hint: number) {
     if (ms > latestMs) return latest;
     if (hint < 1 || hint > latest) return this.blockAt(ms, latest, latestMs);
-    let lo = hint, tLo = await this.blockTime(hint);
-    if (tLo >= ms) return hint;
-    // Invariant: time(lo) < ms <= time(hi); the answer is in (lo, hi].
-    let hi = latest, tHi = latestMs, interpolate = true;
-    while (hi - lo > 1) {
-      const width = hi - lo;
-      let mid = interpolate && tHi > tLo ? lo + Math.ceil(((ms - tLo) / (tHi - tLo)) * width) : lo + Math.floor(width / 2);
-      mid = Math.min(hi - 1, Math.max(lo + 1, mid));
-      const t = await this.blockTime(mid);
-      if (t >= ms) { hi = mid; tHi = t; } else { lo = mid; tLo = t; }
-      // An interpolation step that did not halve the range is followed by a bisection (log bound on bad guesses).
-      interpolate = !interpolate || hi - lo <= width / 2;
-    }
-    return hi;
+    const tHint = await this.blockTime(hint);
+    if (tHint >= ms) return hint;
+    return this.searchBetween(ms, hint, tHint, latest, latestMs);
   }
 
   /** Validate one eth_getLogs answer for [from, to] exactly as the full read always has (hash and duplicate checks). */
@@ -406,7 +440,7 @@ export class ChainReader {
       }
     }
     let to = state ? state.to : first - 1;
-    let start = state ? Math.max(first, Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS + 1) : first;
+    let start = state ? Math.max(first, Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS[this.chain] + 1) : first;
     let size = CHAIN_SPEC[this.chain].span;
     const seen = new Map<string, string>();
     const hashes = new Map<number, string>();
@@ -439,7 +473,7 @@ export class ChainReader {
       start = end + 1;
     }
     // The block just below the next cycle's overlap: its hash now (one header read) is the next cycle's reorg check.
-    const anchor = Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS;
+    const anchor = Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS[this.chain];
     if (anchor >= first) {
       await this.blockTime(anchor);
       const hash = this.blockHashes.get(anchor);

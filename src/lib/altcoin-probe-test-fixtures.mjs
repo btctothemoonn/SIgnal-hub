@@ -102,8 +102,8 @@ export async function cycles(rounds) {
       const nowMs = baseMs + 3600_000 + i * 60_000;
       const head = 100000 + (nowMs - baseMs) / 12000;
       const current = new Map(round.txs.map(t => [key(t), JSON.stringify(t)]));
-      // Once a round changes, drops or adds a log in a block the previous round read outside the 64-block overlap
-      // (at or below its head − 64), the fake chain is no longer a chain.
+      // Once a round changes, drops or adds a log in a block the previous round read outside the smallest reorg
+      // overlap (64 blocks, Ethereum; Base and BSC re-read more), the fake chain is no longer a chain.
       rewritten ||= [...known].some(([k, v]) => Number(k.split(":")[0]) <= head - 64 - 5 && current.get(k) !== v) ||
         [...current].some(([k]) => i > 0 && !known.has(k) && Number(k.split(":")[0]) <= head - 64 - 5);
       for (const [k, v] of current) known.set(k, v);

@@ -166,8 +166,9 @@ test("R2 #1 grants and renewals of a dRPC lease end at the UTC midnight after th
 
 // ── Item 2: a catch-up longer than 15 min keeps old blocks on the archive route ──
 
-async function longScan(t, { chain, head, backfillBlocks, httpMs, window }) {
+async function longScan(t, { chain, head, backfillBlocks, httpMs, window, extraEnv = {} }) {
   const { db, dir, env } = setup(t, {
+    ...extraEnv,
     ALCHEMY_API_KEY: "",
     ONCHAIN_SCAN_ALCHEMY_KEY_FILE: "/nonexistent",
     ONCHAIN_SCAN_PUSH_SECRET_FILE: "/nonexistent",
@@ -218,9 +219,11 @@ test("R2 #2 ETH: a catch-up 100,000 blocks behind that runs past 15 min reads ev
   assert.deepEqual(leaked, [], `old ranges read from PublicNode: ${JSON.stringify(leaked.slice(0, 3))}`);
 });
 
-test("R2 #2 Base: a default cold start (432,000 blocks back) that runs past 15 min reads every old range from the archive, never PublicNode", async (t) => {
+// PM #95 base-route: Base's default live window is now 3,024,000 blocks (7 days of 200 ms blocks), so a default cold
+// start (432,000 blocks = 24 h) stays on PublicNode; the R2 property is kept with a window set below the cold start.
+test("R2 #2 Base: a default cold start (432,000 blocks back) past a 302,400-block live window that runs past 15 min reads every old range from the archive, never PublicNode", async (t) => {
   const head = 1_048_576;
-  const out = await longScan(t, { chain: "base", head, httpMs: 1_250, window: 302_400 });
+  const out = await longScan(t, { chain: "base", head, httpMs: 1_250, window: 302_400, extraEnv: { RPC_LIVE_WINDOW_BASE_LOGS: "302400", RPC_LIVE_WINDOW_BASE_STATE: "302400" } });
   assert.ok(out.elapsed > 15 * 60_000, `scan took only ${out.elapsed / 60_000} min`);
   assert.ok(out.old.length > 0);
   const leaked = out.old.filter((l) => l.provider === "publicnode");

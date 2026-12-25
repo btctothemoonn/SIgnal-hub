@@ -1,7 +1,10 @@
 // PM #95 base-route (pm-102 report §3.7): altcoin-probe's Base 24 h reads went to the paid archive route (dRPC → Ankr)
-// although PublicNode answers them, and every case re-read 24 h every 15 minutes. Part 1: a wrong head or a lagging
-// node's "not found" answer can no longer move live reads to the archive route; every such decision is logged with
-// fixed fields. Part 2: transfers are read incrementally (new blocks only) with the same result as a full re-read.
+// although PublicNode answers them, and every case re-read 24 h every 15 minutes. Cause (PM, 2026-12-25, real data):
+// Base makes a block every 200 ms, the code assumed 2 s, so the 7-day live window was 302,400 blocks (16.8 h) and the
+// window-start search (stepping 43,200 → 129,600 → 302,400 → 648,000 blocks back) left the live window on its 4th
+// probe. Part 1: one block-time definition (200 ms), a 3,024,000-block live window, a window-start search that measures
+// the chain's pace and stays on the live route; reads that leave it are logged with fixed fields. Part 2: transfers are
+// read incrementally (new blocks only) with the same result as a full re-read.
 // New exports are read through namespace imports so this file also runs (and fails) against the pre-fix code.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -24,8 +27,9 @@ const TOKEN = "0x" + "ab".repeat(20);
 const TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const hex = (n) => `0x${n.toString(16)}`;
 const word = (n) => BigInt(n).toString(16).padStart(64, "0");
-const BASE_HEAD = 40_000_000; // Base height
-const BSC_HEAD = 141_000_000; // a BSC height, as watch-coin and altcoin-probe read it in the same process
+const BASE_HEAD = 75_000_000; // Base height (late 2026)
+const ETH_HEAD = 26_683_405;
+const BASE_BLOCK_MS = 200; // measured 2026-12-25: 432,000 Base blocks = 86,400 s
 
 function setup(t, extraEnv = {}) {
   pool.resetRpcPoolStateForTests?.();
@@ -61,9 +65,9 @@ function hostOf(url) {
 const ok = (result, id = 1) => Response.json({ jsonrpc: "2.0", id, result });
 const rpcError = (code, message, status = 200) => Response.json({ jsonrpc: "2.0", id: 1, error: { code, message } }, { status });
 
-/** A Base-like chain (2 s blocks ending at `head` now) answering heads, headers (single and batch) and empty logs. */
-function baseChain(head, nowS = Math.floor(Date.now() / 1000)) {
-  const header = (n) => ({ number: hex(n), timestamp: hex(nowS - (head - n) * 2), hash: `0x${word(n)}` });
+/** A chain whose block `n` has the timestamp `timeOfMs(n)` (ms), answering heads, headers (single and batch), empty logs. */
+function timedChain(head, timeOfMs) {
+  const header = (n) => (n > head || n < 0 ? null : { number: hex(n), timestamp: hex(Math.floor(timeOfMs(n) / 1000)), hash: `0x${word(n)}` });
   return (body) => {
     if (Array.isArray(body)) return Response.json(body.map((b) => ({ jsonrpc: "2.0", id: b.id, result: header(Number(b.params[0])) })));
     if (body.method === "eth_blockNumber") return ok(hex(head));
@@ -72,6 +76,8 @@ function baseChain(head, nowS = Math.floor(Date.now() / 1000)) {
     return ok("0x12");
   };
 }
+/** Base as it is: 200 ms blocks ending at `head` now. */
+const baseChain = (head, nowMs = Date.now()) => timedChain(head, (n) => nowMs - (head - n) * BASE_BLOCK_MS);
 
 function upstream(handlers) {
   const hits = [];
@@ -86,156 +92,135 @@ function upstream(handlers) {
   return { hits, fetchImpl, providers: () => [...new Set(hits.map((h) => h.provider))] };
 }
 
+/** Deepest block a run asked for (header or getLogs start), as blocks behind `head`. */
+const deepest = (hits, head) => Math.max(0, ...hits.flatMap((h) => {
+  if (h.method === "eth_getBlockByNumber") return [head - Number(h.params[0])];
+  if (h.method === "eth_getLogs") return [head - Number(h.params[0].fromBlock)];
+  return [];
+}));
+
 // ── Part 1: routing ──
 
-test("a wrong process-wide Base head (a BSC height) noted after a good one never moves Base 24 h reads off PublicNode", async (t) => {
+test("Base at 200 ms blocks: a 24 h read (432,000 blocks; full and incremental) stays on PublicNode from start to end", async (t) => {
   const { env } = setup(t);
-  const up = upstream({ publicnode: baseChain(BASE_HEAD), drpc: baseChain(BASE_HEAD), ankr: () => new Response("", { status: 401 }) });
-  pool.noteChainHead("base", BASE_HEAD);
-  pool.noteChainHead("base", BSC_HEAD); // one implausible reading, e.g. another chain's height
-  const reader = new ChainReader("base", [], up.fetchImpl, 200, undefined, env);
-  try {
-    assert.deepEqual(await reader.transfers(TOKEN, 18, Date.now() - 24 * 3600_000, 1), []);
-  } finally {
-    await reader.close();
-  }
-  assert.deepEqual(up.providers(), ["publicnode"]);
-  assert.ok(up.hits.filter((h) => h.method === "eth_getLogs").length >= 8, "the whole 24 h window was read on PublicNode");
-  assert.equal(pool.knownChainHead("base"), BASE_HEAD, "the outlier was not taken");
-});
-
-test("a wrong head recorded before the reader starts: the reader's own head decides, and two readings correct the process head", async (t) => {
-  const { env } = setup(t);
-  const up = upstream({ publicnode: baseChain(BASE_HEAD), drpc: baseChain(BASE_HEAD), ankr: () => new Response("", { status: 401 }) });
-  pool.noteChainHead("base", BSC_HEAD); // the first reading of the process was the wrong one
-  for (let i = 0; i < 2; i++) {
-    const reader = new ChainReader("base", [], up.fetchImpl, 200, undefined, env);
+  const nowMs = Date.now();
+  const up = upstream({ publicnode: baseChain(BASE_HEAD, nowMs), drpc: baseChain(BASE_HEAD, nowMs), ankr: () => new Response("", { status: 401 }) });
+  const records = [];
+  pool.setRpcRouteLogSinkForTests?.((r) => records.push(r));
+  const store = worker.openProbeStore(":memory:");
+  t.after(() => store.close());
+  for (const mode of ["full", "incremental"]) {
+    const reader = new ChainReader("base", [], up.fetchImpl, 200, store.headers, env);
     try {
-      await reader.transfers(TOKEN, 18, Date.now() - 24 * 3600_000, 1);
+      const got = mode === "full"
+        ? await reader.transfers(TOKEN, 18, nowMs - DAY, 1)
+        : await reader.transfersIncremental(TOKEN, 18, nowMs - DAY, 1, store.scan, nowMs);
+      assert.deepEqual(got, []);
     } finally {
       await reader.close();
     }
   }
-  assert.deepEqual(up.providers(), ["publicnode"]);
-  assert.equal(pool.knownChainHead("base"), BASE_HEAD, "two consecutive consistent readings replace the wrong head");
-  // A single low reading does not lower a good head (an old head still only under-classifies).
-  pool.noteChainHead("base", BASE_HEAD - 200_000);
-  assert.equal(pool.knownChainHead("base"), BASE_HEAD);
-  // A plausible advance is taken at once.
-  pool.noteChainHead("base", BASE_HEAD + 5);
-  assert.equal(pool.knownChainHead("base"), BASE_HEAD + 5);
+  assert.deepEqual(up.providers(), ["publicnode"], "no read went to dRPC or Ankr");
+  assert.deepEqual(records, [], "no read left the live route");
+  const logs = up.hits.filter((h) => h.method === "eth_getLogs");
+  const window = DAY / BASE_BLOCK_MS;
+  assert.ok(logs.length >= 2 * Math.ceil(window / 5_000), `${logs.length} getLogs`);
+  // The window starts 432,000 blocks back (24 h) and no probe went further than 6 % past it.
+  assert.ok(logs.some((h) => Math.abs(BASE_HEAD - Number(h.params[0].fromBlock) - window) <= 5), "window start found");
+  assert.ok(deepest(up.hits, BASE_HEAD) <= window * 1.06, `deepest read ${deepest(up.hits, BASE_HEAD)} blocks back`);
 });
 
-test("PublicNode \"header not found\" for the block at the head is lag: asked again on PublicNode, never the archive route; old blocks still go to the archive", async (t) => {
-  const { env } = setup(t);
-  const chain = baseChain(BASE_HEAD);
-  let lagging = 1;
-  const up = upstream({
-    publicnode: (body) => {
-      if (body.method === "eth_getBlockByNumber" && Number(body.params[0]) === BASE_HEAD && lagging-- > 0) {
-        return rpcError(-32000, "header not found"); // the balanced node behind PublicNode has not seen it yet
-      }
-      return chain(body);
-    },
-    drpc: chain,
-    ankr: () => new Response("", { status: 401 }),
-  });
-  const records = [];
-  pool.setRpcRouteLogSinkForTests?.((r) => records.push(r));
-  const waits = [];
-  const reader = new ChainReader("base", [], up.fetchImpl, 200, undefined, env, { sleep: async (ms) => { waits.push(ms); } });
+test("the window start is found from the chain's own timestamps for any block interval, with few header reads and no probe far past it", async () => {
+  const nowMs = Date.parse("2026-12-25T08:00:00Z");
+  const head = 50_000_000;
+  const uniform = (ms) => (n) => nowMs - (head - n) * ms;
+  // Base before and after its block time change: 2 s blocks until 12 h ago, 200 ms since.
+  const switched = (n) => {
+    const fast = (12 * 3600_000) / 200;
+    return head - n <= fast ? nowMs - (head - n) * 200 : nowMs - 12 * 3600_000 - (head - n - fast) * 2000;
+  };
+  const cases = [
+    ["base", "200 ms", uniform(200), 1.06], ["base", "100 ms (faster than assumed)", uniform(100), 1.06],
+    ["base", "2 s (slower than assumed)", uniform(2000), 1.06], ["base", "2 s → 200 ms 12 h ago", switched, null],
+    ["bsc", "450 ms", uniform(450), null], ["ethereum", "12 s", uniform(12_000), 1.06],
+  ];
+  for (const [chain, label, timeOfMs, depthBound] of cases) {
+    for (const hours of [1, 24, 30]) {
+      const up = upstream({ "x.invalid": timedChain(head, timeOfMs) });
+      const reader = new ChainReader(chain, ["https://x.invalid"], up.fetchImpl, 200, undefined, {});
+      const ms = nowMs - hours * 3600_000;
+      const got = await reader.blockAt(ms, head, nowMs);
+      // Reference: the first block whose (second-resolution) timestamp is at or after `ms`.
+      let lo = 0, hi = head;
+      while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (Math.floor(timeOfMs(mid) / 1000) * 1000 >= ms) hi = mid; else lo = mid + 1; }
+      assert.equal(got, lo, `${chain} ${label} ${hours} h`);
+      assert.ok(up.hits.length <= 30, `${chain} ${label} ${hours} h: ${up.hits.length} header reads`);
+      // At most 6 % past the answer, or the first pace sample (one hour at the typical interval) when that is further.
+      const sample = 3_600_000 / { base: 200, bsc: 450, ethereum: 12_000 }[chain];
+      if (depthBound) assert.ok(deepest(up.hits, head) <= Math.max((head - lo) * depthBound + 64, sample), `${chain} ${label} ${hours} h: probed ${deepest(up.hits, head)} for ${head - lo}`);
+    }
+  }
+});
+
+test("a window older than the live window: the search reaches the live floor on PublicNode first and only then goes to the archive route", async (t) => {
+  // The live window set to 302,400 blocks (as before the fix): a 24 h window (432,000) is genuinely historical.
+  const { env } = setup(t, { RPC_LIVE_WINDOW_BASE_LOGS: "302400", RPC_LIVE_WINDOW_BASE_STATE: "302400" });
+  const nowMs = Date.now();
+  const up = upstream({ publicnode: baseChain(BASE_HEAD, nowMs), drpc: baseChain(BASE_HEAD, nowMs), ankr: () => new Response("", { status: 401 }) });
+  const reader = new ChainReader("base", [], up.fetchImpl, 200, undefined, env);
   try {
-    assert.equal(await reader.latest(), BASE_HEAD);
-    await reader.blockTime(BASE_HEAD);
-    assert.deepEqual(up.hits.map((h) => h.provider), ["publicnode", "publicnode", "publicnode"]);
-    // Not a regression: a block older than the 7-day window still goes straight to the archive route (dRPC).
-    await reader.blockTime(BASE_HEAD - 400_000);
-    assert.equal(up.hits.at(-1).provider, "drpc");
+    const latest = await reader.latest();
+    const first = await reader.blockAt(nowMs - DAY, latest, await reader.blockTime(latest));
+    assert.ok(Math.abs(BASE_HEAD - first - DAY / BASE_BLOCK_MS) <= 5, `window start ${BASE_HEAD - first} blocks back`); // 5 blocks a second
   } finally {
     await reader.close();
   }
-  assert.deepEqual(records.map((r) => r.rule), ["lag_retry", "age"]);
-  assert.equal(records[0].age, 0);
-  assert.deepEqual(waits, [2000], "waited about one Base block before asking again");
+  const firstArchive = up.hits.findIndex((h) => h.provider !== "publicnode");
+  assert.ok(firstArchive > 0, "older blocks were read on the archive route");
+  assert.ok(up.hits.slice(0, firstArchive).some((h) => h.method === "eth_getBlockByNumber" && BASE_HEAD - Number(h.params[0]) === 302_400), "the live floor was probed on PublicNode first");
+  assert.ok(up.hits.slice(firstArchive).every((h) => h.provider === "drpc" && BASE_HEAD - Number(h.params[0]) > 302_400), "only blocks past the live window left PublicNode");
 });
 
-test("PublicNode still behind after the retry: the next live node takes the read, and a real history answer still moves to the archive route", async (t) => {
-  const { env } = setup(t);
-  const head = 26_683_405;
-  const eth = (body) => (body.method === "eth_blockNumber" ? ok(hex(head)) : ok({ number: body.params?.[0], timestamp: "0x1", hash: `0x${word(1)}` }));
-  const up = upstream({
-    publicnode: (body) => {
-      if (body.method === "eth_getBlockByNumber" && Number(body.params[0]) >= head - 2) return rpcError(-32000, "unknown block");
-      if (body.method === "eth_getBlockByNumber" && Number(body.params[0]) === head - 5_000) return rpcError(-32000, "missing trie node abc");
-      return eth(body);
-    },
-    drpc: eth,
-    ankr: () => new Response("", { status: 401 }),
-  });
-  const records = [];
-  pool.setRpcRouteLogSinkForTests?.((r) => records.push(r));
-  const leaseClient = new RpcLeaseClient({ clientId: "altcoin-probe", env, localDb: openRpcLeaseDb(join(env.SIGNAL_HUB_RUNTIME_DIR, "market-alerts", "rpc-lease-broker.sqlite")), runtimeRoot: env.SIGNAL_HUB_RUNTIME_DIR });
-  const client = new RpcPoolClient({ clientId: "altcoin-probe", chain: "ethereum", priority: "P1", env, fetchImpl: up.fetchImpl, leaseClient, sleep: async () => {} });
-  t.after(() => client.release());
-  await client.latest();
-  await client.rpc("eth_getBlockByNumber", [hex(head - 1), false]);
-  // Head read, then the block on PublicNode three times (two retries), then the next live node.
-  assert.deepEqual(up.hits.map((h) => h.provider), ["publicnode", "publicnode", "publicnode", "publicnode", "drpc"]);
-  assert.deepEqual(records.map((r) => r.rule), ["lag_retry", "lag_failover"]);
-  assert.equal(records[1].suppressed, 0);
-  // 5,000 blocks back is inside the ETH log window and far from the head: PublicNode's history answer is believed.
-  await client.rpc("eth_getBlockByNumber", [hex(head - 5_000), false]);
-  assert.deepEqual(up.hits.slice(-2).map((h) => h.provider), ["publicnode", "drpc"]);
-  assert.equal(records.at(-1).rule, "history_answer");
-});
-
-test("PublicNode \"block range extends beyond current head block\" on the last getLogs chunk is lag: asked again, the scan completes", async (t) => {
-  const { env } = setup(t);
-  const chain = baseChain(BASE_HEAD);
-  let lagging = 1;
-  const up = upstream({
-    publicnode: (body) => {
-      if (body.method === "eth_getLogs" && Number(body.params[0].toBlock) === BASE_HEAD && lagging-- > 0) {
-        return rpcError(-32602, `block range extends beyond current head block: requested ${BASE_HEAD}, head ${BASE_HEAD - 1}`);
-      }
-      return chain(body);
-    },
-    drpc: chain,
-    ankr: () => new Response("", { status: 401 }),
-  });
-  const reader = new ChainReader("base", [], up.fetchImpl, 200, undefined, env, { sleep: async () => {} });
-  try {
-    assert.deepEqual(await reader.transfers(TOKEN, 18, Date.now() - 3600_000, 1), []);
-  } finally {
-    await reader.close();
-  }
-  assert.deepEqual(up.providers(), ["publicnode"]);
-});
-
-test("routing records have fixed fields only (no URL, key or upstream text) and are rate limited per client, chain and rule", async (t) => {
+test("routing records: an old read (age) and a PublicNode history answer move to the archive route, logged with fixed fields only and rate limited", async (t) => {
   const { env, db, dir } = setup(t);
   let nowMs = Date.parse("2026-12-25T00:00:00Z");
   const clock = () => nowMs;
-  const up = upstream({ publicnode: baseChain(BASE_HEAD), drpc: baseChain(BASE_HEAD), ankr: () => new Response("", { status: 401 }) });
   const records = [];
   pool.setRpcRouteLogSinkForTests((r) => records.push(r));
   const leaseClient = new RpcLeaseClient({ clientId: "altcoin-probe", env, localDb: db, runtimeRoot: dir, clock });
+  // Base: 3,100,000 blocks back is past the 3,024,000-block (7 day) live window.
+  const up = upstream({ publicnode: baseChain(BASE_HEAD, nowMs), drpc: baseChain(BASE_HEAD, nowMs), ankr: () => new Response("", { status: 401 }) });
   const client = new RpcPoolClient({ clientId: "altcoin-probe", chain: "base", priority: "P1", env, fetchImpl: up.fetchImpl, leaseClient, clock });
   t.after(() => client.release());
   await client.latest();
-  for (let i = 0; i < 3; i++) await client.rpc("eth_getBlockByNumber", [hex(BASE_HEAD - 400_000 - i), false]);
+  await client.rpc("eth_getBlockByNumber", [hex(BASE_HEAD - 3_000_000), false]);
+  assert.equal(up.hits.at(-1).provider, "publicnode", "inside the live window");
+  for (let i = 0; i < 3; i++) await client.rpc("eth_getBlockByNumber", [hex(BASE_HEAD - 3_100_000 - i), false]);
+  assert.equal(up.hits.at(-1).provider, "drpc");
   nowMs += 10 * 60_000;
-  await client.rpc("eth_getBlockByNumber", [hex(BASE_HEAD - 500_000), false]);
-  assert.equal(records.length, 2);
+  await client.rpc("eth_getBlockByNumber", [hex(BASE_HEAD - 3_200_000), false]);
+  // Ethereum: PublicNode refuses a block inside its log window as history ("missing trie node"): archive route.
+  const eth = (body) => (body.method === "eth_blockNumber" ? ok(hex(ETH_HEAD)) : ok({ number: body.params?.[0], timestamp: "0x1", hash: `0x${word(1)}` }));
+  const upEth = upstream({
+    publicnode: (body) => (body.method === "eth_getBlockByNumber" ? rpcError(-32000, "missing trie node abc https://leak.example/key") : eth(body)),
+    drpc: eth,
+    ankr: () => new Response("", { status: 401 }),
+  });
+  const ethClient = new RpcPoolClient({ clientId: "altcoin-probe", chain: "ethereum", priority: "P1", env, fetchImpl: upEth.fetchImpl, leaseClient, clock });
+  t.after(() => ethClient.release());
+  await ethClient.latest();
+  await ethClient.rpc("eth_getBlockByNumber", [hex(ETH_HEAD - 5_000), false]);
+  assert.deepEqual(upEth.hits.slice(-2).map((h) => h.provider), ["publicnode", "drpc"]);
   for (const r of records) {
-    assert.deepEqual(Object.keys(r).sort(), ["age", "at", "block", "chain", "client", "event", "head", "headSource", "method", "rule", "suppressed", "window"]);
-    assert.doesNotMatch(JSON.stringify(r), /https?:|drpc_fake|dkey|ankr\.com/);
+    assert.deepEqual(Object.keys(r).sort(), ["age", "at", "block", "chain", "client", "event", "head", "method", "rule", "suppressed", "window"]);
+    assert.doesNotMatch(JSON.stringify(r), /https?:|drpc_fake|leak|trie|ankr\.com/);
   }
   assert.deepEqual(
-    records.map(({ rule, chain, client: c, method, age, head, window, headSource, suppressed }) => ({ rule, chain, c, method, age, head, window, headSource, suppressed })),
+    records.map(({ rule, chain, client: c, method, age, head, window, suppressed }) => ({ rule, chain, c, method, age, head, window, suppressed })),
     [
-      { rule: "age", chain: "base", c: "altcoin-probe", method: "eth_getBlockByNumber", age: 400_000, head: BASE_HEAD, window: 302_400, headSource: "client", suppressed: 0 },
-      { rule: "age", chain: "base", c: "altcoin-probe", method: "eth_getBlockByNumber", age: 500_000, head: BASE_HEAD, window: 302_400, headSource: "client", suppressed: 2 },
+      { rule: "age", chain: "base", c: "altcoin-probe", method: "eth_getBlockByNumber", age: 3_100_000, head: BASE_HEAD, window: 3_024_000, suppressed: 0 },
+      { rule: "age", chain: "base", c: "altcoin-probe", method: "eth_getBlockByNumber", age: 3_200_000, head: BASE_HEAD, window: 3_024_000, suppressed: 2 },
+      { rule: "history_answer", chain: "ethereum", c: "altcoin-probe", method: "eth_getBlockByNumber", age: 5_000, head: ETH_HEAD, window: 9_000, suppressed: 0 },
     ],
   );
 });
@@ -326,7 +311,7 @@ async function both(sim, chain, store, nowMs, minTokens, { budget = 200, headers
 }
 
 // Log density keeps a cycle within the 200-request budget (header batches of 20 for every block with a kept transfer).
-const BASE = { name: "base", blockMs: 2000, offset: 850_000_000, density: 0.02 };
+const BASE = { name: "base", blockMs: BASE_BLOCK_MS, offset: 8_919_000_000, density: 0.002 };
 const BSC = { name: "bsc", blockMs: 450, offset: 3_700_000_000, density: 0.004 };
 
 test("incremental reads equal a full 24 h re-read every cycle (Base and BSC, price changes, window moves), reading only new blocks", async (t) => {
@@ -341,9 +326,11 @@ test("incremental reads equal a full 24 h re-read every cycle (Base and BSC, pri
       assert.ok(want.length > 0);
       assert.deepEqual(sorted(got), sorted(want), `${chain.name} cycle ${cycle}`);
       if (cycle > 0) {
-        // Only the new 15 minutes plus the 64-block overlap, and a few headers for the window start.
-        assert.ok(incCalls.blocks <= (15 * 60_000) / chain.blockMs + 64 + 2, `${chain.name} cycle ${cycle} read ${incCalls.blocks} blocks`);
-        assert.ok(incCalls.logs <= 1, `${chain.name} cycle ${cycle}: ${incCalls.logs} getLogs`);
+        // Only the new 15 minutes plus the reorg overlap (Base 600, BSC 267 blocks), and a few headers for the window start.
+        const overlap = chainMod.INCREMENTAL_OVERLAP_BLOCKS?.[chain.name] ?? 64;
+        const newBlocks = (15 * 60_000) / chain.blockMs + overlap + 2;
+        assert.ok(incCalls.blocks <= newBlocks, `${chain.name} cycle ${cycle} read ${incCalls.blocks} blocks`);
+        assert.ok(incCalls.logs <= Math.ceil(newBlocks / 5_000), `${chain.name} cycle ${cycle}: ${incCalls.logs} getLogs`);
       }
     }
     const state = store.scan.load(chain.name, TOKEN);
@@ -356,11 +343,11 @@ test("incremental reads equal a full 24 h re-read every cycle (Base and BSC, pri
 test("first fill under a small budget continues over several cycles, reports incomplete (never a partial list) and ends equal to a full read", async (t) => {
   const store = worker.openProbeStore(":memory:");
   t.after(() => store.close());
-  const sim = fakeChain({ blockMs: 2000, logsPerBlock: BASE.density });
+  const sim = fakeChain({ blockMs: BASE.blockMs, logsPerBlock: BASE.density });
   let nowMs = Date.parse("2026-12-24T00:00:00Z");
   let incomplete = 0;
   let last;
-  for (let cycle = 0; cycle < 12 && !last; cycle++, nowMs += 15 * 60_000) {
+  for (let cycle = 0; cycle < 20 && !last; cycle++, nowMs += 15 * 60_000) {
     try {
       last = await both(sim, BASE, store.scan, nowMs, 50_000, { budget: 23, headers: store.headers }); // ~20 headers + 3 chunks
     } catch (error) {
@@ -405,7 +392,7 @@ test("a failed chunk never moves the cursor past it; the next cycle (after a res
 test("reorgs: inside the overlap the replaced blocks are re-read; deeper, the token starts over and still never returns stale transfers", async (t) => {
   const store = worker.openProbeStore(":memory:");
   t.after(() => store.close());
-  const sim = fakeChain({ blockMs: 2000, logsPerBlock: 0.05 });
+  const sim = fakeChain({ blockMs: BASE.blockMs, logsPerBlock: BASE.density * 2 });
   let nowMs = Date.parse("2026-12-24T00:00:00Z");
   await both(sim, BASE, store.scan, nowMs, 50_000, { headers: store.headers });
   // Shallow: the last 30 blocks of the previous head change.
@@ -438,7 +425,7 @@ test("storage: idle tokens and rows outside the window are dropped; an old datab
   const store = worker.openProbeStore(path);
   t.after(() => store.close());
   assert.equal(store.meta("generatedAt"), "1");
-  const sim = fakeChain({ blockMs: 2000, logsPerBlock: BASE.density });
+  const sim = fakeChain({ blockMs: BASE.blockMs, logsPerBlock: BASE.density });
   const nowMs = Date.parse("2026-12-24T00:00:00Z");
   await both(sim, BASE, store.scan, nowMs, 50_000);
   assert.ok(store.scan.load("base", TOKEN).rows > 0);
@@ -453,7 +440,7 @@ test("storage: idle tokens and rows outside the window are dropped; an old datab
 
 test("altcoin-probe's daily dRPC share: dRPC is left out of its routes once spent, kept across restarts, and reset at UTC midnight", async (t) => {
   const { env } = setup(t, { ALTCOIN_PROBE_DRPC_DAILY_CU: "600" });
-  const head = 26_683_405;
+  const head = ETH_HEAD;
   const eth = (body) => (body.method === "eth_blockNumber" ? ok(hex(head)) : ok("0x5"));
   const up = upstream({ publicnode: eth, drpc: eth, ankr: () => new Response("", { status: 401 }) });
   const dir = mkdtempSync(join(tmpdir(), "probe-share-"));

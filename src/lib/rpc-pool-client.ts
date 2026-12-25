@@ -8,7 +8,6 @@ import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
 import { RpcLeaseClient, type LeaseFetchLike } from "./rpc-lease-client.ts";
 import {
   DRPC_MAX_GETLOGS_RANGE,
-  DEFAULT_LIVE_WINDOW_BLOCKS,
   estimatePoolUnits,
   loadRpcPoolConfig,
   resolveProviderEndpoint,
@@ -90,13 +89,9 @@ const providerNextSlotMs = new Map<RpcPoolProvider, number>();
  * Highest head seen per chain (from eth_blockNumber), used to tell live reads from historical ones. PM #95 R2: it is
  * never dropped for age. Heads only grow, so an old head is still a lower bound of the real one: a block judged older
  * than the live window against it stays historical however long a catch-up runs or whether a later head read fails.
- *
- * PM #95 base-route: a single implausible reading (a value far above what the chain can have produced since the last
- * head, e.g. another chain's height) used to stick here for the life of the process and send every later read of that
- * chain to the paid archive route. A jump beyond the chain's plausible advance is now held back until a second reading
- * confirms it, and a stored head that two consecutive consistent readings put far below is replaced (see noteChainHead).
+ * An old head can only under-classify (treat a read as live), never send a live read to the archive route wrongly.
  */
-const knownHeads = new Map<RpcPoolChain, HeadTracker>();
+const knownHeads = new Map<RpcPoolChain, { head: number; atMs: number }>();
 /** Local rate-limit cooldown per provider: calls queued for a send slot check it before sending (PM #95 R1). */
 const providerCooldownUntilMs = new Map<RpcPoolProvider, number>();
 
@@ -122,124 +117,36 @@ function classifyErrorObject(provider: RpcPoolProvider, error: JsonRpcErrorLike)
   return { kind: classifyPoolRpcError(provider, code, message), code, message };
 }
 
-/** Nominal block interval per chain (ms): bounds how far a head can plausibly move between two readings. */
-const NOMINAL_BLOCK_MS: Record<RpcPoolChain, number> = { bsc: 450, ethereum: 12_000, base: 2_000 };
-/** Blocks a node may lag the head and still be "just behind" (its "not found" answers mean lag, not pruned history). */
-export const LAG_BLOCKS: Record<RpcPoolChain, number> = { bsc: 256, ethereum: 16, base: 64 };
-/** Times a live node that is behind the head is asked again (after about one block) before the next live node. */
-const LAG_RETRIES = 2;
-const lagRetryWaitMs = (chain: RpcPoolChain) => Math.min(NOMINAL_BLOCK_MS[chain], 3_000);
-
-/**
- * Most a head can have advanced in `elapsedMs` (blocks four times faster than nominal) plus a fixed slack of a
- * quarter of the chain's smallest live window. Anything further is not a reading of this chain's head.
- */
-export function plausibleHeadAdvance(chain: RpcPoolChain, elapsedMs: number): number {
-  const slack = Math.max(8, Math.floor(Math.min(DEFAULT_LIVE_WINDOW_BLOCKS[chain].logs, DEFAULT_LIVE_WINDOW_BLOCKS[chain].state) / 4));
-  return Math.ceil((Math.max(0, elapsedMs) * 4) / NOMINAL_BLOCK_MS[chain]) + slack;
-}
-
-/** The head currently used for `chain` (null if none). Exported for diagnostics and tests. */
-export function knownChainHead(chain: RpcPoolChain): number | null {
-  return knownHeads.get(chain)?.head?.head ?? null;
-}
-
-type HeadDecision = "set" | "kept" | "head_outlier_ignored" | "head_jump_confirmed" | "head_corrected_down" | "suspect_low";
-
-/**
- * One chain's head from eth_blockNumber readings. The head only grows with plausible readings. A reading above the
- * plausible advance is held as suspect and taken only when the next reading confirms it (a real jump after a long
- * pause); a reading far below (more than the slack) replaces the head only when the next reading agrees, i.e. two
- * consecutive readings say the stored head was wrong. A single wild reading therefore never moves the head.
- */
-export class HeadTracker {
-  readonly chain: RpcPoolChain;
-  head: { head: number; atMs: number } | null = null;
-  private suspect: { head: number; atMs: number; above: boolean } | null = null;
-  constructor(chain: RpcPoolChain) {
-    this.chain = chain;
-  }
-
-  note(head: number, nowMs: number): HeadDecision {
-    if (!Number.isSafeInteger(head) || head <= 0) return "kept";
-    const prev = this.head;
-    if (!prev) {
-      this.head = { head, atMs: nowMs };
-      this.suspect = null;
-      return "set";
-    }
-    const chain = this.chain;
-    const suspect = this.suspect;
-    const confirms = suspect !== null &&
-      head >= suspect.head - plausibleHeadAdvance(chain, 0) &&
-      head <= suspect.head + plausibleHeadAdvance(chain, nowMs - suspect.atMs);
-    if (head > prev.head + plausibleHeadAdvance(chain, nowMs - prev.atMs)) {
-      if (suspect?.above && confirms) {
-        this.head = { head, atMs: nowMs };
-        this.suspect = null;
-        return "head_jump_confirmed";
-      }
-      this.suspect = { head, atMs: nowMs, above: true };
-      return "head_outlier_ignored";
-    }
-    if (head < prev.head - plausibleHeadAdvance(chain, 0)) {
-      if (suspect && !suspect.above && confirms) {
-        this.head = { head, atMs: nowMs };
-        this.suspect = null;
-        return "head_corrected_down";
-      }
-      this.suspect = { head, atMs: nowMs, above: false };
-      return "suspect_low";
-    }
-    this.suspect = null;
-    if (head >= prev.head) {
-      this.head = { head, atMs: nowMs };
-      return "set";
-    }
-    return "kept";
-  }
-}
-
-/** Record a chain head reading in the process-wide tracker (also usable by a caller that read it elsewhere). */
+/** Record a chain head observed elsewhere (e.g. a caller that read the head through another client). */
 export function noteChainHead(chain: RpcPoolChain, head: number, nowMs: number = Date.now()): void {
-  let tracker = knownHeads.get(chain);
-  if (!tracker) {
-    tracker = new HeadTracker(chain);
-    knownHeads.set(chain, tracker);
-  }
-  const before = tracker.head?.head ?? null;
-  const decision = tracker.note(head, nowMs);
-  if (decision === "head_outlier_ignored" || decision === "head_jump_confirmed" || decision === "head_corrected_down") {
-    logHeadDecision(chain, decision, head, before);
-  }
+  if (!Number.isSafeInteger(head) || head <= 0) return;
+  const prev = knownHeads.get(chain);
+  if (!prev || head >= prev.head) knownHeads.set(chain, { head, atMs: nowMs });
 }
 
 // ── PM #95 base-route: fixed-field, rate-limited routing record (no URL, key or upstream text) ──
 
-export type RpcRouteRule =
-  | "age" // block older than the live window against the head: archive route from the start
-  | "history_answer" // a live node answered "no such history": archive route
-  | "lag_retry" // a live node answered "not found / beyond head" for a block at the head: asked again
-  | "lag_failover" // still behind after the retry: next live node (never the archive route)
-  | "head_outlier_ignored"
-  | "head_jump_confirmed"
-  | "head_corrected_down";
+/**
+ * Why a read left the live route: `age` = the block is older than the chain's live window against the head (archive
+ * route from the start); `history_answer` = a live node refused the block as history (archive route after the answer).
+ * One line on the worker's stdout per client, chain and rule at most every 10 minutes, with the count left out since.
+ * On 2026-12-24 such a line (age 648,000 > window 302,400 on Base) would have shown the fault at once.
+ */
+export type RpcRouteRule = "age" | "history_answer";
 
 export type RpcRouteRecord = {
   event: "rpc.pool.route";
   at: string;
   rule: RpcRouteRule;
   chain: RpcPoolChain;
-  client: string | null;
-  method: string | null;
+  client: string;
+  method: string;
   block: number | null;
   head: number | null;
-  /** head − block (negative when the block is above the head used). */
+  /** head − block. */
   age: number | null;
   window: number | null;
-  /** Where the head came from: this client's own reading, the process-wide one, or none. */
-  headSource: "client" | "process" | "none" | null;
-  /** Readings of the same client/chain/rule not printed since the previous line. */
+  /** Lines of the same client, chain and rule not printed since the previous one. */
   suppressed: number;
 };
 
@@ -253,8 +160,8 @@ export function setRpcRouteLogSinkForTests(sink: (record: RpcRouteRecord) => voi
   routeLogSink = sink;
 }
 
-function logRoute(fields: Omit<RpcRouteRecord, "event" | "at" | "suppressed">, nowMs: number = Date.now()): void {
-  const key = `${fields.client ?? "-"}|${fields.chain}|${fields.rule}`;
+function logRoute(fields: Omit<RpcRouteRecord, "event" | "at" | "suppressed">, nowMs: number): void {
+  const key = `${fields.client}|${fields.chain}|${fields.rule}`;
   const state = routeLogState.get(key);
   if (state && nowMs - state.lastMs < ROUTE_LOG_INTERVAL_MS) {
     state.suppressed += 1;
@@ -266,13 +173,6 @@ function logRoute(fields: Omit<RpcRouteRecord, "event" | "at" | "suppressed">, n
   } catch {
     /* logging never breaks a read */
   }
-}
-
-function logHeadDecision(chain: RpcPoolChain, rule: RpcRouteRule, reading: number, previous: number | null): void {
-  logRoute({
-    rule, chain, client: null, method: "eth_blockNumber", block: reading, head: previous,
-    age: previous != null ? previous - reading : null, window: null, headSource: "process",
-  });
 }
 
 /** Reserve the next send slot for `provider`; returns how long the caller must wait before sending. */
@@ -424,8 +324,8 @@ export type RpcPoolClientOptions = {
   /** Wait used for provider pacing (tests inject a fake clock-advancing sleep). */
   sleep?: (ms: number) => Promise<void>;
   /**
-   * Optional per-call provider filter (e.g. a caller's own daily share of a paid node). A provider it refuses is left
-   * out of both routes for that call; reads judged historical still never fall back to PublicNode.
+   * Optional per-call provider filter (PM #95: a caller's own daily share of a paid node). A provider it refuses is
+   * left out of both routes for that call; reads judged historical still never fall back to PublicNode.
    */
   providerAllowed?: (provider: RpcPoolProvider, method: string) => boolean;
 };
@@ -454,8 +354,6 @@ export class RpcPoolClient {
   private onHttpAttempt?: (provider: RpcPoolProvider, method: string) => void;
   private providerAllowed?: (provider: RpcPoolProvider, method: string) => boolean;
   private lastUsedProvider: RpcPoolProvider | null = null;
-  /** Head from this client's own readings (PM #95 base-route: preferred over a process-wide head it cannot confirm). */
-  private ownHead: HeadTracker;
 
   constructor(options: RpcPoolClientOptions) {
     this.clientId = options.clientId;
@@ -472,7 +370,6 @@ export class RpcPoolClient {
     this.maxDrpcSegments = options.maxDrpcSegments ?? 200;
     this.onHttpAttempt = options.onHttpAttempt;
     this.providerAllowed = options.providerAllowed;
-    this.ownHead = new HeadTracker(options.chain);
     this.sleep = options.sleep ?? defaultSleep;
 
     if (options.leaseClient) {
@@ -514,84 +411,36 @@ export class RpcPoolClient {
     return this.requireArchive ? this.archiveOrder : this.liveOrder;
   }
 
-  /**
-   * The head used to judge block age. This client's own latest reading wins; the process-wide head is used on top of
-   * it only while it is a plausible advance from that reading (so a head another client got wrong cannot move this
-   * client's reads to the archive route), and alone when this client has not read the head yet.
-   */
-  private effectiveHead(): { head: number | null; source: "client" | "process" | "none" } {
-    const shared = knownHeads.get(this.chain)?.head ?? null;
-    const own = this.ownHead.head;
-    if (own) {
-      if (shared && shared.head > own.head && shared.head - own.head <= plausibleHeadAdvance(this.chain, this.clock() - own.atMs)) {
-        return { head: shared.head, source: "process" };
-      }
-      return { head: own.head, source: "client" };
-    }
-    return shared ? { head: shared.head, source: "process" } : { head: null, source: "none" };
-  }
-
-  private noteOwnHead(head: number): void {
-    const nowMs = this.clock();
-    this.ownHead.note(head, nowMs);
-    noteChainHead(this.chain, head, nowMs);
-  }
-
   /** Whether a read must use the archive route (requireArchive, or a block older than PublicNode keeps). */
   private wantsArchive(method: string, params: readonly unknown[]): boolean {
     if (this.requireArchive) return true;
-    const { head, source } = this.effectiveHead();
-    const window = this.config.liveWindowBlocks[this.chain];
-    const historical = isHistoricalRead(this.chain, method, params, window, head);
-    if (historical) {
-      const ref = requestBlockRef(method, params);
-      const block = ref && ref.block !== "earliest" ? ref.block : null;
-      logRoute(
-        {
-          rule: "age", chain: this.chain, client: this.clientId, method, block, head,
-          age: head != null && block != null ? head - block : null, window: ref ? window[ref.kind] : null, headSource: source,
-        },
-        this.clock(),
-      );
-    }
+    const head = knownHeads.get(this.chain)?.head ?? null;
+    const historical = isHistoricalRead(this.chain, method, params, this.config.liveWindowBlocks[this.chain], head);
+    if (historical) this.logRoute("age", method, params);
     return historical;
   }
 
-  /** Block a read targets and its age against the effective head (null when the read names no block). */
-  private blockAge(method: string, params: readonly unknown[]): { block: number | null; head: number | null; age: number | null; source: "client" | "process" | "none"; window: number | null } {
+  /** One routing record (fixed fields only) for a read that leaves the live route. */
+  private logRoute(rule: RpcRouteRule, method: string, params: readonly unknown[]): void {
     const ref = requestBlockRef(method, params);
-    const { head, source } = this.effectiveHead();
+    const head = knownHeads.get(this.chain)?.head ?? null;
     const block = ref && ref.block !== "earliest" ? ref.block : null;
-    return {
-      block, head, source,
+    logRoute({
+      rule, chain: this.chain, client: this.clientId, method, block, head,
       age: head != null && block != null ? head - block : null,
       window: ref ? this.config.liveWindowBlocks[this.chain][ref.kind] : null,
-    };
-  }
-
-  /**
-   * A live node's "no such block" answer (geth "header not found", "unknown block", "block range extends beyond current
-   * head block") for a block at or near the head means the node behind the load balancer has not seen it yet, not
-   * that history is missing. With a known head, such a block (age ≤ LAG_BLOCKS, or above the head) is lag.
-   */
-  private isLagAnswer(error: RpcPoolError, method: string, params: readonly unknown[]): boolean {
-    if (/beyond (the )?(current )?head/i.test(error.message)) return true;
-    if (error.kind !== "history") return false;
-    if (!/header not found|block.*not found|unknown block/i.test(error.message)) return false;
-    const { age } = this.blockAge(method, params);
-    if (method === "eth_getLogs") {
-      const filter = params[0] as GetLogsFilter | undefined;
-      const to = filter && typeof filter.toBlock === "string" && HEX_QTY.test(filter.toBlock) ? Number.parseInt(filter.toBlock, 16) : null;
-      const { head } = this.effectiveHead();
-      if (to != null && head != null && head - to <= LAG_BLOCKS[this.chain]) return true;
-    }
-    return age != null && age <= LAG_BLOCKS[this.chain];
+    }, this.clock());
   }
 
   private routeFor(archive: boolean, method = ""): RpcPoolProvider[] {
     const route = archive ? this.archiveOrder : this.liveOrder;
     const allowed = this.providerAllowed;
     return allowed ? route.filter((p) => allowed(p, method)) : route;
+  }
+
+  /** Blocks behind the head this client still reads on the live route (config + RPC_LIVE_WINDOW_* overrides). */
+  get liveWindow(): LiveWindow {
+    return this.config.liveWindowBlocks[this.chain];
   }
 
   get activeProvider(): RpcPoolProvider | null {
@@ -622,12 +471,6 @@ export class RpcPoolClient {
     return this.routeFor(true, method).filter((p) => !tried.has(p));
   }
 
-  /** A live node answered "history": log it (fixed fields) before the read moves to the archive route. */
-  private logHistoryAnswer(method: string, params: readonly unknown[]): void {
-    const { block, head, age, source, window } = this.blockAge(method, params);
-    logRoute({ rule: "history_answer", chain: this.chain, client: this.clientId, method, block, head, age, window, headSource: source }, this.clock());
-  }
-
   /**
    * Execute a JSON-RPC method through the shared pool.
    * Handles per-provider unit lease acquisition, dRPC 100-block getLogs segmentation with per-segment budget checks,
@@ -652,7 +495,6 @@ export class RpcPoolClient {
     let remainingCandidates: RpcPoolProvider[] = [...this.routeFor(archive, method)];
     let lastError: RpcPoolError | null = null;
     let leaseRetries = 0;
-    let lagRetries = 0;
     if (archive && !remainingCandidates.length) {
       // Older than the live nodes keep and no archive node configured: no reliable source, so a retryable refusal
       // (never a live node's possibly empty answer).
@@ -661,28 +503,8 @@ export class RpcPoolClient {
 
     const done = <R>(provider: RpcPoolProvider, result: R): R => {
       this.lastUsedProvider = provider;
-      if (method === "eth_blockNumber" && typeof result === "string") this.noteOwnHead(Number(result));
+      if (method === "eth_blockNumber" && typeof result === "string") noteChainHead(this.chain, Number(result), this.clock());
       return result;
-    };
-    /**
-     * A live node answered "history" or "beyond head". Lag (block at the head): ask again once, then try the next
-     * live node as for any node failure; never the archive route. Otherwise: the archive route takes over.
-     * Returns "retry" (same candidates), "next" (drop this provider) or "archive".
-     */
-    const onNoSuchBlock = (provider: RpcPoolProvider, error: RpcPoolError): "retry" | "next" | "archive" => {
-      if (!archive && this.isLagAnswer(error, method, params)) {
-        const { block, head, age, source, window } = this.blockAge(method, params);
-        const rule = lagRetries < LAG_RETRIES ? "lag_retry" : "lag_failover";
-        logRoute({ rule, chain: this.chain, client: this.clientId, method, block, head, age, window, headSource: source }, this.clock());
-        lastError = new RpcPoolError("rpc", `${this.chain} ${method}: ${provider} is behind the chain head`, error.code);
-        return lagRetries++ < LAG_RETRIES ? "retry" : "next";
-      }
-      if (error.kind !== "history") throw error;
-      if (!archive) this.logHistoryAnswer(method, params);
-      lastError = error;
-      archive = true;
-      remainingCandidates = this.archiveCandidates(tried, method);
-      return "archive";
     };
 
     while (remainingCandidates.length > 0) {
@@ -708,13 +530,12 @@ export class RpcPoolClient {
             return done("publicnode", await this.callDirect<T>("publicnode", method, params, check, null, false));
           } catch (error) {
             const poolError = this.asPoolError(error, method);
-            if (poolError.kind !== "history" && !this.isLagAnswer(poolError, method, params)) throw poolError;
-            // PublicNode lacks this block: the archive route takes over (or, if it is only behind, ask it again once).
-            const next = onNoSuchBlock("publicnode", poolError);
-            if (next === "retry") {
-              tried.delete("publicnode");
-              await this.sleep(lagRetryWaitMs(this.chain)); // about one block: the node behind catches up
-            } else if (next === "next") remainingCandidates = remainingCandidates.filter((p) => p !== "publicnode");
+            if (poolError.kind !== "history") throw poolError;
+            // PublicNode lacks this block: the archive route takes over.
+            this.logRoute("history_answer", method, params);
+            lastError = poolError;
+            archive = true;
+            remainingCandidates = this.archiveCandidates(tried, method);
             continue;
           }
         }
@@ -733,13 +554,13 @@ export class RpcPoolClient {
         return done(provider, result);
       } catch (error) {
         const poolError = this.asPoolError(error, method);
-        if (poolError.kind === "history" || (!archive && this.isLagAnswer(poolError, method, params))) {
+        if (poolError.kind === "history") {
           // This node does not keep that block (e.g. PublicNode "Archive requests require a personal token", dRPC
-          // code 27): continue on the archive route instead of returning the refusal (or an empty answer). A live
-          // node that is only behind the head is asked again once, then the next live node takes the read.
-          const next = onNoSuchBlock(provider, poolError);
-          if (next === "retry") await this.sleep(lagRetryWaitMs(this.chain)); // about one block: the node catches up
-          else if (next === "next") remainingCandidates = remainingCandidates.filter((p) => p !== provider);
+          // code 27): continue on the archive route instead of returning the refusal (or an empty answer).
+          if (!archive) this.logRoute("history_answer", method, params);
+          lastError = poolError;
+          archive = true;
+          remainingCandidates = this.archiveCandidates(tried, method);
           continue;
         }
         // Request-level answers (revert, range) or hard budget stops propagate immediately.

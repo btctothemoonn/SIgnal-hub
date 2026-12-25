@@ -107,16 +107,27 @@ export const ARCHIVE_UNSUPPORTED: Partial<Record<RpcPoolProvider, readonly RpcPo
  * - BSC: logs, headers and eth_call fine at 8,000 blocks (~1 h); "Archive requests require a personal token" at
  *   ~16,000 blocks (2 h) and beyond.
  * - Ethereum: logs fine at 7,200 blocks (24 h), refused at 50,400 (7 d); state (eth_call) fine at 64, refused at 127.
- * - Base: logs and eth_call fine at 1,296,000 blocks (30 d). Seven days is used so that only genuinely old reads go
- *   to the paid archive route; 24 h altcoin-probe windows stay on the free node.
+ * - Base: logs and eth_call fine at 1,296,000 blocks (2026-12-22); PM #95 base-route (2026-12-25): logs fine at
+ *   3,024,000 blocks, headers and eth_call fine at 3,024,000 and 3,100,000 blocks. Seven days of 200 ms blocks
+ *   (3,024,000) is used so that only genuinely old reads go to the paid archive route; 24 h altcoin-probe windows
+ *   (432,000 blocks) stay on the free node. The earlier 302,400 was seven days of 2 s blocks: Base has produced a
+ *   block every 200 ms for a while, so that window was only 16.8 h and every 24 h read became "archive".
  * A read that PublicNode still refuses as historical fails over to the archive route anyway (see RpcPoolClient).
  */
 export type LiveWindow = { logs: number; state: number };
 export const DEFAULT_LIVE_WINDOW_BLOCKS: Record<RpcPoolChain, LiveWindow> = {
   bsc: { logs: 6_000, state: 6_000 },
   ethereum: { logs: 9_000, state: 64 },
-  base: { logs: 302_400, state: 302_400 },
+  base: { logs: 3_024_000, state: 3_024_000 },
 };
+
+/**
+ * Typical block interval per chain (ms), the one definition used by every reader (altcoin-probe, onchain-scan, RPC
+ * pool). Measured 2026-12-25 against the keyless PublicNode endpoints from block timestamps: Base 432,000 blocks =
+ * 86,400 s (200 ms; it was 2 s until Base shortened its block time), BSC ~450 ms, Ethereum 12 s. Use it only as a
+ * first guess: anything that must be exact (a window start by time) measures the chain's actual timestamps.
+ */
+export const CHAIN_BLOCK_MS: Record<RpcPoolChain, number> = { bsc: 450, ethereum: 12_000, base: 200 };
 
 export const PUBLICNODE_URLS: Record<RpcPoolChain, string> = {
   bsc: "https://bsc-rpc.publicnode.com",

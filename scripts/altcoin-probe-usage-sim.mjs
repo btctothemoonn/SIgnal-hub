@@ -4,9 +4,8 @@
 // prices it with the broker's estimate tables (dRPC CU, BlockPI RU; PublicNode in calls).
 //
 //   node --experimental-strip-types --experimental-transform-types scripts/altcoin-probe-usage-sim.mjs [mode]
-//   mode: incremental (default) | full (re-read 24 h every cycle, correct routing) | full-wrong-head (as seen on
-//   2026-12-24: one wrong Base head in the process sends Base reads to the archive route) | incremental-pn-down and
-//   full-pn-down (PublicNode down the whole day: how much goes to dRPC)
+//   mode: incremental (default) | full (re-read 24 h every cycle, as before; correct routing) | incremental-pn-down
+//   and full-pn-down (PublicNode down the whole day: how much goes to dRPC)
 //
 // Scenario (8 cases like HK on 2026-12-24: 3 Base, 5 BSC): 96 cycles of 15 min; every case is new at cycle 0 (first
 // fill of 24 h); a worker restart at cycle 48 (process state lost, SQLite kept); PublicNode answers HTTP 503 for 30
@@ -17,7 +16,7 @@ import { join } from "node:path";
 import { ChainReader } from "../src/lib/altcoin-probe-chain.ts";
 import { openProbeStore, probeDrpcShare } from "../src/lib/altcoin-probe-worker.ts";
 import * as pool from "../src/lib/rpc-pool-client.ts";
-import { estimatePoolUnits } from "../src/lib/rpc-pool-config.ts";
+import { CHAIN_BLOCK_MS, estimatePoolUnits } from "../src/lib/rpc-pool-config.ts";
 
 const mode = process.argv[2] ?? "incremental";
 const DAY = 24 * 3600_000;
@@ -27,13 +26,15 @@ const hex = (n) => `0x${n.toString(16)}`;
 const word = (n) => BigInt(n).toString(16).padStart(64, "0");
 const TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
-/** Block heights at START: Base 2 s blocks, BSC 0.45 s blocks (real heights of late Dec 2026, rounded). */
+/** Block heights at START: Base 200 ms blocks, BSC 450 ms blocks (measured 2026-12-25; real heights, rounded). */
 const CHAINS = {
-  base: { blockMs: 2000, headAtStart: 74_990_000 },
-  bsc: { blockMs: 450, headAtStart: 141_300_000 },
+  base: { blockMs: CHAIN_BLOCK_MS.base, headAtStart: 74_990_000 },
+  bsc: { blockMs: CHAIN_BLOCK_MS.bsc, headAtStart: 141_300_000 },
 };
 const headAt = (chain, ms) => CHAINS[chain].headAtStart + Math.floor((ms - START) / CHAINS[chain].blockMs);
 const timeOf = (chain, n) => Math.floor((START + (n - CHAINS[chain].headAtStart) * CHAINS[chain].blockMs) / 1000);
+/** Deepest Base block read (blocks behind the head), header or getLogs start: checks the window-start search. */
+let deepestBase = 0;
 
 // Log density per block: VVV on Base had 1,373 transfers in 5,000 blocks (0.27/block, measured 12-24 on HK).
 const TOKENS = [
@@ -87,6 +88,10 @@ function upstream(tokens) {
     if (provider === "publicnode" && publicNodeDown) return new Response("unavailable", { status: 503 });
     if (provider === "ankr") return Response.json({ error: "disabled" }, { status: 401 });
     const head = headAt(chain, nowMs);
+    for (const b of list) {
+      const n = b.method === "eth_getBlockByNumber" ? Number(b.params[0]) : b.method === "eth_getLogs" ? Number(b.params[0].fromBlock) : null;
+      if (chain === "base" && n != null) deepestBase = Math.max(deepestBase, head - n);
+    }
     const answer = (b) => {
       if (b.method === "eth_blockNumber") return hex(head);
       if (b.method === "eth_getBlockByNumber") {
@@ -133,7 +138,6 @@ try {
     if (cycle === 30) tokens[0] = replacement(tokens[0], 1);
     if (cycle === 70) tokens[3] = replacement(tokens[3], 2);
     publicNodeDown = mode.endsWith("pn-down") || cycle === 64 || cycle === 65;
-    if (mode === "full-wrong-head") pool.noteChainHead("base", 141_300_000, nowMs); // the wrong reading (a BSC height)
     const before = new Map([...tally].map(([k, v]) => [k, v.units]));
     const fetchImpl = upstream(tokens);
     const guard = probeDrpcShare(store, env, () => nowMs);
@@ -179,5 +183,6 @@ console.log(JSON.stringify({
     steadyAvg: { publicnode: avg(pick(2, 29), "publicnode"), drpc: avg(pick(2, 29), "drpc"), blockpi: avg(pick(2, 29), "blockpi") },
     newCase30: perCycle[30], restart48: perCycle[48], outage64: perCycle[64], outage65: perCycle[65], after66: perCycle[66], newCase70: perCycle[70],
   },
+  deepestBaseRead: deepestBase,
   errors: errors.length, errorSamples: [...new Set(errors.map((e) => e.replace(/^c\d+ /, "")))].slice(0, 6),
 }, null, 1));
