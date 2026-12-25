@@ -1,5 +1,6 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import {
+  getAlphaSummaryForDisplay,
   getOrCreateAlphaSummary,
   normalizeAlphaSummaryAudience,
   normalizeAlphaSummaryScope,
@@ -14,7 +15,7 @@ export async function GET(request: Request) {
   const scope = normalizeAlphaSummaryScope(params.get("scope"));
   const audience = normalizeAlphaSummaryAudience(params.get("audience"));
   const snapshot = await withSummaryTargetSymbols(
-    await getOrCreateAlphaSummary({ scope, audience }),
+    await getAlphaSummaryForDisplay({ scope, audience, schedule: after }),
   );
   return NextResponse.json(snapshot);
 }

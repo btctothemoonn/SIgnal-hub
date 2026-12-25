@@ -499,16 +499,15 @@ function currentSummaryRows(dbPath: string, keys: string[]) {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    return db
-      .prepare(
-        `
-        select period_key, model, item_count, status, error, generated_at, updated_at
-        from alpha_summary_cache
-        where ${keys.map(() => "period_key like ?").join(" or ")}
-        order by updated_at desc
-      `,
-      )
-      .all(...keys.map((key) => `${key.slice(0, key.lastIndexOf(":") + 1)}%`)) as Record<string, unknown>[];
+    const select = "select period_key, model, item_count, status, error, generated_at, updated_at from alpha_summary_cache";
+    const current = db.prepare(`${select} where period_key = ?`);
+    // Walks alpha_summary_cache_updated_at_idx and stops at the scope's newest row instead of reading every summary.
+    const newest = db.prepare(`${select} where substr(period_key, 1, ?) = ? order by updated_at desc limit 1`);
+    return keys.flatMap((key) => {
+      const prefix = key.slice(0, key.lastIndexOf(":") + 1);
+      const row = current.get(key) ?? newest.get(prefix.length, prefix);
+      return row ? [row as Record<string, unknown>] : [];
+    });
   } finally {
     db?.close();
   }

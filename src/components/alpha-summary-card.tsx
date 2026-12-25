@@ -15,6 +15,8 @@ import type {
 import { requestSignalFeedLocate, type SignalFeedLocateTarget } from "@/lib/signal-feed-locate";
 
 const POLL_INTERVAL_MS = 10 * 60 * 1000;
+/** Generating a summary usually takes 10 to 35 seconds. */
+const REFRESH_RECHECK_MS = 45_000;
 const MIN_MANUAL_BUSY_MS = 700;
 const SUMMARY_SCOPES: {
   id: AlphaSummaryScope;
@@ -402,7 +404,7 @@ export function AlphaSummaryCard({
       ];
 
   const loadSummary = useCallback(
-    async (force = false, targetScope: AlphaSummaryScope) => {
+    async (force = false, targetScope: AlphaSummaryScope): Promise<boolean | undefined> => {
       if (requestsInFlight.current.has(targetScope)) return;
       requestsInFlight.current.add(targetScope);
       const controller = new AbortController();
@@ -441,6 +443,7 @@ export function AlphaSummaryCard({
               message: manualResultMessage(payload, targetScopeConfig.label),
             });
           }
+          return payload.refreshing === true;
         }
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") {
@@ -485,14 +488,18 @@ export function AlphaSummaryCard({
   useEffect(() => {
     const controllers = abortControllers.current;
     const inFlightScopes = requestsInFlight.current;
-    const loadTimer = window.setTimeout(() => {
-      void loadSummary(false, scope);
-    }, 0);
-    const pollTimer = window.setInterval(() => {
-      void loadSummary(false, scope);
-    }, activeScope.pollMs);
+    let recheckTimer: number | undefined;
+    const load = async () => {
+      // The server answers with the stored summary while it generates a newer one; look once more for that one.
+      if (!(await loadSummary(false, scope))) return;
+      window.clearTimeout(recheckTimer);
+      recheckTimer = window.setTimeout(() => void loadSummary(false, scope), REFRESH_RECHECK_MS);
+    };
+    const loadTimer = window.setTimeout(() => void load(), 0);
+    const pollTimer = window.setInterval(() => void load(), activeScope.pollMs);
     return () => {
       window.clearTimeout(loadTimer);
+      window.clearTimeout(recheckTimer);
       window.clearInterval(pollTimer);
       controllers.forEach((scopedControllers) => {
         scopedControllers.forEach((controller) => {

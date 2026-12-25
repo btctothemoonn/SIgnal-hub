@@ -152,6 +152,8 @@ export type AlphaSummarySnapshot = {
   };
   summary: AlphaSummaryContent | null;
   error: string | null;
+  /** Set on page reads when a newer version is being generated in the background. */
+  refreshing?: true;
 };
 
 const DEFAULT_TIME_ZONE = "Asia/Shanghai";
@@ -953,6 +955,9 @@ function openAlphaSummaryDb(
       updated_at text not null
     )
   `);
+  // "Latest summary of this scope" and the health check sort by updated_at. Without the index each lookup reads every
+  // stored summary (45 MB in production). Building it over ~2,200 rows takes well under a second.
+  db.exec("create index if not exists alpha_summary_cache_updated_at_idx on alpha_summary_cache(updated_at desc)");
   if (audience === "signals") {
     for (const column of ["last_attempt_at", "coverage_json"]) {
       const columns = db.prepare("pragma table_info(alpha_summary_cache)").all() as DbRow[];
@@ -1329,6 +1334,30 @@ export function runAlphaSummarySingleFlight<T>(
   return run;
 }
 
+/** The newest stored summary for this scope and whether it still counts as fresh. Never calls a model. */
+function readScopeSummary({ period, model, now, env, db }: {
+  period: AlphaSummaryPeriod; model: string; now: Date; env: EnvLike; db: DatabaseSync;
+}) {
+  const isSignals = period.audience === "signals";
+  let cached = readCachedSummary(period.key, db);
+  if (!cached?.summary) {
+    const previous = db.prepare(`
+      select period_key from alpha_summary_cache
+      where summary_json is not null and json_extract(period_json, '$.scope') = ?
+        and coalesce(json_extract(period_json, '$.audience'), 'signals') = ?
+      order by updated_at desc limit 1
+    `).get(period.scope, period.audience) as DbRow | undefined;
+    if (previous) cached = readCachedSummary(stringValue(previous.period_key), db) ?? cached;
+  }
+  const currentFormat = Boolean(cached) &&
+    (!isSignals || cached!.period.signalContentVersion === SIGNAL_SUMMARY_CONTENT_VERSION) &&
+    (hasAlphaSummaryTargetGroups(cached!.summary) || cached!.status === "error");
+  const fresh = currentFormat &&
+    (cached!.model === model || (isSignals && cached!.status === "error")) &&
+    shouldReuseCachedAlphaSummary({ snapshot: cached!, now, env, scope: period.scope });
+  return { cached, currentFormat, fresh };
+}
+
 async function getOrCreateAlphaSummaryInternal({
   force = false,
   now = new Date(),
@@ -1349,31 +1378,8 @@ async function getOrCreateAlphaSummaryInternal({
   const db = openAlphaSummaryDb(getAlphaSummaryDbPath(env), normalizedAudience);
   try {
     const isSignals = normalizedAudience === "signals";
-    let cached = readCachedSummary(period.key, db);
-    if (!cached?.summary) {
-      const previous = db.prepare(`
-        select period_key from alpha_summary_cache
-        where summary_json is not null and json_extract(period_json, '$.scope') = ?
-          and coalesce(json_extract(period_json, '$.audience'), 'signals') = ?
-        order by updated_at desc limit 1
-      `).get(normalizedScope, normalizedAudience) as DbRow | undefined;
-      if (previous) cached = readCachedSummary(stringValue(previous.period_key), db) ?? cached;
-    }
-    if (
-      cached &&
-      (!isSignals || cached.period.signalContentVersion === SIGNAL_SUMMARY_CONTENT_VERSION) &&
-      (hasAlphaSummaryTargetGroups(cached.summary) || cached.status === "error") &&
-      !force &&
-      (cached.model === model || (isSignals && cached.status === "error")) &&
-      shouldReuseCachedAlphaSummary({
-        snapshot: cached,
-        now,
-        env,
-        scope: normalizedScope,
-      })
-    ) {
-      return cached;
-    }
+    const { cached, fresh } = readScopeSummary({ period, model, now, env, db });
+    if (cached && fresh && !force) return cached;
 
     const { items, sourceCounts, coverage } = await collectAlphaSummaryItems(period, env);
     const inputHash = inputHashForItems(items);
@@ -1501,4 +1507,52 @@ export function getOrCreateAlphaSummary(
   return runAlphaSummarySingleFlight(`${audience}:${scope}`, () =>
     getOrCreateAlphaSummaryInternal({ ...request, scope, audience }),
   ).then((snapshot) => withSummaryAuthorNames(snapshot, request.env ?? process.env));
+}
+
+const BACKGROUND_REFRESH_GAP_MS = 5 * 60_000;
+const backgroundRefreshes = new Map<string, number>();
+
+/**
+ * For page reads: a summary that is merely due for renewal is returned at once with its real generation time and
+ * `refreshing: true`, and the model runs after the response. A page waits for the model only when there is nothing
+ * usable to show, or when what is stored is older than two refresh intervals.
+ */
+export async function getAlphaSummaryForDisplay(
+  request: Omit<AlphaSummaryRequest, "force"> & {
+    /** Runs the task once the response is out (`after` from next/server in routes). */
+    schedule: (task: () => Promise<void>) => void;
+  },
+): Promise<AlphaSummarySnapshot> {
+  const { schedule, now = new Date(), env = process.env } = request;
+  const scope = normalizeAlphaSummaryScope(request.scope);
+  const audience = normalizeAlphaSummaryAudience(request.audience);
+  const period = getAlphaSummaryPeriod({ now, env, scope, audience });
+  const model = getPreferredAlphaSummaryProvider(env)?.model ?? getAlphaSummaryModel(env);
+  const path = getAlphaSummaryDbPath(env);
+  const db = openAlphaSummaryDb(path, audience);
+  let stored: ReturnType<typeof readScopeSummary>;
+  try {
+    stored = readScopeSummary({ period, model, now, env, db });
+  } finally {
+    db.close();
+  }
+  const { cached, currentFormat, fresh } = stored;
+  const generatedMs = timeValue(cached?.generatedAt);
+  const presentable = Boolean(cached?.summary) && currentFormat && generatedMs > 0 &&
+    now.getTime() - generatedMs < 2 * getAlphaSummaryRefreshIntervalMs(env, scope);
+  if (!cached || (!fresh && !presentable)) return getOrCreateAlphaSummary({ now: request.now, env, scope, audience });
+
+  const named = withSummaryAuthorNames(cached, env);
+  if (fresh) return named;
+  const key = `${path}:${audience}:${scope}`;
+  // A summary written by a fallback model is never "fresh"; the gap keeps quick reloads from calling the model each time.
+  if (now.getTime() - (backgroundRefreshes.get(key) ?? -Infinity) >= BACKGROUND_REFRESH_GAP_MS) {
+    backgroundRefreshes.set(key, now.getTime());
+    schedule(async () => {
+      // Failures are stored with the summary by the call itself; anything else is retried by the next read or the worker.
+      try { await getOrCreateAlphaSummary({ now: request.now, env, scope, audience }); }
+      catch (error) { console.warn("Summary background refresh failed", error instanceof Error ? error.message : error); }
+    });
+  }
+  return { ...named, refreshing: true };
 }

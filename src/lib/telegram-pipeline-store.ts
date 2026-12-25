@@ -68,6 +68,13 @@ const MIN_TELEGRAM_HEALTH_STALE_MS = 10 * 60_000;
 const TELEGRAM_HEALTH_STALE_INTERVALS = 3;
 const TELEGRAM_SNAPSHOT_FEED_OVERFETCH_FACTOR = 3;
 const TELEGRAM_SNAPSHOT_FEED_FETCH_LIMIT = 10000;
+const TELEGRAM_SNAPSHOT_FEED_PAGE_MARGIN = 30;
+// Everything toFeedItem reads. raw_json (over a third of the table) is left out on purpose.
+const TELEGRAM_SNAPSHOT_FEED_COLUMNS = [
+  "channel_ref", "channel_title", "channel_username", "channel_id", "channel_link", "channel_avatar", "message_id",
+  "message_url", "text", "created_at", "views", "forwards", "origin", "media_kind", "media_mime_type",
+  "media_preview_url", "media_label", "media_width", "media_height", "translation_json", "quoted_message_json",
+].map((column) => `telegram_messages.${column}`).join(", ");
 
 let sharedDb: DatabaseSync | null = null;
 
@@ -766,7 +773,7 @@ export function getTelegramPipelineSnapshot(
     feedPredicates.length > 0 ? `where ${feedPredicates.join(" and ")}` : "";
   const feedSql = `
       select
-        telegram_messages.*,
+        ${TELEGRAM_SNAPSHOT_FEED_COLUMNS},
         telegram_channels.avatar as current_channel_avatar
       from telegram_messages
       left join telegram_channels
@@ -776,23 +783,31 @@ export function getTelegramPipelineSnapshot(
       limit ?
     `;
 
-  const feedRows =
-    feedFetchLimit > 0
-      ? db.prepare(feedSql).all(...feedBindings, feedFetchLimit)
-      : [];
-
-  const feed = feedRows
-    .map(toFeedItem)
-    .filter(
-      (item) =>
-        !isTelegramXSourceChannel({
-          ref: item.channelRef,
-          username: item.channelUsername,
-          channelId: item.channelId,
-          title: item.channelTitle,
-        }),
-    )
-    .slice(0, requestedLimit);
+  const readFeed = (fetchLimit: number) => {
+    const rows = db.prepare(feedSql).all(...feedBindings, fetchLimit);
+    const feed: TelegramFeedItem[] = [];
+    for (const row of rows) {
+      if (feed.length >= requestedLimit) break;
+      const item = toFeedItem(row);
+      if (isTelegramXSourceChannel({
+        ref: item.channelRef,
+        username: item.channelUsername,
+        channelId: item.channelId,
+        title: item.channelTitle,
+      })) continue;
+      feed.push(item);
+    }
+    return { feed, full: rows.length === fetchLimit };
+  };
+  let feed: TelegramFeedItem[] = [];
+  if (feedFetchLimit > 0) {
+    // SQL already hides the enabled relay channels, so rows are rarely dropped here; read the full overfetch only
+    // when a short page did not yield enough.
+    const pageLimit = Math.min(feedFetchLimit, requestedLimit + TELEGRAM_SNAPSHOT_FEED_PAGE_MARGIN);
+    let page = readFeed(pageLimit);
+    if (page.full && pageLimit < feedFetchLimit && page.feed.length < requestedLimit) page = readFeed(feedFetchLimit);
+    feed = page.feed;
+  }
 
   const health = db
     .prepare("select * from telegram_health where scope = 'collector'")
