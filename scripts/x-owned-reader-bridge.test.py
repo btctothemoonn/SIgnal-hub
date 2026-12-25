@@ -4,6 +4,7 @@ from contextlib import closing
 from copy import deepcopy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -963,7 +964,7 @@ class EmptyResultSkip(unittest.IsolatedAsyncioTestCase):
         async def fetch(account,kind,cursor):
             requests.append(('page',account['username'],kind))
             body=timelines.get((account['username'],kind),timelines.get(account['username'],skip_timeline()))
-            return deepcopy(body)
+            return deepcopy(body(cursor) if callable(body) else body)
         async def canonical(account,identifier):
             requests.append(('detail',account['username'],identifier))
             if stop_at==identifier: raise self.c.ReaderStop('rate_limited','2026-10-04T02:00:00Z')
@@ -1020,7 +1021,7 @@ class EmptyResultSkip(unittest.IsolatedAsyncioTestCase):
     async def test_counts_survive_a_new_process_and_only_the_file_carries_them(self):
         await self.round(); await self.round()
         reloaded=self.c.EmptyResultSkips.load(self.path)
-        self.assertTrue(reloaded.usable); self.assertEqual(reloaded.records['90']['count'],2)
+        self.assertTrue(reloaded.usable); self.assertEqual(reloaded.records[('90','alice')]['count'],2)
         self.assertFalse(reloaded.skipped_for('90','Alice'))
         await self.round()
         self.assertTrue(self.c.EmptyResultSkips.load(self.path).skipped_for('90','alice'))
@@ -1258,6 +1259,159 @@ class EmptyResultSkip(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]['type'],'cycle_complete')
         self.assertFalse(cooldown.exists())
         self.assertEqual(self.path.stat().st_mode & 0o777,0o600)
+
+    # ---- Review round 1 regressions ----
+    def skipped_alice(self,*extra):
+        self.preload([self.stored('90',username='Alice'),*extra])
+    def unusable_standalone(self,identifier='90'):
+        return {'entryId':'tweet-'+identifier,'content':{'entryType':'TimelineTimelineItem','itemContent':{'itemType':'TimelineTweet','tweet_results':{}}}}
+    def inline_empty_module(self):
+        module=skip_module(entry='profile-conversation-997')
+        module['content']['items'].insert(0,{'entryId':'profile-conversation-997-tweet-90','item':{'itemContent':{'itemType':'TimelineTweet','tweet_results':{}}}})
+        return module
+    async def test_a_skip_never_stands_in_for_a_detail_check_elsewhere_in_the_round(self):
+        # R1 must-fix 1: the skip may not reach the shared detail cache. A group that cannot be skipped still asks
+        # TweetDetail; content that is back is ingested and ends the record. Both orders, same page, two pages,
+        # and posts versus replies.
+        def pages(first,second):
+            return lambda value:page([first,cursor('p2')]) if value is None else page([second,cursor('')])
+        for kind in ('standalone','inline_empty'):
+            other=self.unusable_standalone() if kind=='standalone' else self.inline_empty_module()
+            arrangements={
+                'same_page_skip_first':{'Alice':skip_timeline(skip_module(),other)},
+                'same_page_other_first':{'Alice':skip_timeline(other,skip_module())},
+                'two_pages_skip_first':{'Alice':pages(skip_module(),other)},
+                'two_pages_other_first':{'Alice':pages(other,skip_module())},
+                'posts_skip_replies_other':{('Alice','posts'):skip_timeline(),('Alice','replies'):skip_timeline(other)},
+                'posts_other_replies_skip':{('Alice','posts'):skip_timeline(other),('Alice','replies'):skip_timeline()},
+            }
+            for name,timelines in arrangements.items():
+                with self.subTest(kind=kind,arrangement=name):
+                    self.skipped_alice()
+                    result=await self.round(timelines,{'90':detail(tweet('90'))})
+                    alice=result['completed']['Alice']
+                    self.assertIn('90',result['details'],'the group that cannot be skipped asks TweetDetail')
+                    self.assertIn('90',result['tweets'],'content that is back is ingested')
+                    self.assertTrue(alice['complete']); self.assertTrue(alice['replyCoverageComplete'])
+                    self.assertEqual(self.records(),{},'normal content ends the skip')
+        # Still in the shape: the group that cannot be skipped stays unconfirmed and the record ends (another context).
+        self.skipped_alice()
+        result=await self.round({'Alice':skip_timeline(skip_module(),self.unusable_standalone())})
+        self.assertIn('90',result['details']); self.assertFalse(result['completed']['Alice']['complete'])
+        self.assertEqual(self.records(),{})
+        # Several skippable groups in one round still spend no request.
+        self.skipped_alice()
+        result=await self.round({'Alice':skip_timeline(skip_module(),skip_module(entry='profile-conversation-998'))})
+        self.assertEqual(result['details'],['100']); self.assertTrue(result['completed']['Alice']['complete'])
+
+    async def test_records_are_kept_per_author(self):
+        # R1 must-fix 2: one post ID in two authors' conversations is two records.
+        accounts=self.accounts('Alice','Bob')
+        bob={'Bob':skip_timeline(skip_module(username='Bob',user_id='8'))}
+        bob_empty={('Bob','90'):exact_empty_detail('90','Bob','8')}
+        self.skipped_alice()
+        for number in (1,2,3):
+            result=await self.round(bob,bob_empty,accounts)
+            self.assertTrue(result['completed']['Alice']['complete'],'Alice keeps her skip')
+            self.assertNotIn(('detail','Alice','90'),result['requests'])
+            self.assert_incomplete(result,'Bob')
+            records=self.records_by_author()
+            self.assertEqual(records[('90','alice')]['status'],'skipped')
+            self.assertEqual(records[('90','bob')]['count'],number)
+        self.assertEqual(self.records_by_author()[('90','bob')]['status'],'skipped')
+        result=await self.round(bob,bob_empty,accounts)
+        self.assertTrue(result['completed']['Bob']['complete']); self.assertNotIn('90',result['details'])
+        # Bob's post comes back: only Bob's record ends.
+        result=await self.round(bob,{('Bob','90'):detail(tweet('90',username='Bob',user_id='8'))},accounts)
+        self.assertNotIn(('detail','Bob','90'),result['requests'],'Bob is still skipped, so nothing is looked up for him')
+        self.assertEqual(set(self.records_by_author()),{('90','alice'),('90','bob')})
+        self.preload([self.stored('90',username='Alice'),{**self.stored('90','counting',username='Bob'),'count':2}])
+        bob_inline={'Bob':skip_timeline(skip_module(missing=(),username='Bob',user_id='8',extra_items=(tweet('90',username='Bob',user_id='8'),)))}
+        result=await self.round(bob_inline,{('Bob','90'):detail(tweet('90',username='Bob',user_id='8'))},accounts)
+        self.assertTrue(result['completed']['Bob']['complete']); self.assertTrue(result['completed']['Alice']['complete'])
+        self.assertEqual(set(self.records_by_author()),{('90','alice')})
+        # A full store of skips never loses one to another author's new count.
+        full=[self.stored('90',username='Alice'),*[self.stored(str(1000+index)) for index in range(self.c.EMPTY_SKIP_MAX_RECORDS-1)]]
+        self.preload(full)
+        await self.round(bob,bob_empty,accounts)
+        records=self.records_by_author()
+        self.assertIn(('90','alice'),records); self.assertNotIn(('90','bob'),records); self.assertEqual(len(records),self.c.EMPTY_SKIP_MAX_RECORDS)
+        # The file may hold one post for two authors, but never the same author twice.
+        self.preload([self.stored('90',username='Alice'),self.stored('90',username='Bob')])
+        self.assertTrue(self.c.EmptyResultSkips.load(self.path).usable)
+        self.preload([self.stored('90',username='Alice'),self.stored('90',username='ALICE')])
+        self.assertFalse(self.c.EmptyResultSkips.load(self.path).usable)
+    def records_by_author(self):
+        if not self.path.exists(): return {}
+        return {(record['tweetId'],record['username'].lower()):record for record in json.loads(self.path.read_text(encoding='utf-8'))['records']}
+
+    def test_detail_instructions_follow_canonical_tweet(self):
+        # R1 must-fix 3A: canonical_tweet reads only TimelineAddEntries and TimelineReplaceEntry.
+        entry=empty_detail('90',skip_reply())['data']['threaded_conversation_with_injections_v2']['instructions'][0]['entries'][0]
+        for kind in ('TimelinePinEntry','TimelineSomethingNew',None):
+            with self.subTest(kind=kind):
+                body={'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':kind,'entry':deepcopy(entry)}]}}}
+                with self.assertRaises(ValueError): self.c.canonical_tweet(body,'90')
+                self.assertFalse(self.c.empty_result_shape(body,'90',ValueError('canonical_focal_unconfirmed')))
+        replace={'data':{'threaded_conversation_with_injections_v2':{'instructions':[{'type':'TimelineReplaceEntry','entry':deepcopy(entry)}]}}}
+        self.assertTrue(self.c.empty_result_shape(replace,'90',ValueError('canonical_focal_unconfirmed')))
+
+    async def test_module_without_an_item_list_or_with_unwrappable_items_is_not_the_shape(self):
+        # R1 must-fix 3B: no items (missing, empty, not a list) means nothing is known to be missing; an inline item
+        # that fails to unwrap is still "in the module".
+        def without_items(value):
+            module=skip_module(); module['content'].pop('items')
+            if value is not ...: module['content']['items']=value
+            return module
+        bad_inner=tweet('90'); bad_inner.pop('legacy'); bad_inner.pop('__typename')
+        wrapped=skip_module()
+        wrapped['content']['items'].insert(0,{'entryId':'x','item':{'itemContent':{'itemType':'TimelineTweet','tweet_results':{'result':{'__typename':'TweetWithVisibilityResults','tweet':bad_inner}}}}})
+        cases={'items_missing':without_items(...),'items_empty':without_items([]),'items_object':without_items({'0':{}}),'wrapper_fails_to_unwrap':wrapped}
+        for name,module in cases.items():
+            with self.subTest(name=name):
+                parsed=self.c.parse_timeline_page(skip_timeline(module),'Alice','7',WINDOW['fromAt'],WINDOW['throughAt'])
+                self.assertEqual([group['notInline'] for group in parsed['resolutions']],[[]])
+                self.path.unlink(missing_ok=True)
+                for _ in range(4):
+                    result=await self.round({'Alice':skip_timeline(module)})
+                    self.assertFalse(result['completed']['Alice']['complete']); self.assertIn('90',result['details'])
+                self.assertEqual(self.records(),{})
+        parsed=self.c.parse_timeline_page(skip_timeline(),'Alice','7',WINDOW['fromAt'],WINDOW['throughAt'])
+        self.assertEqual(parsed['resolutions'][0]['notInline'],['90'],'the kawzinvests module itself still qualifies')
+
+    def test_typename_conflicts_and_renamed_result_keys_are_not_the_shape(self):
+        # R1 suggestion 2.
+        def body(**item_content):
+            return detail_with('90',{'itemType':'TimelineTweet','tweet_results':{},**item_content},skip_reply())
+        self.assertTrue(self.c.empty_result_shape(body(__typename='TimelineTweet'),'90',ValueError('canonical_focal_unconfirmed')))
+        self.assertTrue(self.c.empty_result_shape(body(tweet_results={'__typename':'TweetResults'}),'90',ValueError('canonical_focal_unconfirmed')))
+        for name,changes in {'typename_conflict':{'__typename':'TimelineTombstone'},'renamed_result':{'tweet_results':{'tweet':{}}},
+                             'extra_key':{'tweet_results':{'__typename':'TweetResults','legacy':{}}}}.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.c.empty_result_shape(body(**changes),'90',ValueError('canonical_focal_unconfirmed')))
+
+    async def test_store_version_and_top_level_keys_are_strict(self):
+        # R1 suggestion 3: JSON true equals 1 in Python; extra top-level keys are not this file.
+        record=self.stored('90',username='Alice')
+        for name,data in {'version_true':{'version':True,'records':[record]},'version_float':{'version':1.0,'records':[record]},
+                          'extra_key':{'version':1,'records':[record],'note':'x'}}.items():
+            with self.subTest(name=name):
+                self.path.write_text(json.dumps(data),encoding='utf-8')
+                self.assertFalse(self.c.EmptyResultSkips.load(self.path).usable)
+        self.path.write_text(json.dumps({'version':1,'records':[record]}),encoding='utf-8')
+        self.assertTrue(self.c.EmptyResultSkips.load(self.path).usable)
+
+    def test_save_closes_the_descriptor_when_fchmod_fails(self):
+        from unittest.mock import patch
+        store=self.c.EmptyResultSkips.load(self.path); store.records={}
+        closed=[]; real_close=os.close
+        def failing_fchmod(*args): raise OSError('fchmod failed')
+        def tracking_close(descriptor): closed.append(descriptor); return real_close(descriptor)
+        with patch.object(self.c.os,'fchmod',failing_fchmod),patch.object(self.c.os,'close',tracking_close):
+            with self.assertRaises(OSError): store.save()
+        self.assertEqual(len(closed),1)
+        self.assertEqual([p.name for p in self.directory.iterdir() if p.name.endswith('.tmp')],[])
+        self.assertFalse(self.path.exists())
 
 class Protocol(unittest.TestCase):
     def setUp(self): self.c = load_core()
