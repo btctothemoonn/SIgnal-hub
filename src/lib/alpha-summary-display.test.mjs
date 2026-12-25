@@ -49,6 +49,8 @@ const expire = (age) => {
 const setGeneratedAt = (date) => {
   const db = new DatabaseSync(env.SIGNAL_SUMMARY_DB);
   db.prepare("update alpha_summary_cache set generated_at = ?").run(date.toISOString());
+  // The run that wrote it is as old as the summary.
+  db.prepare("update alpha_summary_refresh_leases set started_at = ?").run(date.getTime());
   db.close();
 };
 try {
@@ -94,7 +96,7 @@ try {
   failing = true;
   assert.equal((await read(minutes(6))).refreshing, true);
   await tasks.shift()();
-  const failed = await read(minutes(6));
+  const failed = await read(minutes(4)); // the attempt was recorded at the real time, minute 0
   assert.equal(failed.status, "error");
   assert.equal(failed.summary.headline, "second");
   assert.equal(tasks.length, 0);

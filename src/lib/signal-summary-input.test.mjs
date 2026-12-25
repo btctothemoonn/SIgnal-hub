@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { openXPipelineDb, upsertXPipelineAccount, upsertXPipelineFeedOnly } from "./x-pipeline-store.ts";
 import { collectSignalSummaryInput, selectSignalSummaryItems } from "./signal-summary-input.ts";
 
 function period(scope = "7d") {
@@ -240,4 +241,47 @@ test("reader keeps whole-window evidence on Node versions without SQLite user fu
     if (descriptor) Object.defineProperty(DatabaseSync.prototype, "function", descriptor);
     else delete DatabaseSync.prototype.function;
   }
+});
+
+test("stored times in other formats inside the window are found, the indexed range only skips what is outside", () => {
+  const directory = mkdtempSync(join(tmpdir(), "summary-input-times-"));
+  const path = join(directory, "x.sqlite");
+  try {
+    const db = openXPipelineDb(path);
+    upsertXPipelineAccount({ username: "alice", name: "alice", profileUrl: "", avatar: null, note: "" }, db);
+    const start = Date.parse("2026-05-09T06:00:00.000Z");
+    const inside = {
+      utc: "2026-05-09T07:00:00.000Z",
+      ahead: "2026-05-09T21:30:00+14:00",
+      east: "2026-05-09T14:30:00+08:00",
+      west: "2026-05-08T19:00:00-12:00",
+      spaced: "2026-05-08 22:30:00-08:00",
+      twitter: "Sat May 09 06:43:04 +0000 2026",
+      dayFirst: "9 May 2026 07:10:00 GMT",
+      spacedUtc: "2026-05-09 07:20:00Z",
+    };
+    const outside = { before: "2026-05-09T05:59:59.999Z", eastBefore: "2026-05-09T13:59:00+08:00", westAfter: "2026-05-09T07:00:00-12:00", old: "Sat Apr 04 06:43:04 +0000 2026" };
+    const insert = (id, createdAt) => {
+      upsertXPipelineFeedOnly({ eventType: "NEW_TWEET", remark: "", raw: {}, feedItem: {
+        id, text: `independent statement about ${id} and nothing else`, createdAt: "2026-05-09T07:00:00.000Z", username: "alice", displayName: "alice",
+        profileUrl: "https://x.com/alice", userAvatar: "", tweetUrl: `https://x.com/alice/status/${id}`, hashtags: [], likes: 0, retweets: 0,
+        replies: 0, quotes: 0, views: 0, media: [], quotedTweet: null, origin: "watch", queryLabel: "new", eventType: "NEW_TWEET", translation: null,
+      } }, db);
+      db.prepare("update x_feed set created_at = ? where id = ?").run(createdAt, id);
+    };
+    for (const [id, createdAt] of Object.entries({ ...inside, ...outside })) insert(id, createdAt);
+    db.close();
+    const read = (startMs, endMs) => collectSignalSummaryInput(
+      { ...period("12h"), startAt: new Date(startMs).toISOString(), endAt: new Date(endMs).toISOString() },
+      { X_PIPELINE_DB: path, TELEGRAM_PIPELINE_DB: join(directory, "none.sqlite") },
+    ).items.map((entry) => entry.id.slice(2)).sort();
+    assert.deepEqual(read(start, start + 12 * 3600_000), Object.keys(inside).sort());
+
+    // "20 Dec 2026" sorts between '20' and '2000-'.
+    const later = openXPipelineDb(path);
+    later.prepare("update x_feed set created_at = '20 Dec 2026 07:00:00 GMT' where id = 'utc'").run();
+    later.close();
+    const december = Date.parse("2026-12-20T06:00:00.000Z");
+    assert.deepEqual(read(december, december + 12 * 3600_000), ["utc"]);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });

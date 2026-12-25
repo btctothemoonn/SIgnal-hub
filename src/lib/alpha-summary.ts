@@ -14,6 +14,7 @@ import {
 import { getRuntimeDataPath } from "./runtime-storage.ts";
 import { collectSignalSummaryInput } from "./signal-summary-input.ts";
 import { withSummaryAuthorNames } from "./summary-author-names.ts";
+import { claimSummaryRefresh, holdSummaryRefresh, renewSummaryRefresh, type SummaryRefreshClaim } from "./summary-refresh-lease.ts";
 import {
   bindSignalSummaryEvidence,
   buildSignalSummaryPrompt,
@@ -937,9 +938,20 @@ function openAlphaSummaryDb(
     mkdirSync(dirname(path), { recursive: true });
   }
   const db = new DatabaseSync(path);
+  try {
+    initAlphaSummaryDb(db, audience);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return db;
+}
+
+function initAlphaSummaryDb(db: DatabaseSync, audience: AlphaSummaryAudience) {
+  // First, so that every later statement waits for a lock instead of failing.
+  db.exec("pragma busy_timeout = 5000");
   db.exec("pragma journal_mode = wal");
   db.exec("pragma synchronous = normal");
-  db.exec("pragma busy_timeout = 5000");
   db.exec(`
     create table if not exists alpha_summary_cache (
       period_key text primary key,
@@ -956,8 +968,16 @@ function openAlphaSummaryDb(
     )
   `);
   // "Latest summary of this scope" and the health check sort by updated_at. Without the index each lookup reads every
-  // stored summary (45 MB in production). Building it over ~2,200 rows takes well under a second.
-  db.exec("create index if not exists alpha_summary_cache_updated_at_idx on alpha_summary_cache(updated_at desc)");
+  // stored summary (45 MB in production). Building it over ~2,200 rows takes well under a second. It only saves time,
+  // so a locked database must neither fail nor hold up the read; the next open tries again.
+  try {
+    db.exec("pragma busy_timeout = 250");
+    db.exec("create index if not exists alpha_summary_cache_updated_at_idx on alpha_summary_cache(updated_at desc)");
+  } catch (error) {
+    console.warn("Summary index not built yet", error instanceof Error ? error.message : error);
+  } finally {
+    db.exec("pragma busy_timeout = 5000");
+  }
   if (audience === "signals") {
     for (const column of ["last_attempt_at", "coverage_json"]) {
       const columns = db.prepare("pragma table_info(alpha_summary_cache)").all() as DbRow[];
@@ -969,7 +989,6 @@ function openAlphaSummaryDb(
       }
     }
   }
-  return db;
 }
 
 function readCachedSummary(
@@ -1355,167 +1374,208 @@ function readScopeSummary({ period, model, now, env, db }: {
   const fresh = currentFormat &&
     (cached!.model === model || (isSignals && cached!.status === "error")) &&
     shouldReuseCachedAlphaSummary({ snapshot: cached!, now, env, scope: period.scope });
-  return { cached, currentFormat, fresh };
+  // Good enough to show while a newer one is made: right format and younger than two refresh intervals.
+  const generatedMs = timeValue(cached?.generatedAt);
+  const presentable = Boolean(cached?.summary) && currentFormat && generatedMs > 0 &&
+    now.getTime() - generatedMs < 2 * getAlphaSummaryRefreshIntervalMs(env, period.scope);
+  // A failed attempt already has its own five-minute pause (last_attempt_at); the lease adds one for the other outcomes.
+  const gap = presentable && cached!.status !== "error";
+  return { cached, fresh, presentable, gap };
 }
 
-async function getOrCreateAlphaSummaryInternal({
-  force = false,
-  now = new Date(),
-  env = process.env,
-  scope = "12h",
-  audience = "signals",
-}: AlphaSummaryRequest = {}): Promise<AlphaSummarySnapshot> {
-  const normalizedScope = normalizeAlphaSummaryScope(scope);
-  const normalizedAudience = normalizeAlphaSummaryAudience(audience);
-  const period = getAlphaSummaryPeriod({
-    now,
-    env,
-    scope: normalizedScope,
-    audience: normalizedAudience,
-  });
-  const providers = getAlphaSummaryRequestProviders(env);
+/** The lease could not be taken and there is nothing to show meanwhile. */
+type HeldElsewhere = { held: SummaryRefreshClaim["state"] };
+type InternalRequest = AlphaSummaryRequest & {
+  /** A lease the caller already holds. */
+  owner?: string;
+  /** Generate even if the lease table cannot be used. */
+  unleased?: boolean;
+};
+
+async function getOrCreateAlphaSummaryInternal(request: InternalRequest): Promise<AlphaSummarySnapshot | HeldElsewhere> {
+  const { force = false, now = new Date(), env = process.env, unleased = false } = request;
+  const scope = normalizeAlphaSummaryScope(request.scope);
+  const audience = normalizeAlphaSummaryAudience(request.audience);
+  const period = getAlphaSummaryPeriod({ now, env, scope, audience });
   const model = getPreferredAlphaSummaryProvider(env)?.model ?? getAlphaSummaryModel(env);
-  const db = openAlphaSummaryDb(getAlphaSummaryDbPath(env), normalizedAudience);
+  const db = openAlphaSummaryDb(getAlphaSummaryDbPath(env), audience);
   try {
-    const isSignals = normalizedAudience === "signals";
-    const { cached, fresh } = readScopeSummary({ period, model, now, env, db });
+    const read = () => readScopeSummary({ period, model, now, env, db });
+    const generate = (cached: AlphaSummarySnapshot | null) => generateAlphaSummary({ force, env, period, model, cached, db });
+    const stored = read();
+    const { presentable, gap } = stored;
+    let { cached, fresh } = stored;
     if (cached && fresh && !force) return cached;
+    // Without a provider no model is called, so there is nothing to guard.
+    if (getAlphaSummaryRequestProviders(env).length === 0) return await generate(cached);
 
-    const { items, sourceCounts, coverage } = await collectAlphaSummaryItems(period, env);
-    const inputHash = inputHashForItems(items);
-    if (
-      !force && cached?.status === "cached" && cached.period.key === period.key &&
-      cached.model === model && hasAlphaSummaryTargetGroups(cached.summary) &&
-      (!isSignals || cached.period.signalContentVersion === SIGNAL_SUMMARY_CONTENT_VERSION)
-    ) {
-      const previous = db.prepare(
-        "select input_hash from alpha_summary_cache where period_key = ?",
-      ).get(period.key) as DbRow | undefined;
-      if (previous?.input_hash === inputHash) return cached;
+    const key = `${audience}:${scope}`;
+    let owner = request.owner && renewSummaryRefresh(db, key, request.owner) ? request.owner : null;
+    if (!owner) {
+      const claim = claimSummaryRefresh(db, key, { now: now.getTime(), gap, force });
+      if (claim.state === "claimed") owner = claim.owner;
+      else if (!force && cached && presentable) return cached;
+      else if (!force && !unleased) return { held: claim.state };
     }
-    if (items.length === 0) {
-      return {
-        success: true,
-        status: "empty",
-        configured: providers.length > 0,
-        period,
-        generatedAt: null,
-        model,
-        itemCount: 0,
-        sourceCounts,
-        summary: null,
-        error: null,
-        ...(isSignals ? { lastAttemptAt: null, coverage } : {}),
-      };
-    }
-
-    if (providers.length === 0) {
-      return {
-        success: false,
-        status: "needs_key",
-        configured: false,
-        period,
-        generatedAt: cached?.generatedAt ?? null,
-        model,
-        itemCount: items.length,
-        sourceCounts,
-        summary: cached?.summary ?? null,
-        error:
-          "DEEPSEEK_API_KEY, MINIMAX_API_KEY, AI_SUMMARY_API_KEY, or OPENAI_API_KEY is required",
-        ...(isSignals ? {
-          lastAttemptAt: null,
-          coverage: cached?.summary ? cached.coverage : coverage,
-          itemCount: cached?.summary ? cached.itemCount : items.length,
-          sourceCounts: cached?.summary ? cached.sourceCounts : sourceCounts,
-        } : {}),
-      };
-    }
-
-    try {
-      const { summary, provider } = await requestAiSummary({
-        prompt: buildAlphaSummaryPrompt({ period, items,
-          ...(isSignals ? {
-            previousEvents: prepareSignalSummaryPreviousEvents({ period, previous: cached }),
-            previousGeneratedAt: cached?.generatedAt ?? null,
-          } : {}),
-        }),
-        env,
-        ...(isSignals ? { validateSummary: (result: AlphaSummaryContent) => {
-          if (!Array.isArray(result.events)) throw new Error("Signal summary must return event tracking cards");
-          const events = bindSignalSummaryEvidence(mapReferencedEventSourceIds(result.events, items) as SignalSummaryEvent[], items);
-          if (result.events.length > 0 && events.length === 0) {
-            throw new Error("Signal summary events do not cite supplied original messages");
-          }
-          return { ...result, events };
-        } } : {}),
-      });
-      const completedAt = new Date().toISOString();
-      const linkedSummary = bindAlphaSummaryOpinionSources(summary, items);
-      const completedSummary = isSignals ? {
-        ...linkedSummary,
-        ...reconcileSignalSummaryContinuity({ events: linkedSummary.events ?? [], items, period, previous: cached, generatedAt: completedAt }),
-      } : linkedSummary;
-      const snapshot: AlphaSummarySnapshot = {
-        success: true,
-        status: "generated",
-        configured: true,
-        period,
-        generatedAt: completedAt,
-        model: provider.model,
-        itemCount: items.length,
-        sourceCounts,
-        summary: completedSummary,
-        error: null,
-        ...(isSignals ? { lastAttemptAt: completedAt, coverage } : {}),
-      };
-      writeCachedSummary(snapshot, inputHash, db);
-      return snapshot;
-    } catch (error) {
-      const snapshot: AlphaSummarySnapshot = {
-        success: false,
-        status: "error",
-        configured: true,
-        period,
-        generatedAt: new Date().toISOString(),
-        model,
-        itemCount: items.length,
-        sourceCounts,
-        summary: cached?.summary ?? null,
-        error: error instanceof Error ? error.message : String(error),
-        ...(isSignals ? {
-          generatedAt: cached?.generatedAt ?? null,
-          lastAttemptAt: new Date().toISOString(),
-          model: cached?.summary ? cached.model : model,
-          itemCount: cached?.summary ? cached.itemCount : items.length,
-          sourceCounts: cached?.summary ? cached.sourceCounts : sourceCounts,
-          coverage: cached?.summary ? cached.coverage : coverage,
-        } : {}),
-      };
-      writeCachedSummary(snapshot, inputHash, db);
-      return snapshot;
-    }
+    if (!owner) return await generate(cached);
+    return await holdSummaryRefresh(db, key, owner, async () => {
+      // Another process may have finished between the first read and the claim.
+      ({ cached, fresh } = read());
+      return cached && fresh && !force ? cached : generate(cached);
+    });
   } finally {
     db.close();
   }
 }
 
-export function getOrCreateAlphaSummary(
-  request: AlphaSummaryRequest = {},
-): Promise<AlphaSummarySnapshot> {
-  const scope = normalizeAlphaSummaryScope(request.scope);
-  const audience = normalizeAlphaSummaryAudience(request.audience);
-  return runAlphaSummarySingleFlight(`${audience}:${scope}`, () =>
-    getOrCreateAlphaSummaryInternal({ ...request, scope, audience }),
-  ).then((snapshot) => withSummaryAuthorNames(snapshot, request.env ?? process.env));
+async function generateAlphaSummary({ force, env, period, model, cached, db }: {
+  force: boolean; env: EnvLike; period: AlphaSummaryPeriod; model: string;
+  cached: AlphaSummarySnapshot | null; db: DatabaseSync;
+}): Promise<AlphaSummarySnapshot> {
+  const providers = getAlphaSummaryRequestProviders(env);
+  const isSignals = period.audience === "signals";
+  const { items, sourceCounts, coverage } = await collectAlphaSummaryItems(period, env);
+  const inputHash = inputHashForItems(items);
+  if (
+    !force && cached?.status === "cached" && cached.period.key === period.key &&
+    cached.model === model && hasAlphaSummaryTargetGroups(cached.summary) &&
+    (!isSignals || cached.period.signalContentVersion === SIGNAL_SUMMARY_CONTENT_VERSION)
+  ) {
+    const previous = db.prepare(
+      "select input_hash from alpha_summary_cache where period_key = ?",
+    ).get(period.key) as DbRow | undefined;
+    if (previous?.input_hash === inputHash) return cached;
+  }
+  if (items.length === 0) {
+    return {
+      success: true,
+      status: "empty",
+      configured: providers.length > 0,
+      period,
+      generatedAt: null,
+      model,
+      itemCount: 0,
+      sourceCounts,
+      summary: null,
+      error: null,
+      ...(isSignals ? { lastAttemptAt: null, coverage } : {}),
+    };
+  }
+
+  if (providers.length === 0) {
+    return {
+      success: false,
+      status: "needs_key",
+      configured: false,
+      period,
+      generatedAt: cached?.generatedAt ?? null,
+      model,
+      itemCount: items.length,
+      sourceCounts,
+      summary: cached?.summary ?? null,
+      error:
+        "DEEPSEEK_API_KEY, MINIMAX_API_KEY, AI_SUMMARY_API_KEY, or OPENAI_API_KEY is required",
+      ...(isSignals ? {
+        lastAttemptAt: null,
+        coverage: cached?.summary ? cached.coverage : coverage,
+        itemCount: cached?.summary ? cached.itemCount : items.length,
+        sourceCounts: cached?.summary ? cached.sourceCounts : sourceCounts,
+      } : {}),
+    };
+  }
+
+  try {
+    const { summary, provider } = await requestAiSummary({
+      prompt: buildAlphaSummaryPrompt({ period, items,
+        ...(isSignals ? {
+          previousEvents: prepareSignalSummaryPreviousEvents({ period, previous: cached }),
+          previousGeneratedAt: cached?.generatedAt ?? null,
+        } : {}),
+      }),
+      env,
+      ...(isSignals ? { validateSummary: (result: AlphaSummaryContent) => {
+        if (!Array.isArray(result.events)) throw new Error("Signal summary must return event tracking cards");
+        const events = bindSignalSummaryEvidence(mapReferencedEventSourceIds(result.events, items) as SignalSummaryEvent[], items);
+        if (result.events.length > 0 && events.length === 0) {
+          throw new Error("Signal summary events do not cite supplied original messages");
+        }
+        return { ...result, events };
+      } } : {}),
+    });
+    const completedAt = new Date().toISOString();
+    const linkedSummary = bindAlphaSummaryOpinionSources(summary, items);
+    const completedSummary = isSignals ? {
+      ...linkedSummary,
+      ...reconcileSignalSummaryContinuity({ events: linkedSummary.events ?? [], items, period, previous: cached, generatedAt: completedAt }),
+    } : linkedSummary;
+    const snapshot: AlphaSummarySnapshot = {
+      success: true,
+      status: "generated",
+      configured: true,
+      period,
+      generatedAt: completedAt,
+      model: provider.model,
+      itemCount: items.length,
+      sourceCounts,
+      summary: completedSummary,
+      error: null,
+      ...(isSignals ? { lastAttemptAt: completedAt, coverage } : {}),
+    };
+    writeCachedSummary(snapshot, inputHash, db);
+    return snapshot;
+  } catch (error) {
+    const snapshot: AlphaSummarySnapshot = {
+      success: false,
+      status: "error",
+      configured: true,
+      period,
+      generatedAt: new Date().toISOString(),
+      model,
+      itemCount: items.length,
+      sourceCounts,
+      summary: cached?.summary ?? null,
+      error: error instanceof Error ? error.message : String(error),
+      ...(isSignals ? {
+        generatedAt: cached?.generatedAt ?? null,
+        lastAttemptAt: new Date().toISOString(),
+        model: cached?.summary ? cached.model : model,
+        itemCount: cached?.summary ? cached.itemCount : items.length,
+        sourceCounts: cached?.summary ? cached.sourceCounts : sourceCounts,
+        coverage: cached?.summary ? cached.coverage : coverage,
+      } : {}),
+    };
+    writeCachedSummary(snapshot, inputHash, db);
+    return snapshot;
+  }
 }
 
-const BACKGROUND_REFRESH_GAP_MS = 5 * 60_000;
-const backgroundRefreshes = new Map<string, number>();
+const HELD_POLL_MS = 1000;
+const LEASE_UNUSABLE_AFTER_MS = 30_000;
+
+async function runAlphaSummary(request: InternalRequest): Promise<AlphaSummarySnapshot> {
+  const scope = normalizeAlphaSummaryScope(request.scope);
+  const audience = normalizeAlphaSummaryAudience(request.audience);
+  let unleased = false;
+  let usableAt = Date.now();
+  // Waiting happens outside the single flight, so a forced run in this process never joins a waiting one.
+  for (;;) {
+    const result = await runAlphaSummarySingleFlight(`${audience}:${scope}`, () =>
+      getOrCreateAlphaSummaryInternal({ ...request, scope, audience, unleased }));
+    if (!("held" in result)) return withSummaryAuthorNames(result, request.env ?? process.env);
+    if (result.held !== "unavailable") usableAt = Date.now();
+    unleased = Date.now() - usableAt >= LEASE_UNUSABLE_AFTER_MS;
+    await new Promise((resolve) => setTimeout(resolve, HELD_POLL_MS));
+  }
+}
+
+export function getOrCreateAlphaSummary(request: AlphaSummaryRequest = {}): Promise<AlphaSummarySnapshot> {
+  return runAlphaSummary(request);
+}
 
 /**
- * For page reads: a summary that is merely due for renewal is returned at once with its real generation time and
- * `refreshing: true`, and the model runs after the response. A page waits for the model only when there is nothing
- * usable to show, or when what is stored is older than two refresh intervals.
+ * For page reads: a summary that is merely due for renewal is returned at once with its real generation time, and the
+ * model runs after the response. `refreshing: true` means a generation is really under way, here or in another process.
+ * A page waits for the model only when there is nothing usable to show.
  */
 export async function getAlphaSummaryForDisplay(
   request: Omit<AlphaSummaryRequest, "force"> & {
@@ -1528,31 +1588,29 @@ export async function getAlphaSummaryForDisplay(
   const audience = normalizeAlphaSummaryAudience(request.audience);
   const period = getAlphaSummaryPeriod({ now, env, scope, audience });
   const model = getPreferredAlphaSummaryProvider(env)?.model ?? getAlphaSummaryModel(env);
-  const path = getAlphaSummaryDbPath(env);
-  const db = openAlphaSummaryDb(path, audience);
-  let stored: ReturnType<typeof readScopeSummary>;
+  const key = `${audience}:${scope}`;
+  const wait = () => runAlphaSummary({ now: request.now, env, scope, audience });
+  const db = openAlphaSummaryDb(getAlphaSummaryDbPath(env), audience);
+  let cached: AlphaSummarySnapshot;
+  let claim: SummaryRefreshClaim;
   try {
-    stored = readScopeSummary({ period, model, now, env, db });
+    const stored = readScopeSummary({ period, model, now, env, db });
+    if (stored.cached && stored.fresh) return withSummaryAuthorNames(stored.cached, env);
+    if (!stored.cached || !stored.presentable || getAlphaSummaryRequestProviders(env).length === 0) return wait();
+    cached = stored.cached;
+    claim = claimSummaryRefresh(db, key, { now: now.getTime(), gap: stored.gap });
   } finally {
     db.close();
   }
-  const { cached, currentFormat, fresh } = stored;
-  const generatedMs = timeValue(cached?.generatedAt);
-  const presentable = Boolean(cached?.summary) && currentFormat && generatedMs > 0 &&
-    now.getTime() - generatedMs < 2 * getAlphaSummaryRefreshIntervalMs(env, scope);
-  if (!cached || (!fresh && !presentable)) return getOrCreateAlphaSummary({ now: request.now, env, scope, audience });
-
   const named = withSummaryAuthorNames(cached, env);
-  if (fresh) return named;
-  const key = `${path}:${audience}:${scope}`;
-  // A summary written by a fallback model is never "fresh"; the gap keeps quick reloads from calling the model each time.
-  if (now.getTime() - (backgroundRefreshes.get(key) ?? -Infinity) >= BACKGROUND_REFRESH_GAP_MS) {
-    backgroundRefreshes.set(key, now.getTime());
-    schedule(async () => {
-      // Failures are stored with the summary by the call itself; anything else is retried by the next read or the worker.
-      try { await getOrCreateAlphaSummary({ now: request.now, env, scope, audience }); }
-      catch (error) { console.warn("Summary background refresh failed", error instanceof Error ? error.message : error); }
-    });
-  }
+  if (claim.state === "running") return { ...named, refreshing: true };
+  // Tried a moment ago (nothing new to summarise, or a fallback model wrote it): asking again soon would change nothing.
+  if (claim.state !== "claimed") return named;
+  const { owner } = claim;
+  schedule(async () => {
+    // Failures are stored with the summary by the call itself; anything else is retried by a later read or the worker.
+    try { await runAlphaSummary({ now: request.now, env, scope, audience, owner }); }
+    catch (error) { console.warn("Summary background refresh failed", error instanceof Error ? error.message : error); }
+  });
   return { ...named, refreshing: true };
 }

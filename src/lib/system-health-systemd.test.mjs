@@ -9,4 +9,5 @@ for (const bad of ["", "active", "active\ninactive\nfailed"]) {
   assert.deepEqual(await readActiveStates(["a", "b"], answer(bad)), ["a-alone", "b-alone"], "a partial answer is never matched to the wrong unit");
 }
 assert.deepEqual(await readActiveStates(["a"], async () => ""), ["unknown"]);
+assert.deepEqual(await readActiveStates([], async () => assert.fail("nothing to ask")), []);
 console.log("ok - batched systemd states");

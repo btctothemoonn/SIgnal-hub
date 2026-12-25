@@ -489,15 +489,33 @@ export function AlphaSummaryCard({
     const controllers = abortControllers.current;
     const inFlightScopes = requestsInFlight.current;
     let recheckTimer: number | undefined;
+    let cancelled = false;
+    // Work that came due while the page was hidden; done once when it is visible again.
+    let missed: (() => void) | null = null;
+    const whenVisible = (run: () => void) => {
+      if (document.visibilityState === "hidden") missed = run;
+      else run();
+    };
     const load = async () => {
+      const refreshing = await loadSummary(false, scope);
+      if (cancelled || !refreshing) return;
       // The server answers with the stored summary while it generates a newer one; look once more for that one.
-      if (!(await loadSummary(false, scope))) return;
       window.clearTimeout(recheckTimer);
-      recheckTimer = window.setTimeout(() => void loadSummary(false, scope), REFRESH_RECHECK_MS);
+      recheckTimer = window.setTimeout(() => whenVisible(recheck), REFRESH_RECHECK_MS);
+    };
+    const recheck = () => void loadSummary(false, scope);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") return;
+      const run = missed;
+      missed = null;
+      run?.();
     };
     const loadTimer = window.setTimeout(() => void load(), 0);
-    const pollTimer = window.setInterval(() => void load(), activeScope.pollMs);
+    const pollTimer = window.setInterval(() => whenVisible(() => void load()), activeScope.pollMs);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearTimeout(loadTimer);
       window.clearTimeout(recheckTimer);
       window.clearInterval(pollTimer);

@@ -15,6 +15,7 @@ function systemctl(args: string[]) {
 
 /** One process for all units; systemctl prints one state per line in the order asked. */
 export async function readActiveStates(units: string[], run = systemctl): Promise<string[]> {
+  if (units.length === 0) return [];
   const lines = (await run(["is-active", ...units])).split("\n").map(line => line.trim());
   // A timeout or an unexpected answer must not be read as another unit's state: ask one by one, as before.
   const states = lines.length === units.length && lines.every(Boolean) ? lines
