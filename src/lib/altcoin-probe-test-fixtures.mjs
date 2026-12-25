@@ -28,8 +28,11 @@ const tr = (from, to, i, amount) => ({
 });
 export { addr, baseMs, binance, chain, dep, hot, iby, infer, real, real2, token, tr, u, v, ws };
 
-async function runRound(dir, nowMs, { txs, safes = [], ownersUnavailable = false, price = 1, model, prepare }) {
-  const env = { MARKET_SIGNALS_DB: join(dir, "signals.sqlite"), ALTCOIN_PROBE_PUSH: "1" };
+async function runRound(dir, nowMs, { txs, safes = [], ownersUnavailable = false, price = 1, model, prepare }, rewritesHistory = false) {
+  const env = { MARKET_SIGNALS_DB: join(dir, "signals.sqlite"), ALTCOIN_PROBE_PUSH: "1", ALTCOIN_PROBE_RPC_MIN_INTERVAL_MS: "0" };
+  // A round that changes blocks an earlier round already read (no chain does that beyond a reorg) reads the whole
+  // window, as the worker did before it kept read blocks (PM #95 base-route); every other round reads incrementally.
+  if (rewritesHistory) env.ALTCOIN_PROBE_INCREMENTAL = "0";
   if (model) Object.assign(env, { AI_SUMMARY_BASE_URL: "https://example.invalid", AI_SUMMARY_API_KEY: "fixture" });
   const safeCalls = [], prompts = [];
   const header = (b) => ({ number: hex(b), timestamp: hex(baseMs / 1000 + 12 * (b - 100000)), hash: hash(b) });
@@ -92,8 +95,19 @@ export async function cycles(rounds) {
   process.env.PROBE_LABEL_DB = ":memory:";
   try {
     const results = [];
+    const key = (t) => `${t.blockNumber}:${t.logIndex}`;
+    const known = new Map();
+    let rewritten = false;
     for (const [i, round] of rounds.entries()) {
-      const result = await runRound(dir, baseMs + 3600_000 + i * 60_000, round);
+      const nowMs = baseMs + 3600_000 + i * 60_000;
+      const head = 100000 + (nowMs - baseMs) / 12000;
+      const current = new Map(round.txs.map(t => [key(t), JSON.stringify(t)]));
+      // Once a round changes, drops or adds a log in a block the previous round read outside the smallest reorg
+      // overlap (64 blocks, Ethereum; Base and BSC re-read more), the fake chain is no longer a chain.
+      rewritten ||= [...known].some(([k, v]) => Number(k.split(":")[0]) <= head - 64 - 5 && current.get(k) !== v) ||
+        [...current].some(([k]) => i > 0 && !known.has(k) && Number(k.split(":")[0]) <= head - 64 - 5);
+      for (const [k, v] of current) known.set(k, v);
+      const result = await runRound(dir, nowMs, round, rewritten);
       assert.equal(result.events.length, (results.at(-1)?.events.length ?? 0) + result.queued);
       results.push(result);
     }

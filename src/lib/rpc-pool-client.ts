@@ -98,6 +98,8 @@ const providerCooldownUntilMs = new Map<RpcPoolProvider, number>();
 export function resetRpcPoolStateForTests(): void {
   providerNextSlotMs.clear();
   knownHeads.clear();
+  routeLogState.clear();
+  routeLogSink = defaultRouteLogSink;
   p0DegradedWindows.clear();
   providerCooldownUntilMs.clear();
 }
@@ -120,6 +122,57 @@ export function noteChainHead(chain: RpcPoolChain, head: number, nowMs: number =
   if (!Number.isSafeInteger(head) || head <= 0) return;
   const prev = knownHeads.get(chain);
   if (!prev || head >= prev.head) knownHeads.set(chain, { head, atMs: nowMs });
+}
+
+// ── PM #95 base-route: fixed-field, rate-limited routing record (no URL, key or upstream text) ──
+
+/**
+ * Why a read left the live route: `age` = the block is older than the chain's live window against the head (archive
+ * route from the start); `history_answer` = a live node refused the block as history (archive route after the answer).
+ * One line on the worker's stdout per client, chain and rule at most every 10 minutes, with the count left out since.
+ * On 2026-12-24 such a line (age 648,000 > window 302,400 on Base) would have shown the fault at once.
+ */
+export type RpcRouteRule = "age" | "history_answer";
+
+export type RpcRouteRecord = {
+  event: "rpc.pool.route";
+  at: string;
+  rule: RpcRouteRule;
+  chain: RpcPoolChain;
+  client: string;
+  method: string;
+  block: number | null;
+  head: number | null;
+  /** head − block. */
+  age: number | null;
+  window: number | null;
+  /** Lines of the same client, chain and rule not printed since the previous one. */
+  suppressed: number;
+};
+
+const ROUTE_LOG_INTERVAL_MS = 10 * 60_000;
+const routeLogState = new Map<string, { lastMs: number; suppressed: number }>();
+const defaultRouteLogSink = (record: RpcRouteRecord) => console.log(JSON.stringify(record));
+let routeLogSink: (record: RpcRouteRecord) => void = defaultRouteLogSink;
+
+/** Tests capture routing records here (reset by resetRpcPoolStateForTests). */
+export function setRpcRouteLogSinkForTests(sink: (record: RpcRouteRecord) => void): void {
+  routeLogSink = sink;
+}
+
+function logRoute(fields: Omit<RpcRouteRecord, "event" | "at" | "suppressed">, nowMs: number): void {
+  const key = `${fields.client}|${fields.chain}|${fields.rule}`;
+  const state = routeLogState.get(key);
+  if (state && nowMs - state.lastMs < ROUTE_LOG_INTERVAL_MS) {
+    state.suppressed += 1;
+    return;
+  }
+  routeLogState.set(key, { lastMs: nowMs, suppressed: 0 });
+  try {
+    routeLogSink({ event: "rpc.pool.route", at: new Date(nowMs).toISOString(), ...fields, suppressed: state?.suppressed ?? 0 });
+  } catch {
+    /* logging never breaks a read */
+  }
 }
 
 /** Reserve the next send slot for `provider`; returns how long the caller must wait before sending. */
@@ -270,6 +323,11 @@ export type RpcPoolClientOptions = {
   onHttpAttempt?: (provider: RpcPoolProvider, method: string) => void;
   /** Wait used for provider pacing (tests inject a fake clock-advancing sleep). */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Optional per-call provider filter (PM #95: a caller's own daily share of a paid node). A provider it refuses is
+   * left out of both routes for that call; reads judged historical still never fall back to PublicNode.
+   */
+  providerAllowed?: (provider: RpcPoolProvider, method: string) => boolean;
 };
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -294,6 +352,7 @@ export class RpcPoolClient {
   private p0DegradedMaxCalls: number;
   private maxDrpcSegments: number;
   private onHttpAttempt?: (provider: RpcPoolProvider, method: string) => void;
+  private providerAllowed?: (provider: RpcPoolProvider, method: string) => boolean;
   private lastUsedProvider: RpcPoolProvider | null = null;
 
   constructor(options: RpcPoolClientOptions) {
@@ -310,6 +369,7 @@ export class RpcPoolClient {
     this.p0DegradedMaxCalls = options.p0DegradedMaxCalls ?? 20;
     this.maxDrpcSegments = options.maxDrpcSegments ?? 200;
     this.onHttpAttempt = options.onHttpAttempt;
+    this.providerAllowed = options.providerAllowed;
     this.sleep = options.sleep ?? defaultSleep;
 
     if (options.leaseClient) {
@@ -355,11 +415,32 @@ export class RpcPoolClient {
   private wantsArchive(method: string, params: readonly unknown[]): boolean {
     if (this.requireArchive) return true;
     const head = knownHeads.get(this.chain)?.head ?? null;
-    return isHistoricalRead(this.chain, method, params, this.config.liveWindowBlocks[this.chain], head);
+    const historical = isHistoricalRead(this.chain, method, params, this.config.liveWindowBlocks[this.chain], head);
+    if (historical) this.logRoute("age", method, params);
+    return historical;
   }
 
-  private routeFor(archive: boolean): RpcPoolProvider[] {
-    return archive ? this.archiveOrder : this.liveOrder;
+  /** One routing record (fixed fields only) for a read that leaves the live route. */
+  private logRoute(rule: RpcRouteRule, method: string, params: readonly unknown[]): void {
+    const ref = requestBlockRef(method, params);
+    const head = knownHeads.get(this.chain)?.head ?? null;
+    const block = ref && ref.block !== "earliest" ? ref.block : null;
+    logRoute({
+      rule, chain: this.chain, client: this.clientId, method, block, head,
+      age: head != null && block != null ? head - block : null,
+      window: ref ? this.config.liveWindowBlocks[this.chain][ref.kind] : null,
+    }, this.clock());
+  }
+
+  private routeFor(archive: boolean, method = ""): RpcPoolProvider[] {
+    const route = archive ? this.archiveOrder : this.liveOrder;
+    const allowed = this.providerAllowed;
+    return allowed ? route.filter((p) => allowed(p, method)) : route;
+  }
+
+  /** Blocks behind the head this client still reads on the live route (config + RPC_LIVE_WINDOW_* overrides). */
+  get liveWindow(): LiveWindow {
+    return this.config.liveWindowBlocks[this.chain];
   }
 
   get activeProvider(): RpcPoolProvider | null {
@@ -386,8 +467,8 @@ export class RpcPoolClient {
   }
 
   /** Lift a historical-data refusal into the archive route; returns the remaining archive candidates. */
-  private archiveCandidates(tried: ReadonlySet<RpcPoolProvider>): RpcPoolProvider[] {
-    return this.archiveOrder.filter((p) => !tried.has(p));
+  private archiveCandidates(tried: ReadonlySet<RpcPoolProvider>, method = ""): RpcPoolProvider[] {
+    return this.routeFor(true, method).filter((p) => !tried.has(p));
   }
 
   /**
@@ -411,7 +492,7 @@ export class RpcPoolClient {
 
     let archive = this.wantsArchive(method, params);
     const tried = new Set<RpcPoolProvider>();
-    let remainingCandidates: RpcPoolProvider[] = [...this.routeFor(archive)];
+    let remainingCandidates: RpcPoolProvider[] = [...this.routeFor(archive, method)];
     let lastError: RpcPoolError | null = null;
     let leaseRetries = 0;
     if (archive && !remainingCandidates.length) {
@@ -451,9 +532,10 @@ export class RpcPoolClient {
             const poolError = this.asPoolError(error, method);
             if (poolError.kind !== "history") throw poolError;
             // PublicNode lacks this block: the archive route takes over.
+            this.logRoute("history_answer", method, params);
             lastError = poolError;
             archive = true;
-            remainingCandidates = this.archiveCandidates(tried);
+            remainingCandidates = this.archiveCandidates(tried, method);
             continue;
           }
         }
@@ -475,9 +557,10 @@ export class RpcPoolClient {
         if (poolError.kind === "history") {
           // This node does not keep that block (e.g. PublicNode "Archive requests require a personal token", dRPC
           // code 27): continue on the archive route instead of returning the refusal (or an empty answer).
+          if (!archive) this.logRoute("history_answer", method, params);
           lastError = poolError;
           archive = true;
-          remainingCandidates = this.archiveCandidates(tried);
+          remainingCandidates = this.archiveCandidates(tried, method);
           continue;
         }
         // Request-level answers (revert, range) or hard budget stops propagate immediately.
@@ -512,7 +595,7 @@ export class RpcPoolClient {
       calls.some((c) =>
         this.wantsArchive(typeof c.method === "string" ? c.method : "", Array.isArray(c.params) ? c.params : []),
       );
-    let remainingCandidates: RpcPoolProvider[] = [...this.routeFor(archive)];
+    let remainingCandidates: RpcPoolProvider[] = [...this.routeFor(archive, "batch")];
     let lastError: RpcPoolError | null = null;
     let leaseRetries = 0;
     if (archive && !remainingCandidates.length) {

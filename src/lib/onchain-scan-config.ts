@@ -1,6 +1,7 @@
 // 独立链上扫描 (phase 2) configuration. Runs on the Orca compute node only; the HK VPS never imports this file.
 // Coins, contracts and chains come from the cost study (Orca item 58, contracts.csv, verified 2026-12-15).
 import { redactRpcError, rpcSecrets } from "./rpc-error.ts";
+import { CHAIN_BLOCK_MS } from "./rpc-pool-config.ts";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -48,9 +49,9 @@ type ChainSpec = {
 };
 
 export const CHAIN_SPECS: Record<ProbeChain, ChainSpec> = {
-  bsc: { intervalMin: 15, confirmations: 30, span: 2_000, maxSpansPerRun: 40, typicalBlockMs: 450, alchemyHost: "bnb-mainnet", publicUrl: "https://bsc-rpc.publicnode.com" },
-  ethereum: { intervalMin: 15, confirmations: 12, span: 2_000, maxSpansPerRun: 20, typicalBlockMs: 12_000, alchemyHost: "eth-mainnet", publicUrl: "https://ethereum-rpc.publicnode.com" },
-  base: { intervalMin: 3, confirmations: 30, span: 2_000, maxSpansPerRun: 40, typicalBlockMs: 200, alchemyHost: "base-mainnet", publicUrl: "https://base-rpc.publicnode.com" },
+  bsc: { intervalMin: 15, confirmations: 30, span: 2_000, maxSpansPerRun: 40, typicalBlockMs: CHAIN_BLOCK_MS.bsc, alchemyHost: "bnb-mainnet", publicUrl: "https://bsc-rpc.publicnode.com" },
+  ethereum: { intervalMin: 15, confirmations: 12, span: 2_000, maxSpansPerRun: 20, typicalBlockMs: CHAIN_BLOCK_MS.ethereum, alchemyHost: "eth-mainnet", publicUrl: "https://ethereum-rpc.publicnode.com" },
+  base: { intervalMin: 3, confirmations: 30, span: 2_000, maxSpansPerRun: 40, typicalBlockMs: CHAIN_BLOCK_MS.base, alchemyHost: "base-mainnet", publicUrl: "https://base-rpc.publicnode.com" },
 };
 
 /**

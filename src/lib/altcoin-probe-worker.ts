@@ -12,7 +12,7 @@ import { runWithAiProviderFallback } from "./ai-provider-fallback.ts";
 import { getAlphaSummaryProviderCandidates } from "./alpha-summary.ts";
 import { dispersalRule, linkDispersals, validDispersalText } from "./altcoin-probe-dispersal.ts";
 import { buildProbeCase, CASE_RULES, shouldPush } from "./altcoin-probe-case.ts";
-import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type FetchLike } from "./altcoin-probe-chain.ts";
+import { binanceCloses, binancePositioning, ChainReader, hyperliquidPosition, lookupContracts, perpBase, probeRpcUrls, type ChainReaderOptions, type FetchLike, MAX_STORED_TRANSFERS, ScanStateConflict, type StoredTransfer, type TransferScanState, type TransferScanStore } from "./altcoin-probe-chain.ts";
 import { createLabelLookup, openProbeLabelDb } from "./altcoin-probe-labels.ts";
 import { probeSafe, sharedOwners, type SafeInfo } from "./altcoin-probe-safe.ts";
 import { traceTransfers, wan, type ProbeTransfer, type TraceResult } from "./altcoin-probe-trace.ts";
@@ -20,6 +20,7 @@ import type { LabelLookup, ProbeCase, ProbeChain, ProbeEntity, ProbeSnapshot } f
 import type { EnvLike, PushEvent } from "./important-push-types.ts";
 import { marketSignalsDbPath, openMarketSignalsStore } from "./market-signals.ts";
 import { getRuntimeDataPath } from "./runtime-storage.ts";
+import { estimatePoolUnits, type RpcPoolProvider } from "./rpc-pool-config.ts";
 
 export const PROBE_RULES = {
   gain24hPct: 40,
@@ -35,6 +36,14 @@ export const PROBE_RULES = {
   ruleVersion: PROBE_ATTRIBUTION_VERSION,
 } as const;
 
+/**
+ * PM #95 base-route storage bounds for the incremental transfer reads (not rules: they change no card). Rows of a
+ * token idle for longer than the window are dropped; above the total cap the least recently read tokens go first.
+ */
+export const PROBE_SCAN_LIMITS = { maxTotalRows: 1_000_000, idleMs: PROBE_RULES.windowMs } as const;
+/** Default daily dRPC share of altcoin-probe (CU, broker estimate table); ALTCOIN_PROBE_DRPC_DAILY_CU can change it. */
+export const PROBE_DRPC_DAILY_CU = 200_000;
+
 // Stored with model text in card_json. Older v3 cards without a digest must not supply a cached explanation.
 type StoredCard = ProbeCase & { verdictEvidence?: string };
 type CaseRow = { id: string; symbol: string; perp: string; trigger: ProbeCase["trigger"]; openedAtMs: number; card: ProbeCase | null; verdictEvidence?: string; pushed: string[] };
@@ -42,7 +51,12 @@ type CaseRow = { id: string; symbol: string; perp: string; trigger: ProbeCase["t
 export function openProbeStore(path = getRuntimeDataPath(process.env, "market-alerts", "altcoin-probe.sqlite")) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
-  db.exec(`PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL;
+  db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL;");
+  // Scan tables of an unreleased PM #95 build (to_block column) are a cache: dropped and rebuilt.
+  if (db.prepare("SELECT 1 FROM pragma_table_info('probe_scan_state') WHERE name='to_block'").get()) {
+    db.exec("DROP TABLE IF EXISTS probe_scan_state; DROP TABLE IF EXISTS probe_scan_transfers;");
+  }
+  db.exec(`
     CREATE TABLE IF NOT EXISTS probe_cases (id TEXT PRIMARY KEY, symbol TEXT NOT NULL, perp TEXT NOT NULL, trig TEXT NOT NULL,
       opened_at INTEGER NOT NULL, card_json TEXT, pushed_json TEXT NOT NULL DEFAULT '[]');
     CREATE INDEX IF NOT EXISTS probe_cases_symbol ON probe_cases(symbol, opened_at);
@@ -51,7 +65,15 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
       chain TEXT NOT NULL, height INTEGER NOT NULL, hash TEXT NOT NULL, at_ms INTEGER NOT NULL,
       PRIMARY KEY(chain, height)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS probe_headers_time ON probe_headers(at_ms);
-    CREATE TABLE IF NOT EXISTS probe_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS probe_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS probe_scan_state (
+      chain TEXT NOT NULL, token TEXT NOT NULL, first_block INTEGER NOT NULL, from_ms INTEGER NOT NULL,
+      anchor_block INTEGER, anchor_hash TEXT, row_count INTEGER NOT NULL DEFAULT 0, overflow INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL,
+      PRIMARY KEY(chain, token)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS probe_scan_transfers (
+      chain TEXT NOT NULL, token TEXT NOT NULL, block INTEGER NOT NULL, log_index INTEGER NOT NULL, tx_index INTEGER NOT NULL,
+      block_hash BLOB NOT NULL, tx BLOB NOT NULL, sender BLOB NOT NULL, receiver BLOB NOT NULL, raw TEXT NOT NULL,
+      PRIMARY KEY(chain, token, block, log_index)) WITHOUT ROWID;`);
   captureArchiveChanges(db, ["probe_headers"]);
   const headerAt = db.prepare("SELECT at_ms FROM probe_headers WHERE chain=? AND height=? AND hash=?");
   const saveHeaders = db.prepare(`INSERT OR REPLACE INTO probe_headers(chain,height,hash,at_ms)
@@ -73,6 +95,7 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
   });
   return {
     db,
+    scan: openTransferScanStore(db),
     headers: {
       get(chain: ProbeChain, height: number, hash: string) {
         const row = headerAt.get(chain, height, hash);
@@ -106,10 +129,173 @@ export function openProbeStore(path = getRuntimeDataPath(process.env, "market-al
     },
     meta(k: string) { return (db.prepare("SELECT v FROM probe_meta WHERE k=?").get(k) as { v: string } | undefined)?.v ?? null; },
     setMeta(k: string, v: string) { db.prepare("INSERT OR REPLACE INTO probe_meta (k,v) VALUES (?,?)").run(k, v); },
+    /** Adds `delta` to the integer counter `k` unless that takes it past `cap`; one statement, so atomic across processes. */
+    addMetaUpTo(k: string, delta: number, cap: number) {
+      if (delta > cap) return false;
+      const r = db.prepare(`INSERT INTO probe_meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = CAST(probe_meta.v AS INTEGER) + CAST(excluded.v AS INTEGER)
+        WHERE CAST(probe_meta.v AS INTEGER) + CAST(excluded.v AS INTEGER) <= ?`).run(k, String(delta), cap);
+      return Number(r.changes) === 1;
+    },
     close() { db.close(); },
   };
 }
 export type ProbeStore = ReturnType<typeof openProbeStore>;
+
+const hexToBlob = (hex: string) => Buffer.from(hex.slice(2), "hex");
+const blobToHex = (value: unknown) => "0x" + Buffer.from(value as Uint8Array).toString("hex");
+
+/**
+ * PM #95 base-route: stored transfers per chain and token (tables probe_scan_state / probe_scan_transfers, created on
+ * open; an older build ignores them). Invariant (TransferScanState): rows = every transfer of [first_block,
+ * anchor_block]. Every write and the final read run in one transaction that first checks the state is still the one
+ * the caller saw, so two overlapping cycles can only make each other incomplete, never mix their rows.
+ */
+function openTransferScanStore(db: DatabaseSync): TransferScanStore & {
+  prune(nowMs: number): void;
+} {
+  const load = db.prepare("SELECT first_block, from_ms, anchor_block, anchor_hash, row_count, overflow FROM probe_scan_state WHERE chain=? AND token=?");
+  const select = db.prepare(`SELECT block, log_index, tx_index, block_hash, tx, sender, receiver, raw FROM probe_scan_transfers
+    WHERE chain=? AND token=? AND block BETWEEN ? AND ? ORDER BY block, log_index`);
+  const dropBelow = db.prepare("DELETE FROM probe_scan_transfers WHERE chain=? AND token=? AND block < ?");
+  const dropAbove = db.prepare("DELETE FROM probe_scan_transfers WHERE chain=? AND token=? AND block > ?");
+  const insert = db.prepare(`INSERT OR REPLACE INTO probe_scan_transfers (chain, token, block, log_index, tx_index, block_hash, tx, sender, receiver, raw)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`);
+  const saveState = db.prepare(`INSERT INTO probe_scan_state (chain, token, first_block, from_ms, anchor_block, anchor_hash, row_count, overflow, updated_ms)
+    VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(chain, token) DO UPDATE SET first_block=excluded.first_block, from_ms=excluded.from_ms,
+    anchor_block=excluded.anchor_block, anchor_hash=excluded.anchor_hash, row_count=excluded.row_count, overflow=excluded.overflow, updated_ms=excluded.updated_ms`);
+  const count = db.prepare("SELECT COUNT(*) AS n FROM probe_scan_transfers WHERE chain=? AND token=?");
+  const dropToken = db.prepare("DELETE FROM probe_scan_transfers WHERE chain=? AND token=?");
+  const dropState = db.prepare("DELETE FROM probe_scan_state WHERE chain=? AND token=?");
+  const tx = <T>(fn: () => T): T => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn();
+      db.exec("COMMIT");
+      return out;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  };
+  const get = (chain: string, token: string): TransferScanState | null => {
+    const r = load.get(chain, token) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    const state: TransferScanState = {
+      first: Number(r.first_block), fromMs: Number(r.from_ms), rows: Number(r.row_count), overflow: Number(r.overflow) === 1,
+      anchor: r.anchor_block != null && typeof r.anchor_hash === "string" ? { block: Number(r.anchor_block), hash: r.anchor_hash } : null,
+    };
+    return [state.first, state.fromMs, state.rows].every(Number.isSafeInteger) ? state : null;
+  };
+  const same = (a: TransferScanState | null, b: TransferScanState | null) =>
+    a === null || b === null ? a === b
+      : a.first === b.first && a.fromMs === b.fromMs && a.overflow === b.overflow && a.anchor?.block === b.anchor?.block && a.anchor?.hash === b.anchor?.hash;
+  const check = (chain: string, token: string, expected: TransferScanState | null) => {
+    if (!same(get(chain, token), expected)) throw new ScanStateConflict();
+  };
+  return {
+    load(chain, token) { return get(chain, token.toLowerCase()); },
+    read(chain, token, expected, from, to) {
+      token = token.toLowerCase();
+      return tx(() => {
+        check(chain, token, expected);
+        if (!expected.anchor || from < expected.first || to > expected.anchor.block) throw new ScanStateConflict(`stored transfers do not cover ${from}–${to}`);
+        return (select.all(chain, token, from, to) as Record<string, unknown>[]).map((r): StoredTransfer => ({
+          block: Number(r.block), logIndex: Number(r.log_index), txIndex: Number(r.tx_index), blockHash: blobToHex(r.block_hash),
+          tx: blobToHex(r.tx), from: blobToHex(r.sender), to: blobToHex(r.receiver), raw: String(r.raw),
+        }));
+      });
+    },
+    commit(chain, token, expected, next, rows, fresh, nowMs) {
+      token = token.toLowerCase();
+      return tx(() => {
+        check(chain, token, expected);
+        if (!fresh && (!expected?.anchor || next.first < expected.first || next.anchor.block < expected.anchor.block)) {
+          throw new ScanStateConflict("commit does not extend the stored coverage");
+        }
+        if (fresh) dropToken.run(chain, token);
+        else {
+          dropBelow.run(chain, token, next.first);
+          dropAbove.run(chain, token, expected!.anchor!.block);
+        }
+        for (const r of rows) {
+          if (r.block < next.first || r.block > next.anchor.block || (!fresh && r.block <= expected!.anchor!.block)) throw new Error("transfer outside the committed range");
+          insert.run(chain, token, r.block, r.logIndex, r.txIndex, hexToBlob(r.blockHash), hexToBlob(r.tx), hexToBlob(r.from), hexToBlob(r.to), r.raw);
+        }
+        const n = Number((count.get(chain, token) as { n: number }).n);
+        if (n > MAX_STORED_TRANSFERS) {
+          dropToken.run(chain, token);
+          saveState.run(chain, token, 0, 0, null, null, 0, 1, nowMs);
+          return { first: 0, fromMs: 0, anchor: null, rows: 0, overflow: true };
+        }
+        saveState.run(chain, token, next.first, next.fromMs, next.anchor.block, next.anchor.hash, n, 0, nowMs);
+        return { first: next.first, fromMs: next.fromMs, anchor: next.anchor, rows: n, overflow: false };
+      });
+    },
+    reset(chain, token, expected) {
+      token = token.toLowerCase();
+      return tx(() => {
+        if (!same(get(chain, token), expected)) return false;
+        dropToken.run(chain, token);
+        dropState.run(chain, token);
+        return true;
+      });
+    },
+    /**
+     * Drop tokens not read for a whole window (their rows are all outside it), then the least recently read beyond
+     * the total cap. Rows and state are always written and dropped together, so no scan for orphan rows is needed.
+     */
+    prune(nowMs) {
+      tx(() => {
+        const states = db.prepare("SELECT chain, token, row_count, updated_ms FROM probe_scan_state ORDER BY updated_ms DESC").all() as { chain: string; token: string; row_count: number; updated_ms: number }[];
+        let total = 0;
+        for (const st of states) {
+          total += Number(st.row_count);
+          if (Number(st.updated_ms) < nowMs - PROBE_SCAN_LIMITS.idleMs || total > PROBE_SCAN_LIMITS.maxTotalRows) {
+            dropToken.run(st.chain, st.token);
+            dropState.run(st.chain, st.token);
+          }
+        }
+      });
+    },
+  };
+}
+
+/**
+ * Least time between two upstream RPC requests of altcoin-probe (ms; ALTCOIN_PROBE_RPC_MIN_INTERVAL_MS, default 175,
+ * 0 = none). A first fill of a busy token sends up to 200 requests; at ~2 requests a second PublicNode already
+ * answered 429 through the Orca proxy. 175 ms keeps a 200-request coin at ~35 s and the worst cycle (8 cases at full
+ * budget) under 5 minutes, far below the 15-minute interval; the wait is asynchronous.
+ */
+export function probeRpcMinIntervalMs(env: EnvLike) {
+  const raw = env.ALTCOIN_PROBE_RPC_MIN_INTERVAL_MS?.trim();
+  const n = raw ? Number(raw) : NaN;
+  return Number.isFinite(n) && n >= 0 && n <= 5_000 ? n : 175;
+}
+
+/** Incremental transfer reads are on unless ALTCOIN_PROBE_INCREMENTAL is 0/false/off/no (then every cycle reads 24 h). */
+export function probeIncrementalEnabled(env: EnvLike) {
+  return !["0", "false", "off", "no"].includes(env.ALTCOIN_PROBE_INCREMENTAL?.trim().toLowerCase() ?? "");
+}
+
+/**
+ * altcoin-probe's own daily dRPC share (PM #95 base-route): CU per UTC day by the broker's estimate table, kept in
+ * probe_meta so a restart does not reset it. Once spent, dRPC is left out of this worker's routes until UTC midnight;
+ * reads then use PublicNode or the other archive nodes, or fail as incomplete (previous card kept). The broker's
+ * daily ceiling for all clients is unchanged.
+ */
+export function probeDrpcShare(store: Pick<ProbeStore, "meta" | "addMetaUpTo">, env: EnvLike, clock: () => number = Date.now): NonNullable<ChainReaderOptions["paidGuard"]> {
+  const raw = Number(env.ALTCOIN_PROBE_DRPC_DAILY_CU?.trim());
+  const cap = Number.isSafeInteger(raw) && raw >= 0 && env.ALTCOIN_PROBE_DRPC_DAILY_CU?.trim() ? raw : PROBE_DRPC_DAILY_CU;
+  const key = () => `drpc-cu:${new Date(clock()).toISOString().slice(0, 10)}`;
+  const used = () => Number(store.meta(key()) ?? 0) || 0;
+  // A batch is charged as 20 header reads (the most the header loader sends at once).
+  const units = (method: string) => (method === "batch" ? estimatePoolUnits("drpc", Array(20).fill("eth_getBlockByNumber")) : estimatePoolUnits("drpc", method));
+  return {
+    allow: (provider: RpcPoolProvider, method: string) => provider !== "drpc" || used() + units(method) <= cap,
+    // One atomic read-modify-write (a single SQLite statement): two processes cannot both spend the last units.
+    charge: (provider: RpcPoolProvider, method: string) => provider !== "drpc" || store.addMetaUpTo(key(), units(method), cap),
+  };
+}
 
 /** What the /alerts page renders. Cases without a card (nothing notable on chain) are left out. */
 export function readProbeSnapshot(nowMs = Date.now(), store?: ProbeStore): ProbeSnapshot {
@@ -204,6 +390,7 @@ export async function activeReceipts(reader: ChainReader, trace: TraceResult, tr
 
 async function buildCard(row: CaseRow, ctx: {
   nowMs: number; fetchImpl: FetchLike; env: EnvLike; store: ProbeStore; lookup: LabelLookup; change24h: Map<string, number>; notes: string[];
+  readerOptions?: ChainReaderOptions;
 }): Promise<StoredCard | null> {
   const { asset } = perpBase(row.perp);
   let contracts = ctx.store.contracts(asset, ctx.nowMs);
@@ -228,12 +415,15 @@ async function buildCard(row: CaseRow, ctx: {
   const needsEvidence = (row.card && row.card.verdictSource !== "rule") || getAlphaSummaryProviderCandidates(ctx.env).length > 0;
   let best: { card: ProbeCase; evidence?: string } | null = null;
   for (const { chain, address } of contracts) {
-    const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers, ctx.env);
+    const reader = new ChainReader(chain, probeRpcUrls(chain, ctx.env), ctx.fetchImpl, 200, ctx.store.headers, ctx.env, ctx.readerOptions);
     try {
       const decimals = await reader.decimals(address);
       let totalSupply: number | null = null;
       try { totalSupply = Number(BigInt(await reader.rpc<string>("eth_call", [{ to: address, data: "0x18160ddd" }, "latest"])) / BigInt(10) ** BigInt(decimals)); } catch { /* optional */ }
-      const transfers = await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price);
+      // PM #95 base-route: only blocks not read before (same result as reading the whole 24 h again).
+      const transfers = probeIncrementalEnabled(ctx.env)
+        ? await reader.transfersIncremental(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price, ctx.store.scan, ctx.nowMs)
+        : await reader.transfers(address, decimals, ctx.nowMs - PROBE_RULES.windowMs, PROBE_RULES.minTransferUsd / price);
       if (!transfers.length) continue;
       const labelled = ctx.lookup;
       const first = traceTransfers(chain, transfers, labelled);
@@ -363,7 +553,7 @@ export function buildProbePush(card: ProbeCase, nowMs: number): PushEvent {
   };
 }
 
-export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: FetchLike; nowMs?: number; store?: ProbeStore } = {}) {
+export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: FetchLike; nowMs?: number; store?: ProbeStore; clock?: () => number } = {}) {
   const env = input.env ?? process.env;
   const fetchImpl = input.fetchImpl ?? fetch;
   const nowMs = input.nowMs ?? Date.now();
@@ -373,6 +563,10 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
   let opened = 0, carded = 0, pushed = 0;
   try {
     store.headers.prune(nowMs - PROBE_RULES.windowMs);
+    store.scan.prune(nowMs);
+    const readerOptions: ChainReaderOptions = {
+      paidGuard: probeDrpcShare(store, env, input.clock), minIntervalMs: probeRpcMinIntervalMs(env), ...(input.clock ? { clock: input.clock } : {}),
+    };
     const notes: string[] = [];
     const signals = openMarketSignalsStore(marketSignalsDbPath(env));
     let board: { symbol: string; stage: string }[] = [];
@@ -392,7 +586,7 @@ export async function runAltcoinProbeCycle(input: { env?: EnvLike; fetchImpl?: F
       const lookup = createLabelLookup(labelDb);
       for (const row of store.openCases(nowMs).slice(0, PROBE_RULES.maxCasesPerCycle)) {
         try {
-          const card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h, notes });
+          const card = await buildCard(row, { nowMs, fetchImpl, env, store, lookup, change24h, notes, readerOptions });
           if (card) carded++;
           store.saveCard(row.id, card, row.pushed);
           if (pushEnabled && card && shouldPush(card) && !row.pushed.includes(card.tag)) {
