@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import { evaluateWatchdog } from "../src/lib/ops-watchdog.ts";
+import { loadWatchdogState, saveWatchdogState } from "../src/lib/ops-watchdog-state.ts";
 import { openOpsPushOutbox, runOpsPushFallback } from "../src/lib/ops-watchdog-push.ts";
 import { getRuntimeDataPath } from "../src/lib/runtime-storage.ts";
 import { getSystemHealthSnapshot } from "../src/lib/system-health.ts";
@@ -13,28 +12,6 @@ import { loadWorkerEnv, installWorkerShutdown, logWorker, nextWorkerDelay, waitF
 
 const interval = 60_000;
 const statePath = () => getRuntimeDataPath(process.env, "ops-watchdog.json");
-
-async function loadState(path) {
-  try {
-    const stored = JSON.parse(await readFile(path, "utf8"));
-    if (!Array.isArray(stored.observations) || !Array.isArray(stored.pending)) throw new Error("Invalid watchdog state");
-    return stored;
-  } catch (error) {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  }
-}
-
-async function saveState(path, state) {
-  await mkdir(dirname(path), { recursive: true });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temp, JSON.stringify(state), { mode: 0o600, flag: "wx" });
-    await rename(temp, path);
-  } finally {
-    await rm(temp, { force: true });
-  }
-}
 
 function makeEvent(items, nowMs, recovered) {
   const id = `ops:${randomUUID()}`;
@@ -54,7 +31,7 @@ function makeEvent(items, nowMs, recovered) {
 
 async function cycle(owner, signal) {
   const path = statePath();
-  const previous = await loadState(path);
+  const previous = await loadWatchdogState(path, code => logWorker("ops.watchdog.state_damaged", { code }));
   const serviceStates = await readSystemdServiceStates();
   const now = new Date();
   const snapshot = await getSystemHealthSnapshot({ now, serviceStates });
@@ -64,7 +41,7 @@ async function cycle(owner, signal) {
   const pending = [...(previous?.pending ?? [])];
   if (alerts.length) pending.push(makeEvent(alerts, now.getTime(), false));
   if (recovered.length) pending.push(makeEvent(recovered, now.getTime(), true));
-  await saveState(path, { ...state, pending });
+  await saveWatchdogState(path, { ...state, pending });
 
   const config = getWebPushConfig();
   const pushUnavailable = snapshot.items.some(item =>
@@ -73,7 +50,7 @@ async function cycle(owner, signal) {
   if (!config.enabled || !config.configured) {
     if (pending.length) {
       logWorker("ops.watchdog.push_unavailable", { alerts: pending.length });
-      await saveState(path, { ...state, pending: [] });
+      await saveWatchdogState(path, { ...state, pending: [] });
     }
     return;
   }
@@ -81,7 +58,7 @@ async function cycle(owner, signal) {
     const opsSource = openOpsPushOutbox();
     try {
       for (const event of pending) opsSource.appendEvent(event);
-      if (pending.length) await saveState(path, { ...state, pending: [] });
+      if (pending.length) await saveWatchdogState(path, { ...state, pending: [] });
       if (pushUnavailable && !signal.aborted) {
         const pushStore = openWebPushStore();
         try {

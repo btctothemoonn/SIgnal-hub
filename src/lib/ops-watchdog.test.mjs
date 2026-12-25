@@ -105,7 +105,7 @@ test('a service that keeps crashing is not reported on every crash', () => {
   assert.deepEqual(sent.filter(x => x.startsWith('alert')), ['alert service-web@16', 'alert service-web@76']);
   // Back within the hour and staying down: reported after ten minutes.
   assert.deepEqual(run(t => [t < 5 || t >= 30 ? item('service-web', 'error', { service: 'web' }) : ok('service-web')], { to: 50 }).sent,
-    ['alert service-web@2', 'ok service-web@15', 'alert service-web@39']);
+    ['alert service-web@2', 'ok service-web@15', 'alert service-web@40']);
 });
 
 test('one failed commit is reported once, however often it is retried', () => {
@@ -114,7 +114,7 @@ test('one failed commit is reported once, however often it is retried', () => {
   const at = t => [deploying(t) ? item('ops-release', 'unknown', { deploying: true })
     : t >= 2000 && t < 2020 ? release(null) : release(t < 3000 ? 'a' : 'b')];
   assert.deepEqual(run(at, { to: 4500, deploying }).sent,
-    ['alert ops-release@2', 'ok ops-release@2010', 'alert ops-release@3000']);
+    ['alert ops-release@2', 'ok ops-release@2010', 'alert ops-release@3001']);
 });
 
 test('suppresses service exits during deployment but keeps other errors and long deployments', () => {
@@ -147,10 +147,67 @@ test('disabled checks close silently; an unreadable market database is one incid
 });
 
 test('state of the previous release is taken over without new alerts', () => {
-  const old = (id, status, lastAlert) => ({ id, label: id, detail: '', status, since: 0, rounds: 200, lastAlert, alertedStatus: lastAlert === null ? undefined : status });
+  const old = (id, status, lastAlert) => ({ id, label: id, detail: '提交 a 发布失败', status, since: 0, rounds: 200, lastAlert, alertedStatus: lastAlert === null ? undefined : status });
   const state = { observations: [old('ops-release', 'error', 190 * minute), old('service-web', 'error', 190 * minute),
     old('x-owned-reader', 'warning', 190 * minute), old('x', 'warning', null)], recoveries: [{ id: 'disk', at: 1 }], pending: [] };
   const at = () => [item('ops-release', 'error', { failedCommit: 'a' }), item('service-web', 'error', { service: 'web' }),
     item('x-owned-reader', 'warning', { staleCount: 1 }), item('x', 'warning')];
   assert.deepEqual(run(at, { from: 201, to: 260, state }).sent, ['alert x@201']);
+});
+
+/** State as cd25f58 wrote it: no level, key or history. */
+const legacy = (id, extra) => ({ at: undefined, observations: [{ id, label: id, detail: '', status: 'error', since: 100 * minute, rounds: 90,
+  lastAlert: 102 * minute, alertedStatus: 'error', ...extra }], recoveries: [], pending: [] });
+
+test('taking over old state never hides a new X stop', () => {
+  const x = stop => item('x-owned-reader', 'error', { failedCount: 1, ...(stop ? { stopReason: 'login_or_access_challenge' } : {}) });
+  assert.deepEqual(run(t => [x(t >= 210)], { from: 200, to: 300, state: legacy('x-owned-reader') }).sent, ['alert x-owned-reader@211']);
+  // Already stopped when the new release starts: reported once more rather than hidden.
+  assert.deepEqual(run(() => [x(true)], { from: 200, to: 300, state: legacy('x-owned-reader') }).sent, ['alert x-owned-reader@201']);
+});
+
+test('taking over old state never hides another failed commit or deployment', () => {
+  const [a, b] = ['a'.repeat(40), 'b'.repeat(40)];
+  const failed = commit => () => [item('ops-release', 'error', { failedCommit: commit })];
+  const state = legacy('ops-release', { detail: `提交 ${a.slice(0, 12)} 发布失败或中断，当前版本 ${'c'.repeat(12)}` });
+  assert.deepEqual(run(failed(a), { from: 200, to: 900, state }).sent, [], 'the commit that was reported');
+  assert.deepEqual(run(failed(b), { from: 200, to: 900, state }).sent, ['alert ops-release@201']);
+  const overrun = started => () => [item('ops-deploy-duration', 'error', undefined, { updatedAt: new Date(started * minute).toISOString() })];
+  assert.deepEqual(run(overrun(70), { from: 200, to: 300, state: legacy('ops-deploy-duration') }).sent, []);
+  assert.deepEqual(run(overrun(170), { from: 200, to: 300, state: legacy('ops-deploy-duration') }).sent, ['alert ops-deploy-duration@201']);
+});
+
+test('broken fields in the state are ignored', () => {
+  const web = () => [item('service-web', 'error', { service: 'web' })];
+  for (const broken of [{ observations: null }, { observations: 'x', history: {} }, { observations: [null, 1, {}, { id: 'service-web' }], history: [null, { id: 'service-web' }] },
+    { observations: [{ id: 'service-web', status: 'error', since: 'x', lastAlert: 'x', rounds: null, level: 9 }], history: 'x', at: 'x' }]) {
+    assert.deepEqual(run(web, { to: 5, state: broken }).sent, ['alert service-web@2'], JSON.stringify(broken));
+  }
+});
+
+test('a clock set back does not hold alerts, reminders or recoveries', () => {
+  const web = item('service-web', 'error', { service: 'web' });
+  const later = 2000;
+  // Closed incidents from the "future" no longer silence new ones.
+  const closed = run(t => [t < later + 20 ? item('disk') : ok('disk'), t < later + 20 ? web : ok('service-web')], { from: later, to: later + 60 }).state;
+  assert.equal(closed.history.length, 2);
+  assert.deepEqual(run(() => [item('disk'), web], { from: 1000, to: 1030, state: closed }).sent, ['alert service-web@1001', 'alert disk@1010']);
+  // A running timer, a reminder and a recovery count from the new time.
+  const timing = run(() => [item('disk')], { from: later, to: later + 5 }).state;
+  assert.deepEqual(run(() => [item('disk')], { from: 1000, to: 1030, state: timing }).sent, ['alert disk@1010']);
+  const open = run(() => [item('disk')], { from: later, to: later + 30 }).state;
+  assert.deepEqual(run(() => [item('disk')], { from: 1000, to: 2500, state: open }).sent, ['alert disk@2440']);
+  const clearing = run(t => [t < later + 20 ? item('disk') : ok('disk')], { from: later, to: later + 25 }).state;
+  assert.deepEqual(run(() => [ok('disk')], { from: 1000, to: 1030, state: clearing }).sent, ['ok disk@1010']);
+  // A reported commit stays reported.
+  const release = () => [item('ops-release', 'error', { failedCommit: 'a' })];
+  const reported = run(t => t < later + 20 ? release() : [ok('ops-release')], { from: later, to: later + 60 }).state;
+  assert.deepEqual(run(release, { from: 1000, to: 1100, state: reported }).sent, []);
+});
+
+test('after a long stop an urgent problem needs a fresh confirmation', () => {
+  const web = () => [item('service-web', 'error', { service: 'web' })];
+  assert.deepEqual(run(web, { to: 60, down: t => t > 1 && t < 31 }).sent, ['alert service-web@32']);
+  // The six-hour reminder waits for the second sample as well.
+  assert.deepEqual(run(web, { to: 510, down: t => t > 10 && t < 500 }).sent, ['alert service-web@2', 'alert service-web@501']);
 });

@@ -212,8 +212,8 @@ try {
   }
 
   // With GOOGLE_AI_GEMMA_FALLBACK=true: 3.1 Flash-Lite first, then the pipeline's own Gemma, then the other.
-  originalEnv.GOOGLE_AI_GEMMA_FALLBACK = "true";
-  process.env = { ...originalEnv, ...env };
+  const gemmaEnv = { ...originalEnv, GOOGLE_AI_GEMMA_FALLBACK: "true" };
+  process.env = { ...gemmaEnv, ...env };
   assert.deepEqual(getTranslationProvider("x-pipeline").fallbacks, [models.x, models.telegram]);
   assert.deepEqual(getTranslationProvider("telegram-pipeline").fallbacks, [models.telegram, models.x]);
   let calls = [];
@@ -252,7 +252,7 @@ try {
   assert.equal(isTranslationDeferred(text + " 3"), false);
 
   // Flash-Lite has reached the news share: translation goes straight to Gemma.
-  process.env = { ...originalEnv, ...sub("tr-reserved") };
+  process.env = { ...gemmaEnv, ...sub("tr-reserved") };
   reserveGoogleCall(process.env, models.news, 1);
   setCalls(process.env, models.news, 476);
   calls = [];
@@ -264,7 +264,7 @@ try {
 
   // Flash-Lite's window does not fit the queue limit: skip at once to an idle Gemma,
   // without pausing the healthy model or deferring the text.
-  process.env = { ...originalEnv, ...sub("tr-busy") };
+  process.env = { ...gemmaEnv, ...sub("tr-busy") };
   const crowd = (model, tokens) => {
     reserveGoogleCall(process.env, model, 1, Date.now() - 61_000);
     const d = db(process.env);
@@ -289,7 +289,7 @@ try {
   assert.deepEqual(calls, []);
   assert.ok(!warnings.some(w => w.includes("google_free.paused") || w.includes("translation_failure")));
   assert.equal(isTranslationDeferred(text + " 6"), false);
-  process.env = { ...originalEnv, ...env };
+  process.env = { ...gemmaEnv, ...env };
 
   const init = {body: JSON.stringify({ model: models.summary })};
   reserveGoogleCall(env, models.summary, 1);

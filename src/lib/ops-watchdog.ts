@@ -30,6 +30,9 @@ type Observation = Issue & {
   errorSince?: number | null;
   rounds: number;
   urgentRounds?: number;
+  urgentSince?: number | null;
+  /** Key of the failure seen in the last sample, reported or not. */
+  seenKey?: string | null;
   okSince?: number | null;
   okRounds?: number;
   /** Start of an ordinary state that follows a reported urgent one. */
@@ -74,6 +77,67 @@ function stopReasonText(reason: string) {
   return reason === "login_or_access_challenge" ? "登录挑战或 403" : reason;
 }
 
+const ALWAYS_URGENT = new Set(["ops-release", "ops-deploy-duration", "x-mutual-backup", "x-reader-la", "web-push"]);
+
+/** What the last alert said. The previous release stored no level, and its ordinary errors must not pass for urgent ones. */
+function reportedLevel(observation: Observation): Level {
+  if (observation.level) return observation.level;
+  if (observation.alertedStatus !== "error") return 1;
+  return observation.id.startsWith("service-") || ALWAYS_URGENT.has(observation.id) ? 3 : 2;
+}
+
+/** Which failure the last alert was about. State without a key is only taken over when it is provably the same one. */
+function reportedKey(observation: Observation, current: string | null) {
+  if (observation.key !== undefined) return observation.key;
+  if (current === null) return null;
+  const same = observation.id === "ops-deploy-duration"
+    ? observation.since >= Date.parse(current)
+    : observation.detail.includes(current.slice(0, 12));
+  return same ? current : null;
+}
+
+const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+
+/**
+ * Makes stored state safe to compute with: broken entries are dropped, and times
+ * ahead of the clock (it was set back) become now, so no timer waits for the
+ * clock to catch up.
+ */
+function readState(state: WatchdogState | null, nowMs: number) {
+  const time = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? Math.min(value, nowMs) : null;
+  const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0;
+  const level = (value: unknown) => value === 1 || value === 2 || value === 3 ? value : undefined;
+  const list = (value: unknown) => Array.isArray(value) ? value.filter(record) : [];
+  const key = (value: unknown) => value === undefined || typeof value === "string" ? value : null;
+  const observations = new Map<string, Observation>();
+  for (const item of list(state?.observations)) {
+    if (typeof item.id !== "string" || (item.status !== "warning" && item.status !== "error")) continue;
+    const since = time(item.since) ?? nowMs;
+    observations.set(item.id, {
+      id: item.id, label: typeof item.label === "string" ? item.label : item.id,
+      detail: typeof item.detail === "string" ? item.detail : "", status: item.status, since,
+      errorSince: item.status === "error" ? time(item.errorSince) ?? since : null,
+      rounds: count(item.rounds), urgentRounds: count(item.urgentRounds), urgentSince: time(item.urgentSince),
+      seenKey: key(item.seenKey), okSince: time(item.okSince), okRounds: count(item.okRounds), calmSince: time(item.calmSince),
+      lastAlert: time(item.lastAlert),
+      alertedStatus: item.alertedStatus === "warning" || item.alertedStatus === "error" ? item.alertedStatus : undefined,
+      level: level(item.level), key: key(item.key),
+    });
+  }
+  const history = new Map<string, LastAlert>();
+  for (const item of list(state?.history)) {
+    const reported = level(item.level);
+    if (typeof item.id !== "string" || typeof item.at !== "number" || !Number.isFinite(item.at) || !reported) continue;
+    // One-off failures stay remembered until the next one replaces them.
+    if (typeof item.key === "string") history.set(item.id, { id: item.id, at: Math.min(item.at, nowMs), level: reported, key: item.key });
+    else if (item.at <= nowMs && nowMs - item.at < REPEAT_MS) history.set(item.id, { id: item.id, at: item.at, level: reported, key: null });
+  }
+  const at = state?.at;
+  // Samples before a long pause or a clock change do not count towards a confirmation.
+  const gap = typeof at === "number" && !(nowMs >= at && nowMs - at <= GAP_MS);
+  return { observations, history, gap };
+}
+
 /** A check that is only refreshed every N minutes cannot confirm a failure before its next refresh. */
 function refreshMs(item: SystemHealthItem) {
   const value = item.meta?.refreshIntervalMs;
@@ -86,19 +150,15 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
   nowMs: number;
   deploying: boolean;
 }) {
-  const observations = new Map((state?.observations ?? []).map(item => [item.id, item]));
-  const history = new Map((state?.history ?? [])
-    // One-off failures stay remembered until the next one replaces them.
-    .filter(item => item.key !== null || nowMs - item.at < REPEAT_MS).map(item => [item.id, item]));
+  const { observations, history, gap } = readState(state, nowMs);
   const alerts: Issue[] = [];
   const recovered: Issue[] = [];
-  const gap = state?.at !== undefined && nowMs - state.at > GAP_MS;
 
   const close = (observation: Observation) => {
     observations.delete(observation.id);
     if (observation.lastAlert !== null) {
       history.set(observation.id, { id: observation.id, at: observation.lastAlert,
-        level: alertedLevel(observation), key: observation.key ?? null });
+        level: reportedLevel(observation), key: observation.key ?? null });
     }
   };
 
@@ -148,13 +208,14 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     // A failure right after a short ok belongs to the reported incident, but its duration starts over.
     const continued = previous && !previous.okSince ? previous : undefined;
     const since = continued?.since ?? nowMs;
-    const errorSince = status !== "error" ? null
-      : continued?.errorSince ?? (continued?.errorSince === undefined && continued?.status === "error" ? since : nowMs);
+    const errorSince = status !== "error" ? null : continued?.errorSince ?? nowMs;
     const rounds = (gap ? 0 : continued?.rounds ?? 0) + 1;
     const open = previous && previous.lastAlert !== null ? previous : undefined;
-    // State written by the previous release has no key: take over the current failure as already reported.
-    const openKey = open ? (open.key === undefined ? urgency.key : open.key) : null;
-    const urgentRounds = urgency.urgent ? (continued?.urgentRounds ?? 0) + 1 : 0;
+    const openKey = open ? reportedKey(open, urgency.key) : null;
+    // A different commit or deployment is a new failure and is confirmed afresh.
+    const sameFailure = continued && continued.seenKey === urgency.key ? continued : undefined;
+    const urgentRounds = urgency.urgent ? (gap ? 0 : sameFailure?.urgentRounds ?? 0) + 1 : 0;
+    const urgentSince = urgency.urgent ? sameFailure?.urgentSince ?? nowMs : null;
     const errorLasted = rounds >= CONFIRM_ROUNDS && errorSince !== null &&
       nowMs - errorSince >= Math.max(ERROR_MS, refreshMs(item));
     const warningLasted = rounds >= CONFIRM_ROUNDS && nowMs - since >= Math.max(WARNING_MS, refreshMs(item));
@@ -163,8 +224,7 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     const worse = level === 3 ? ready : errorLasted;
 
     const before = history.get(id);
-    const reported: Level | undefined = open &&
-      (open.level ?? (open.alertedStatus === "error" ? (urgency.urgent ? 3 : 2) : 1));
+    const reported = open && reportedLevel(open);
     // The urgent part is over but the check is not clean: say so once and carry on as an ordinary problem.
     const calmSince = reported === 3 && level < 3 ? open!.calmSince ?? nowMs : null;
     const calmed = calmSince !== null && rounds >= CONFIRM_ROUNDS && nowMs - calmSince >= RECOVERY_MS;
@@ -179,12 +239,13 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
       else notify = ready && nowMs - open.lastAlert! >= (level === 3 ? URGENT_REMIND_MS : REMIND_MS);
     } else if (!before) notify = ready;
     else if (urgency.key !== null) notify = ready && urgency.key !== before.key;
-    else if (level === 3 && before.level === 3) notify = nowMs - before.at >= URGENT_REPEAT_MS ? ready : urgentRounds * MINUTE >= ERROR_MS;
+    else if (level === 3 && before.level === 3) notify = nowMs - before.at >= URGENT_REPEAT_MS ? ready : ready && nowMs - urgentSince! >= ERROR_MS;
     else notify = level > before.level ? worse : ready && nowMs - before.at >= REPEAT_MS;
 
     if (notify) alerts.push({ id, label, detail });
     observations.set(id, {
-      id, label, detail, status, since, errorSince, rounds, urgentRounds, okSince: null, okRounds: 0, calmSince: calmed ? null : calmSince,
+      id, label, detail, status, since, errorSince, rounds, urgentRounds, urgentSince,
+      seenKey: urgency.key, okSince: null, okRounds: 0, calmSince: calmed ? null : calmSince,
       lastAlert: notify || calmed ? nowMs : previous?.lastAlert ?? null,
       alertedStatus: notify || calmed ? status : previous?.alertedStatus,
       level: notify || calmed ? level : reported,
@@ -196,8 +257,4 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     alerts,
     recovered,
   };
-}
-
-function alertedLevel(observation: Observation): Level {
-  return observation.level ?? (observation.alertedStatus === "error" ? 2 : 1);
 }
