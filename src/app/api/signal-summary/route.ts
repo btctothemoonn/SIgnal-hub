@@ -1,5 +1,6 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import {
+  getAlphaSummaryForDisplay,
   getOrCreateAlphaSummary,
   normalizeAlphaSummaryScope,
 } from "@/lib/alpha-summary";
@@ -13,7 +14,7 @@ export async function GET(request: Request) {
     new URL(request.url).searchParams.get("scope"),
   );
   const snapshot = await withSummaryTargetSymbols(
-    await getOrCreateAlphaSummary({ scope, audience: "signals" }),
+    await getAlphaSummaryForDisplay({ scope, audience: "signals", schedule: after }),
   );
   return NextResponse.json(snapshot);
 }

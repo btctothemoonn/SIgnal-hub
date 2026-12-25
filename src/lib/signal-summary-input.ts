@@ -248,6 +248,10 @@ function readSourceItems(source: "Telegram" | "X", period: AlphaSummaryPeriod, e
     const relayFilter = telegram
       ? "and signal_is_relay(f.channel_ref, f.channel_username, f.channel_id, f.channel_title, a.ref, a.username, a.channel_id, a.title) = 0"
       : "";
+    // The plain created_at ranges let SQLite use that column's index instead of parsing the date of every stored
+    // message (the whole file, read from disk when it is not cached). Two days before and one after cover times
+    // with an offset, also when written with a space; text outside the 20xx- range (epoch numbers, "20 Dec 2026",
+    // "Sat May 09 …") still goes through signal_timestamp.
     // SQLite evaluates the entire time window, deduplicates before quotas, then
     // bounds returned rows per bucket. Author ranks alternate both time edges,
     // so a busy recent author cannot hide early days or less active authors.
@@ -258,6 +262,7 @@ function readSourceItems(source: "Telegram" | "X", period: AlphaSummaryPeriod, e
           f.text as signal_body, ${quote} as signal_quote
         from ${table} f ${join}
         where a.enabled = 1 ${relayFilter}
+          and (f.created_at between ? and ? or f.created_at < '2000-' or f.created_at >= '21')
           and signal_timestamp(f.created_at) >= ? and signal_timestamp(f.created_at) < ?
       ), in_window as (
         select *, cast((signal_at - ?) / ? as integer) as signal_bucket,
@@ -278,7 +283,7 @@ function readSourceItems(source: "Telegram" | "X", period: AlphaSummaryPeriod, e
         from author_ranked
       )
       select * from bucket_ranked where bucket_rank <= ? order by signal_at, id
-    `).all(window.startMs, window.endMs, window.startMs, window.bucketMs, INPUT_BUDGETS[period.scope].maxItems * CANDIDATES_PER_BUCKET_FACTOR) as DbRow[];
+    `).all(new Date(window.startMs - 2 * DAY_MS).toISOString(), new Date(window.endMs + DAY_MS).toISOString(), window.startMs, window.endMs, window.startMs, window.bucketMs, INPUT_BUDGETS[period.scope].maxItems * CANDIDATES_PER_BUCKET_FACTOR) as DbRow[];
     return rows.map((row) => sourceItemFromRow(row, source));
   } catch {
     return [];

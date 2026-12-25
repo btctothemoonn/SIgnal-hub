@@ -59,7 +59,6 @@ async function runPrewarm(reason) {
     log("alpha_summary.prewarm.start", { reason, scopes, audiences });
     const results = await prewarmAlphaSummaryCaches({
       env: process.env,
-      now: new Date(),
       scopes,
       audiences,
     });

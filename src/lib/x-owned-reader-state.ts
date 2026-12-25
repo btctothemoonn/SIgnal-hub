@@ -215,9 +215,16 @@ export function prepareXOwnedReaderAccounts(usernames: readonly string[], config
   });
 }
 
-function monitorEvidence(username: string, db: DatabaseSync) {
+/** Newest 985 observation per author in one scan, for callers that check every author. */
+function monitorObservations(db: DatabaseSync): Map<string, string | null> {
+  if (!tableExists(db,"x_feed_observations")) return new Map();
+  const rows = db.prepare("select lower(author_username) as author, max(last_seen_at) as seen_at from x_feed_observations where source='monitor985' group by lower(author_username)").all() as Row[];
+  return new Map(rows.map(row => [String(row.author), text(row.seen_at)]));
+}
+function monitorEvidence(username: string, db: DatabaseSync, observations?: Map<string, string | null>) {
   let evidenceAt: string | null = null;
-  if (tableExists(db,"x_feed_observations")) {
+  if (observations) evidenceAt = observations.get(username) ?? null;
+  else if (tableExists(db,"x_feed_observations")) {
     const row = db.prepare("select max(last_seen_at) as seen_at from x_feed_observations where lower(author_username)=? and source='monitor985'").get(username) as Row | undefined;
     evidenceAt = text(row?.seen_at);
   }
@@ -257,10 +264,14 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
   const schedule=readXOwnedReaderSchedule(db);
   const interruptedMs=Date.parse(schedule?.interruptedAt || "");
   const restartWait=Number.isFinite(interruptedMs) && !(Date.parse(schedule?.lastFinishedAt || "")>=interruptedMs) && nowMs<interruptedMs+2*config.intervalMs;
+  const observations=monitorObservations(db);
+  // inserted_at is written once with a new row, so the author's highest rowid holds the newest one. The account index
+  // answers max(rowid) without reading that author's whole history (over 100 MB of scattered pages across all authors).
+  const lastIngested=tableExists(db,"x_feed") ? db.prepare("select inserted_at from x_feed where rowid=(select max(rowid) from x_feed where account_username_key=?)") : null;
   const accounts=usernames.flatMap((username) => {
     const key=normalizeXOwnedUsername(username); if (!key || seen.has(key)) return []; seen.add(key);
     const route=owned.has(key) ? "owned-reader" : "monitor985";
-    const evidence=monitorEvidence(key,db);
+    const evidence=monitorEvidence(key,db,observations);
     const state=getXOwnedReaderAccountState(key,db);
     const knownGap = findKnownHistoryGap(key, state?.historyGapFromAt, state?.historyGapThroughAt);
     const checkedMs=state?.lastSuccessfulCheckAt ? Date.parse(state.lastSuccessfulCheckAt) : NaN;
@@ -283,7 +294,7 @@ export function getXAccountCoverageSnapshot(usernames: readonly string[], db: Da
     const structuralIsolated=Boolean(structuralIncomplete && shouldIsolateOwnedReaderAccount(state, config, nowMs));
     const paused=route === "owned-reader" && (!config.enabled || (pauseActive && !(unavailable && rateLimitPause)));
     let lastIngestedAt=state?.lastIngestedAt || null;
-    if (!lastIngestedAt && tableExists(db,"x_feed")) lastIngestedAt=text((db.prepare("select max(inserted_at) as inserted_at from x_feed where account_username_key=?").get(key) as Row)?.inserted_at);
+    if (!lastIngestedAt && lastIngested) lastIngestedAt=text((lastIngested.get(key) as Row|undefined)?.inserted_at);
     return [{username,route,unavailable,
       historyGapAcknowledged: Boolean(knownGap),
       historyGapAcknowledgedOn: knownGap?.acknowledgedOn ?? null,

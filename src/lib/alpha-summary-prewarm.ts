@@ -79,7 +79,7 @@ export function getAlphaSummaryPrewarmAudiences(
 
 export async function prewarmAlphaSummaryCaches({
   env = process.env,
-  now = new Date(),
+  now,
   scopes = getAlphaSummaryPrewarmScopes(env),
   audiences = getAlphaSummaryPrewarmAudiences(env),
   generateSummary = getOrCreateAlphaSummary as GenerateSummary,
@@ -110,7 +110,8 @@ export async function prewarmAlphaSummaryCaches({
       try {
         const snapshot = await generateSummary({
           force: false,
-          now,
+          // Scopes run one after another, minutes apart; each starts from its own time.
+          now: now ?? new Date(),
           env,
           scope,
           audience,

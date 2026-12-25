@@ -285,11 +285,97 @@ for (const audience of ["signals"]) {
   });
 }
 
+function fakePage(responses) {
+  const priors = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch };
+  const timers = new Map();
+  const listeners = new Set();
+  const page = { calls: 0, listeners, timers, document: { visibilityState: "visible" } };
+  let nextId = 0;
+  const add = (fn, ms) => { nextId += 1; timers.set(nextId, { fn, ms }); return nextId; };
+  globalThis.window = { setTimeout: add, setInterval: add, clearTimeout: (id) => timers.delete(id), clearInterval: (id) => timers.delete(id) };
+  page.document.addEventListener = (name, fn) => { if (name === "visibilitychange") listeners.add(fn); };
+  page.document.removeEventListener = (_, fn) => listeners.delete(fn);
+  globalThis.document = page.document;
+  globalThis.fetch = async () => { page.calls += 1; return { json: responses }; };
+  page.waiting = (ms) => [...timers.values()].filter((timer) => timer.ms === ms).length;
+  page.fire = async (ms, keep = false) => {
+    const found = [...timers].find(([, timer]) => timer.ms === ms);
+    assert.ok(found, `a ${ms} ms timer is waiting`);
+    if (!keep) timers.delete(found[0]);
+    await act(async () => { found[1].fn(); });
+  };
+  page.show = async (visibilityState) => {
+    page.document.visibilityState = visibilityState;
+    await act(async () => { listeners.forEach((fn) => fn()); });
+  };
+  page.restore = () => { Object.assign(globalThis, priors); };
+  return page;
+}
+const RECHECK = 45_000;
+const pollMsOf = (page) => [...page.timers.values()].find((timer) => timer.ms > RECHECK).ms;
+
+test("A refreshing summary is fetched once more after 45 s, never in a chain, and not while the page is hidden", async () => {
+  const page = fakePage(async () => snapshot({ refreshing: true }));
+  let renderer;
+  try {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(AlphaSummaryCard, { audience: "signals" })); });
+    const pollMs = pollMsOf(page);
+    await page.fire(0);
+    assert.equal(page.calls, 1);
+    assert.equal(page.waiting(RECHECK), 1);
+    await page.fire(RECHECK);
+    assert.equal(page.calls, 2);
+    assert.equal(page.waiting(RECHECK), 0, "a second refreshing answer starts no further recheck");
+
+    await page.fire(pollMs, true);
+    assert.equal(page.calls, 3);
+    await page.show("hidden");
+    await page.fire(RECHECK);
+    assert.equal(page.calls, 3, "a hidden page skips the recheck");
+    await page.show("visible");
+    assert.equal(page.calls, 4, "the skipped recheck runs once when the page is visible again");
+    assert.equal(page.waiting(RECHECK), 0);
+    await page.show("hidden");
+    await page.show("visible");
+    assert.equal(page.calls, 4, "nothing was skipped, so nothing is fetched");
+
+    await page.show("hidden");
+    for (let i = 0; i < 3; i += 1) await page.fire(pollMs, true);
+    assert.equal(page.calls, 4, "a hidden page does not poll");
+    await page.show("visible");
+    assert.equal(page.calls, 5, "several skipped polls are caught up with one request");
+    await act(async () => { renderer.unmount(); });
+    renderer = null;
+    assert.equal(page.timers.size, 0);
+    assert.equal(page.listeners.size, 0);
+  } finally {
+    if (renderer) await act(async () => { renderer.unmount(); });
+    page.restore();
+  }
+});
+
+test("Leaving the page while the answer is being read leaves no recheck timer behind", async () => {
+  let leave;
+  // The snapshot is already accepted when the component goes away: cleanup runs before load() resumes.
+  const page = fakePage(async () => ({ ...snapshot(), get refreshing() { leave(); return true; } }));
+  let renderer;
+  try {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(AlphaSummaryCard, { audience: "signals" })); });
+    leave = () => { leave = () => {}; renderer.unmount(); };
+    await page.fire(0);
+    assert.equal(page.calls, 1);
+    assert.equal(page.listeners.size, 0, "unmounted");
+    assert.equal(page.timers.size, 0, "no timer is left after unmount");
+  } finally { page.restore(); }
+});
+
 test("Signal retained-summary errors and real sample coverage stay visible with header metadata hidden", async () => {
   const priorWindow = globalThis.window;
+  const priorDocument = globalThis.document;
   const priorFetch = globalThis.fetch;
   const timers = [];
   globalThis.window = { setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {}, setInterval() { return 99; }, clearInterval() {} };
+  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
   globalThis.fetch = async () => ({ json: async () => snapshot({ status: "error", success: false, error: "模型超时" }) });
   let renderer;
   try {
@@ -309,15 +395,18 @@ test("Signal retained-summary errors and real sample coverage stay visible with 
   } finally {
     if (renderer) await act(async () => { renderer.unmount(); });
     globalThis.window = priorWindow;
+    globalThis.document = priorDocument;
     globalThis.fetch = priorFetch;
   }
 });
 
 test("Signal optional header success time also includes the date and uses the summary timezone", async () => {
   const priorWindow = globalThis.window;
+  const priorDocument = globalThis.document;
   const priorFetch = globalThis.fetch;
   const timers = [];
   globalThis.window = { setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {}, setInterval() { return 99; }, clearInterval() {} };
+  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} };
   globalThis.fetch = async () => ({ json: async () => snapshot() });
   let renderer;
   try {
@@ -331,6 +420,7 @@ test("Signal optional header success time also includes the date and uses the su
   } finally {
     if (renderer) await act(async () => { renderer.unmount(); });
     globalThis.window = priorWindow;
+    globalThis.document = priorDocument;
     globalThis.fetch = priorFetch;
   }
 });
@@ -381,6 +471,7 @@ test("evidence written by somebody else never becomes the author's link", () => 
 
 test("clicking an author asks the feed to locate the posts and only opens the link when the feed cannot", () => {
   const priorWindow = globalThis.window;
+  const priorDocument = globalThis.document;
   const events = new EventTarget();
   globalThis.window = events;
   const value = snapshot();
@@ -430,6 +521,7 @@ test("clicking an author asks the feed to locate the posts and only opens the li
   } finally {
     renderer?.unmount();
     globalThis.window = priorWindow;
+    globalThis.document = priorDocument;
   }
 });
 

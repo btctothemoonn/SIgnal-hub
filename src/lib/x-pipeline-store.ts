@@ -46,6 +46,7 @@ const MIN_EDITED_TWEET_REVISION_EDGE_RATIO = 0.55;
 const MIN_EDITED_TWEET_REVISION_REFERENCE_SIMILARITY = 0.58;
 const SNAPSHOT_FEED_OVERFETCH_FACTOR = 5;
 const SNAPSHOT_FEED_FETCH_LIMIT = 10000;
+const SNAPSHOT_FEED_PAGE_MARGIN = 50;
 const COLLAPSIBLE_MONITOR985_EVENT_TYPES = new Set([
   "NEW_TWEET",
   "NEW_TWEET_REPLY",
@@ -322,15 +323,46 @@ function isLikelyEditedTweetRevision(newer: DbRow, older: DbRow): boolean {
   );
 }
 
-function collapseEditedTweetRevisionRows(rows: DbRow[]): DbRow[] {
+/** Rows come newest first, so the first `limit` kept rows never depend on the rows after them. */
+function collapseEditedTweetRevisionRows(rows: DbRow[], limit: number): DbRow[] {
   const kept: DbRow[] = [];
+  // Only two 985 rows of one author can be revisions of each other.
+  const comparableByAccount = new Map<string, DbRow[]>();
   for (const row of rows) {
-    if (kept.some((newer) => isLikelyEditedTweetRevision(newer, row))) {
-      continue;
+    if (kept.length >= limit) break;
+    if (isMonitor985TweetEventRow(row)) {
+      const key = stringValue(row.account_username_key);
+      const comparable = comparableByAccount.get(key) ?? [];
+      if (comparable.some((newer) => isLikelyEditedTweetRevision(newer, row))) continue;
+      comparable.push(row);
+      comparableByAccount.set(key, comparable);
     }
     kept.push(row);
   }
   return kept;
+}
+
+// Everything toFeedItem and the revision check read. raw_json (a third of the table) is left out on purpose.
+const SNAPSHOT_FEED_COLUMNS = [
+  "id", "account_username_key", "username", "display_name", "profile_url", "user_avatar", "tweet_url", "text",
+  "created_at", "event_type", "origin", "query_label", "hashtags_json", "likes", "retweets", "replies", "quotes",
+  "views", "translation_json", "updated_at", "media_json", "quoted_tweet_json", "content_source", "content_complete",
+  "content_version", "low_frequency_collected_at", "first_source",
+].map((column) => `f.${column}`).join(", ");
+const ISO_UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/**
+ * True when no row after this page could still enter the first `limit` rows: the page is full, enough rows were
+ * kept, and the last kept one is newer than the page's oldest key. SQLite orders the keys as text, so an oldest key
+ * in another time format proves nothing.
+ */
+function isSnapshotPageEnough(rows: DbRow[], kept: DbRow[], limit: number): boolean {
+  if (kept.length < limit) return false;
+  const oldest = rows.at(-1);
+  const key = stringValue(oldest?.low_frequency_collected_at ?? oldest?.created_at);
+  const last = kept[limit - 1];
+  return ISO_UTC_TIME.test(key) &&
+    timeValue(last.low_frequency_collected_at ?? last.created_at) > Date.parse(key);
 }
 
 function normalizeSnapshotFeedLimit(limit: number) {
@@ -1539,7 +1571,7 @@ export function getXPipelineSnapshot(
   const since = nullableString(options.since);
   const updatedSince = nullableString(options.updatedSince);
   const feedSql = `
-    select f.*, a.avatar as account_avatar
+    select ${SNAPSHOT_FEED_COLUMNS}, a.avatar as account_avatar
     from x_feed f
     inner join x_accounts a on a.username_key = f.account_username_key
     where a.enabled = 1
@@ -1552,17 +1584,26 @@ export function getXPipelineSnapshot(
     order by coalesce(f.low_frequency_collected_at, f.created_at) desc, f.updated_at desc
     limit ?
   `;
-  const feedRows =
-    feedFetchLimit > 0
-      ? (db
-          .prepare(feedSql)
-          .all(...(since ? [since, since] : []), ...(updatedSince ? [updatedSince] : []), feedFetchLimit) as DbRow[])
-      : [];
-  const feed = collapseEditedTweetRevisionRows(
-    feedRows.sort(compareFeedRowsByTime),
-  )
-    .slice(0, requestedLimit)
-    .map(toFeedItem);
+  const readFeed = (fetchLimit: number) => {
+    // Sorting a copy keeps SQLite's own order for the page check.
+    const rows = db
+      .prepare(feedSql)
+      .all(...(since ? [since, since] : []), ...(updatedSince ? [updatedSince] : []), fetchLimit) as DbRow[];
+    return { rows, kept: collapseEditedTweetRevisionRows([...rows].sort(compareFeedRowsByTime), requestedLimit) };
+  };
+  let feedKept: DbRow[] = [];
+  if (feedFetchLimit > 0) {
+    // Few rows are ever collapsed, so a page slightly over the limit is nearly always enough. The full overfetch
+    // reads five times as many scattered rows, which is what made the first visit after an idle hour slow.
+    const pageLimit = Math.min(feedFetchLimit, requestedLimit + SNAPSHOT_FEED_PAGE_MARGIN);
+    let page = readFeed(pageLimit);
+    if (page.rows.length === pageLimit && pageLimit < feedFetchLimit &&
+      !isSnapshotPageEnough(page.rows, page.kept, requestedLimit)) {
+      page = readFeed(feedFetchLimit);
+    }
+    feedKept = page.kept;
+  }
+  const feed = feedKept.map(toFeedItem);
 
   const health = db
     .prepare("select * from x_health where scope = 'collector'")
