@@ -47,6 +47,7 @@ export function summarizeOpsHealth(env: EnvLike, now: Date, unit: SystemdService
             { cwd: appDir, timeout: 1200, stdio: "ignore" });
           if (status === 1) {
             release.status = "error";
+            release.meta = { deploying, failedCommit: wanted };
             release.detail = `提交 ${shortCommit(wanted)} 发布失败或中断，当前版本 ${shortCommit(active)}`;
           } else if (status !== 0) {
             throw new Error("revision comparison failed");

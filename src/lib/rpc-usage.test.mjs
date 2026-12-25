@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { after } from "node:test";
 import { scanBudget } from "./onchain-scan-config.ts";
 import { applyOnchainIngest } from "./onchain-scan-ingest.ts";
 import { RpcMeter } from "./onchain-scan-meter.ts";
@@ -17,6 +17,10 @@ import { openScanStore } from "./onchain-scan-store.ts";
 import { RpcLocalMeter } from "./rpc-local-meter.ts";
 import { readRpcUsage } from "./rpc-usage-reader.ts";
 
+// The reader falls back to ~/.config/signal-hub for provider keys and the lease secret; never read this machine's.
+const isolatedHome = mkdtempSync(join(tmpdir(), "rpc-usage-home-"));
+process.env.HOME = isolatedHome;
+after(() => rmSync(isolatedHome, { recursive: true, force: true }));
 const env = { HOME: "/nonexistent", ONCHAIN_SCAN_ALCHEMY_KEY_FILE: "/nonexistent" };
 const start = Date.parse("2026-12-01T00:00:00Z");
 const day = 86400_000;
