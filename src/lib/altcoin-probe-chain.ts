@@ -4,10 +4,11 @@ import type { ProbeChain } from "./altcoin-probe-types.ts";
 import type { ProbeTransfer } from "./altcoin-probe-trace.ts";
 import type { EnvLike } from "./important-push-types.ts";
 import { probeMarketData } from "./altcoin-probe-market-data.ts";
+import { classifyRpcError } from "./onchain-scan-rpc.ts";
 import { redactedRpcException } from "./rpc-error.ts";
 import { meterRpcFetch } from "./rpc-local-meter.ts";
 import { RpcPoolClient, RpcPoolError } from "./rpc-pool-client.ts";
-import { isRpcPoolEnabled } from "./rpc-pool-config.ts";
+import { isRpcPoolEnabled, type RpcPoolProvider } from "./rpc-pool-config.ts";
 
 export type FetchLike = typeof fetch;
 
@@ -35,6 +36,66 @@ export type VerifiedHeaderCache = {
   save(chain: ProbeChain, rows: [number, string, number][]): void;
 };
 
+/** One stored Transfer log (PM #95 base-route): raw fields only; amounts are derived at read time. */
+export type StoredTransfer = {
+  block: number; logIndex: number; txIndex: number; blockHash: string; tx: string; from: string; to: string; raw: string;
+};
+
+/**
+ * What is stored per chain and token: `first` is the window start block found for `fromMs`, and the stored transfers
+ * cover every block of [first, to] completely (each block read in one successful, validated eth_getLogs).
+ * `overflow`: the token has more transfers than the store keeps; it is read in full every cycle (as before).
+ */
+export type TransferScanState = {
+  first: number; fromMs: number; to: number; rows: number; overflow: boolean;
+  /**
+   * Hash of one block read before the overlap (normally `to − INCREMENTAL_OVERLAP_BLOCKS`), read when the last cycle
+   * ended. A reorg replaces a suffix of the chain, so if this block is unchanged, so is everything below it.
+   */
+  anchor: { block: number; hash: string } | null;
+};
+
+export type TransferScanStore = {
+  load(chain: ProbeChain, token: string): TransferScanState | null;
+  /** Stored transfers of [from, to], ordered by block and log index. */
+  rows(chain: ProbeChain, token: string, from: number, to: number): StoredTransfer[];
+  /**
+   * One transaction: drop stored rows below `state.first` and inside [chunkFrom, chunkTo], insert `rows` (all inside
+   * that chunk) and save the state. Returns the stored row count afterwards.
+   */
+  commit(chain: ProbeChain, token: string, chunkFrom: number, chunkTo: number, rows: StoredTransfer[], state: Pick<TransferScanState, "first" | "fromMs" | "to">, nowMs: number): number;
+  setAnchor(chain: ProbeChain, token: string, anchor: { block: number; hash: string }): void;
+  reset(chain: ProbeChain, token: string): void;
+  markOverflow(chain: ProbeChain, token: string, nowMs: number): void;
+};
+
+/** Blocks re-read under the stored tail on every incremental read (reorg overlap; then de-duplicated by replacement). */
+export const INCREMENTAL_OVERLAP_BLOCKS = 64;
+/** Most stored transfers per chain and token (about 30 MB); a busier token is read in full each cycle as before. */
+export const MAX_STORED_TRANSFERS = 200_000;
+
+type RawTransfer = Omit<ProbeTransfer, "amount" | "inventoryOnly" | "atMs" | "decimals"> & { raw: bigint };
+
+/** Thrown when the stored range has not reached the head yet: the caller keeps its previous card (never "no transfers"). */
+export class IncompleteScanError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IncompleteScanError";
+  }
+}
+
+export type ChainReaderOptions = {
+  /** Per-attempt gate for a paid provider (altcoin-probe's own daily dRPC share). */
+  paidGuard?: {
+    allow(provider: RpcPoolProvider, method: string): boolean;
+    /** Counts one attempt; false = the share is spent (the attempt is not sent and the read fails, nothing partial). */
+    charge(provider: RpcPoolProvider, method: string): boolean;
+  };
+  /** Clock and wait of the pooled client (tests and simulations). */
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+};
+
 export class ChainReader {
   private headers?: VerifiedHeaderCache;
   private calls = 0;
@@ -47,7 +108,7 @@ export class ChainReader {
   private env: EnvLike;
   private poolClient: RpcPoolClient | null;
   // Plain fields, not parameter properties: the worker runs this file with Node's strip-only TypeScript.
-  constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200, headers?: VerifiedHeaderCache, env: EnvLike = process.env) {
+  constructor(chain: ProbeChain, urls: string[], fetchImpl: FetchLike, budget = 200, headers?: VerifiedHeaderCache, env: EnvLike = process.env, options: ChainReaderOptions = {}) {
     this.env = env;
     this.headers = headers;
     // Usage meter (rpc-local-meter.ts) around every RPC attempt, Safe probes included; results pass through unchanged.
@@ -63,9 +124,15 @@ export class ChainReader {
           env,
           fetchImpl: this.fetchImpl,
           leaseFetchImpl: fetchImpl,
-          onHttpAttempt: () => {
+          ...(options.clock ? { clock: options.clock } : {}),
+          ...(options.sleep ? { sleep: options.sleep } : {}),
+          ...(options.paidGuard ? { providerAllowed: (provider: RpcPoolProvider, method: string) => options.paidGuard!.allow(provider, method) } : {}),
+          onHttpAttempt: (provider: RpcPoolProvider, method: string) => {
             if (this.calls >= this.budget) {
               throw new RpcPoolError("budget", `${this.chain} RPC budget used up`);
+            }
+            if (options.paidGuard && !options.paidGuard.charge(provider, method)) {
+              throw new RpcPoolError("budget", `${this.chain} altcoin-probe daily ${provider} share used up`);
             }
             this.calls++;
           },
@@ -107,7 +174,10 @@ export class ChainReader {
   }
 
   async latest() { return Number(await this.rpc<string>("eth_blockNumber", [])); }
+  /** Set when a header came back with another hash than expected (a reorg), as opposed to no header at all (lag). */
+  private changedBlock: number | null = null;
   private recordHeader(block: number, header: BlockHeader | null, expectedHash?: string) {
+    if (header && expectedHash && Number(header.number) === block && header.hash?.toLowerCase() !== expectedHash) this.changedBlock = block;
     if (!header || Number(header.number) !== block || !/^0x[0-9a-f]+$/i.test(header.timestamp)
         || (expectedHash && header.hash?.toLowerCase() !== expectedHash)) throw new Error(`${this.chain} missing or changed block ${block}`);
     this.blockTimes.set(block, Number(header.timestamp) * 1000);
@@ -193,49 +263,82 @@ export class ChainReader {
   async code(address: string) { return await this.rpc<string>("eth_getCode", [address, "latest"]); }
 
   /**
-   * Fetch the actual header once per qualifying block; fail the scan on incomplete or inconsistent evidence: every log
-   * of one height (small ones included) must name the same block hash, and so must any header already read for it.
+   * The window start for `ms` when the previous cycle's start `hint` is known (found for an earlier time, so the
+   * block before it is older than `ms`). Same answer as blockAt (the first block at or after `ms`), found by
+   * interpolation from the hint: a few header reads instead of a full binary search.
    */
-  async transfers(token: string, decimals: number, fromMs: number, minTokens: number): Promise<ProbeTransfer[]> {
-    const latest = await this.latest();
-    const latestMs = await this.blockTime(latest);
-    const first = await this.blockAt(fromMs, latest, latestMs);
-    const { span } = CHAIN_SPEC[this.chain];
+  async blockAfter(ms: number, latest: number, latestMs: number, hint: number) {
+    if (ms > latestMs) return latest;
+    if (hint < 1 || hint > latest) return this.blockAt(ms, latest, latestMs);
+    let lo = hint, tLo = await this.blockTime(hint);
+    if (tLo >= ms) return hint;
+    // Invariant: time(lo) < ms <= time(hi); the answer is in (lo, hi].
+    let hi = latest, tHi = latestMs, interpolate = true;
+    while (hi - lo > 1) {
+      const width = hi - lo;
+      let mid = interpolate && tHi > tLo ? lo + Math.ceil(((ms - tLo) / (tHi - tLo)) * width) : lo + Math.floor(width / 2);
+      mid = Math.min(hi - 1, Math.max(lo + 1, mid));
+      const t = await this.blockTime(mid);
+      if (t >= ms) { hi = mid; tHi = t; } else { lo = mid; tLo = t; }
+      // An interpolation step that did not halve the range is followed by a bisection (log bound on bad guesses).
+      interpolate = !interpolate || hi - lo <= width / 2;
+    }
+    return hi;
+  }
+
+  /** Validate one eth_getLogs answer for [from, to] exactly as the full read always has (hash and duplicate checks). */
+  private collectLogs(
+    logs: { topics: string[]; data: string; blockNumber: string; blockHash: string; transactionHash: string; transactionIndex: string; logIndex: string; removed?: boolean }[],
+    from: number, to: number, seen: Map<string, string>, hashes: Map<number, string>,
+  ): RawTransfer[] {
+    const out: RawTransfer[] = [];
+    for (const log of logs) {
+      if (log.removed || log.topics.length !== 3 || log.data === "0x") continue;
+      const raw = BigInt(log.data);
+      if (raw === BigInt(0)) continue;
+      const block = Number(log.blockNumber), logIndex = Number(log.logIndex);
+      if (![log.transactionHash,log.blockHash].every(h => /^0x[0-9a-f]{64}$/i.test(h)) ||
+          ![log.transactionIndex,log.logIndex].every(v => /^0x[0-9a-f]+$/i.test(v)) ||
+          !Number.isSafeInteger(block) || block < from || block > to) throw new Error(`${this.chain} invalid transfer log`);
+      const blockHash = log.blockHash.toLowerCase(), key = `${block}:${logIndex}`;
+      const known = hashes.get(block) ?? this.blockHashes.get(block);
+      if (known && known !== blockHash) throw new Error(`${this.chain} inconsistent block hashes at ${block}`);
+      hashes.set(block, blockHash);
+      if (seen.has(key)) {
+        if (seen.get(key) !== blockHash) throw new Error(`${this.chain} inconsistent transfer logs`);
+        continue;
+      }
+      seen.set(key,blockHash);
+      const sender = `0x${log.topics[1].slice(-40)}`.toLowerCase(), receiver = `0x${log.topics[2].slice(-40)}`.toLowerCase();
+      if (sender === receiver) continue;
+      out.push({chain:this.chain, from:sender, to:receiver, raw, blockNumber:block, blockHash, transactionIndex:Number(log.transactionIndex),
+        logIndex, rawAmount:raw.toString(), tx:log.transactionHash});
+    }
+    return out;
+  }
+
+  private getLogs(token: string, from: number, to: number) {
+    return this.rpc<{ topics: string[]; data: string; blockNumber: string; blockHash: string; transactionHash: string; transactionIndex: string; logIndex: string; removed?: boolean }[]>("eth_getLogs", [
+      { address: token, topics: [TRANSFER_TOPIC], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` },
+    ]);
+  }
+
+  /**
+   * From validated transfers of the whole window to the traced list: amounts, the large/inventory split, intermediaries,
+   * verified block times and the time filter. Shared by the full read and the incremental read (same result).
+   */
+  private async finish(raws: RawTransfer[], decimals: number, fromMs: number, minTokens: number): Promise<ProbeTransfer[]> {
     const scale = BigInt(10) ** BigInt(decimals);
     const events: ProbeTransfer[] = [];
-    const seen = new Map<string, string>();
-    const hashes = new Map<number, string>();
     const largeSenders = new Set<string>(), largeReceivers = new Set<string>();
-    for (let from = first; from <= latest; from += span) {
-      const to = Math.min(latest, from + span - 1);
-      const logs = await this.rpc<{ topics: string[]; data: string; blockNumber: string; blockHash: string; transactionHash: string; transactionIndex: string; logIndex: string; removed?: boolean }[]>("eth_getLogs", [
-        { address: token, topics: [TRANSFER_TOPIC], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` },
-      ]);
-      for (const log of logs) {
-        if (log.removed || log.topics.length !== 3 || log.data === "0x") continue;
-        const raw = BigInt(log.data);
-        if (raw === BigInt(0)) continue;
-        const block = Number(log.blockNumber), logIndex = Number(log.logIndex);
-        if (![log.transactionHash,log.blockHash].every(h => /^0x[0-9a-f]{64}$/i.test(h)) ||
-            ![log.transactionIndex,log.logIndex].every(v => /^0x[0-9a-f]+$/i.test(v)) ||
-            !Number.isSafeInteger(block) || block < from || block > to) throw new Error(`${this.chain} invalid transfer log`);
-        const blockHash = log.blockHash.toLowerCase(), key = `${block}:${logIndex}`;
-        const known = hashes.get(block) ?? this.blockHashes.get(block);
-        if (known && known !== blockHash) throw new Error(`${this.chain} inconsistent block hashes at ${block}`);
-        hashes.set(block, blockHash);
-        if (seen.has(key)) {
-          if (seen.get(key) !== blockHash) throw new Error(`${this.chain} inconsistent transfer logs`);
-          continue;
-        }
-        seen.set(key,blockHash);
-        const sender = `0x${log.topics[1].slice(-40)}`.toLowerCase(), receiver = `0x${log.topics[2].slice(-40)}`.toLowerCase();
-        if (sender === receiver) continue;
-        const amount = Number(raw/scale) + Number(raw%scale)/Number(scale);
-        const inventoryOnly = amount < minTokens;
-        if (!inventoryOnly) {largeSenders.add(sender); largeReceivers.add(receiver);}
-        events.push({chain:this.chain, from:sender,to:receiver, amount, inventoryOnly, atMs:0, blockNumber:block, blockHash, transactionIndex:Number(log.transactionIndex),
-          logIndex, rawAmount:raw.toString(), decimals, tx:log.transactionHash});
-      }
+    for (const t of raws) {
+      const raw = t.raw;
+      const amount = Number(raw/scale) + Number(raw%scale)/Number(scale);
+      const inventoryOnly = amount < minTokens;
+      if (!inventoryOnly) {largeSenders.add(t.from); largeReceivers.add(t.to);}
+      // Same fields in the same order as before (cards and evidence digests serialise them).
+      events.push({chain:t.chain, from:t.from, to:t.to, amount, inventoryOnly, atMs:0, blockNumber:t.blockNumber, blockHash:t.blockHash,
+        transactionIndex:t.transactionIndex, logIndex:t.logIndex, rawAmount:t.rawAmount, decimals, tx:t.tx});
     }
     // Small movements at intermediaries consume/add inventory, but cannot seed a reportable path.
     const intermediaries = new Set([...largeReceivers].filter(a => largeSenders.has(a)));
@@ -247,6 +350,120 @@ export class ChainReader {
     }
     await this.loadHeaders(blocks);
     return retained.map(t => ({...t,atMs:this.blockTimes.get(t.blockNumber)!})).filter(t=>t.atMs >= fromMs);
+  }
+
+  /**
+   * Fetch the actual header once per qualifying block; fail the scan on incomplete or inconsistent evidence: every log
+   * of one height (small ones included) must name the same block hash, and so must any header already read for it.
+   * Reads the whole window every call (see transfersIncremental for the stored, new-blocks-only read).
+   */
+  async transfers(token: string, decimals: number, fromMs: number, minTokens: number): Promise<ProbeTransfer[]> {
+    const latest = await this.latest();
+    const latestMs = await this.blockTime(latest);
+    const first = await this.blockAt(fromMs, latest, latestMs);
+    const { span } = CHAIN_SPEC[this.chain];
+    const raws: RawTransfer[] = [];
+    const seen = new Map<string, string>();
+    const hashes = new Map<number, string>();
+    for (let from = first; from <= latest; from += span) {
+      const to = Math.min(latest, from + span - 1);
+      raws.push(...this.collectLogs(await this.getLogs(token, from, to), from, to, seen, hashes));
+    }
+    return this.finish(raws, decimals, fromMs, minTokens);
+  }
+
+  private isRangeError(error: unknown) {
+    if (error instanceof RpcPoolError) return error.kind === "range";
+    return error instanceof Error && classifyRpcError(null, error.message) === "range";
+  }
+
+  /**
+   * PM #95 base-route: the same result as transfers(), reading only blocks not read before. The transfers of every
+   * block already read completely are kept in `store` (per chain and token); each call re-reads the last
+   * INCREMENTAL_OVERLAP_BLOCKS stored blocks (reorgs) and the new blocks up to the head, drops what fell out of the
+   * window, and computes the window from the stored rows. Progress is committed per validated eth_getLogs chunk, so a
+   * failure, a spent budget or a restart resumes where it stopped; until the head is reached the call throws
+   * IncompleteScanError (never a partial list). A block whose stored hash no longer matches the chain resets the token.
+   */
+  async transfersIncremental(token: string, decimals: number, fromMs: number, minTokens: number, store: TransferScanStore, nowMs: number = Date.now()): Promise<ProbeTransfer[]> {
+    let state = store.load(this.chain, token);
+    if (state?.overflow) return this.transfers(token, decimals, fromMs, minTokens);
+    const latest = await this.latest();
+    const latestMs = await this.blockTime(latest);
+    const hinted = state && fromMs >= state.fromMs && state.first >= 1 && state.first <= latest;
+    const first = hinted ? await this.blockAfter(fromMs, latest, latestMs, state!.first) : await this.blockAt(fromMs, latest, latestMs);
+    // Stored rows are reused only while they cover every block from the window start onwards without a gap, and
+    // while the anchor block below the overlap still has the hash it had (no reorg deeper than the overlap).
+    if (state && !(state.first <= first && state.to >= first - 1)) {
+      store.reset(this.chain, token);
+      state = null;
+    }
+    if (state?.anchor && state.anchor.block >= first && state.anchor.block <= latest) {
+      await this.blockTime(state.anchor.block);
+      if (this.blockHashes.get(state.anchor.block) !== state.anchor.hash) {
+        store.reset(this.chain, token);
+        state = null;
+      }
+    }
+    let to = state ? state.to : first - 1;
+    let start = state ? Math.max(first, Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS + 1) : first;
+    let size = CHAIN_SPEC[this.chain].span;
+    const seen = new Map<string, string>();
+    const hashes = new Map<number, string>();
+    while (start <= latest) {
+      // A chunk answered through dRPC costs one request per 100 blocks: keep chunks small there so a spent budget
+      // loses little work (the result does not depend on the chunk size).
+      const chunk = this.poolClient?.activeProvider === "drpc" ? Math.min(size, 1_000) : size;
+      const end = Math.min(latest, start + chunk - 1);
+      let rows: RawTransfer[];
+      try {
+        rows = this.collectLogs(await this.getLogs(token, start, end), start, end, seen, hashes);
+      } catch (error) {
+        if (this.isRangeError(error) && chunk > 1) {
+          size = Math.ceil(chunk / 2); // node limit on results per call: smaller chunks, same blocks
+          continue;
+        }
+        throw new IncompleteScanError(
+          `${this.chain} 链上转账未读完（已读到 ${Math.max(to, first - 1)}，链头 ${latest}），本轮保留上一版卡片：${error instanceof Error ? error.message : String(error)}`.slice(0, 300),
+        );
+      }
+      to = Math.max(to, end);
+      const count = store.commit(this.chain, token, start, end, rows.map(r => ({
+        block: r.blockNumber, logIndex: r.logIndex, txIndex: r.transactionIndex, blockHash: r.blockHash, tx: r.tx, from: r.from, to: r.to, raw: r.rawAmount,
+      })), { first, fromMs, to }, nowMs);
+      if (count > MAX_STORED_TRANSFERS) {
+        // Too busy to keep: read in full every cycle, exactly as before this store existed.
+        store.markOverflow(this.chain, token, nowMs);
+        return this.transfers(token, decimals, fromMs, minTokens);
+      }
+      start = end + 1;
+    }
+    // The block just below the next cycle's overlap: its hash now (one header read) is the next cycle's reorg check.
+    const anchor = Math.min(to, latest) - INCREMENTAL_OVERLAP_BLOCKS;
+    if (anchor >= first) {
+      await this.blockTime(anchor);
+      const hash = this.blockHashes.get(anchor);
+      if (hash) store.setAnchor(this.chain, token, { block: anchor, hash });
+    }
+    const stored = store.rows(this.chain, token, first, latest);
+    const blockHashes = new Map<number, string>();
+    this.changedBlock = null;
+    try {
+      for (const r of stored) {
+        const known = blockHashes.get(r.block) ?? this.blockHashes.get(r.block);
+        if (known && known !== r.blockHash) throw new Error(`${this.chain} inconsistent block hashes at ${r.block}`);
+        blockHashes.set(r.block, r.blockHash);
+      }
+      return await this.finish(stored.map(r => ({
+        chain: this.chain, from: r.from, to: r.to, raw: BigInt(r.raw), blockNumber: r.block, blockHash: r.blockHash,
+        transactionIndex: r.txIndex, logIndex: r.logIndex, rawAmount: r.raw, tx: r.tx,
+      })), decimals, fromMs, minTokens);
+    } catch (error) {
+      // A stored block the chain no longer has (deeper reorg than the overlap): start this token over next cycle. A
+      // header that is only missing (a node behind the head) keeps the stored rows.
+      if (this.changedBlock !== null || (error instanceof Error && /inconsistent block hashes/.test(error.message))) store.reset(this.chain, token);
+      throw error;
+    }
   }
 
   /** True when reads go through the shared RPC pool (Safe probes then use rpc(), not budgetedFetch). */
