@@ -1,7 +1,7 @@
 // Runs the real worker process against a local stand-in for 985.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -78,25 +78,59 @@ try {
 
   first.child.kill("SIGKILL"); await first.exited;
   assert.ok(detect("stream").connectedSinceAt, "a killed process leaves its last state behind");
-  const killedAt = detect("stream").lastByteAt;
+  const killedAt = detect("stream").at;
   restMode = "ok";
   const second = start();
   await until(() => second.logs.some(line => line.includes("monitor985_worker_started")) && streams.size === 1 && detect("stream").connectedSinceAt > killedAt, "restarts", second.logs);
   assert.equal(detect("stream").incident, null, "a quick restart is not an outage");
-  assert.equal(detect("stream").downs.at(-1)[0], killedAt, "the gap starts at the last byte");
+  assert.equal(detect("stream").downs.at(-1)[0], killedAt, "the gap starts at the last sign of life");
+  assert.ok(detect("stream").host.boot, "the host clock is recorded");
+
+  // The database refuses posts. They outlive a SIGTERM and a SIGKILL, and 985 never sends them again.
+  const change = sql => { const db = new DatabaseSync(dbPath); try { db.exec("pragma busy_timeout=5000"); db.exec(sql); } finally { db.close(); } };
+  const kept = join(dir, "monitor985-unstored.jsonl");
+  rest = [];
+  change("create trigger refuse before insert on x_feed begin select raise(fail,'test'); end");
+  const refused = [event(20), event(21)];
+  send(refused[0]); await until(() => existsSync(kept), "keeps a refused post", second.logs);
   second.child.kill("SIGTERM"); assert.equal(await second.exited, 0);
   assert.equal(detect("stream").connectedSinceAt, null);
+  assert.equal(detect("queue").unstored, 1); assert.ok(!inFeed(refused[0]));
+  await until(() => streams.size === 0, "stream closes", second.logs);
+  const third = start();
+  await until(() => streams.size === 1, "third process connects", third.logs);
+  send(refused[1]); await until(() => third.logs.some(line => line.includes("monitor985_store_failed") && line.includes(refused[1].content.id)), "refuses again", third.logs);
+  third.child.kill("SIGKILL"); await third.exited;
+  change("drop trigger refuse");
+  await until(() => streams.size === 0, "stream closes", third.logs);
+  const fourth = start();
+  await until(() => refused.every(inFeed), "writes both by itself", fourth.logs);
+  assert.ok(!existsSync(kept)); assert.equal(read("select text from x_feed where id=?", refused[0].content.id).text, refused[0].content.text);
+  assert.ok(read("select 1 from x_985_pending where tweet_id=?", refused[0].content.id), "its translation is still to do");
+  // Another process holds the database for seven seconds, and the stream breaks meanwhile.
+  await until(() => streams.size === 1 && detect("stream").connectedSinceAt, "fourth process connects", fourth.logs);
+  const holder = new DatabaseSync(dbPath); holder.exec("pragma busy_timeout=5000"); holder.exec("begin immediate");
+  const locked = [event(30), event(31)];
+  send(locked[0]); for (const stream of streams) stream.end();
+  await until(() => streams.size === 0, "stream breaks", fourth.logs);
+  await until(() => streams.size === 1, "comes back while locked", fourth.logs);
+  send(locked[1]);
+  await new Promise(resolve => setTimeout(resolve, 7000)); holder.exec("rollback"); holder.close();
+  await until(() => locked.every(inFeed), "writes what came in while locked", fourth.logs);
+  await until(() => read("select connected_since_at at from x_985_stream").at, "the previous version's table catches up", fourth.logs);
+  assert.equal(detect("queue").lost.length, 0);
+  fourth.child.kill("SIGTERM"); assert.equal(await fourth.exited, 0);
 
   // Switch off: the previous code runs and does not touch the new table.
   const before = detect("stream").at;
-  await until(() => streams.size === 0, "stream closes", second.logs);
+  await until(() => streams.size === 0, "stream closes", fourth.logs);
   const off = start({ X_985_DETECT_ENABLED: "false", TWITTER_TRANSLATE_ENABLED: "false" });
   await until(() => streams.size === 1, "previous mode connects", off.logs);
   const plain = event(7); send(plain);
   await until(() => inFeed(plain), "previous mode stores", off.logs);
   assert.equal(detect("stream").at, before);
   off.child.kill("SIGTERM"); await off.exited;
-  console.log("ok - 985 worker with detection: store first, reconnect, kill, restart, switch off");
+  console.log("ok - 985 worker with detection: store first, reconnect, kill, restart, refused posts, switch off");
 } finally {
   for (const child of children) child.kill("SIGKILL");
   server.closeAllConnections(); server.close();

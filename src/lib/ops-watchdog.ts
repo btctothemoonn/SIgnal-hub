@@ -70,6 +70,8 @@ export function watchdogUrgency(item: SystemHealthItem): { urgent: boolean; key:
   }
   // PM #107: 985 is down and neither reader is working, so nothing collects X any more.
   if (item.id === "x" && meta?.allSourcesDown) return { urgent: failed, key: null };
+  // Every 985 outage has its own ID (system-health.ts): told once, and a new one is never held back by an earlier one.
+  if (item.id === "x-985") return { urgent: false, key: typeof meta?.incidentId === "string" ? meta.incidentId : null };
   // Without this worker no other notification is delivered.
   if (item.id === "web-push") return { urgent: failed || item.stale, key: null };
   return { urgent: false, key: null };
@@ -146,9 +148,17 @@ function refreshMs(item: SystemHealthItem) {
   return typeof value === "number" && value > 0 ? value + ERROR_MS : 0;
 }
 
-function metaMs(item: SystemHealthItem, key: "impactMs" | "steadyMs") {
-  const value = item.meta?.[key];
+function impactMs(item: SystemHealthItem) {
+  const value = item.meta?.impactMs;
   return typeof value === "number" && value >= 0 ? value : null;
+}
+
+/**
+ * A 985 outage another alert already told about is remembered as "<incident>+<impact so far>": only what comes on top of
+ * that, once the other problem is over, counts towards an alert of its own.
+ */
+function coveredImpact(before: LastAlert | undefined, key: string | null) {
+  return key !== null && before?.key?.startsWith(`${key}+`) ? Number(before.key.slice(key.length + 1)) || 0 : null;
 }
 
 export function evaluateWatchdog({ state, items, nowMs, deploying }: {
@@ -185,7 +195,14 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
 
   for (const item of current) {
     const { id, label, status } = item;
-    const previous = observations.get(id);
+    let previous = observations.get(id);
+    // The check knows for itself which incidents are still open; its own steady period is over when one is not.
+    const openIncidents = typeof item.meta?.openIncidents === "string" ? item.meta.openIncidents.split(",") : null;
+    if (openIncidents && previous && previous.lastAlert !== null && typeof previous.key === "string" && !openIncidents.includes(previous.key)) {
+      recovered.push({ id, label, detail: "已恢复正常" });
+      close(previous);
+      previous = undefined;
+    }
     if (deploying && (item.meta?.service || id === "web-push") && status !== "ok") {
       if (previous && previous.lastAlert === null) observations.delete(id);
       continue;
@@ -203,9 +220,7 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
       if (previous.lastAlert === null) { observations.delete(id); continue; }
       const okSince = previous.okSince ?? nowMs;
       const okRounds = (gap ? 0 : previous.okRounds ?? 0) + 1;
-      // steadyMs: the check itself already waited for a steady period before turning ok.
-      const steady = Math.max(nowMs - okSince, metaMs(item, "steadyMs") ?? 0);
-      if (okRounds >= CONFIRM_ROUNDS && steady >= RECOVERY_MS) {
+      if (okRounds >= CONFIRM_ROUNDS && nowMs - okSince >= RECOVERY_MS) {
         recovered.push({ id, label, detail: "已恢复正常" });
         close(previous);
       } else {
@@ -216,9 +231,12 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
 
     const urgency = watchdogUrgency(item);
     const detail = urgency.detail ?? item.detail;
+    const before = history.get(id);
     // impactMs: the check measured how long the outage has really lasted, also before the first sample and while it looks
     // better for a moment. Only that decides then.
-    const impact = metaMs(item, "impactMs");
+    const measured = impactMs(item);
+    const covered = coveredImpact(before, urgency.key);
+    const impact = measured === null ? null : measured - (covered ?? 0);
     const level: Level = urgency.urgent ? 3 : status === "error" || impact !== null ? 2 : 1;
     // A failure right after a short ok belongs to the reported incident, but its duration starts over.
     const continued = previous && !previous.okSince ? previous : undefined;
@@ -238,7 +256,6 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     // A worse problem than the reported one must itself have lasted, not just the milder one before it.
     const worse = level === 3 ? ready : errorLasted;
 
-    const before = history.get(id);
     const reported = open && reportedLevel(open);
     // The urgent part is over but the check is not clean: say so once and carry on as an ordinary problem.
     const calmSince = reported === 3 && level < 3 ? open!.calmSince ?? nowMs : null;
@@ -251,21 +268,29 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
       if (urgency.key !== null && urgency.key === openKey) notify = false;
       else if (urgency.key !== null) notify = ready;
       else if (level > reported!) notify = worse;
-      else notify = ready && item.meta?.notifyOnce !== true && nowMs - open.lastAlert! >= (level === 3 ? URGENT_REMIND_MS : REMIND_MS);
+      else notify = ready && nowMs - open.lastAlert! >= (level === 3 ? URGENT_REMIND_MS : REMIND_MS);
     } else if (!before) notify = ready;
     else if (urgency.key !== null) notify = ready && urgency.key !== before.key;
     else if (level === 3 && before.level === 3) notify = nowMs - before.at >= URGENT_REPEAT_MS ? ready : ready && nowMs - urgentSince! >= ERROR_MS;
     else notify = level > before.level ? worse : ready && nowMs - before.at >= REPEAT_MS;
 
     if (notify) alerts.push({ id, label, detail });
+    // Told before this check was missing for a while (the switch was off, an older version ran): its end is still due.
+    const told = openIncidents && !open && before && urgency.key !== null && before.key === urgency.key ? before : undefined;
     observations.set(id, {
       id, label, detail, status, since, errorSince, rounds, urgentRounds, urgentSince,
       seenKey: urgency.key, okSince: null, okRounds: 0, calmSince: calmed ? null : calmSince,
-      lastAlert: notify || calmed ? nowMs : previous?.lastAlert ?? null,
+      lastAlert: notify || calmed ? nowMs : previous?.lastAlert ?? told?.at ?? null,
       alertedStatus: notify || calmed ? status : previous?.alertedStatus,
-      level: notify || calmed ? level : reported,
-      key: notify ? urgency.key : openKey,
+      level: notify || calmed ? level : reported ?? told?.level,
+      key: notify ? urgency.key : told ? told.key : openKey,
     });
+  }
+  for (const item of current) {
+    const { coveredBy, incidentId } = item.meta ?? {};
+    if (item.status === "ok" || typeof coveredBy !== "string" || typeof incidentId !== "string") continue;
+    if ((observations.get(coveredBy)?.lastAlert ?? null) === null || observations.get(item.id)?.lastAlert) continue;
+    history.set(item.id, { id: item.id, at: nowMs, level: 2, key: `${incidentId}+${impactMs(item) ?? 0}` });
   }
   return {
     state: { at: nowMs, observations: [...observations.values()], history: [...history.values()] },

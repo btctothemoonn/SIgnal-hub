@@ -20,7 +20,7 @@ import {
   hasRecentXFallback,
 } from "./x-pipeline-store.ts";
 import { is985DetectEnabled, isX6551WsEnabled } from "./x-pipeline-config.ts";
-import { get985Detection, summarize985, X_985_STATE_LABELS, type X985Record, type X985Verdict } from "./x-985-detect.ts";
+import { available985, get985Detection, summarize985, X_985_STATE_LABELS, type X985Verdict } from "./x-985-detect.ts";
 import { summarizeX6551, X_6551_SCOPE } from "./x-6551-health.ts";
 import { getSignalHubSystemdServiceLabel, isSignalHubServiceEnabled } from "./signal-hub-services.ts";
 import { isPushHeartbeatStale, readWebPushDiagnostics } from "./web-push-diagnostics.ts";
@@ -34,7 +34,7 @@ import { AUTO_UPDATE_UNIT, EQN_NEWS_UNIT } from "./system-health-systemd.ts";
 import { summarizeOpsHealth } from "./system-health-ops.ts";
 import { findKnownHistoryGap, getXOwnedReaderConfig, ownedReaderStaleAfterMs } from "./x-owned-reader-config.ts";
 import { laIngestConfig, readLaHealth, type LaHealthView } from "./x-reader-la-ingest.ts";
-import { mutualBackupConfig, mutualBackupReasonText, readMutualBackupView } from "./x-mutual-backup.ts";
+import { currentHkNeed, evaluateLaDown, mutualBackupConfig, mutualBackupReasonText, readMutualBackupView } from "./x-mutual-backup.ts";
 
 type EnvLike = Record<string, string | undefined>;
 type AlphaSummaryAudience = "signals";
@@ -66,8 +66,6 @@ export type SystemdServiceState = {
   detail?: string;
 };
 
-/** Same limit as the mutual backup uses for "LA stopped". */
-const LA_DOWN_AFTER_MS = 95 * 60_000;
 const DEFAULT_STALE_MS = {
   telegram: 15 * 60 * 1000,
   x: 15 * 60 * 1000,
@@ -291,22 +289,27 @@ function xHealthItem(now: Date, realtime: SystemHealthItem | null): SystemHealth
   }
 }
 
-type X985View = { record: X985Record; verdict: X985Verdict };
 const MONITOR985_UNIT = "signal-hub-monitor985";
+const OWNED_READER_UNIT = "signal-hub-x-owned-reader";
+const unitDown = (states: SystemdServiceState[], name: string) => {
+  const unit = states.find(entry => entry.name === name);
+  return Boolean(unit && !["active", "unknown"].includes(unit.activeState.trim() || "unknown"));
+};
 
-/** Hong Kong's reader is off, stopped, or has no author left whose check is current. */
-function hkReaderDown(item: SystemHealthItem | null) {
-  if (!item) return true;
+/** Hong Kong's reader is off, stopped, has no author left whose check is current, or counts as stopped for the mutual backup. */
+function hkReaderDown(item: SystemHealthItem | null, now: Date, states: SystemdServiceState[]) {
+  if (!item || unitDown(states, OWNED_READER_UNIT)) return true;
   const meta = item.meta;
-  if (!meta) return item.status === "error";
+  if (!meta || meta.accountCount === undefined) return item.status === "error";
   const assigned = Number(meta.accountCount) - Number(meta.unavailableCount);
-  return Boolean(meta.stopReason) || assigned <= 0 || Number(meta.failedCount) >= assigned || Number(meta.staleCount) >= assigned;
+  return Boolean(meta.stopReason) || assigned <= 0 || Number(meta.failedCount) >= assigned || Number(meta.staleCount) >= assigned
+    || currentHkNeed(getXPipelineDb(), now.getTime()).needed;
 }
 
-/** Los Angeles as Hong Kong last heard of it. Read from the database because the watchdog has no LA credentials. */
+/** Los Angeles by the mutual backup's own rule (95 minutes without a word or a successful round, or stopped for good). Never heard of: not there. */
 function laReaderDown(env: EnvLike, now: Date) {
-  const { receivedAt, status } = readLaHealth(getXPipelineDb(), getXOwnedReaderConfig(env).laNode, now.getTime());
-  return !receivedAt || !status || isStale(receivedAt, now, LA_DOWN_AFTER_MS) || Boolean(status.pause && !status.pause.nextRetryAt);
+  const la = evaluateLaDown(getXPipelineDb(), getXOwnedReaderConfig(env).laNode, now.getTime());
+  return !la.seen || la.down;
 }
 
 /**
@@ -318,25 +321,22 @@ export function summarizeXOverall(base: SystemHealthItem, verdict: X985Verdict, 
   if (base.updatedAt === null && base.status === "error" && !base.meta) return base; // the database could not be read
   const { state, active } = verdict;
   return { ...base, stale: false, status: allSourcesDown ? "error" : "ok",
-    detail: allSourcesDown ? "全部来源失效：985 不可用，香港和洛杉矶读取器也没有在工作"
+    detail: allSourcesDown ? "全部来源失效：985 实时流和定时补查都不可用，香港和洛杉矶读取器也没有在工作"
       : `${base.meta?.accountCount ?? 0} 位作者 · 985 ${active && verdict.recovering ? "恢复观察中" : X_985_STATE_LABELS[state]}`,
     meta: { ...base.meta, ...(allSourcesDown ? { allSourcesDown: true } : {}) } };
 }
 
 function x985HealthItems(env: EnvLike, now: Date, base: SystemHealthItem, ownedReader: SystemHealthItem | null, serviceStates: SystemdServiceState[]): SystemHealthItem[] {
-  let view: X985View;
-  let laDown: boolean;
   try {
-    view = get985Detection(getXPipelineDb(), now.getTime());
-    laDown = laReaderDown(env, now);
+    const { record, verdict, nowMs } = get985Detection(getXPipelineDb(), now.getTime());
+    const processDown = unitDown(serviceStates, MONITOR985_UNIT);
+    const { sse, rest } = available985(record, verdict, nowMs);
+    const allDown = (processDown || (!sse && !rest)) && hkReaderDown(ownedReader, now, serviceStates) && laReaderDown(env, now);
+    const cause = processDown ? { id: `service-${MONITOR985_UNIT}`, text: "采集进程未运行" } : allDown ? { id: "x", text: "全部来源失效" } : null;
+    return [summarizeXOverall(base, verdict, allDown), summarize985(record, verdict, nowMs, cause)];
   } catch {
     return [base, healthErrorItem("x-985", "X 985 实时源", "无法读取 985 状态")];
   }
-  const service = serviceStates.find(entry => entry.name === MONITOR985_UNIT);
-  const processDown = Boolean(service && !["active", "unknown"].includes(service.activeState.trim() || "unknown"));
-  const allDown = (view.verdict.active || processDown) && hkReaderDown(ownedReader) && laDown;
-  const muted = processDown ? "采集进程未运行" : allDown ? "全部来源失效" : null;
-  return [summarizeXOverall(base, view.verdict, allDown), summarize985(view.record, view.verdict, now.getTime(), muted)];
 }
 
 type XOwnedCoverageHealthInput = {
@@ -484,7 +484,7 @@ function laReaderHealthItem(env: EnvLike, now: Date): SystemHealthItem | null {
 /**
  * PM #98「X 互相顶班」：只在 X_MUTUAL_BACKUP_ENABLED 时出现（关闭时健康页与现在一样）。显示谁在替谁、两边都停、演练状态。
  */
-export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupView>, now: Date): SystemHealthItem {
+export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupView>, now: Date, allSourcesDown = false): SystemHealthItem {
   const id = "x-mutual-backup";
   const label = "X 互相顶班";
   const q = view.query;
@@ -493,7 +493,7 @@ export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupVi
   let status: SystemHealthItem["status"] = "ok";
   if (view.both) {
     status = "error";
-    parts.push(`两边都停：香港${mutualBackupReasonText(view.both.hkReason)}，${mutualBackupReasonText(view.both.laReason) || "洛杉矶停采"}；只剩 985，需运维处理`);
+    parts.push(`两边都停：香港${mutualBackupReasonText(view.both.hkReason)}，${mutualBackupReasonText(view.both.laReason) || "洛杉矶停采"}；${allSourcesDown ? "985 也不可用" : "只剩 985"}，需运维处理`);
   }
   if (view.answer.needed && !view.both) {
     // 洛杉矶自报已无限期停采（403、登录挑战）时不再说它在替香港。
@@ -523,11 +523,11 @@ export function summarizeMutualBackup(view: ReturnType<typeof readMutualBackupVi
   };
 }
 
-function mutualBackupHealthItem(env: EnvLike, now: Date): SystemHealthItem | null {
+function mutualBackupHealthItem(env: EnvLike, now: Date, allSourcesDown = false): SystemHealthItem | null {
   const config = mutualBackupConfig(env);
   if (!config.enabled) return null;
   try {
-    return summarizeMutualBackup(readMutualBackupView(getXPipelineDb(), config, now.getTime()), now);
+    return summarizeMutualBackup(readMutualBackupView(getXPipelineDb(), config, now.getTime()), now, allSourcesDown);
   } catch {
     return healthErrorItem("x-mutual-backup", "X 互相顶班", "无法读取顶班状态");
   }
@@ -792,7 +792,6 @@ export async function getSystemHealthSnapshot({
 } = {}): Promise<SystemHealthSnapshot> {
   const ownedReader = await ownedReaderHealthItem(env, now);
   const laReader = laReaderHealthItem(env, now);
-  const mutualBackup = mutualBackupHealthItem(env, now);
   let marketAlertItems: SystemHealthItem[];
   try {
     const marketHealth = getMarketAlertsStore().readMarketHealth();
@@ -824,9 +823,11 @@ export async function getSystemHealthSnapshot({
   const eqn = serviceStates.find(service => service.name === EQN_NEWS_UNIT);
   const autoUpdate = serviceStates.find(service => service.name === AUTO_UPDATE_UNIT);
   const realtime = isX6551WsEnabled(env) ? x6551HealthItem(now) : null;
+  const xItems = is985DetectEnabled(env) ? x985HealthItems(env, now, xHealthItem(now, realtime), ownedReader, serviceStates) : [xHealthItem(now, realtime)];
+  const mutualBackup = mutualBackupHealthItem(env, now, xItems[0].meta?.allSourcesDown === true);
   const items: SystemHealthItem[] = [
     telegramHealthItem(now),
-    ...(is985DetectEnabled(env) ? x985HealthItems(env, now, xHealthItem(now, realtime), ownedReader, serviceStates) : [xHealthItem(now, realtime)]),
+    ...xItems,
     ...(realtime ? [realtime] : []),
     ...(ownedReader ? [ownedReader] : []),
     ...(laReader ? [laReader] : []),

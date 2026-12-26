@@ -1,32 +1,93 @@
 // PM #107 step 1: the 985 worker's stream reading and processing when X_985_DETECT_ENABLED is on.
-// Reading never waits for processing: the original is stored on arrival, full text and translation follow from a queue.
+// Reading never waits for processing: the original is stored on arrival, full text and translation follow by ID.
+import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import type { TwitterRealtimeUpdate } from "./6551-twitter.ts";
+import type { TwitterFeedItem, TwitterRealtimeUpdate } from "./6551-twitter.ts";
 import { extractMonitor985Events, normalizeMonitor985Event, xSnowflakeCreatedAt } from "./monitor985.ts";
-import { X_985_SILENT_MS, type X985Channel, type X985Detector } from "./x-985-detect.ts";
+import { markCutMonitor985Update } from "./monitor985-enrichment.ts";
+import { create985WriteGate, X_985_SILENT_MS, type X985Channel, type X985Detector, type X985WriteGate } from "./x-985-detect.ts";
+import { getXPipelineFeedItem, getXPipelineQuotedTweet } from "./x-pipeline-store.ts";
 
 type Log = (event: string, data?: Record<string, unknown>) => void;
-type Item = {
-  id: string; update: TwitterRealtimeUpdate; channel: X985Channel; isNew: boolean;
-  /** Monotonic. */
-  receivedMono: number; notBefore: number; attempts: number; stored: boolean;
-  /** The receipt could not be written on arrival; goes in with the post. */
-  raw?: unknown;
-};
-/** SQLite waits this long or more only when another process holds the write lock. */
-const LOCKED_MS = 1_000;
-const LOCKED_PAUSE_MS = 5_000;
+const MINUTE = 60_000;
+
+type Kept = { id: string; at: number; channel: X985Channel; isNew: boolean; raw: unknown };
+const KEEP_LIMIT = 5_000;
+const KEEP_MS = 24 * 60 * MINUTE;
+
+/**
+ * Posts the database refused, as 985 sent them, in a private file next to it: a restart, also a killed one, goes on from
+ * there. The detection table holds IDs and times only, and x_985_raw_observations has no text to restore a post from.
+ */
+export function open985Spool(path: string, log: Log) {
+  let entries: Kept[] = [];
+  const unsaved = new Set<Kept>();
+  let damaged = 0;
+  const line = (entry: Kept) => `${JSON.stringify(entry)}\n`;
+  function rewrite() {
+    try {
+      if (!entries.length) rmSync(path, { force: true });
+      else {
+        writeFileSync(`${path}.tmp`, entries.map(line).join(""), { mode: 0o600 });
+        renameSync(`${path}.tmp`, path);
+      }
+      unsaved.clear();
+    } catch (error) { log("monitor985_spool_failed", { error: String(error) }); }
+  }
+  if (existsSync(path)) {
+    try {
+      for (const text of readFileSync(path, "utf8").split("\n")) {
+        if (!text.trim()) continue;
+        try {
+          const entry = JSON.parse(text) as Kept;
+          if (typeof entry.id !== "string" || typeof entry.at !== "number") throw new Error("not a post");
+          entries.push(entry);
+        } catch { damaged += 1; }
+      }
+    } catch (error) { log("monitor985_spool_failed", { error: String(error) }); }
+    if (damaged) { log("monitor985_spool_damaged", { lines: damaged }); rewrite(); }
+    if (entries.length) log("monitor985_spool_opened", { posts: entries.length });
+  }
+  return {
+    has: (id: string) => entries.some(entry => entry.id === id),
+    ids: () => new Set(entries.map(entry => entry.id)),
+    entries: () => entries.slice(),
+    /** Posts that exist in memory only. */
+    unsaved: () => [...unsaved],
+    /** False when there is no room. */
+    add(entry: Kept) {
+      const raw = JSON.stringify(entry.raw);
+      if (entries.some(other => other.id === entry.id && JSON.stringify(other.raw) === raw)) return true;
+      if (entries.length >= KEEP_LIMIT) return false;
+      entries.push(entry);
+      // The leading line break keeps a line cut off by a crash or a full disk from spoiling this one.
+      try { appendFileSync(path, `\n${line(entry)}`, { mode: 0o600 }); } catch (error) {
+        unsaved.add(entry); log("monitor985_spool_failed", { tweetId: entry.id, error: String(error) });
+      }
+      return true;
+    },
+    remove(done: ReadonlySet<Kept>) {
+      if (!done.size) return;
+      entries = entries.filter(entry => !done.has(entry));
+      for (const entry of done) unsaved.delete(entry);
+      rewrite();
+    },
+  };
+}
 
 export type Monitor985IntakeOptions = {
   db: DatabaseSync;
   detector: X985Detector;
+  spoolPath: string;
   isAllowed: (update: TwitterRealtimeUpdate) => boolean;
   recordRaw: (raw: unknown) => void;
   store: (update: TwitterRealtimeUpdate) => void;
-  /** Full text and translation. Returns the same object when nothing changed. */
-  enhance: (update: TwitterRealtimeUpdate) => Promise<TwitterRealtimeUpdate>;
+  /** Full text and translation of a stored post, written by the callee. False: not finished, try again later. */
+  enhance: (item: TwitterFeedItem) => Promise<boolean>;
   onStored?: (update: TwitterRealtimeUpdate) => void;
   log: Log;
+  gate?: X985WriteGate;
+  /** More waiting posts than this are reported. None is dropped. */
   limit?: number;
   itemTimeoutMs?: number;
   retryMs?: number;
@@ -34,21 +95,28 @@ export type Monitor985IntakeOptions = {
   mono?: () => number;
 };
 
-export function create985Intake({ db, detector, isAllowed, recordRaw, store, enhance, onStored, log, limit = 200,
-  itemTimeoutMs = 120_000, retryMs = 5_000, now = Date.now, mono = () => performance.now() }: Monitor985IntakeOptions) {
-  const items = new Map<string, Item>();
-  /** Not stored and pushed out by even more unstored posts: only the ID is left, REST has to bring them again. */
-  const evicted = new Map<string, number>();
-  let active: Item | null = null;
-  let overflows = 0;
-  let overflowMono: number | null = null;
-  let overflowLoggedMono = -Infinity;
+export function create985Intake({ db, detector, spoolPath, isAllowed, recordRaw, store, enhance, onStored, log, limit = 200,
+  itemTimeoutMs = 120_000, retryMs = 5_000, now = Date.now, mono = () => performance.now(), gate = create985WriteGate(mono) }: Monitor985IntakeOptions) {
+  const spool = open985Spool(spoolPath, log);
+  let lost: { id: string; at: number }[] = [];
+  let started = false;
   let running: Promise<void> | null = null;
-  /** While the database is locked every write would block reading for the full lock timeout, so one attempt speaks for all. */
-  let lockedUntil = -Infinity;
   let wake: ReturnType<typeof setTimeout> | undefined;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  let flushFailures = 0;
+  let flushedSome = false;
+  let pumpAgain = false;
+  /** Posts from the file written by this process: an older copy of the same post may be followed by a newer one. */
+  const replayed = new Set<string>();
+
+  /** IDs of stored posts that still need full text or translation. A row leaves only when that is done or given up. */
+  const withPending = (action: () => void) => gate.run(() => {
+    db.exec("create table if not exists x_985_pending(tweet_id text primary key,added_at integer not null,attempts integer not null default 0,next_at integer not null)");
+    action();
+  });
 
   function known(id: string) {
+    if (spool.has(id)) return true;
     try {
       const seen = db.prepare("select 1 from sqlite_master where type='table' and name='x_985_raw_observations'").get()
         ? db.prepare("select 1 from x_985_raw_observations where tweet_id=?").get(id) : undefined;
@@ -57,140 +125,184 @@ export function create985Intake({ db, detector, isAllowed, recordRaw, store, enh
     } catch { return false; }
   }
 
-  function write(action: () => void) {
-    const started = mono();
-    try { action(); } catch (error) {
-      if (mono() - started >= LOCKED_MS) lockedUntil = mono() + LOCKED_PAUSE_MS;
-      throw error;
-    }
+  /** The copy to store, and whether it says anything the database does not have. */
+  function compare(update: TwitterRealtimeUpdate) {
+    const before = getXPipelineFeedItem(update.feedItem.id, db);
+    const quoteId = update.feedItem.quotedTweet?.id;
+    const quote = !quoteId ? null : before?.quotedTweet?.id === quoteId ? before.quotedTweet : getXPipelineQuotedTweet(quoteId, db);
+    const incoming = markCutMonitor985Update(update, before, quote);
+    const differs = (copy: { text: string; contentComplete?: boolean } | null | undefined, stored: { text: string } | null | undefined) =>
+      Boolean(copy && copy.text !== stored?.text && !(stored && copy.contentComplete === false));
+    return { incoming, isNews: !before || differs(incoming.feedItem, before) || differs(incoming.feedItem.quotedTweet, quote) };
   }
 
-  function tryStore(item: Item) {
-    if (mono() < lockedUntil) { item.notBefore = lockedUntil; return false; }
-    try {
-      if (item.raw !== undefined) { write(() => recordRaw(item.raw)); item.raw = undefined; }
-      write(() => store(item.update));
-      item.stored = true;
-      evicted.delete(item.id);
-      detector.stored(item.channel, item.id, item.isNew);
-      try { onStored?.(item.update); } catch { /* a status line, the post itself is stored */ }
-      return true;
-    } catch (error) {
-      item.attempts += 1;
-      item.notBefore = mono() + Math.min(60_000, retryMs * 2 ** Math.min(item.attempts - 1, 6));
-      if (item.attempts === 1 || item.attempts % 10 === 0) log("monitor985_store_failed", { tweetId: item.id, attempts: item.attempts, error: String(error) });
-      return false;
+  /** Throws when the database refuses. */
+  function write(update: TwitterRealtimeUpdate, channel: X985Channel, isNew: boolean) {
+    const id = update.feedItem.id;
+    const { incoming, isNews } = compare(update);
+    // Before the post itself, so that a process killed in between does not forget it.
+    if (isNew || isNews) {
+      withPending(() => db.prepare(`insert into x_985_pending values(?,?,0,?) on conflict(tweet_id) do update set
+        added_at=excluded.added_at,attempts=0,next_at=excluded.next_at`).run(id, now(), now()));
     }
+    gate.run(() => store(incoming));
+    detector.stored(channel, id, isNew);
+    try { onStored?.(incoming); } catch { /* a status line, the post itself is stored */ }
   }
 
-  function enqueue(item: Item) {
-    if (!items.has(item.id) && items.size >= limit) {
-      overflows += 1; overflowMono = mono();
-      if (mono() - overflowLoggedMono >= 60_000) {
-        overflowLoggedMono = mono();
-        log("monitor985_queue_full", { limit, overflows });
-      }
-      // Stored posts only lose their place for full text and translation, which the regular backfill catches up on.
-      if (item.stored) return;
-      const victim = [...items.values()].find(other => other.stored && other !== active) ?? [...items.values()].find(other => other !== active);
-      if (victim) {
-        items.delete(victim.id);
-        if (!victim.stored) { evicted.set(victim.id, now()); log("monitor985_unstored_evicted", { tweetId: victim.id }); }
-      }
-    }
-    items.set(item.id, item);
-    pump();
+  function lose(id: string, reason: string) {
+    if (!lost.some(post => post.id === id)) lost.push({ id, at: now() });
+    log("monitor985_post_lost", { tweetId: id, reason });
   }
 
   /** Synchronous. One bad event must not end the connection, so nothing here throws. */
   function receive(raw: unknown, channel: X985Channel): { accepted: boolean; reason?: string; id?: string; account?: string; eventType?: string } {
     const update = normalizeMonitor985Event(raw);
-    const content = (raw as { content?: { id?: unknown } } | null)?.content;
-    const id = update?.feedItem.id ?? (typeof content?.id === "string" ? content.id : "");
-    const isNew = id !== "" && !known(id) && !items.has(id);
-    let receiptFailed = mono() < lockedUntil;
-    if (!receiptFailed) try { write(() => recordRaw(raw)); } catch (error) {
-      receiptFailed = true;
+    const id = update?.feedItem.id ?? "";
+    const isNew = id !== "" && !known(id);
+    let failed = gate.blocked();
+    if (!failed) try { gate.run(() => recordRaw(raw)); } catch (error) {
+      failed = true;
       log("monitor985_receipt_failed", { tweetId: id, error: String(error) });
     }
-    let followed = false;
-    try { followed = Boolean(update && isAllowed(update)); } catch { /* counted as not followed */ }
-    if (id) detector.received(channel, { id, isNew, followed });
+    // What cannot be read as a post is a parse fault (recordRaw notes it), not an event.
     if (!update) return { accepted: false, reason: "not-normalized" };
+    let followed = false;
+    try { followed = isAllowed(update); } catch { /* counted as not followed */ }
+    detector.received(channel, { id, isNew, followed });
     if (!followed) return { accepted: false, reason: `not-configured:${update.account}` };
-    const before = items.get(id);
-    const item: Item = { id, update, channel: before?.channel ?? channel, isNew: before?.isNew ?? isNew, receivedMono: before?.receivedMono ?? mono(),
-      notBefore: 0, attempts: 0, stored: false, ...(receiptFailed ? { raw } : {}) };
-    const stored = tryStore(item);
-    enqueue(item);
-    return { accepted: stored, ...(stored ? {} : { reason: "store-failed" }), id, account: update.account, eventType: update.eventType };
-  }
-
-  function next() {
-    const at = mono();
-    let pick: Item | undefined;
-    for (const item of items.values()) {
-      if (item.notBefore > at) continue;
-      // Repeated posts from the minute-by-minute REST page wait behind new ones.
-      if (!pick || (item.isNew && !pick.isNew)) pick = item;
-      if (pick.isNew) break;
+    // An earlier copy still waits in the file: this one follows it, so the newer text wins.
+    if (!failed && !spool.has(id)) {
+      try {
+        write(update, channel, isNew);
+        pump();
+        return { accepted: true, id, account: update.account, eventType: update.eventType };
+      } catch (error) { log("monitor985_store_failed", { tweetId: id, error: String(error) }); }
     }
-    return pick;
+    // The page repeats posts every minute; one that is stored already loses nothing.
+    if (!spool.has(id) && !isNew) {
+      try {
+        if (!compare(update).isNews) return { accepted: false, reason: "store-failed", id, account: update.account, eventType: update.eventType };
+      } catch { /* not readable either: keep it */ }
+    }
+    if (!spool.add({ id, at: now(), channel, isNew, raw })) lose(id, "spool_full");
+    scheduleFlush();
+    return { accepted: false, reason: "store-failed", id, account: update.account, eventType: update.eventType };
   }
 
-  async function process(item: Item) {
-    // Unfollowed while waiting: nothing is written.
-    if (!isAllowed(item.update)) { items.delete(item.id); return; }
-    if (!item.stored && !tryStore(item)) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const late = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), itemTimeoutMs); timer.unref?.(); });
-      const result = await Promise.race([enhance(item.update), late]);
-      // A result after the limit is ignored; the post is stored and the backfill retries its translation.
-      if (result === "timeout") log("monitor985_enhance_timeout", { tweetId: item.id });
-      else if (result.feedItem !== item.update.feedItem && isAllowed(result)) store(result);
-    } catch (error) {
-      log("monitor985_enhance_failed", { tweetId: item.id, error: String(error) });
-    } finally { clearTimeout(timer); }
-    // A newer copy may have arrived meanwhile; it stays queued.
-    if (items.get(item.id) === item) items.delete(item.id);
+  /** Writes what the file holds, oldest first. */
+  function flush(max = 200) {
+    const done = new Set<Kept>(), stuck = new Set<string>();
+    for (const entry of spool.entries()) {
+      if (gate.blocked() || done.size >= max) break;
+      if (stuck.has(entry.id)) continue;
+      try {
+        const update = normalizeMonitor985Event(entry.raw);
+        // Another source or a later version of this program already has something newer.
+        const stored = replayed.has(entry.id) ? undefined : db.prepare("select updated_at from x_feed where id=?").get(entry.id);
+        if (update && isAllowed(update)) {
+          gate.run(() => recordRaw(entry.raw));
+          if (!stored || Date.parse(String(stored.updated_at)) <= entry.at) write(update, entry.channel, entry.isNew);
+          replayed.add(entry.id);
+        }
+        done.add(entry);
+      } catch (error) {
+        stuck.add(entry.id);
+        if (now() - entry.at > KEEP_MS) { lose(entry.id, "still_refused"); done.add(entry); }
+        else if (flushFailures === 0) log("monitor985_store_failed", { tweetId: entry.id, error: String(error) });
+      }
+    }
+    spool.remove(done);
+    flushedSome = done.size > 0;
+    // A locked database is a matter of seconds, a refusal may last.
+    flushFailures = flushedSome || gate.blocked() ? 0 : flushFailures + 1;
+    if (done.size) { log("monitor985_spool_written", { posts: done.size, left: spool.entries().length }); pump(); }
+    if (!spool.entries().length) replayed.clear();
+  }
+  function scheduleFlush() {
+    if (!started || flushTimer || !spool.entries().length) return;
+    flushTimer = setTimeout(() => { flushTimer = undefined; flush(); scheduleFlush(); }, flushedSome ? 50 : Math.min(MINUTE, retryMs * 2 ** Math.min(flushFailures, 4)));
+    flushedSome = false;
+    flushTimer.unref?.();
   }
 
+  const hasPending = () => Boolean(db.prepare("select 1 from sqlite_master where type='table' and name='x_985_pending'").get());
+  async function process(id: string) {
+    const task = db.prepare("select added_at,attempts from x_985_pending where tweet_id=?");
+    const row = task.get(id);
+    const item = getXPipelineFeedItem(id, db);
+    let finished = true;
+    if (item && isAllowed({ eventType: "", account: item.username, displayName: item.displayName, createdAt: item.createdAt, profileUrl: item.profileUrl, remark: "", feedItem: item })) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const late = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), itemTimeoutMs); timer.unref?.(); });
+        const result = await Promise.race([enhance(item), late]);
+        if (result === "timeout") log("monitor985_enhance_timeout", { tweetId: id });
+        finished = result === true;
+      } catch (error) {
+        finished = false;
+        gate.note(error);
+        log("monitor985_enhance_failed", { tweetId: id, error: String(error) });
+      } finally { clearTimeout(timer); }
+    }
+    // Locked: the ID stays as it is. A changed copy that arrived meanwhile has its own turn.
+    if (gate.blocked() || !row || task.get(id)?.added_at !== row.added_at) return;
+    if (!finished && now() - Number(row.added_at) > KEEP_MS) { finished = true; log("monitor985_enhance_given_up", { tweetId: id }); }
+    withPending(() => {
+      if (finished) db.prepare("delete from x_985_pending where tweet_id=?").run(id);
+      else db.prepare("update x_985_pending set attempts=attempts+1,next_at=? where tweet_id=?").run(now() + Math.min(30 * MINUTE, MINUTE * 2 ** Math.min(Number(row.attempts), 5)), id);
+    });
+  }
+
+  /** New posts first, newest on top; then those whose retry is due. */
+  function next() {
+    if (gate.blocked() || !hasPending()) return null;
+    return db.prepare("select tweet_id from x_985_pending where next_at<=? or attempts=0 order by attempts>0,added_at desc,rowid desc limit 1").get(now())?.tweet_id as string | undefined ?? null;
+  }
   function pump() {
-    if (running) return;
+    if (running) { pumpAgain = true; return; }
+    if (!started) return;
+    pumpAgain = false;
     clearTimeout(wake);
     running = (async () => {
-      for (let item = next(); item; item = next()) {
-        active = item;
-        try { await process(item); } catch (error) {
-          log("monitor985_process_failed", { tweetId: item.id, error: String(error) });
-          item.notBefore = mono() + retryMs;
+      try {
+        for (let id = next(); id; id = next()) {
+          await process(id);
+          // Lets the stream reader and timers run between items.
+          await new Promise(resolve => setImmediate(resolve));
         }
-        active = null;
-        // Lets the stream reader and timers run between items.
-        await new Promise(resolve => setImmediate(resolve));
-      }
+      } catch (error) { log("monitor985_process_failed", { error: String(error) }); }
     })().finally(() => {
       running = null;
-      if (!items.size) return;
-      const wait = Math.max(50, Math.min(...[...items.values()].map(item => item.notBefore)) - mono());
-      wake = setTimeout(pump, wait);
+      if (pumpAgain) return pump();
+      wake = setTimeout(pump, 10_000);
       wake.unref?.();
     });
   }
 
   function report() {
-    const wall = (value: number) => now() - (mono() - value);
-    const all = [...items.values()];
-    const waiting = [...all.filter(item => !item.stored).map(item => ({ id: item.id, at: wall(item.receivedMono) })),
-      ...[...evicted].map(([id, at]) => ({ id, at }))];
-    detector.queue({ size: items.size, limit, oldestAt: all.length ? wall(Math.min(...all.map(item => item.receivedMono))) : null,
-      overflows, overflowAt: overflowMono === null ? null : wall(overflowMono), waiting });
-    // The detector keeps these IDs until x_feed has them.
-    evicted.clear();
+    const waiting = (() => {
+      try {
+        return hasPending() ? db.prepare("select count(*) as n,min(added_at) as oldest from x_985_pending where attempts=0").get() : undefined;
+      } catch { return undefined; }
+    })();
+    detector.queue({ size: Number(waiting?.n ?? 0), limit, oldestAt: waiting?.oldest == null ? null : Number(waiting.oldest), unstored: spool.ids().size, lost });
+    lost = [];
   }
 
-  return { receive, report, size: () => items.size, idle: async () => { while (running) await running; } };
+  return {
+    receive, report,
+    /** Once the followed authors are known: goes on with what an earlier process left. */
+    start() { started = true; flush(); scheduleFlush(); pump(); },
+    /** Before the process ends: one more attempt; what stays is in the file, and what is not even there is counted. */
+    close() {
+      clearTimeout(flushTimer); clearTimeout(wake); started = false;
+      flush(KEEP_LIMIT);
+      for (const entry of spool.unsaved()) lose(entry.id, "not_saved_at_exit");
+      report();
+    },
+    idle: async () => { while (running) await running; },
+  };
 }
 export type Monitor985Intake = ReturnType<typeof create985Intake>;
 
@@ -204,8 +316,8 @@ export function receive985Page(payload: unknown, intake: Monitor985Intake, detec
   let oldestMs: number | null = null;
   for (const raw of events.slice().reverse()) {
     if (intake.receive(raw, "rest").accepted) accepted += 1; else ignored += 1;
-    const id = (raw as { content?: { id?: unknown } } | null)?.content?.id;
-    if (typeof id !== "string") continue;
+    const id = normalizeMonitor985Event(raw)?.feedItem.id;
+    if (!id) continue;
     ids.add(id);
     const createdMs = Date.parse(xSnowflakeCreatedAt(id) ?? "");
     if (Number.isFinite(createdMs)) oldestMs = Math.min(oldestMs ?? Infinity, createdMs);
@@ -217,15 +329,16 @@ export function receive985Page(payload: unknown, intake: Monitor985Intake, detec
 type StreamOptions = {
   open: (signal: AbortSignal) => Promise<Response>;
   onMessage: (event: string, data: string) => void;
-  detector: Pick<X985Detector, "connected" | "disconnected" | "bytes">;
+  detector: { connected: () => void; bytes: () => void; disconnected: (silent?: boolean) => void };
   parseBlock: (block: string) => { event: string; data: string };
   onState?: (state: "connected" | "heartbeat" | "disconnected") => void;
   silentMs?: number;
+  maxFrame?: number;
   mono?: () => number;
 };
 
 /** Reads one connection until it ends, fails, or no byte came for `silentMs`. Never throws. */
-export async function read985Stream({ open, onMessage, detector, parseBlock, onState = () => {}, silentMs = X_985_SILENT_MS, mono = () => performance.now() }: StreamOptions) {
+export async function read985Stream({ open, onMessage, detector, parseBlock, onState = () => {}, silentMs = X_985_SILENT_MS, maxFrame = 1_000_000, mono = () => performance.now() }: StreamOptions) {
   const controller = new AbortController();
   let silent = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -243,14 +356,17 @@ export async function read985Stream({ open, onMessage, detector, parseBlock, onS
     if (!response.ok) throw new Error(`985monitor SSE HTTP ${response.status}`);
     if (!response.body) throw new Error("985monitor SSE response has no body");
     const reader = response.body.getReader();
-    // Ends the read even if the body does not follow the request's signal.
-    const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
-    aborted.catch(() => {});
+    // Ends a waiting read even if the body does not follow the request's signal. One listener per connection: racing every
+    // read against a promise would leave one reaction behind per chunk.
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    controller.signal.addEventListener("abort", cancel, { once: true });
+    if (controller.signal.aborted) cancel();
     const decoder = new TextDecoder();
     let buffer = "";
     try {
       for (;;) {
-        const { value, done } = await Promise.race([reader.read(), aborted]);
+        const { value, done } = await reader.read();
+        if (silent) throw controller.signal.reason;
         if (done) break;
         if (!value.length) continue;
         arm();
@@ -266,22 +382,26 @@ export async function read985Stream({ open, onMessage, detector, parseBlock, onS
             onState("connected");
           } else onMessage(message.event, message.data);
         }
+        if (buffer.length > maxFrame) throw new Error("frame_too_large");
       }
-    } finally { void reader.cancel().catch(() => {}); }
+    } finally { controller.signal.removeEventListener("abort", cancel); cancel(); }
   } catch (cause) { error = silent ? "no_bytes" : String(cause); }
   finally {
     clearTimeout(timer);
     // Frees the socket when the response failed before its body was read.
     if (!controller.signal.aborted) controller.abort();
-    detector.disconnected();
+    detector.disconnected(silent);
     onState("disconnected");
   }
   return { error, silent, readyMs: readyMono === null ? 0 : mono() - readyMono };
 }
 
-/** First retry waits the configured time, then doubles up to a minute. A connection that held for a minute starts over. */
-export function next985Reconnect(attempt: number, readyMs: number, baseMs: number, random = Math.random) {
-  const current = readyMs >= 60_000 ? 0 : attempt;
+/**
+ * First retry waits the configured time, then doubles up to a minute. A connection that held for a minute starts over,
+ * unless it was given up for silence: the minutes spent waiting for a byte are no sign that 985 works.
+ */
+export function next985Reconnect(attempt: number, { readyMs, silent }: { readyMs: number; silent: boolean }, baseMs: number, random = Math.random) {
+  const current = readyMs >= 60_000 && !silent ? 0 : attempt;
   const delayMs = Math.max(baseMs, Math.min(60_000, baseMs * 2 ** Math.min(current, 10)));
   return { attempt: current + 1, delayMs: Math.round(delayMs * (1 + random() * 0.2)) };
 }

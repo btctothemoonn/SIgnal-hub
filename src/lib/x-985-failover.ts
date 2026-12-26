@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { get985Detection } from './x-985-detect.ts';
+import { get985Detection, type HostClock } from './x-985-detect.ts';
+import { readHkCoversLa } from './x-mutual-backup.ts';
 import { normalizeXOwnedUsername } from './x-owned-reader-config.ts';
 
 export const X_985_FAILOVER_BATCH = 4;
@@ -25,15 +26,20 @@ export function record985FailoverStream(state: 'connected' | 'heartbeat' | 'disc
 
 /**
  * Whether the owned reader may add its bounded takeover batch to the next scheduled round. With `detect` (PM #107) a
- * recognised outage qualifies at once and lasts until the stream was steady for ten minutes; the previous rule still
- * counts, so takeover never starts later than before and works while an older 985 worker writes only its own tables.
+ * recognised outage qualifies at once and lasts until the stream was steady for ten minutes. The previous rule decides
+ * without the switch, while Hong Kong covers Los Angeles (callers pass false, so LA's places and requests stay as they
+ * were), and while the detection has no usable record, for example with an older 985 worker.
  */
-export function get985FailoverStatus(db: DatabaseSync, nowMs: number, detect = false) {
-  const previous = previous985FailoverStatus(db,nowMs);
-  if (!detect) return previous;
-  const {verdict} = get985Detection(db,nowMs);
-  if (!verdict.active) return previous;
-  return { active:true, unavailableSinceAt:new Date(verdict.sinceAt ?? nowMs).toISOString() };
+export function get985FailoverStatus(db: DatabaseSync, nowMs: number, detect = false, host?: HostClock | null) {
+  if (!detect) return previous985FailoverStatus(db,nowMs);
+  const {verdict} = get985Detection(db,nowMs,host);
+  if (["no_record","outdated_record","clock"].includes(verdict.reason ?? "") && !verdict.active) return previous985FailoverStatus(db,nowMs);
+  return { active:verdict.active, unavailableSinceAt:verdict.active ? new Date(verdict.sinceAt ?? nowMs).toISOString() : null };
+}
+
+/** For the pages: the same rule the last round used. */
+export function detect985ForTakeover(config: {detect985?: boolean; mutualBackup: boolean; laNode: string}, db: DatabaseSync) {
+  return Boolean(config.detect985) && !(config.mutualBackup && readHkCoversLa(db,config.laNode));
 }
 
 // Read-only: a quiet feed or an old error message alone cannot prove a transport outage.

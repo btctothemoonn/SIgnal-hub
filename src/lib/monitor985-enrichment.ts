@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { TwitterFeedItem, TwitterRealtimeUpdate } from "./6551-twitter.ts";
+import type { TwitterFeedItem, TwitterQuotedTweet, TwitterRealtimeUpdate } from "./6551-twitter.ts";
 import { isFullTweetByIdCacheHit } from "./tweet-cache.ts";
 import { guardedTweetByIdFetch } from "./tweet-fetch.ts";
 import { isXPipelineEnabled } from "./x-pipeline-config.ts";
@@ -14,6 +14,24 @@ function hasTruncationMarker(text: string): boolean {
     /\.\.\.\s*(?:https?:\/\/\S+)?$/i.test(trimmed) ||
     /…\s*(?:https?:\/\/\S+)?$/i.test(trimmed)
   );
+}
+
+type Body = { text: string; contentComplete?: boolean };
+/**
+ * 985 may send a post again with its text cut off. Such a copy is marked incomplete, and the merge then keeps the stored
+ * text and its translation. A cut text that does not continue in the stored one is new content and stays unmarked.
+ */
+function markCut<T extends Body>(incoming: T, stored: Body | null): T {
+  if (!hasTruncationMarker(incoming.text)) return incoming;
+  const start = incoming.text.trim().replace(/(?:\.\.\.|…)\s*(?:https?:\/\/\S+)?$/i, "").trimEnd();
+  if (!start) return incoming;
+  const known = !stored || stored.contentComplete === true || stored.text === incoming.text || stored.text.trimStart().startsWith(start);
+  return known ? { ...incoming, contentComplete: false } : incoming;
+}
+export function markCutMonitor985Update(update: TwitterRealtimeUpdate, stored: TwitterFeedItem | null, storedQuote: TwitterQuotedTweet | null): TwitterRealtimeUpdate {
+  const item = markCut(update.feedItem, stored);
+  const quote = item.quotedTweet && markCut(item.quotedTweet, storedQuote);
+  return item === update.feedItem && quote === item.quotedTweet ? update : { ...update, feedItem: { ...item, quotedTweet: quote } };
 }
 
 export function shouldRefreshMonitor985FeedItem(

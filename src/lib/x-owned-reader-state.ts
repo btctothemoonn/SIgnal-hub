@@ -4,7 +4,7 @@ import { getXPipelineDb } from "./x-pipeline-store.ts";
 import { findKnownHistoryGap, getXOwnedReaderConfig, normalizeXOwnedUsername, selectXOwnedReaderAccounts, X_OWNED_STRUCTURAL_RETRY_MS, type XOwnedReaderConfig, type XOwnedReaderEnv } from "./x-owned-reader-config.ts";
 import { get985Promotions, get985AuditSnapshot } from "./x-985-audit.ts";
 import { xOwnedReaderCheckRounds, xOwnedReaderStaleAfterForRounds } from "./x-owned-reader-activity.ts";
-import { get985FailoverStatus } from './x-985-failover.ts';
+import { detect985ForTakeover, get985FailoverStatus } from './x-985-failover.ts';
 import { readHkCoversLa } from './x-mutual-backup.ts';
 import { isUnavailableReason, safeXOwnedReason, type UnavailableReason } from "./x-owned-reader-reasons.ts";
 import { readXOwnedReaderSchedule } from "./x-owned-reader-schedule.ts";
@@ -248,7 +248,7 @@ export function recordXOwnedReaderRoutes(usernames: readonly string[], config: X
 export function getXAccountCoverageSnapshot(usernames: readonly string[], db: DatabaseSync = getXPipelineDb(), env: XOwnedReaderEnv = process.env, nowMs = Date.now()) {
   const config=getEffectiveXOwnedReaderConfig(getXOwnedReaderConfig(env),db);
   const owned=new Set(selectXOwnedReaderAccounts(usernames,config).map(normalizeXOwnedUsername));
-  const failover={...get985FailoverStatus(db,nowMs,config.detect985),enabled:config.enabled && config.failoverEnabled};
+  const failover={...get985FailoverStatus(db,nowMs,detect985ForTakeover(config,db)),enabled:config.enabled && config.failoverEnabled};
   failover.active=failover.active && failover.enabled;
   const seen=new Set<string>();
   const pause=getXOwnedReaderPause(db);

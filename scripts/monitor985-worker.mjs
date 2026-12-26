@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   get6551TwitterTweetById,
 } from "../src/lib/6551-twitter.ts";
@@ -9,14 +9,15 @@ import {
   shouldRefreshMonitor985FeedItem,
 } from "../src/lib/monitor985-enrichment.ts";
 import { createLocalAccountReader } from "./monitor985-local-accounts.mjs";
-import { is985DetectEnabled, isMonitor985Enabled } from "../src/lib/x-pipeline-config.ts";
-import { create985Detector } from "../src/lib/x-985-detect.ts";
+import { getXPipelineConfig, is985DetectEnabled, isMonitor985Enabled, isXPipelineEnabled } from "../src/lib/x-pipeline-config.ts";
+import { create985Detector, create985WriteGate, hostClock } from "../src/lib/x-985-detect.ts";
 import { create985Intake, next985Reconnect, read985Stream, receive985Page } from "../src/lib/monitor985-live.ts";
 import { record985RawPayload, record985StreamState } from "../src/lib/x-985-audit.ts";
 import {
   disableXPipelineAccountsExcept,
   getXPipelineDb,
   getXPipelineFeedItem,
+  listXPipelineTranslationCandidates,
   setXPipelineHealth,
   upsertXPipelineAccount,
   upsertXPipelineRealtimeUpdate,
@@ -53,6 +54,7 @@ const DEFAULT_CATCHUP_INTERVAL_MS = 60_000;
 const SSE_EVENT_TYPES = new Set(["twitter"]);
 const DETECT_TICK_MS = 15_000;
 const DETECT_REST_TIMEOUT_MS = 20_000;
+const DETECT_HEARTBEAT_MS = 5_000;
 
 let accountSyncTimer = null;
 let catchupTimer = null;
@@ -66,6 +68,7 @@ let localAccounts = [];
 let detector = null;
 let intake = null;
 let detectTimer = null;
+let writeGate = null;
 const refreshLocalAccounts = createLocalAccountReader(RUNTIME_CONFIG_PATH, (accounts) => {
   for (const account of accounts) upsertXPipelineAccount(account);
   disableXPipelineAccountsExcept(accounts.map(account => account.username));
@@ -388,29 +391,66 @@ async function readSseStream(response, allowedAccountKeys) {
 
 function startDetection() {
   const db = getXPipelineDb();
-  detector = create985Detector(db, { log });
+  writeGate = create985WriteGate();
+  detector = create985Detector(db, { log, gate: writeGate, host: hostClock });
+  const isAllowed = (update) => shouldAcceptUpdate(update, allowedAccountKeys);
+  const store = (update) => upsertXPipelineRealtimeUpdate({
+    ...update,
+    remark: "985monitor",
+    feedItem: { ...update.feedItem, queryLabel: update.feedItem.queryLabel || "985monitor" },
+  });
   intake = create985Intake({
-    db, detector, log,
-    isAllowed: (update) => shouldAcceptUpdate(update, allowedAccountKeys),
+    db, detector, log, isAllowed, store, gate: writeGate,
+    spoolPath: resolve(dirname(resolve(process.cwd(), getXPipelineConfig().dbPath)), "monitor985-unstored.jsonl"),
     recordRaw: record985RawPayload,
-    store: (update) => upsertXPipelineRealtimeUpdate({
-      ...update,
-      remark: "985monitor",
-      feedItem: { ...update.feedItem, queryLabel: update.feedItem.queryLabel || "985monitor" },
-    }),
-    enhance: async (update) => translateMonitor985Update(await refreshMonitor985Update(update)),
-    onStored: (update) => markHealth("live", `985monitor received ${update.eventType} from @${update.account}`),
+    // Works from the stored post, so any process can finish what another one left.
+    enhance: async (item) => {
+      const update = { eventType: item.eventType || "NEW_TWEET", account: item.username, displayName: item.displayName,
+        createdAt: item.createdAt, profileUrl: item.profileUrl, remark: "985monitor", feedItem: item };
+      const full = await refreshMonitor985Update(update);
+      if (full !== update && isAllowed(full)) writeGate.run(() => store(full));
+      if (isXTranslationEnabled()) {
+        await backfillMissingXTranslations({ enabled: true, targetLanguage: getXTranslationTarget(), cacheNamespace: "monitor985", feedId: item.id, limit: 1 });
+        if (listXPipelineTranslationCandidates(1, db, item.id).length) return false;
+      }
+      // While 6551 is off nothing can fetch the full text; another reader's copy completes it by itself.
+      return full !== update || !isXPipelineEnabled() || !shouldRefreshMonitor985FeedItem(item);
+    },
+    onStored: (update) => { if (!writeGate.blocked()) markHealth("live", `985monitor received ${update.eventType} from @${update.account}`); },
   });
   detectTimer = setInterval(() => {
     intake.report();
     detector.tick();
+    recordStream(null);
   }, DETECT_TICK_MS);
 }
 
-// A locked or full database must not end the connection.
+/** The stream state the previous version reads. A change that could not be written is made up for; heartbeats are just skipped. */
+let streamChange = null;
+let heartbeatAt = -Infinity;
+function recordStream(state) {
+  if (state === "connected" || state === "disconnected") streamChange = { state, at: Date.now() };
+  const beat = state === "heartbeat" && performance.now() - heartbeatAt >= DETECT_HEARTBEAT_MS;
+  if (writeGate.blocked() || (!streamChange && !beat)) return;
+  quietly(() => {
+    if (streamChange) {
+      record985StreamState(streamChange.state, undefined, streamChange.at);
+      const connected = streamChange.state === "connected";
+      streamChange = null;
+      if (connected) markHealth("connected", "985monitor SSE connected");
+    }
+    if (beat) {
+      record985StreamState("heartbeat");
+      heartbeatAt = performance.now();
+    }
+  });
+}
+
+// A locked or full database must not end the connection, nor hold up reading more than once.
 function quietly(action) {
+  if (writeGate.blocked()) return;
   try {
-    action();
+    writeGate.run(action);
   } catch (error) {
     log("monitor985_state_write_failed", { error: String(error) });
   }
@@ -430,7 +470,7 @@ async function runDetectCatchup(reason) {
     const payload = await fetchJson(`/api/twitter-live-events?limit=${getBootstrapLimit()}`);
     log("monitor985_catchup", { reason, ...receive985Page(payload, intake, detector) });
     // Runs on its own: slow translation must not hold up the next catchup or a reconnect.
-    void runTranslationBackfill(reason);
+    if (!writeGate.blocked()) void runTranslationBackfill(reason);
   } catch (error) {
     detector.restFailed();
     log("monitor985_catchup_failed", { reason, error: String(error) });
@@ -451,10 +491,7 @@ async function runDetectedStream() {
       }),
       detector,
       parseBlock: parseSseBlock,
-      onState: (state) => quietly(() => {
-        record985StreamState(state);
-        if (state === "connected") markHealth("connected", "985monitor SSE connected");
-      }),
+      onState: recordStream,
       onMessage: (event, data) => {
         if (!SSE_EVENT_TYPES.has(event) || !data) return;
         let payload = {};
@@ -469,7 +506,7 @@ async function runDetectedStream() {
       },
     });
     if (stopRequested) return;
-    const next = next985Reconnect(attempt, result.readyMs, getReconnectMs());
+    const next = next985Reconnect(attempt, result, getReconnectMs());
     attempt = next.attempt;
     quietly(() => markHealth(result.error ? "error" : "closed",
       result.error ? `985monitor SSE failed: ${result.error}` : "985monitor SSE ended"));
@@ -550,7 +587,11 @@ async function main() {
     detection: Boolean(detector),
   });
 
-  if (detector) return runDetectedStream();
+  if (detector) {
+    // The followed authors are known from here on.
+    intake.start();
+    return runDetectedStream();
+  }
 
   while (!stopRequested) {
     try {
@@ -578,8 +619,7 @@ async function main() {
 function shutdown() {
   stopRequested = true;
   if (detector) {
-    // Posts not yet in the database are kept by ID for the next process.
-    intake.report();
+    intake.close();
     detector.disconnected();
     clearInterval(detectTimer);
   }

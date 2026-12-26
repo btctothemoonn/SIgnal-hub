@@ -213,26 +213,32 @@ test('after a long stop an urgent problem needs a fresh confirmation', () => {
 });
 
 test('PM #107: a 985 outage counts from its own start, is told once and recovers without a second wait', () => {
-  const outage = (since, extra = {}) => item('x-985', 'error', { state: 'disconnected', impactMs: 0, notifyOnce: true, ...extra });
+  const outage = (t, extra = {}) => item('x-985', 'error', { incidentId: 'a', openIncidents: 'a', impactMs: t * minute, ...extra });
+  const fine = ok('x-985', { incidentId: null, openIncidents: '' });
   // Down since minute 0, first seen as an error at minute 3, steady again (and ok) from minute 60.
-  const sent = run(t => [t < 3 ? item('x-985', 'unknown') : t < 60 ? outage(0, { impactMs: t * minute }) : ok('x-985', t < 70 ? { steadyMs: (t - 50) * minute } : undefined)], { to: 1600 }).sent;
-  assert.deepEqual(sent, ['alert x-985@10', 'ok x-985@61']);
-  assert.deepEqual(run(t => [outage(0, { impactMs: t * minute })], { to: 3 * 1440 }).sent, ['alert x-985@10'], 'no daily reminder');
+  assert.deepEqual(run(t => [t < 3 ? item('x-985', 'unknown') : t < 60 ? outage(t) : fine], { to: 1600 }).sent, ['alert x-985@10', 'ok x-985@60']);
+  assert.deepEqual(run(t => [outage(t)], { to: 3 * 1440 }).sent, ['alert x-985@10'], 'no daily reminder');
   // Brief outages never add up to an alert: the check itself reports how long this one lasted.
-  assert.deepEqual(run(t => [t < 9 ? outage(0, { impactMs: t * minute }) : item('x-985', 'warning', { impactMs: 8 * minute, notifyOnce: true })], { to: 200 }).sent, []);
+  assert.deepEqual(run(t => [t < 9 ? outage(t) : item('x-985', 'warning', { incidentId: 'a', openIncidents: 'a', impactMs: 8 * minute })], { to: 200 }).sent, []);
   // Watchdog restarted in the middle: same incident, no second alert.
-  const first = run(t => [outage(0, { impactMs: t * minute })], { to: 20 });
-  assert.deepEqual(run(t => [outage(0, { impactMs: t * minute })], { from: 40, to: 200, state: first.state }).sent, []);
+  const first = run(t => [outage(t)], { to: 20 });
+  assert.deepEqual(run(t => [outage(t)], { from: 40, to: 200, state: first.state }).sent, []);
+  // The next one, minutes later and never seen as normal, is a new alert; the first one's end is told as well.
+  assert.deepEqual(run(t => [t < 20 ? outage(t) : outage(t - 20, { incidentId: 'b', openIncidents: 'b' })], { to: 600 }).sent, ['alert x-985@10', 'ok x-985@20', 'alert x-985@30']);
+  // A storage failure that outlasts the outage shown in front of it has not ended.
+  assert.deepEqual(run(t => [t < 15 ? outage(t) : outage(t - 15, { incidentId: 'b', openIncidents: 'b,a' })], { to: 100 }).sent, ['alert x-985@10', 'alert x-985@25']);
 });
 
 test('PM #107: a muted item neither alerts nor ends an incident, the process stop is still urgent', () => {
-  const muted = t => item('x-985', 'error', { impactMs: t * minute, notifyOnce: true, pushMuted: true });
-  assert.deepEqual(run(t => [muted(t), item('service-signal-hub-monitor985')], { to: 60 }).sent, ['alert service-signal-hub-monitor985@2']);
+  const s = 'service-signal-hub-monitor985';
+  const outage = (t, extra = {}) => item('x-985', 'error', { incidentId: 'a', openIncidents: 'a', impactMs: t * minute, ...extra });
+  const muted = t => outage(t, { pushMuted: true, coveredBy: s });
+  assert.deepEqual(run(t => [muted(t), item(s)], { to: 60 }).sent, [`alert ${s}@2`]);
+  // The outage goes on after the process is back: ten more minutes, then it is told once.
+  assert.deepEqual(run(t => t <= 15 ? [muted(t), item(s)] : [outage(t), ok(s)], { to: 600 }).sent, [`alert ${s}@2`, 'alert x-985@25', `ok ${s}@26`]);
   // A process that crashes and restarts every other minute: neither item may keep the other quiet for good.
-  assert.deepEqual(run(t => t % 2 ? [muted(t), item('service-signal-hub-monitor985')]
-    : [item('x-985', 'error', { impactMs: t * minute, notifyOnce: true }), ok('service-signal-hub-monitor985')], { to: 60 }).sent, ['alert x-985@10']);
-  const sent = run(t => [t < 20 || t > 40 ? item('x-985', 'error', { impactMs: t * minute, notifyOnce: true }) : muted(t)], { to: 200 }).sent;
-  assert.deepEqual(sent, ['alert x-985@10']);
+  assert.deepEqual(run(t => t % 2 ? [muted(t), item(s)] : [outage(t), ok(s)], { to: 60 }).sent, ['alert x-985@10']);
+  assert.deepEqual(run(t => [t < 20 || t > 40 ? outage(t) : muted(t)], { to: 200 }).sent, ['alert x-985@10']);
 });
 
 test('PM #107: no working X source at all is urgent, an ordinary X problem is not', () => {
