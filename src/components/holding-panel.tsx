@@ -855,7 +855,7 @@ function FuturesPositionCards({
                     {peakTracking ? (
                       <div className="mt-1 text-[9px] font-semibold text-muted">
                         {peakTrackingSourceText(peakTracking.openedAtSource)}
-                        {peakTracking.status === "cached" ? " · 缓存" : ""}
+                        {peakTracking.trusted === false ? " · 历史不完整" : peakTracking.status === "cached" ? " · 缓存" : ""}
                         {` · ${formatTime(peakTracking.checkedAt)}`}
                       </div>
                     ) : null}

@@ -10,6 +10,7 @@ interface MonitorSnapshot {
   positions: Array<{
     key: string; symbol: string; side: "LONG" | "SHORT"; openedAt: string;
     markPrice: number; fundingRate: number | null; oiChangePct: number | null; metricsAt: string | null;
+    risk?: { liquidationPrice: number | null; liquidationRoomPct: number | null; liquidationProvided: boolean; issues: string[] } | null;
   }>;
   events: Array<{
     id: string; symbol: string | null; side: "LONG" | "SHORT" | null;
@@ -107,6 +108,12 @@ export function HoldingMonitorPanel() {
               <div className="min-w-0"><span className="text-muted">标记价 </span><span className="font-mono">{number(position.markPrice)}</span></div>
               <div className="min-w-0"><span className="text-muted">资金费率 </span><span className="font-mono">{number(position.fundingRate, 100)}{position.fundingRate !== null ? "%" : ""}</span></div>
               <div className="min-w-0"><span className="text-muted">15m OI </span><span className="font-mono">{number(position.oiChangePct)}{position.oiChangePct !== null ? "%" : ""}</span><div className="mt-1 text-muted">指标 {time(position.metricsAt)}</div></div>
+              {position.risk ? <div className="col-span-2 min-w-0 sm:col-span-4">
+                {position.risk.liquidationPrice !== null && position.risk.liquidationRoomPct !== null
+                  ? <span className={position.risk.liquidationRoomPct <= 5 ? "font-semibold text-danger" : "text-muted"}>{position.risk.liquidationRoomPct <= 0 ? "已触及参考强平价，成交待核实" : `距参考强平价 ${position.risk.liquidationRoomPct.toFixed(2)}%`}</span>
+                  : position.risk.liquidationProvided ? null : <span className="text-warning">交易所未提供强平价</span>}
+                {position.risk.issues.map((issue) => <span key={issue} className="ml-2 font-semibold text-danger">{issue}</span>)}
+              </div> : null}
             </li>
           ))}
         </ul>

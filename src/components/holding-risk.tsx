@@ -27,7 +27,11 @@ export type HoldingRiskData = {
   equities: Array<{ symbol: string; strong: boolean }>;
 };
 
-export type RiskRow = RiskPositionInput & { risk: PositionRisk };
+export type RiskRow = RiskPositionInput & {
+  risk: PositionRisk;
+  /** Why there is no usable trail line although one is expected. */
+  unavailable?: "peak" | "calc";
+};
 
 type RiskResponse = { success: boolean; risk?: HoldingRiskData; error?: string };
 // The worker recomputes beta hourly and retries a failed fetch after ten minutes.
@@ -74,12 +78,19 @@ export function riskEquity(snapshot: BinanceHoldingSnapshot) {
 export function buildRiskRows(positions: readonly BinanceFuturesPosition[], snapshot: BinanceHoldingSnapshot, risk: HoldingRiskData | null): RiskRow[] {
   const equity = riskEquity(snapshot);
   return positions.map(position => {
+    // A peak that restarted from the current price would show a line that looks normal but is far too wide.
+    const untrusted = position.peakTracking?.trusted === false;
     const input: RiskPositionInput = {
       symbol: position.symbol, side: position.side, amount: position.amount, markPrice: position.markPrice,
-      liquidationPrice: position.liquidationPrice, notional: position.notional, favorablePrice: position.peakTracking?.favorablePrice ?? null,
+      liquidationPrice: position.liquidationPrice, notional: position.notional, favorablePrice: untrusted ? null : position.peakTracking?.favorablePrice ?? null,
     };
     const trailPct = risk?.settings[`${position.symbol}:${position.side}`] ?? HOLDING_RISK_RULES.trailPct;
-    return { ...input, risk: positionRisk(input, trailPct, equity) };
+    try {
+      return { ...input, risk: positionRisk(input, trailPct, equity), ...(untrusted ? { unavailable: "peak" as const } : {}) };
+    } catch {
+      return { ...input, unavailable: "calc" as const, risk: { symbol: input.symbol, side: input.side, trailPct, trailPrice: null, trailRoomPct: null, breached: false,
+        liquidationPrice: null, liquidationRoomPct: null, liquidationFirst: false, stopKind: null, stopPrice: null, lossToStopUsdt: null, lossToStopPctEquity: null } };
+    }
   });
 }
 
@@ -140,7 +151,9 @@ export function PositionRiskLine({ row, risk, onSaveTrail }: { row: RiskRow; ris
     <div data-position-risk className="col-span-3 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded bg-background/55 px-2 py-1.5 text-[11px] lg:col-span-6">
       <span className="font-semibold text-muted">
         离场线{" "}
-        {r.trailPrice === null ? <span className="text-muted">计算中</span> : (
+        {row.unavailable ? (
+          <span data-trail-unavailable className="font-bold text-danger">暂不可用（{row.unavailable === "peak" ? "历史峰值未取到" : "计算失败"}）</span>
+        ) : r.trailPrice === null ? <span className="text-muted">计算中</span> : (
           <>
             <span className="font-mono font-bold text-foreground">{formatUsdtPrice(r.trailPrice)}</span>{" "}
             <span className={`ml-1 font-mono font-bold ${roomTone}`} data-trail-room>
@@ -155,6 +168,7 @@ export function PositionRiskLine({ row, risk, onSaveTrail }: { row: RiskRow; ris
           会先爆仓 · 强平 {formatUsdtPrice(r.liquidationPrice)}
         </span>
       ) : null}
+      {row.liquidationPrice > 0 ? null : <span data-liquidation-missing className="font-semibold text-warning">交易所未提供强平价</span>}
       {r.lossToStopUsdt !== null ? (
         <span className="font-semibold text-muted" data-loss-to-stop>
           打到{r.stopKind === "liquidation" ? "强平" : "离场线"}亏{" "}

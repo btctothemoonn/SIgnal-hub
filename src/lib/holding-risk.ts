@@ -42,6 +42,8 @@ export type RiskPositionInput = {
   notional: number;
   /** Best price since the position opened (highest for a long, lowest for a short), or null while unknown. */
   favorablePrice: number | null;
+  /** False when the price history could not be read, so `favorablePrice` may be worse than the real peak. */
+  peakTrusted?: boolean;
 };
 
 export type PositionRisk = {
@@ -288,9 +290,28 @@ export type HoldingRiskObservation = {
   body: string;
   occurredAt: string;
   important: boolean;
+  /** Numbers behind a trail-line alert, compared with the latest scan right before it is sent. */
+  trail?: { mark: number; line: number };
 };
 
-const price = (value: number) => (value >= 100 ? value.toFixed(2) : value >= 1 ? value.toFixed(4) : value.toPrecision(4));
+export const formatRiskPrice = (value: number) => (value >= 100 ? value.toFixed(2) : value >= 1 ? value.toFixed(4) : value.toPrecision(4));
+const price = formatRiskPrice;
+
+export type TrailTextInput = {
+  side: Side; breached: boolean; markPrice: number; trailPrice: number; trailPct: number; favorablePrice: number;
+  /** Liquidation price when it comes before the trail line. */
+  liquidationFirstPrice: number | null;
+  peakTrusted?: boolean;
+};
+
+export function trailText(p: TrailTextInput) {
+  const line = `离场线 ${price(p.trailPrice)}（${p.side === "LONG" ? "最高" : "最低"} ${price(p.favorablePrice)} 回撤 ${p.trailPct}%）`;
+  // The real peak can only be better than the known one, so the real line is at least this close.
+  const caveat = p.peakTrusted === false ? "历史峰值不完整，实际离场线可能更近。" : "";
+  if (p.breached) return `${line}，现价 ${price(p.markPrice)}。${caveat}`;
+  const liquidation = p.liquidationFirstPrice !== null ? `；强平价 ${price(p.liquidationFirstPrice)} 在离场线之前，会先爆仓` : "";
+  return `${line}，现价 ${price(p.markPrice)}，还差 ${((100 * Math.abs(p.markPrice - p.trailPrice)) / p.markPrice).toFixed(1)}%${liquidation}。${caveat}`;
+}
 const RUNNER_LABEL = { topping: "见顶迹象", exit: "庄撤退" } as const;
 
 /**
@@ -312,14 +333,15 @@ export function holdingRiskObservations(input: {
     const base = { symbol: p.symbol, side: p.side, occurredAt: input.observedAt };
     if (r.trailPrice !== null && r.trailRoomPct !== null && finitePositive(p.favorablePrice)) {
       const episode = `${p.symbol}:${p.side}:${p.favorablePrice}:${r.trailPct}`;
-      const line = `离场线 ${price(r.trailPrice)}（${p.side === "LONG" ? "最高" : "最低"} ${price(p.favorablePrice)} 回撤 ${r.trailPct}%）`;
-      const liquidation = r.liquidationFirst && r.liquidationPrice !== null ? `；强平价 ${price(r.liquidationPrice)} 在离场线之前，会先爆仓` : "";
+      const trail = { mark: p.markPrice, line: r.trailPrice };
+      const body = trailText({ side: p.side, breached: r.breached, markPrice: p.markPrice, trailPrice: r.trailPrice, trailPct: r.trailPct,
+        favorablePrice: p.favorablePrice, liquidationFirstPrice: r.liquidationFirst ? r.liquidationPrice : null, peakTrusted: p.peakTrusted });
       if (r.breached) {
         out.push({ ...base, id: `risk:trail-breach:${episode}`, kind: "trail_breach", priority: 0, important: true,
-          title: p.side === "LONG" ? "跌破离场线" : "升破离场线", body: `${line}，现价 ${price(p.markPrice)}。` });
+          title: p.side === "LONG" ? "跌破离场线" : "升破离场线", body, trail });
       } else if (r.trailRoomPct <= HOLDING_RISK_RULES.approachPct) {
         out.push({ ...base, id: `risk:trail-near:${episode}`, kind: "trail_near", priority: 0, important: true,
-          title: "接近离场线", body: `${line}，现价 ${price(p.markPrice)}，还差 ${((100 * Math.abs(p.markPrice - r.trailPrice)) / p.markPrice).toFixed(1)}%${liquidation}。` });
+          title: "接近离场线", body, trail });
       }
     }
     const coin = runnerBySymbol.get(p.symbol);

@@ -9,8 +9,9 @@ import { evaluateRestVolatilitySignal } from '../src/lib/market-alerts-core.ts';
 import { getMarketAlertsConfig } from '../src/lib/market-alerts-config.ts';
 import { getMarketAlertWorkerView } from '../src/lib/market-alerts-health.ts';
 import { holdingNewsSourceError } from '../src/lib/holding-news-health.ts';
-import { getCachedBinancePositionPeakTrackings } from '../src/lib/binance-position-drawdown.ts';
+import { getCachedBinancePositionPeakTrackings, isTrustedPeak } from '../src/lib/binance-position-drawdown.ts';
 import { HOLDING_RISK_RULES, buildHoldingRiskStats, holdingRiskObservations, positionRisk } from '../src/lib/holding-risk.ts';
+import { holdingRiskAlertsEnabled } from '../src/lib/holding-risk-alerts.ts';
 import { fetchHoldingRiskSeries, holdingBenchmarkOf, readHoldingSignalContext } from '../src/lib/holding-risk-sources.ts';
 import { loadWorkerEnv, installWorkerShutdown, waitFor, logWorker } from './market-alerts-worker-runtime.mjs';
 
@@ -24,6 +25,17 @@ let previousAccount=null;
 // Beta/correlation inputs change slowly: refresh hourly, or at once when the held symbols change; after a
 // failed kline fetch, retry in 10 minutes.
 const RISK_STATS_MS=3600000,RISK_STATS_RETRY_MS=600000;
+// PM #108: liquidation distance, lost risk data, position changes and repeated crossings (docs/holding-risk.md).
+const riskAlerts=holdingRiskAlertsEnabled();
+const PEAK_WAIT_MS=10000;
+let peakKeys=new Set();
+const peakKey=p=>`${p.symbol}:${p.side}`;
+// The refresh goes on in the background; a slow price history must not hold up the scan.
+async function refreshPeaks(holdings) {
+ let timer;
+ try {return await Promise.race([getCachedBinancePositionPeakTrackings(holdings,{force:true}),new Promise(done=>{timer=setTimeout(done,PEAK_WAIT_MS,null);})]);}
+ catch {return null;} finally {clearTimeout(timer);}
+}
 let riskStatsKey='';let riskStatsDueAt=0;
 const fingerprint=config=>createHash('sha256').update(config.apiKey+'|'+config.futuresBaseUrl+'|'+config.portfolioBaseUrl).digest('hex');
 try {
@@ -92,28 +104,42 @@ try {
    if(symbols.length && !getMarketAlertWorkerView(squeezeHealth,now).online) sourceError ??= '轧空扫描延迟或离线';
    const enriched=positions.map(p=>({...p,...readHoldingMetrics(premiumCache.find(v=>v.symbol===p.symbol)??null,metricCache.get(p.symbol)?.rows??[],now)}));
    // Trail lines (holding-risk.ts): best price since open from the shared peak tracking, per-position trail %.
-   let riskObservations=[];let riskContext=null;
-   try {
-    const trackings=symbols.length?await getCachedBinancePositionPeakTrackings(holdings).catch(()=>[]):[];
-    const settings=monitor.readRiskSettings();
-    const equity=holdings.summary.futuresMarginBalance;
-    const risky=positions.map(p=>{
-     const tracking=trackings.find(t=>t.symbol===p.symbol && t.side===p.side);
-     const input={...p,favorablePrice:tracking?.favorablePrice??null};
-     return {...input,risk:positionRisk(input,settings[`${p.symbol}:${p.side}`]??HOLDING_RISK_RULES.trailPct,equity)};
-    });
-    const context=readHoldingSignalContext();
-    riskObservations=holdingRiskObservations({positions:risky,runner:context.runner,equities:context.equities,observedAt:new Date(started).toISOString()});
-    riskContext=context;
-   } catch {logWorker('holding.monitor.risk_failed');}
+   const riskObservations=[];let riskContext=null;
+   const readings=new Map();let riskFailed=0;
+   let trackings=symbols.length?await getCachedBinancePositionPeakTrackings(holdings).catch(()=>[]):[];
+   const trackingOf=p=>trackings.find(t=>t.symbol===p.symbol && t.side===p.side);
+   // A position opened since the last refresh is not in the cached list: read its peak now, so one that is already in danger is reported at once.
+   if(positions.some(p=>!trackingOf(p) && !peakKeys.has(peakKey(p)))) trackings=(await refreshPeaks(holdings))??trackings;
+   peakKeys=new Set(positions.map(peakKey));
+   let settings=null;
+   try {settings=monitor.readRiskSettings();} catch {logWorker('holding.monitor.risk_settings_failed');}
+   try {riskContext=readHoldingSignalContext();} catch {logWorker('holding.monitor.risk_context_failed');}
+   const equity=holdings.summary.futuresMarginBalance;
+   const observedAt=new Date(started).toISOString();
+   // One position at a time: a calculation error must not silence the others.
+   for(const p of positions) {
+    const liquidationPrice=p.liquidationPrice;
+    try {
+     if(!settings) throw new Error('risk_settings_unavailable');
+     const tracking=trackingOf(p),peakTrusted=Boolean(tracking) && isTrustedPeak(tracking);
+     const input={...p,favorablePrice:tracking?.favorablePrice??null,peakTrusted};
+     const risk=positionRisk(input,settings[`${p.symbol}:${p.side}`]??HOLDING_RISK_RULES.trailPct,equity);
+     const observe=context=>holdingRiskObservations({positions:[{...input,risk}],runner:context?.runner??[],equities:context?.equities??[],observedAt});
+     // A malformed board row must not take the trail line down with it.
+     try {riskObservations.push(...observe(riskContext));} catch {logWorker('holding.monitor.risk_context_failed');riskObservations.push(...observe(null));}
+     readings.set(peakKey(p),{liquidationPrice,trailPct:risk.trailPct,trailPrice:risk.trailPrice,trailRoomPct:risk.trailRoomPct,favorablePrice:input.favorablePrice,peakTrusted});
+    } catch {riskFailed++;readings.set(peakKey(p),{failed:true,liquidationPrice});}
+   }
+   if(riskFailed) logWorker('holding.monitor.risk_failed',{positions:riskFailed});
    if(enriched.some(p=>p.fundingRate===null || p.oiChangePct===null)) sourceError ??= '部分行情数据暂不可用';
    if(account!==fingerprint(await getBinanceConfig())) throw new Error('account_changed');
    scanSignal.throwIfAborted();
-   if(!controller.signal.aborted) monitor.applyScan({account,observedAt:new Date(started).toISOString(),positions:enriched,observations:[...collectHoldingObservations(enriched,events,[...items.values()]),...riskObservations],nowMs:now,sourceError:priceScanFailed?'部分持仓价格扫描暂不可用':sourceError,sourceCritical:priceScanFailed});
+   if(!controller.signal.aborted) monitor.applyScan({account,observedAt:new Date(started).toISOString(),positions:enriched.map(p=>({...p,risk:readings.get(peakKey(p))})),riskAlerts,accountMode:holdings.accountMode,observations:[...collectHoldingObservations(enriched,events,[...items.values()]),...riskObservations],nowMs:now,sourceError:priceScanFailed?'部分持仓价格扫描暂不可用':sourceError,sourceCritical:priceScanFailed});
    logWorker('holding.monitor.cycle',{positions:positions.length,status:sourceError?'degraded':'live',
     sourceError,oiFetchErrors,oiMissing:enriched.filter(p=>p.oiChangePct===null).length,
     fundingMissing:enriched.filter(p=>p.fundingRate===null).length,priceScanFailed});
    // After the scan, so the kline fetches never delay an alert.
+   if(!controller.signal.aborted && positions.some(p=>{const t=trackingOf(p);return !t || !isTrustedPeak(t);})) await refreshPeaks(holdings);
    const riskKey=symbols.slice().sort().join(',');
    if(riskContext && symbols.length && (riskKey!==riskStatsKey || Date.now()>=riskStatsDueAt) && !controller.signal.aborted) {
     try {
@@ -127,7 +153,8 @@ try {
     } catch {logWorker('holding.monitor.risk_stats_failed');}
    }
   } catch {
-   monitor.fail('持仓读取失败，已保留上次持仓',Date.now());
+   // A locked database fails here too: keep running, the next scan catches up.
+   try {monitor.fail('持仓读取失败，已保留上次持仓',Date.now(),riskAlerts);} catch {logWorker('holding.monitor.state_write_failed');}
    logWorker('holding.monitor.failed');
    if(once) process.exitCode=1;
   }

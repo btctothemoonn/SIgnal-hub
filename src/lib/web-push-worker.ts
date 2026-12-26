@@ -10,8 +10,11 @@ import { getMarketSignalRules, legacyMarketPushAllowed, type MarketSignalsStore 
 import { readDailyBriefPushEvidence, readDailyBriefPushOutboxAfter, getDailyBriefPushBaseline } from './daily-investment-brief.ts';
 import type { openMarketAlertsStore } from './market-alerts-store.ts';
 import type { WebPushSender } from './web-push-sender.ts';
-import type { DeviceBaseline, PushSourceKind, WebPushStore } from './web-push-store.ts';
-export type PushSourceAdapter = { readAfter(sequence: number, limit: number): SequencedPushEvent[]; getBaseline(): { lastSequence: number }; revalidate(event: PushEvent, nowMs: number): boolean };
+import type { PushPreparation } from './holding-risk-alerts.ts';
+import { HOLDING_URGENT_BATCH, type DeviceBaseline, type PushSourceKind, type WebPushStore } from './web-push-store.ts';
+export type PushSourceAdapter = { readAfter(sequence: number, limit: number): SequencedPushEvent[]; getBaseline(): { lastSequence: number }; revalidate(event: PushEvent, nowMs: number): boolean;
+  /** Replaces revalidate() where an event can be updated or has to wait instead of only being dropped. */
+  prepare?(event: PushEvent, nowMs: number): PushPreparation };
 export function createMarketPushSource(
   store: ReturnType<typeof openMarketAlertsStore>,
   signals: Pick<MarketSignalsStore, "isCoinSymbol">,
@@ -57,7 +60,8 @@ export function createSignalsPushSource(store: MarketSignalsStore): PushSourceAd
   return { readAfter: store.readAfter, getBaseline: store.getBaseline, revalidate: (event, nowMs) => store.revalidate(event, nowMs) };
 }
 export function createHoldingPushSource(store: PushSourceAdapter): PushSourceAdapter {
-  return { readAfter: (sequence, limit) => store.readAfter(sequence, limit), getBaseline: () => store.getBaseline(), revalidate: (event, nowMs) => store.revalidate(event, nowMs) };
+  return { readAfter: (sequence, limit) => store.readAfter(sequence, limit), getBaseline: () => store.getBaseline(), revalidate: (event, nowMs) => store.revalidate(event, nowMs),
+    ...(store.prepare ? { prepare: (event: PushEvent, nowMs: number) => store.prepare!(event, nowMs) } : {}) };
 }
 export function capturePushBaseline(market: ReturnType<typeof openMarketAlertsStore>, news: PushSourceAdapter, nowMs: number, hynix?: PushSourceAdapter, signals?: PushSourceAdapter, holding?: PushSourceAdapter): DeviceBaseline {
   const baseline = market.getMarketPushBaseline();
@@ -73,7 +77,9 @@ export type PushCycleInput = {
   signal?: AbortSignal;
 };
 
-type DeliverySource = Pick<PushSourceAdapter, "readAfter" | "revalidate">;
+type DeliverySource = Pick<PushSourceAdapter, "readAfter" | "revalidate" | "prepare">;
+/** Wait between two looks at a holding whose latest state cannot be read. */
+const UNSETTLED_RETRY_MS = 10_000;
 
 export async function runPushSources(input: PushCycleInput, sources: Partial<Record<PushSourceKind, DeliverySource>>, skipNews = false) {
   const started = Date.now();
@@ -98,7 +104,7 @@ export async function runPushSources(input: PushCycleInput, sources: Partial<Rec
     }
   }
   const jobs = input.signal?.aborted ? [] : kinds.filter(kind => sources[kind]).flatMap(kind =>
-    input.pushStore.claimDeliveries({ kind, limit: kind === "market" || kind === "ops" ? 3 : 1,
+    input.pushStore.claimDeliveries({ kind, limit: kind === "market" || kind === "ops" ? 3 : kind === "holding" ? HOLDING_URGENT_BATCH : 1,
       leaseOwner: input.owner, leaseMs: 30000, nowMs: now() }));
   await Promise.all(jobs.map(async job => {
     const current = now();
@@ -107,12 +113,19 @@ export async function runPushSources(input: PushCycleInput, sources: Partial<Rec
     if (!adapter || kind === "test") return;
     if (input.signal?.aborted || !input.pushStore.isDeliveryActive({ ...job, nowMs: current })) return;
     const ttlSeconds = Math.floor((Date.parse(job.event.expiresAt) - current) / 1000);
-    if (ttlSeconds <= 0 || !adapter.revalidate(job.event, current)) {
-      if (input.pushStore.expireDelivery({ ...job, nowMs: current, reason: 'source_no_longer_qualified' })) result.expired++; return;
+    const prepared: PushPreparation = ttlSeconds <= 0 ? { action: 'expire', reason: 'event_expired' }
+      : adapter.prepare ? adapter.prepare(job.event, current)
+      : adapter.revalidate(job.event, current) ? { action: 'send', event: job.event } : { action: 'expire', reason: 'source_no_longer_qualified' };
+    if (prepared.action === 'retry' && current + UNSETTLED_RETRY_MS < Date.parse(job.event.expiresAt) - 1000) {
+      input.pushStore.retryDelivery({ ...job, nowMs: current, nextAttemptAt: current + UNSETTLED_RETRY_MS, errorCode: prepared.reason }); return;
     }
+    if (prepared.action !== 'send') {
+      if (input.pushStore.expireDelivery({ ...job, nowMs: current, reason: prepared.reason })) result.expired++; return;
+    }
+    const event = prepared.event;
     if (!input.pushStore.isDeliveryActive({ ...job, nowMs: now() })) return;
-    const remainingMs = Date.parse(job.event.expiresAt) - now();
-    const sent = await input.sender.send(job.subscription, job.event, { ttlSeconds, urgency: kind === 'news' ? 'normal' : 'high', timeoutMs: 10000, expiresAtMs: Date.now() + remainingMs, signal: input.signal });
+    const remainingMs = Date.parse(event.expiresAt) - now();
+    const sent = await input.sender.send(job.subscription, event, { ttlSeconds: Math.min(ttlSeconds, Math.floor((Date.parse(event.expiresAt) - current) / 1000)), urgency: kind === 'news' ? 'normal' : 'high', timeoutMs: 10000, expiresAtMs: Date.now() + remainingMs, signal: input.signal });
     const finished = now();
     if (sent.kind === 'accepted') {
       if (input.pushStore.finishDelivery({ ...job, nowMs: finished })) {

@@ -4,6 +4,16 @@ import type { PushCandleWindow } from "./market-push-freshness.ts";
 
 export type EnvLike = Record<string, string | undefined>;
 export type MarketPushStage = "confirmed" | "squeeze_acceleration";
+/** What a holding push is about, kept in our own queue only: prepare() removes it before the message leaves. */
+export type HoldingPushMeta = {
+  kind: "trail_breach" | "trail_near" | "liquidation" | "issue" | "gone" | "reduced" | "other";
+  /** When the condition was seen. */
+  at: number;
+  reason?: "calc" | "peak" | "liq";
+  mark?: number;
+  line?: number;
+  items: Array<{ key: string; epoch: string; tier?: number; episode?: string; room?: number }>;
+};
 export type PushEvent = {
   id: string;
   source: "market" | "news" | "hynix" | "signals" | "holding" | "ops" | "test";
@@ -18,6 +28,9 @@ export type PushEvent = {
   sourcePublishedAt: string | null;
   ruleVersion: string;
   evidence: string[];
+  /** Holding queue order, lowest first; absent means an ordinary message. */
+  urgency?: number;
+  holding?: HoldingPushMeta;
 };
 export type MarketPushObservation = {
   symbol: string;

@@ -63,6 +63,18 @@ try {
   assert.equal(lines[1].findAllByProps({ "data-liquidation-first": true }).length, 0, "through the line already: liquidation is no longer first");
   assert.match(text(lines[2]), /离场线 计算中/);
 
+  // Nothing that is missing may look normal.
+  const lost = buildRiskRows([
+    position({ peakTracking: { favorablePrice: 80, trusted: false } }), position({ liquidationPrice: 0 }),
+    position({ get liquidationPrice() { return 60; }, markPrice: { valueOf() { throw new Error("broken"); } } }),
+  ], snapshot(positions), risk);
+  await act(async () => renderer.update(React.createElement("div", null, ...lost.map((row, i) => React.createElement(PositionRiskLine, { key: i, row, risk, onSaveTrail: async () => {} })))));
+  const lostText = renderer.root.findAllByProps({ "data-position-risk": true }).map(text);
+  assert.match(lostText[0], /离场线 暂不可用（历史峰值未取到）/);
+  assert.match(lostText[1], /交易所未提供强平价/);
+  assert.match(lostText[2], /离场线 暂不可用（计算失败）/);
+  assert.doesNotMatch(lostText[0], /打到离场线亏|交易所未提供/);
+
   const tight = buildRiskRows([position({ liquidationPrice: 77 })], snapshot([]), risk)[0];
   await act(async () => renderer.update(React.createElement(PositionRiskLine, { row: tight, risk, onSaveTrail: async () => {} })));
   assert.match(text(renderer.root.findByProps({ "data-liquidation-first": true })), /会先爆仓 · 强平 \$77/);

@@ -339,4 +339,34 @@ try {
   rmSync(persistencePath, { force: true });
 }
 
+// A peak that fell back to the current price is marked, and the next refresh reads the full history again.
+{
+  const opened = Date.parse("2026-08-20T00:00:00.000Z");
+  const position = { symbol: "SOLUSDT", side: "LONG", amount: 1, entryPrice: 100, markPrice: 74, unrealizedPnl: -26, liquidationPrice: 60, leverage: 3, marginType: "cross", notional: 74 };
+  const requests = [];
+  let failing = true;
+  const run = (previous, now) => refreshBinancePositionPeakTrackings({
+    snapshot: { accountMode: "standard", futuresPositions: [position] }, previous, now,
+    client: {
+      async getUserTrades() { return [{ time: opened, side: "BUY", positionSide: "BOTH", qty: 1 }]; },
+      async getMarkPriceCandles(request) {
+        requests.push(request);
+        if (failing) throw new Error("market data unavailable");
+        return [{ openTime: request.startTime, closeTime: request.endTime, high: request.startTime === opened ? 100 : 75, low: 70 }];
+      },
+    },
+  });
+  const first = await run([], Date.parse("2026-08-23T09:00:00.000Z"));
+  assert.deepEqual([first[0].favorablePrice, first[0].trusted], [74, false]);
+  const second = await run(first, Date.parse("2026-08-23T09:01:00.000Z"));
+  assert.equal(second[0].trusted, false, "a repeated failure does not turn the fallback into a trusted peak");
+  failing = false; requests.length = 0;
+  const third = await run(second, Date.parse("2026-08-23T09:02:00.000Z"));
+  assert.equal(requests[0].startTime, opened, "the missing history is read from the opening time");
+  assert.deepEqual([third[0].favorablePrice, third[0].trusted], [100, true]);
+  failing = true;
+  const fourth = await run(third, Date.parse("2026-08-23T09:03:00.000Z"));
+  assert.deepEqual([fourth[0].favorablePrice, fourth[0].status, fourth[0].trusted], [100, "cached", true], "a known peak survives one failed refresh");
+}
+
 console.log("ok - Binance position peak drawdown calculations");

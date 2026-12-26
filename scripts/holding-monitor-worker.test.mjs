@@ -21,4 +21,8 @@ assert.match(worker,/settings\[`\$\{p\.symbol\}:\$\{p\.side\}`\]\?\?HOLDING_RISK
 assert.ok(worker.indexOf('fetchHoldingRiskSeries(client')>worker.indexOf('monitor.applyScan('),'kline fetches never delay an alert');
 assert.match(worker,/failed\.includes\(benchmarkOf\(symbol\)\)/,'missing benchmark closes keep the previous stats');
 assert.match(worker,/RISK_STATS_RETRY_MS/);
+// PM #108: errors are caught per position, the liquidation price does not depend on them, and a locked database cannot stop the loop.
+assert.match(worker,/catch \{riskFailed\+\+;readings\.set\(peakKey\(p\),\{failed:true,liquidationPrice\}\);\}/);
+assert.match(worker,/riskAlerts,accountMode:holdings\.accountMode/);
+assert.match(worker,/try \{monitor\.fail\([^)]*Date\.now\(\),riskAlerts\);\} catch/);
 console.log('ok - holding worker uses Holding credentials, rejects partial snapshots and deploys independently; risk joins the scan');

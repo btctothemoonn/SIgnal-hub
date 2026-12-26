@@ -36,6 +36,11 @@ export type BinancePositionPeakTracking = {
   drawdownPercent: number;
   checkedAt: string;
   status: "live" | "cached";
+  /**
+   * False when the history since the position opened could not be read, so `favorablePrice` rests on
+   * recent prices only. Absent in files written before 2026-12.
+   */
+  trusted?: boolean;
   error?: string;
 };
 
@@ -62,6 +67,7 @@ function isPositionPeakTracking(
     Number.isFinite(tracking.drawdownPercent) &&
     validTime(tracking.checkedAt) !== null &&
     (tracking.status === "live" || tracking.status === "cached") &&
+    (tracking.trusted === undefined || typeof tracking.trusted === "boolean") &&
     (tracking.error === undefined || typeof tracking.error === "string")
   );
 }
@@ -156,6 +162,11 @@ export function inferCurrentPositionOpenedAt({
   return null;
 }
 
+/** Older files do not say; their failed refreshes may have started from the current price. */
+export function isTrustedPeak(tracking: Pick<BinancePositionPeakTracking, "trusted" | "status">) {
+  return tracking.trusted ?? tracking.status === "live";
+}
+
 function peakDrawdownPercent({
   side,
   favorablePrice,
@@ -237,6 +248,13 @@ export function buildBinancePositionPeakTracking({
         ? Math.min(...positivePrices)
         : Math.max(...positivePrices);
 
+  // Without a known opening time the peak before the first sighting is unknown. A position opened a moment
+  // ago has no closed candle yet; its current price is the whole history.
+  const trusted =
+    openedAtSource !== "first-seen" &&
+    ((canReusePrevious && previous !== null && isTrustedPeak(previous)) ||
+      (status === "live" && (validCandles.length > 0 || now - openedAt < 2 * 60_000)));
+
   return {
     symbol: position.symbol,
     side: position.side,
@@ -250,6 +268,7 @@ export function buildBinancePositionPeakTracking({
     }),
     checkedAt: new Date(now).toISOString(),
     status,
+    trusted,
     ...(error ? { error } : {}),
   };
 }
@@ -381,7 +400,9 @@ export async function refreshBinancePositionPeakTrackings({
       const openedAt = Date.parse(preliminary.openedAt);
       const canContinuePrevious =
         previousTracking?.openedAt === preliminary.openedAt;
-      const previousCheckedAt = canContinuePrevious
+      // An untrusted peak must be rebuilt from the opening time, or the missing history is never read. Files
+      // from older releases cannot tell, so their positions are read in full once.
+      const previousCheckedAt = canContinuePrevious && previousTracking.trusted
         ? validTime(previousTracking.checkedAt)
         : null;
       const requests = buildPeakCandleRequests({

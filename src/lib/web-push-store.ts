@@ -13,8 +13,18 @@ export type DeviceBaseline = { sources: { market: number; news: number; hynix?: 
 export type ClaimedDelivery = { deliveryId: number; deviceId: string; epoch: number; leaseOwner: string; subscription: ValidatedPushSubscription; event: PushEvent; attempts: number };
 export type WorkerHealth = { status: 'disabled' | 'starting' | 'live' | 'error'; updatedAt: string; errorCode: string | null; counts: Record<string, number> };
 type LeaseInput = { deliveryId: number; leaseOwner: string; epoch: number; nowMs: number };
+type ClaimInput = { kind: PushSourceKind; limit: number; leaseOwner: string; leaseMs: number; nowMs: number };
 type DeviceRow = { device_id: string; key_hash: string; endpoint: string; subscription_json: string; enabled: number; epoch: number; baseline_json: string; enabled_at: number };
 type DeliveryRow = { id: number; device_id: string; epoch: number; event_json: string; attempts: number; subscription_json: string };
+/** Urgent holding alerts sent at once; an ordinary one still goes out alone. */
+export const HOLDING_URGENT_BATCH = 4;
+/** An ordinary holding message that waited this long is sent alongside urgent ones, so it cannot starve. */
+const HOLDING_ORDINARY_WAIT_MS = 60_000;
+const ORDINARY = 7;
+/** Lowest first. Trail lines queued by a release without `urgency` are recognised by their id. */
+function holdingUrgency(event: Pick<PushEvent, 'id' | 'urgency'>) {
+  return event.urgency ?? (event.id.includes(':risk:trail-breach:') ? 1 : event.id.includes(':risk:trail-near:') ? 4 : ORDINARY);
+}
 const stageRank = (stage: string) => stage === 'squeeze_acceleration' ? 2 : 1;
 const keyHash = (key: string) => createHash('sha256').update(key).digest('hex');
 
@@ -55,6 +65,22 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
       return true;
     });
   }
+  function lease(row: DeliveryRow, input: ClaimInput): ClaimedDelivery {
+    db.prepare("UPDATE push_deliveries SET state='sending',attempts=attempts+1,lease_owner=?,lease_until=? WHERE id=?").run(input.leaseOwner, input.nowMs + Math.min(30000, Math.max(1, input.leaseMs)), row.id);
+    return { deliveryId: row.id, deviceId: row.device_id, epoch: row.epoch, leaseOwner: input.leaseOwner, subscription: JSON.parse(row.subscription_json), event: JSON.parse(row.event_json), attempts: row.attempts + 1 };
+  }
+  /** Holding queue: liquidation and crossed lines before approaching ones before ordinary news, oldest first within a class. */
+  function claimHolding(input: ClaimInput, active: number): ClaimedDelivery[] {
+    // A row created "in the future" was queued before the clock was set back: it is due now.
+    const due = (db.prepare(`SELECT j.*,d.subscription_json FROM push_deliveries j JOIN push_devices d ON d.device_id=j.device_id AND d.epoch=j.epoch AND d.enabled=1 WHERE j.kind='holding' AND j.state IN ('pending','retry') AND (j.next_attempt_at<=? OR j.created_at>?) AND j.expires_at>? ORDER BY j.id`)
+      .all(input.nowMs, input.nowMs + 1000, input.nowMs) as Array<DeliveryRow & { created_at: number }>).map(row => ({ row, urgency: holdingUrgency(JSON.parse(row.event_json)) }));
+    const limit = Math.max(0, Math.min(input.limit, HOLDING_URGENT_BATCH) - active);
+    const urgent = due.filter(entry => entry.urgency < ORDINARY).sort((a, b) => a.urgency - b.urgency || a.row.id - b.row.id);
+    const ordinary = active ? undefined : due.find(entry => entry.urgency >= ORDINARY);
+    const picked = urgent.slice(0, limit);
+    if (ordinary && limit && (!picked.length || input.nowMs - ordinary.row.created_at >= HOLDING_ORDINARY_WAIT_MS)) picked.push(ordinary);
+    return picked.map(({ row }) => lease(row, input));
+  }
   return {
     enrollDevice(input: { subscription: ValidatedPushSubscription; device: { deviceId: string; deviceKey: string }; baseline: DeviceBaseline; nowMs: number }) {
       const { deviceId, deviceKey } = input.device;
@@ -87,14 +113,18 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
         const devices = db.prepare('SELECT * FROM push_devices WHERE enabled=1').all() as DeviceRow[];
         for (const { sequence, event: incoming } of [...events].sort((a, b) => a.sequence - b.sequence)) {
           if (!Number.isSafeInteger(sequence) || sequence <= latest || incoming.source !== source) throw new Error('invalid_source_batch');
-          const occurred = Date.parse(incoming.occurredAt), expires = Date.parse(incoming.expiresAt);
+          let occurred = Date.parse(incoming.occurredAt), expires = Date.parse(incoming.expiresAt);
+          // The clock was set back after the holding monitor wrote this: deliver it now instead of failing
+          // every cycle until the clock has caught up.
+          if (source === 'holding' && occurred > nowMs + 1000 && expires > occurred) { expires -= occurred - nowMs; occurred = nowMs; }
           if (!Number.isFinite(occurred) || !Number.isFinite(expires) || expires <= occurred || occurred > nowMs + 1000) throw new Error('invalid_event_time');
           latest = sequence;
           const probe = source === 'signals' && incoming.stage === 'altcoin_probe';
           // Consume obsolete probe rows without reserving a device stage. Older v3 outboxes also used
           // a case-only episode. The stable case + tag event ID leaves legacy rows and sent history intact.
           if (probe && (incoming.ruleVersion !== PROBE_ATTRIBUTION_VERSION || expires <= nowMs)) continue;
-          const event = probe && incoming.episodeId !== incoming.id ? { ...incoming, episodeId: incoming.id } : incoming;
+          const event = probe && incoming.episodeId !== incoming.id ? { ...incoming, episodeId: incoming.id }
+            : occurred !== Date.parse(incoming.occurredAt) ? { ...incoming, expiresAt: new Date(expires).toISOString() } : incoming;
           for (const device of devices) {
             const baseline = JSON.parse(device.baseline_json) as DeviceBaseline;
             const baselineSequence = source === "ops" ? 0 : baseline.sources[source] ?? 0;
@@ -118,17 +148,15 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
         return { cursor: latest, enqueued };
       });
     },
-    claimDeliveries(input: { kind: PushSourceKind; limit: number; leaseOwner: string; leaseMs: number; nowMs: number }): ClaimedDelivery[] {
+    claimDeliveries(input: ClaimInput): ClaimedDelivery[] {
       return transaction(() => {
         db.prepare("UPDATE push_deliveries SET state='expired',error_code='event_expired',lease_owner=NULL,lease_until=NULL WHERE state IN ('pending','retry','sending') AND expires_at<=?").run(input.nowMs);
-        db.prepare("UPDATE push_deliveries SET state='retry',lease_owner=NULL,lease_until=NULL WHERE state='sending' AND lease_until<=?").run(input.nowMs);
+        db.prepare("UPDATE push_deliveries SET state='retry',lease_owner=NULL,lease_until=NULL WHERE state='sending' AND (lease_until<=? OR lease_until>?)").run(input.nowMs, input.nowMs + 60000);
         const active = Number((db.prepare("SELECT COUNT(*) AS n FROM push_deliveries WHERE kind=? AND state='sending' AND lease_until>?").get(input.kind, input.nowMs) as { n: number }).n);
+        if (input.kind === 'holding') return claimHolding(input, active);
         const available = Math.max(0, Math.min(input.limit, (input.kind === 'market' || input.kind === 'ops' ? 3 : 1) - active));
         const rows = db.prepare(`SELECT j.*,d.subscription_json FROM push_deliveries j JOIN push_devices d ON d.device_id=j.device_id AND d.epoch=j.epoch AND d.enabled=1 WHERE j.kind=? AND j.state IN ('pending','retry') AND j.next_attempt_at<=? AND j.expires_at>? ORDER BY j.id LIMIT ?`).all(input.kind, input.nowMs, input.nowMs, available) as DeliveryRow[];
-        return rows.map(row => {
-          db.prepare("UPDATE push_deliveries SET state='sending',attempts=attempts+1,lease_owner=?,lease_until=? WHERE id=?").run(input.leaseOwner, input.nowMs + Math.min(30000, Math.max(1, input.leaseMs)), row.id);
-          return { deliveryId: row.id, deviceId: row.device_id, epoch: row.epoch, leaseOwner: input.leaseOwner, subscription: JSON.parse(row.subscription_json), event: JSON.parse(row.event_json), attempts: row.attempts + 1 };
-        });
+        return rows.map(row => lease(row, input));
       });
     },
     isDeliveryActive(input: LeaseInput & { deviceId: string }) { return readDevice(input.deviceId)?.epoch === input.epoch && leaseActive(input); },
