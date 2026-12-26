@@ -216,7 +216,10 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
 
     const urgency = watchdogUrgency(item);
     const detail = urgency.detail ?? item.detail;
-    const level: Level = urgency.urgent ? 3 : status === "error" ? 2 : 1;
+    // impactMs: the check measured how long the outage has really lasted, also before the first sample and while it looks
+    // better for a moment. Only that decides then.
+    const impact = metaMs(item, "impactMs");
+    const level: Level = urgency.urgent ? 3 : status === "error" || impact !== null ? 2 : 1;
     // A failure right after a short ok belongs to the reported incident, but its duration starts over.
     const continued = previous && !previous.okSince ? previous : undefined;
     const since = continued?.since ?? nowMs;
@@ -228,10 +231,8 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     const sameFailure = continued && continued.seenKey === urgency.key ? continued : undefined;
     const urgentRounds = urgency.urgent ? (gap ? 0 : sameFailure?.urgentRounds ?? 0) + 1 : 0;
     const urgentSince = urgency.urgent ? sameFailure?.urgentSince ?? nowMs : null;
-    // impactMs: the check measured how long the outage has really lasted, also before the first sample. Only that counts then.
-    const impact = metaMs(item, "impactMs");
-    const errorLasted = rounds >= CONFIRM_ROUNDS && errorSince !== null &&
-      (impact ?? nowMs - errorSince) >= Math.max(ERROR_MS, refreshMs(item));
+    const errorLasted = rounds >= CONFIRM_ROUNDS && (impact !== null ? impact >= ERROR_MS
+      : errorSince !== null && nowMs - errorSince >= Math.max(ERROR_MS, refreshMs(item)));
     const warningLasted = impact === null && rounds >= CONFIRM_ROUNDS && nowMs - since >= Math.max(WARNING_MS, refreshMs(item));
     const ready = level === 3 ? urgentRounds >= CONFIRM_ROUNDS : errorLasted || warningLasted;
     // A worse problem than the reported one must itself have lasted, not just the milder one before it.

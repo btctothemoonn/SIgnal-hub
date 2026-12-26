@@ -135,6 +135,22 @@ test('no bytes on an open connection', () => {
   assert.equal(r.view().verdict.downMs, 11 * MIN, 'counted from the last byte');
 });
 
+test('985 accepts every connection, says ready and then sends nothing', () => {
+  const r = steady();
+  const labels = new Set(), active = new Set();
+  // Ready, three minutes without a byte, given up, connected again 20 s later.
+  r.run(120, { beats: () => false, each: step => {
+    if (step % 10 === 9) { r.drop(); r.drop(); } else if (step % 10 === 0 && !r.up) r.ready();
+    if (step > 9) { labels.add(r.state()); active.add(r.view().verdict.active); }
+  } });
+  assert.deepEqual([...active], [true]);
+  assert.deepEqual([...labels].sort(), ['no_data', 'recovering:no_data']);
+  assert.equal(r.sent.length, 1, `reported once although it mostly looks reconnected: ${r.sent}`);
+  // Later attempts fail outright: then it is a disconnect, still the same incident.
+  r.drop(); r.run(1); r.drop(); r.drop(); r.run(30);
+  assert.equal(r.state(), 'disconnected'); assert.equal(r.sent.length, 1);
+});
+
 test('process killed without a goodbye: visible from outside, one incident across the restart', () => {
   const r = steady();
   r.run(6, { alive: false, muted: '采集进程未运行' });

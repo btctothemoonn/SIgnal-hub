@@ -33,6 +33,8 @@ export type X985Stream = {
   lastByteAt: number | null;
   connectedSinceAt: number | null;
   downFromAt: number | null;
+  /** Set when the connection was given up for silence: failed attempts since. It stays "no data" until a new one fails too. */
+  silentTries: number | null;
   /** Finished down periods, only as far back as WINDOW_MS. */
   downs: [number, number][];
   incident: Incident | null;
@@ -83,7 +85,7 @@ function readStream(value: unknown): X985Stream | null {
   const incident = object(raw.incident);
   const last = object(raw.lastIncident);
   return {
-    at, lastByteAt: time(raw.lastByteAt), connectedSinceAt: time(raw.connectedSinceAt), downFromAt: time(raw.downFromAt),
+    at, lastByteAt: time(raw.lastByteAt), connectedSinceAt: time(raw.connectedSinceAt), downFromAt: time(raw.downFromAt), silentTries: time(raw.silentTries),
     downs: (Array.isArray(raw.downs) ? raw.downs : []).filter((d): d is [number, number] =>
       Array.isArray(d) && time(d[0]) !== null && time(d[1]) !== null && d[1] >= d[0]).slice(-MAX_SEGMENTS),
     incident: time(incident.sinceAt) === null ? null : { sinceAt: Number(incident.sinceAt),
@@ -141,7 +143,7 @@ function openDown(s: X985Stream, nowMs: number): [number, number] | null {
 type StreamVerdict = { incident: Incident | null; recovering: boolean; reason: string | null };
 export function judge985Stream(stream: X985Stream, nowMs: number): StreamVerdict {
   const open = openDown(stream, nowMs);
-  const kind = stream.connectedSinceAt === null ? "disconnected" as const : "no_data" as const;
+  const kind = stream.connectedSinceAt === null && !(stream.silentTries !== null && stream.silentTries < 2) ? "disconnected" as const : "no_data" as const;
   const reason = open ? nowMs - stream.at >= X_985_SILENT_MS ? "worker_silent" : kind === "no_data" ? "no_bytes" : "not_connected" : null;
   const openMs = open ? open[1] - open[0] : 0;
   if (stream.incident) {
@@ -225,7 +227,7 @@ export function create985Detector(db: DatabaseSync, { now = Date.now, mono = () 
     // First run, or an older version ran in between: continue from what that version recorded.
     const since = Math.min(boot, legacy.unavailableSince ?? legacy.activity ?? boot);
     stream = { at: boot, lastByteAt: legacy.activity === null ? null : Math.min(boot, legacy.activity), connectedSinceAt: null,
-      downFromAt: since, downs: [], incident: null, lastIncident: null };
+      downFromAt: since, silentTries: null, downs: [], incident: null, lastIncident: null };
   } else stream = record.stream;
   record.stream = stream;
 
@@ -275,7 +277,8 @@ export function create985Detector(db: DatabaseSync, { now = Date.now, mono = () 
       // The last byte is the last proof that the stream worked, also when the process was killed.
       stream.downFromAt = Math.max(stream.connectedSinceAt, stream.lastByteAt ?? stream.connectedSinceAt);
       stream.connectedSinceAt = null;
-    }
+      stream.silentTries = lastByteMono !== null && mono() - lastByteMono >= X_985_SILENT_MS - 1_000 ? 0 : null;
+    } else if (stream.silentTries !== null) stream.silentTries += 1;
     stream.downFromAt ??= at;
     evaluate(at); saveStream(at);
   }
@@ -283,7 +286,7 @@ export function create985Detector(db: DatabaseSync, { now = Date.now, mono = () 
     const at = now(); normalize(at);
     evaluate(at);
     if (stream.connectedSinceAt === null) endDown(stream.downFromAt ?? at, at);
-    stream.downFromAt = null; stream.connectedSinceAt = at; stream.lastByteAt = at; lastByteMono = mono();
+    stream.downFromAt = null; stream.silentTries = null; stream.connectedSinceAt = at; stream.lastByteAt = at; lastByteMono = mono();
     saveStream(at);
   }
   function bytes() {
@@ -417,7 +420,7 @@ export function summarize985(record: X985Record, verdict: X985Verdict, nowMs: nu
   let mute = mutedBy !== null;
   if (verdict.active) {
     status = verdict.recovering ? "warning" : "error";
-    detail = verdict.recovering ? `已重连，稳定满 10 分钟才算恢复 · ${down} 分钟前开始${verdict.state === "no_data" ? "无数据" : "断开"}`
+    detail = verdict.recovering ? `${down} 分钟前开始${verdict.state === "no_data" ? "没有数据" : "断开"}，已重连，稳定满 10 分钟才算恢复`
       : verdict.state === "no_data" ? `连着但 ${down} 分钟没有数据 · ${verdict.reason === "worker_silent" ? "采集进程也没有上报" : restNote}`
       : `已断开 ${down} 分钟 · ${verdict.reason === "worker_silent" ? "采集进程也没有上报" : restNote}`;
     // Counted from the outage, not from when the watchdog first looked; reported once, without daily reminders.
