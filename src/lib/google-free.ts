@@ -40,6 +40,12 @@ const MIN_PAUSE_MS = 60_000;
 // 3.1 Flash-Lite serves news coin identification and translations. Translations
 // leave this many daily calls (pro-rated over the rest of the Pacific day) to news.
 export const DEFAULT_NEWS_RESERVE = 60;
+// The homepage summary may switch to 3.1 Flash-Lite when its own model is unavailable:
+// at most this many calls per Pacific day, inside the same news reserve as translations.
+export const DEFAULT_SUMMARY_BACKUP_DAILY = 40;
+// A summary prompt is hundreds of times longer than a headline. Leave this many tokens
+// per minute of the shared model to news and translations.
+const SUMMARY_BACKUP_TPM_HEADROOM = 40_000;
 // The pro-rated share never drops below this many calls before midnight.
 const NEWS_RESERVE_FLOOR = 5;
 // No caller queues longer than one token window.
@@ -54,6 +60,9 @@ export function pauseCapMs(env: Env) {
 }
 export function newsReserve(env: Env) {
   return nonNegativeInt(env.GOOGLE_AI_NEWS_RESERVE, DEFAULT_NEWS_RESERVE);
+}
+export function summaryBackupDaily(env: Env) {
+  return nonNegativeInt(env.GOOGLE_AI_SUMMARY_BACKUP_DAILY, DEFAULT_SUMMARY_BACKUP_DAILY);
 }
 
 const pacific = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles" });
@@ -74,7 +83,7 @@ export function nextPacificMidnight(now = Date.now()) {
 }
 
 export type GoogleCapacityReason =
-  "paused" | "daily" | "reserved" | "busy" | "too_large" | "unknown_model";
+  "paused" | "daily" | "reserved" | "backup_limit" | "busy" | "too_large" | "unknown_model";
 
 export class GoogleCapacityError extends Error {
   readonly retryAfterMs: number;
@@ -109,10 +118,12 @@ function transaction<T>(env: Env, fn: (db: DatabaseSync) => T) {
   const db = new DatabaseSync(path);
   try {
     // Columns of `budget` stay fixed so older and newer releases can share the file.
+    // Older releases ignore `summary_backup`.
     db.exec(`PRAGMA busy_timeout=1500;
       CREATE TABLE IF NOT EXISTS budget(model TEXT PRIMARY KEY, day TEXT, calls INTEGER, blocked INTEGER);
       CREATE TABLE IF NOT EXISTS recent(model TEXT, at INTEGER, tokens INTEGER, PRIMARY KEY(model,at));
       CREATE TABLE IF NOT EXISTS strikes(model TEXT PRIMARY KEY, failures INTEGER);
+      CREATE TABLE IF NOT EXISTS summary_backup(day TEXT PRIMARY KEY, calls INTEGER);
       BEGIN IMMEDIATE`);
     try {
       const result = fn(db);
@@ -127,36 +138,59 @@ function transaction<T>(env: Env, fn: (db: DatabaseSync) => T) {
   }
 }
 
-type Purpose = "default" | "translation";
+type Purpose = "default" | "translation" | "summary_backup";
+
+/** Throws when the model may not be called at all right now; per-minute limits are separate. */
+function assertDailyCapacity(db: DatabaseSync, env: Env, model: string, now: number, purpose: Purpose) {
+  const day = pacific.format(now);
+  db.prepare(`INSERT INTO budget VALUES(?,?,0,0) ON CONFLICT(model) DO UPDATE
+    SET day=excluded.day, calls=0 WHERE day<>excluded.day`).run(model, day);
+  const row = db.prepare("SELECT calls,blocked FROM budget WHERE model=?").get(model)!;
+  if (Number(row.blocked) > now) throw new GoogleCapacityError(Number(row.blocked) - now, "paused", now);
+  const midnight = nextPacificMidnight(now);
+  const daily = limits.get(model)!.daily;
+  if (Number(row.calls) >= daily) throw new GoogleCapacityError(midnight - now, "daily", now);
+  if (purpose !== "default" && model === GOOGLE_MODELS.news) {
+    // Keep the news share for the rest of today. It shrinks with the time left (but
+    // keeps a small floor) so translations can still use whatever news did not need.
+    const reserve = newsReserve(env);
+    const held = Math.min(reserve, Math.max(NEWS_RESERVE_FLOOR,
+      Math.ceil(reserve * Math.min(1, (midnight - now) / 86_400_000))));
+    if (Number(row.calls) >= daily - held) throw new GoogleCapacityError(midnight - now, "reserved", now);
+  }
+  if (purpose === "summary_backup") {
+    const used = Number(db.prepare("SELECT calls FROM summary_backup WHERE day=?").get(day)?.calls ?? 0);
+    if (used >= summaryBackupDaily(env)) throw new GoogleCapacityError(midnight - now, "backup_limit", now);
+  }
+}
+
+/** Why the summary may not use its backup model right now, or null. Reserves nothing. */
+export function summaryBackupUnavailable(env: Env, now = Date.now()): GoogleCapacityReason | "disabled" | null {
+  if (summaryBackupDaily(env) === 0) return "disabled";
+  try {
+    transaction(env, db => assertDailyCapacity(db, env, GOOGLE_MODELS.news, now, "summary_backup"));
+    return null;
+  } catch (error) {
+    // A locked budget file must not stop the main model.
+    return error instanceof GoogleCapacityError ? error.reason : "busy";
+  }
+}
 
 function reserveSlot(env: Env, model: string, tokens: number, now: number, purpose: Purpose) {
   const limit = limits.get(model);
   if (!limit) throw new GoogleCapacityError(60_000, "unknown_model", now);
+  const tpm = limit.tpm - (purpose === "summary_backup" ? SUMMARY_BACKUP_TPM_HEADROOM : 0);
   // Only a request that can never fit in one minute is refused outright.
-  if (tokens > limit.tpm) throw new GoogleCapacityError(60_000, "too_large", now);
+  if (tokens > tpm) throw new GoogleCapacityError(60_000, "too_large", now);
   return transaction(env, db => {
-    const day = pacific.format(now);
-    db.prepare(`INSERT INTO budget VALUES(?,?,0,0) ON CONFLICT(model) DO UPDATE
-      SET day=excluded.day, calls=0 WHERE day<>excluded.day`).run(model, day);
-    const row = db.prepare("SELECT calls,blocked FROM budget WHERE model=?").get(model)!;
-    if (Number(row.blocked) > now) throw new GoogleCapacityError(Number(row.blocked) - now, "paused", now);
-    const midnight = nextPacificMidnight(now);
-    if (Number(row.calls) >= limit.daily) throw new GoogleCapacityError(midnight - now, "daily", now);
-    if (purpose === "translation" && model === GOOGLE_MODELS.news) {
-      // Keep the news share for the rest of today. It shrinks with the time left (but
-      // keeps a small floor) so translations can still use whatever news did not need.
-      const reserve = newsReserve(env);
-      const held = Math.min(reserve, Math.max(NEWS_RESERVE_FLOOR,
-        Math.ceil(reserve * Math.min(1, (midnight - now) / 86_400_000))));
-      if (Number(row.calls) >= limit.daily - held) throw new GoogleCapacityError(midnight - now, "reserved", now);
-    }
+    assertDailyCapacity(db, env, model, now, purpose);
     db.prepare("DELETE FROM recent WHERE at<=?").run(now - 60_000);
     const recent = db.prepare("SELECT at,tokens FROM recent WHERE model=? ORDER BY at").all(model);
     const rpmWait = recent.length ? Number(recent.at(-1)!.at) + 60_000 / limit.rpm - now : 0;
     let tpmWait = 0;
     let total = recent.reduce((n, r) => n + Number(r.tokens), tokens);
     for (const item of recent) {
-      if (total <= limit.tpm) break;
+      if (total <= tpm) break;
       tpmWait = Math.max(tpmWait, Number(item.at) + 60_000 - now);
       total -= Number(item.tokens);
     }
@@ -164,6 +198,11 @@ function reserveSlot(env: Env, model: string, tokens: number, now: number, purpo
     if (wait > 0) return wait;
     db.prepare("INSERT INTO recent VALUES(?,?,?)").run(model, now, tokens);
     db.prepare("UPDATE budget SET calls=calls+1 WHERE model=?").run(model);
+    if (purpose === "summary_backup") {
+      const day = pacific.format(now);
+      db.prepare("DELETE FROM summary_backup WHERE day<>?").run(day);
+      db.prepare("INSERT INTO summary_backup VALUES(?,1) ON CONFLICT(day) DO UPDATE SET calls=calls+1").run(day);
+    }
     return 0;
   });
 }
@@ -195,6 +234,10 @@ function pause(env: Env, model: string, reason: PauseReason, retryAfterMs: numbe
     until: new Date(until).toISOString(), pausedMs: until - now, ...(failures ? { failures } : {}) }));
 }
 
+export function isDailyQuotaDetail(detail: string) {
+  return /perday|per.day|requests_per_day|\bRPD\b/i.test(detail);
+}
+
 function clearStrikes(env: Env, model: string) {
   transaction(env, db => db.prepare("DELETE FROM strikes WHERE model=?").run(model));
 }
@@ -205,6 +248,10 @@ export async function chatFetch(env: Env, baseUrl: string, init: RequestInit & {
   const url = baseUrl + "/chat/completions";
   if (!freeRouting(env, baseUrl)) return send(url, init);
   const { model } = JSON.parse(init.body) as { model: string };
+  // The summary borrows the news model: apart from a used-up daily quota, its long
+  // requests say nothing about short news and translation calls, so they neither pause
+  // that model nor touch its failure count.
+  const backup = options.purpose === "summary_backup";
   // Reserve an estimate, then replace it with Google's measured input.
   const tokens = estimateTokens(init.body);
   // One total queue budget across every round. Callers pass a limit well below
@@ -235,19 +282,19 @@ export async function chatFetch(env: Env, baseUrl: string, init: RequestInit & {
     response = await send(url, init);
   } catch (error) {
     const name = error instanceof Error ? error.name : "";
-    pause(env, model, name === "TimeoutError" || name === "AbortError" ? "timeout" : "network", 0);
+    if (!backup) pause(env, model, name === "TimeoutError" || name === "AbortError" ? "timeout" : "network", 0);
     throw error;
   }
   if (response.status === 429 || response.status >= 500 || response.status === 404) {
     const retry = response.headers.get("retry-after") ?? "";
     const delay = /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
     const detail = response.status === 429 ? await response.clone().text().catch(() => "") : "";
-    const daily = /perday|per.day|requests_per_day|\bRPD\b/i.test(detail);
-    pause(env, model, daily ? "daily_quota" : response.status === 429 ? "rate_limit" :
+    const daily = isDailyQuotaDetail(detail);
+    if (daily || !backup) pause(env, model, daily ? "daily_quota" : response.status === 429 ? "rate_limit" :
       response.status === 404 ? "not_found" : "upstream", delay > 0 ? delay : 0,
     daily ? pacific.format(at) : undefined);
   } else if (response.ok) {
-    clearStrikes(env, model);
+    if (!backup) clearStrikes(env, model);
     const payload = await response.clone().json().catch(() => null);
     const actual = payload?.usage?.prompt_tokens;
     if (Number.isSafeInteger(actual) && actual > 0) {

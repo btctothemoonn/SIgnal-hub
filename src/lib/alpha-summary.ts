@@ -1,4 +1,7 @@
-import { chatFetch, freeRouting, GOOGLE_MODELS } from "./google-free.ts";
+import { chatFetch, freeRouting, GOOGLE_MODELS, GoogleCapacityError, summaryBackupUnavailable } from "./google-free.ts";
+import {
+  canUseSummaryBackup, googleHttpFailure, summaryFailureDetail, summaryFailureReason, summaryFailureText, tagSummaryFailure,
+} from "./summary-failure.ts";
 import { GEMINI_BASE_URL, OPENAI_BASE_URL } from "./dedicated-ai.ts";
 import { mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -586,6 +589,10 @@ function nonNegativeInt(raw: string | undefined, fallback: number) {
 }
 
 const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 5_000;
+// Share of the generation deadline the main free model may use while a backup is
+// available. The slowest successful summary in a week took 20 s, after at most 65 s of queueing.
+const PRIMARY_DEADLINE_SHARE = 0.6;
+const BACKUP_QUEUE_MS = 30_000;
 // Skip the retry when too little of the generation deadline is left for a full answer.
 const MIN_TRANSIENT_RETRY_WINDOW_MS = 30_000;
 
@@ -761,6 +768,18 @@ export function getSummarySamplingOptions(provider: AiProviderConfig, env: EnvLi
   if (!isOpenAiReasoningModel(provider)) return { temperature: 0.2 };
   const effort = env.ALPHA_SUMMARY_REASONING_EFFORT?.trim();
   return effort ? { reasoning_effort: effort } : {};
+}
+
+/** The other free Google model, for when the main one is unavailable. Homepage summaries only. */
+function getSummaryBackupProvider(env: EnvLike): AiProviderConfig | null {
+  const primary = getAlphaSummaryRequestProviders(env)[0];
+  return primary && freeRouting(env, primary.baseUrl) && primary.model !== GOOGLE_MODELS.news
+    ? { ...primary, model: GOOGLE_MODELS.news } : null;
+}
+
+/** A summary written by the backup model is as good as one by the main model until it is due. */
+function isCurrentSummaryModel(cachedModel: string, model: string, env: EnvLike) {
+  return cachedModel === model || cachedModel === getSummaryBackupProvider(env)?.model;
 }
 
 function getPreferredAlphaSummaryProvider(env: EnvLike = process.env) {
@@ -1042,7 +1061,7 @@ function readCachedSummary(
       stocks: Number(sourceCounts?.stocks || 0),
     },
     summary,
-    error: nullableString(row.error),
+    error: row.error ? summaryFailureText(stringValue(row.error)) : null,
   };
 }
 
@@ -1211,26 +1230,33 @@ export function parseAlphaSummaryContent(content: string): AlphaSummaryContent {
 export async function requestAiSummary({
   prompt,
   env,
+  scope,
   validateSummary,
 }: {
   prompt: string;
   env: EnvLike;
+  /** Only for the log. */
+  scope?: AlphaSummaryScope;
   validateSummary?: (summary: AlphaSummaryContent) => AlphaSummaryContent;
 }): Promise<{ summary: AlphaSummaryContent; provider: AiProviderConfig }> {
   // JSON repair and provider fallback share one deadline for this generation.
   const timeoutMs = positiveInt(env.AI_SUMMARY_TIMEOUT_MS, DEFAULT_AI_SUMMARY_TIMEOUT_MS);
-  const deadlineAt = Date.now() + timeoutMs;
+  const startedAt = Date.now();
   const transientRetryDelayMs = nonNegativeInt(
     env.AI_SUMMARY_TRANSIENT_RETRY_DELAY_MS,
     DEFAULT_TRANSIENT_RETRY_DELAY_MS,
   );
-  const timeoutError = (provider: AiProviderConfig) => {
-    const error = new Error(`AI 总结生成超时（模型：${provider.model}，本次生成等待上限 ${timeoutMs / 1000} 秒）。模型服务未及时返回完整结果，请稍后重试。`);
+  const timeoutError = (provider: AiProviderConfig, limitMs: number) => {
+    const error = new Error(`AI 总结生成超时（模型：${provider.model}，本次生成等待上限 ${limitMs / 1000} 秒）。模型服务未及时返回完整结果，请稍后重试。`);
     error.name = "TimeoutError";
     return error;
   };
-  const result = await runWithAiProviderFallback({
-    providers: getAlphaSummaryRequestProviders(env),
+  const run = (providers: AiProviderConfig[], limitMs: number, isBackup = false) => {
+  const deadlineAt = startedAt + limitMs;
+  return runWithAiProviderFallback({
+    providers,
+    // A backup failure is reported below and must not block the model for other callers.
+    ...(isBackup ? { shouldFallback: () => false } : {}),
     cooldownMs: freeRouting(env, env.ALPHA_SUMMARY_BASE_URL?.trim().replace(/\/+$/, "") ?? "")
       ? 60_000 : positiveInt(env.AI_SUMMARY_PROVIDER_COOLDOWN_MS, 6 * 60 * 60 * 1000),
     request: async (provider) => {
@@ -1244,7 +1270,7 @@ export async function requestAiSummary({
       let transientRetryUsed = false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
       const remainingMs = deadlineAt - Date.now();
-      if (remainingMs <= 0) throw timeoutError(provider);
+      if (remainingMs <= 0) throw timeoutError(provider, limitMs);
       const requestSignal = AbortSignal.timeout(remainingMs);
       let response: Response;
       let payload: Record<string, unknown>;
@@ -1271,19 +1297,25 @@ export async function requestAiSummary({
               : { response_format: { type: "json_object" } }),
           }),
           signal: requestSignal,
-        }, fetch, 65_000);
+        }, fetch, isBackup ? BACKUP_QUEUE_MS : 65_000, isBackup ? { purpose: "summary_backup" } : {});
         payload = (await response.json().catch((error: unknown) => {
           // A partial response that timed out is not malformed model output.
           if (requestSignal.aborted || (error instanceof Error && error.name === "TimeoutError")) throw error;
+          // Neither is an answer cut off by a dropped connection.
+          if (freeRouting(env, provider.baseUrl) && response.ok && !(error instanceof SyntaxError)) {
+            throw tagSummaryFailure(error, "network");
+          }
           return {};
         })) as Record<string, unknown>;
-        if (requestSignal.aborted || Date.now() >= deadlineAt) throw timeoutError(provider);
+        if (requestSignal.aborted || Date.now() >= deadlineAt) throw timeoutError(provider, limitMs);
       } catch (error) {
-        if (requestSignal.aborted || (error instanceof Error && error.name === "TimeoutError")) throw timeoutError(provider);
+        if (requestSignal.aborted || (error instanceof Error && error.name === "TimeoutError")) throw timeoutError(provider, limitMs);
         throw error;
       }
       const providerError = aiChatResponseError(payload, response.status, "AI summary");
       if (providerError) {
+        const googleReason = freeRouting(env, provider.baseUrl) ? googleHttpFailure(response.status, payload) : null;
+        if (googleReason) tagSummaryFailure(providerError, googleReason);
         // One same-provider retry per generation; it does not use up the JSON-repair attempt.
         if (
           !freeRouting(env, provider.baseUrl) &&
@@ -1308,7 +1340,8 @@ export async function requestAiSummary({
         const parsed = parseAlphaSummaryContent(content);
         return validateSummary ? validateSummary(parsed) : parsed;
       } catch (error) {
-        if (attempt === 1) throw error;
+        // The backup gets a single request.
+        if (attempt === 1 || isBackup) throw tagSummaryFailure(error, "output");
         messages.push(
           { role: "assistant", content: content.slice(0, 32_000) },
           { role: "user", content: validateSummary
@@ -1320,10 +1353,36 @@ export async function requestAiSummary({
       throw new Error("AI summary JSON retry exhausted");
     },
   });
-  return {
-    summary: result.value,
-    provider: result.provider,
   };
+
+  const providers = getAlphaSummaryRequestProviders(env);
+  const backup = getSummaryBackupProvider(env);
+  // Without a usable backup the main model keeps the whole deadline.
+  const unavailable = backup ? summaryBackupUnavailable(env) : "disabled";
+  try {
+    const result = await run(providers, unavailable ? timeoutMs : Math.round(timeoutMs * PRIMARY_DEADLINE_SHARE));
+    return { summary: result.value, provider: result.provider };
+  } catch (error) {
+    const reason = summaryFailureReason(error);
+    if (!backup || unavailable === "disabled" || !canUseSummaryBackup(reason)) throw error;
+    const event = { event: "alpha_summary.fallback", scope, primary: providers[0].model, reason, backup: backup.model };
+    if (unavailable) {
+      console.warn(JSON.stringify({ ...event, result: "skipped", backupReason: unavailable }));
+      throw error;
+    }
+    const backupStartedAt = Date.now();
+    try {
+      const result = await run([backup], timeoutMs, true);
+      console.warn(JSON.stringify({ ...event, result: "success", durationMs: Date.now() - backupStartedAt }));
+      return { summary: result.value, provider: result.provider };
+    } catch (backupError) {
+      console.warn(JSON.stringify({ ...event, result: "failed", durationMs: Date.now() - backupStartedAt,
+        backupReason: backupError instanceof GoogleCapacityError ? backupError.reason : summaryFailureReason(backupError),
+        error: summaryFailureDetail(backupError, env) }));
+      // The page explains the main model's failure.
+      throw error;
+    }
+  }
 }
 
 export type AlphaSummaryRequest = {
@@ -1372,7 +1431,7 @@ function readScopeSummary({ period, model, now, env, db }: {
     (!isSignals || cached!.period.signalContentVersion === SIGNAL_SUMMARY_CONTENT_VERSION) &&
     (hasAlphaSummaryTargetGroups(cached!.summary) || cached!.status === "error");
   const fresh = currentFormat &&
-    (cached!.model === model || (isSignals && cached!.status === "error")) &&
+    (isCurrentSummaryModel(cached!.model, model, env) || (isSignals && cached!.status === "error")) &&
     shouldReuseCachedAlphaSummary({ snapshot: cached!, now, env, scope: period.scope });
   // Good enough to show while a newer one is made: right format and younger than two refresh intervals.
   const generatedMs = timeValue(cached?.generatedAt);
@@ -1438,7 +1497,7 @@ async function generateAlphaSummary({ force, env, period, model, cached, db }: {
   const inputHash = inputHashForItems(items);
   if (
     !force && cached?.status === "cached" && cached.period.key === period.key &&
-    cached.model === model && hasAlphaSummaryTargetGroups(cached.summary) &&
+    isCurrentSummaryModel(cached.model, model, env) && hasAlphaSummaryTargetGroups(cached.summary) &&
     (!isSignals || cached.period.signalContentVersion === SIGNAL_SUMMARY_CONTENT_VERSION)
   ) {
     const previous = db.prepare(
@@ -1474,7 +1533,7 @@ async function generateAlphaSummary({ force, env, period, model, cached, db }: {
       sourceCounts,
       summary: cached?.summary ?? null,
       error:
-        "DEEPSEEK_API_KEY, MINIMAX_API_KEY, AI_SUMMARY_API_KEY, or OPENAI_API_KEY is required",
+        "AI 总结还没有配置模型密钥",
       ...(isSignals ? {
         lastAttemptAt: null,
         coverage: cached?.summary ? cached.coverage : coverage,
@@ -1493,6 +1552,7 @@ async function generateAlphaSummary({ force, env, period, model, cached, db }: {
         } : {}),
       }),
       env,
+      scope: period.scope,
       ...(isSignals ? { validateSummary: (result: AlphaSummaryContent) => {
         if (!Array.isArray(result.events)) throw new Error("Signal summary must return event tracking cards");
         const events = bindSignalSummaryEvidence(mapReferencedEventSourceIds(result.events, items) as SignalSummaryEvent[], items);
@@ -1524,6 +1584,9 @@ async function generateAlphaSummary({ force, env, period, model, cached, db }: {
     writeCachedSummary(snapshot, inputHash, db);
     return snapshot;
   } catch (error) {
+    // The page gets short Chinese text; the original error stays here.
+    console.warn(JSON.stringify({ event: "alpha_summary.failed", scope: period.scope, model,
+      reason: summaryFailureReason(error), error: summaryFailureDetail(error, env) }));
     const snapshot: AlphaSummarySnapshot = {
       success: false,
       status: "error",
@@ -1534,7 +1597,7 @@ async function generateAlphaSummary({ force, env, period, model, cached, db }: {
       itemCount: items.length,
       sourceCounts,
       summary: cached?.summary ?? null,
-      error: error instanceof Error ? error.message : String(error),
+      error: summaryFailureText(error),
       ...(isSignals ? {
         generatedAt: cached?.generatedAt ?? null,
         lastAttemptAt: new Date().toISOString(),
