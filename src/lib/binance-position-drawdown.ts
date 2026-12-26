@@ -41,6 +41,9 @@ export type BinancePositionPeakTracking = {
    * recent prices only. Absent in files written before 2026-12.
    */
   trusted?: boolean;
+  /** An untrusted peak: full reads so far, and when the next one is due (epoch ms). */
+  retries?: number;
+  retryAt?: number;
   error?: string;
 };
 
@@ -68,6 +71,7 @@ function isPositionPeakTracking(
     validTime(tracking.checkedAt) !== null &&
     (tracking.status === "live" || tracking.status === "cached") &&
     (tracking.trusted === undefined || typeof tracking.trusted === "boolean") &&
+    [tracking.retries, tracking.retryAt].every((value) => value === undefined || (typeof value === "number" && Number.isFinite(value))) &&
     (tracking.error === undefined || typeof tracking.error === "string")
   );
 }
@@ -361,6 +365,46 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Binance 历史行情获取失败";
 }
 
+const MINUTE_MS = 60_000;
+const MAX_RETRY_MS = 30 * MINUTE_MS;
+/** Positions read at the same time; the requests of one position run one after another. */
+const PEAK_CONCURRENCY = 3;
+
+async function mapLimited<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await run(items[index]);
+    }
+  }));
+  return results;
+}
+
+/** The Binance cooldown shared by the workers (market-alerts-store.ts). */
+export type PeakRequestLimit = {
+  getBinanceRequestDelay(nowMs: number): number;
+  deferBinanceRequests(untilMs: number): void;
+};
+
+export function limitPeakRequests(client: BinanceFuturesHistoryClient, limit: PeakRequestLimit): BinanceFuturesHistoryClient {
+  const run = async <T>(request: () => Promise<T>) => {
+    if (limit.getBinanceRequestDelay(Date.now()) > 0) throw new Error("Binance 请求冷却中");
+    try {
+      return await request();
+    } catch (error) {
+      const status = (error as { status?: number } | null)?.status;
+      if (status === 429 || status === 418) limit.deferBinanceRequests(Date.now() + MINUTE_MS);
+      throw error;
+    }
+  };
+  return {
+    getUserTrades: (symbol) => run(() => client.getUserTrades(symbol)),
+    getMarkPriceCandles: (request) => run(() => client.getMarkPriceCandles(request)),
+  };
+}
+
 export async function refreshBinancePositionPeakTrackings({
   snapshot,
   previous,
@@ -379,8 +423,8 @@ export async function refreshBinancePositionPeakTrackings({
     ]),
   );
 
-  return await Promise.all(
-    snapshot.futuresPositions.map(async (position) => {
+  return await mapLimited(
+    snapshot.futuresPositions, PEAK_CONCURRENCY, async (position) => {
       const previousTracking =
         previousByPosition.get(`${position.symbol}:${position.side}`) ?? null;
       let trades: BinanceFuturesUserTrade[] = [];
@@ -401,10 +445,22 @@ export async function refreshBinancePositionPeakTrackings({
       const canContinuePrevious =
         previousTracking?.openedAt === preliminary.openedAt;
       // An untrusted peak must be rebuilt from the opening time, or the missing history is never read. Files
-      // from older releases cannot tell, so their positions are read in full once.
-      const previousCheckedAt = canContinuePrevious && previousTracking.trusted
-        ? validTime(previousTracking.checkedAt)
+      // from older releases cannot tell, so their positions are read in full once. While that keeps failing the
+      // full read is repeated after 1, 2, 4 ... 30 minutes, with only the recent candles in between.
+      const known = canContinuePrevious && previousTracking.trusted === true;
+      const wait = canContinuePrevious ? (previousTracking.retryAt ?? 0) - now : 0;
+      const waiting = !known && wait > 0 && wait <= MAX_RETRY_MS;
+      const previousCheckedAt = known || waiting
+        ? Math.min(validTime(previousTracking!.checkedAt) ?? now, now)
         : null;
+      const finish = (tracking: BinancePositionPeakTracking): BinancePositionPeakTracking => {
+        if (known) return tracking;
+        if (waiting) return { ...tracking, trusted: false, retries: previousTracking!.retries, retryAt: previousTracking!.retryAt };
+        if (tracking.trusted) return tracking;
+        const retries = ((canContinuePrevious && previousTracking.retries) || 0) + 1;
+        // A little early, so that a refresh every minute does not miss it by a moment.
+        return { ...tracking, retries, retryAt: now + Math.min(MAX_RETRY_MS, 2 ** (retries - 1) * MINUTE_MS) - 5_000 };
+      };
       const requests = buildPeakCandleRequests({
         symbol: position.symbol,
         openedAt,
@@ -413,16 +469,15 @@ export async function refreshBinancePositionPeakTrackings({
       });
 
       try {
-        const candleGroups = await Promise.all(
-          requests.map((request) => client.getMarkPriceCandles(request)),
-        );
-        return buildBinancePositionPeakTracking({
+        const candles: BinanceMarkPriceCandle[] = [];
+        for (const request of requests) candles.push(...await client.getMarkPriceCandles(request));
+        return finish(buildBinancePositionPeakTracking({
           position,
           trades,
-          candles: candleGroups.flat(),
+          candles,
           previous: canContinuePrevious ? previousTracking : null,
           now,
-        });
+        }));
       } catch (error) {
         const fallback = buildBinancePositionPeakTracking({
           position,
@@ -433,19 +488,27 @@ export async function refreshBinancePositionPeakTrackings({
           status: "cached",
           error: errorMessage(error),
         });
-        return {
+        return finish({
           ...fallback,
           checkedAt: previousTracking?.checkedAt ?? fallback.checkedAt,
-        };
+        });
       }
-    }),
+    },
   );
 }
+
+export type PeakRefreshOptions = {
+  force?: boolean;
+  /** With `force`: read only these positions (`SYMBOL:SIDE`) and keep the rest. */
+  only?: ReadonlySet<string>;
+  limit?: PeakRequestLimit;
+};
+const trackingKey = (value: { symbol: string; side: string }) => `${value.symbol}:${value.side}`;
 
 export type BinancePositionPeakTrackingCache = {
   get: (
     snapshot: BinanceHoldingSnapshot,
-    options?: { force?: boolean },
+    options?: PeakRefreshOptions,
   ) => Promise<BinancePositionPeakTracking[]>;
   invalidate: (clear?: () => Promise<void>) => Promise<void>;
 };
@@ -460,6 +523,7 @@ export function createBinancePositionPeakTrackingCache({
   refresh: (
     snapshot: BinanceHoldingSnapshot,
     previous: BinancePositionPeakTracking[],
+    limit?: PeakRequestLimit,
   ) => Promise<BinancePositionPeakTracking[]>;
   read: () => Promise<BinancePositionPeakTracking[] | null>;
   write: (trackings: BinancePositionPeakTracking[]) => Promise<void>;
@@ -476,14 +540,17 @@ export function createBinancePositionPeakTrackingCache({
   const refreshValue = (
     snapshot: BinanceHoldingSnapshot,
     previous: BinancePositionPeakTracking[],
+    { only, limit }: PeakRefreshOptions = {},
   ) => {
     if (pending) return pending;
     const requestGeneration = generation;
-    const request = refresh(snapshot, previous).then(
-      async (next) => {
+    const wanted = only ? { ...snapshot, futuresPositions: snapshot.futuresPositions.filter((position) => only.has(trackingKey(position))) } : snapshot;
+    const request = refresh(wanted, previous, limit).then(
+      async (read) => {
         if (requestGeneration !== generation) return [];
+        const next = only ? [...previous.filter((tracking) => !only.has(trackingKey(tracking))), ...read] : read;
         value = next;
-        fetchedAt = now();
+        if (!only) fetchedAt = now();
         const persisted = persistence.then(async () => {
           if (requestGeneration === generation) await write(next);
         });
@@ -502,17 +569,18 @@ export function createBinancePositionPeakTrackingCache({
   };
 
   return {
-    async get(snapshot, { force = false } = {}) {
+    async get(snapshot, options = {}) {
       // A caller may still hold the previous account's snapshot during a switch.
       if (resetPromise) return [];
       const requestGeneration = generation;
-      if (force) {
-        return await refreshValue(snapshot, value ?? []);
+      if (options.force) {
+        return await refreshValue(snapshot, value ?? [], options);
       }
 
       if (value !== null) {
-        if (now() - fetchedAt >= ttlMs) {
-          void refreshValue(snapshot, value).catch(() => undefined);
+        // Also when the clock was set back: do not wait for it to catch up.
+        if (Math.abs(now() - fetchedAt) >= ttlMs) {
+          void refreshValue(snapshot, value, { limit: options.limit }).catch(() => undefined);
         }
         return value;
       }
@@ -525,7 +593,7 @@ export function createBinancePositionPeakTrackingCache({
         return persisted;
       }
 
-      return await refreshValue(snapshot, []);
+      return await refreshValue(snapshot, [], { limit: options.limit });
     },
     invalidate(clear) {
       generation += 1;
@@ -608,7 +676,7 @@ function buildCachedFallbackTrackings({
 
 const sharedBinancePositionPeakTrackingCache =
   createBinancePositionPeakTrackingCache({
-    refresh: async (snapshot, previous) => {
+    refresh: async (snapshot, previous, limit) => {
       const now = Date.now();
       if (snapshot.futuresPositions.length === 0) return [];
       try {
@@ -618,7 +686,7 @@ const sharedBinancePositionPeakTrackingCache =
         return await refreshBinancePositionPeakTrackings({
           snapshot,
           previous,
-          client,
+          client: limit ? limitPeakRequests(client, limit) : client,
           now,
         });
       } catch (error) {
@@ -637,7 +705,7 @@ const sharedBinancePositionPeakTrackingCache =
 
 export function getCachedBinancePositionPeakTrackings(
   snapshot: BinanceHoldingSnapshot,
-  options?: { force?: boolean },
+  options?: PeakRefreshOptions,
 ) {
   return sharedBinancePositionPeakTrackingCache.get(snapshot, options);
 }

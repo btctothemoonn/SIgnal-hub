@@ -25,4 +25,9 @@ assert.match(worker,/RISK_STATS_RETRY_MS/);
 assert.match(worker,/catch \{riskFailed\+\+;readings\.set\(peakKey\(p\),\{failed:true,liquidationPrice\}\);\}/);
 assert.match(worker,/riskAlerts,accountMode:holdings\.accountMode/);
 assert.match(worker,/try \{monitor\.fail\([^)]*Date\.now\(\),riskAlerts\);\} catch/);
+// A clock set back during the scan must not stretch the pause; peaks are read once per scan, within the shared cooldown.
+assert.match(worker,/Math\.min\(60000,Math\.max\(1000,60000-\(Date\.now\(\)-started\)\)\)/);
+assert.match(worker,/\{\.\.\.options,limit:market\}/);
+assert.match(worker,/readPeaks\(holdings,\{force:true,only:opened\}\)/);
+assert.equal(worker.match(/readPeaks\(holdings/g).length,3);
 console.log('ok - holding worker uses Holding credentials, rejects partial snapshots and deploys independently; risk joins the scan');

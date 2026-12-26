@@ -52,6 +52,7 @@ export function waitFor(ms, signal) {
   });
 }
 
+// Never longer than the interval: the clock may have been set back during the cycle.
 export function nextWorkerDelay(intervalMs, startedAt, finishedAt = Date.now()) {
-  return Math.max(0, intervalMs - (finishedAt - startedAt));
+  return Math.min(intervalMs, Math.max(0, intervalMs - (finishedAt - startedAt)));
 }

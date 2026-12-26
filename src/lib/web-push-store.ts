@@ -21,9 +21,9 @@ export const HOLDING_URGENT_BATCH = 4;
 /** An ordinary holding message that waited this long is sent alongside urgent ones, so it cannot starve. */
 const HOLDING_ORDINARY_WAIT_MS = 60_000;
 const ORDINARY = 7;
-/** Lowest first. Trail lines queued by a release without `urgency` are recognised by their id. */
-function holdingUrgency(event: Pick<PushEvent, 'id' | 'urgency'>) {
-  return event.urgency ?? (event.id.includes(':risk:trail-breach:') ? 1 : event.id.includes(':risk:trail-near:') ? 4 : ORDINARY);
+/** Lowest first. Without `urgency`: trail lines are recognised by their id, other priority-0 events (adverse moves, squeezes, board exits, a price-scan outage) are risk alerts. */
+function holdingUrgency(event: Pick<PushEvent, 'id' | 'urgency' | 'priority'>) {
+  return event.urgency ?? (event.id.includes(':risk:trail-breach:') ? 1 : event.id.includes(':risk:trail-near:') || event.priority === 0 ? 4 : ORDINARY);
 }
 const stageRank = (stage: string) => stage === 'squeeze_acceleration' ? 2 : 1;
 const keyHash = (key: string) => createHash('sha256').update(key).digest('hex');
@@ -128,8 +128,11 @@ export function openWebPushStore(path = getRuntimeDataPath(process.env, 'web-pus
           for (const device of devices) {
             const baseline = JSON.parse(device.baseline_json) as DeviceBaseline;
             const baselineSequence = source === "ops" ? 0 : baseline.sources[source] ?? 0;
-            if ((source === 'holding' || source === 'ops') && (!event.sourcePublishedAt || !Number.isFinite(Date.parse(event.sourcePublishedAt)) || Date.parse(event.sourcePublishedAt) <= device.enabled_at)) continue;
-            if (sequence <= baselineSequence || occurred < device.enabled_at || ((source === 'news' || source === 'hynix' || source === 'signals') && (!event.sourcePublishedAt || Date.parse(event.sourcePublishedAt) <= device.enabled_at))) continue;
+            // The outbox order is the truth when the clock is not: this row was written after the device enrolled, whatever its time says.
+            const clockBack = source === 'holding' && sequence > baselineSequence && (device.enabled_at > nowMs + 1000 || (baselineSequence > 0 && Date.parse(incoming.occurredAt) < device.enabled_at));
+            const occurredFor = source === 'holding' ? Date.parse(incoming.occurredAt) : occurred;
+            if (!clockBack && (source === 'holding' || source === 'ops') && (!event.sourcePublishedAt || !Number.isFinite(Date.parse(event.sourcePublishedAt)) || Date.parse(event.sourcePublishedAt) <= device.enabled_at)) continue;
+            if (sequence <= baselineSequence || (!clockBack && occurredFor < device.enabled_at) || ((source === 'news' || source === 'hynix' || source === 'signals') && (!event.sourcePublishedAt || Date.parse(event.sourcePublishedAt) <= device.enabled_at))) continue;
             const rank = stageRank(event.stage);
             const previous = db.prepare('SELECT rank FROM push_episode_stages WHERE device_id=? AND epoch=? AND episode_id=?').get(device.device_id, device.epoch, event.episodeId) as { rank: number } | undefined;
             if (previous && previous.rank >= rank) continue;

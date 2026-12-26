@@ -361,12 +361,61 @@ try {
   const second = await run(first, Date.parse("2026-08-23T09:01:00.000Z"));
   assert.equal(second[0].trusted, false, "a repeated failure does not turn the fallback into a trusted peak");
   failing = false; requests.length = 0;
-  const third = await run(second, Date.parse("2026-08-23T09:02:00.000Z"));
+  const waiting = await run(second, Date.parse("2026-08-23T09:02:00.000Z"));
+  assert.notEqual(requests[0].startTime, opened, "the second failure waits two minutes; only recent candles in between");
+  assert.equal(waiting[0].trusted, false, "recent candles do not make the peak trusted");
+  requests.length = 0;
+  const third = await run(waiting, Date.parse("2026-08-23T09:03:00.000Z"));
   assert.equal(requests[0].startTime, opened, "the missing history is read from the opening time");
   assert.deepEqual([third[0].favorablePrice, third[0].trusted], [100, true]);
   failing = true;
-  const fourth = await run(third, Date.parse("2026-08-23T09:03:00.000Z"));
+  const fourth = await run(third, Date.parse("2026-08-23T09:04:00.000Z"));
   assert.deepEqual([fourth[0].favorablePrice, fourth[0].status, fourth[0].trusted], [100, "cached", true], "a known peak survives one failed refresh");
+}
+
+// Ten positions at once: a few at a time, a shared cooldown is respected, and a permanent failure backs off.
+{
+  const base = Date.parse("2026-08-23T09:00:00.000Z");
+  const futuresPositions = Array.from({ length: 10 }, (_, i) => ({ symbol: `C${i}USDT`, side: "LONG", amount: 1, entryPrice: 100, markPrice: 100, unrealizedPnl: 0, liquidationPrice: 60, leverage: 3, marginType: "cross", notional: 100 }));
+  const snapshot = { accountMode: "standard", futuresPositions };
+  let active = 0, peak = 0, count = 0, deferred = 0, status = 0;
+  const slow = value => async () => {
+    count++; active++; peak = Math.max(peak, active);
+    await new Promise(done => setTimeout(done, 1));
+    active--;
+    if (status) throw Object.assign(new Error("too many requests"), { status });
+    return value;
+  };
+  const client = { getUserTrades: slow([{ time: Date.parse("2026-08-20T00:00:00.000Z"), side: "BUY", positionSide: "BOTH", qty: 1 }]), getMarkPriceCandles: slow([{ openTime: base - 60_000, closeTime: base, high: 100, low: 90 }]) };
+  const read = await refreshBinancePositionPeakTrackings({ snapshot, previous: [], now: base, client });
+  assert.deepEqual([read.length, read.every(row => row.trusted), read[7].symbol], [10, true, "C7USDT"]);
+  assert.ok(peak <= 3, `at most three requests at once, saw ${peak}`);
+
+  const limit = { getBinanceRequestDelay: nowMs => Math.max(0, deferred - nowMs), deferBinanceRequests: until => { deferred = until; } };
+  status = 429; count = 0;
+  let previous = await refreshBinancePositionPeakTrackings({ snapshot, previous: [], now: base, client: drawdownModule.limitPeakRequests(client, limit) });
+  assert.ok(count <= 3 && deferred > Date.now(), `a 429 stops the rest (${count} requests) and is recorded for the other workers`);
+
+  // First seen without trades: never trusted, so the full history must not be read every minute.
+  let full = 0;
+  const blind = { getUserTrades: async () => [], getMarkPriceCandles: async request => { if (request.startTime === base) full++; return []; } };
+  previous = [];
+  for (let minute = 0; minute < 240; minute++) previous = await refreshBinancePositionPeakTrackings({ snapshot: { ...snapshot, futuresPositions: futuresPositions.slice(0, 1) }, previous, now: base + minute * 60_000, client: blind });
+  assert.equal(previous[0].trusted, false);
+  assert.ok(previous[0].retries >= 8 && previous[0].retries <= 14, `four hours: ${previous[0].retries} full reads`);
+  assert.equal(full, previous[0].retries);
+
+  // Only the new position is read, and the clock going back does not freeze the cache.
+  let nowMs = base;
+  const asked = [];
+  const cache = createBinancePositionPeakTrackingCache({ read: async () => null, write: async () => {}, ttlMs: 60_000, now: () => nowMs,
+    refresh: async wanted => { asked.push(wanted.futuresPositions.map(position => position.symbol)); return wanted.futuresPositions.map(position => ({ symbol: position.symbol, side: position.side })); } });
+  await cache.get({ ...snapshot, futuresPositions: futuresPositions.slice(0, 2) });
+  const merged = await cache.get({ ...snapshot, futuresPositions: futuresPositions.slice(0, 3) }, { force: true, only: new Set(["C2USDT:LONG"]) });
+  assert.deepEqual([asked, merged.map(row => row.symbol)], [[["C0USDT", "C1USDT"], ["C2USDT"]], ["C0USDT", "C1USDT", "C2USDT"]]);
+  nowMs -= 55 * 60_000;
+  await cache.get(snapshot);
+  assert.equal(asked.length, 3);
 }
 
 console.log("ok - Binance position peak drawdown calculations");

@@ -12,7 +12,7 @@ export type HoldingPushMeta = {
   reason?: "calc" | "peak" | "liq";
   mark?: number;
   line?: number;
-  items: Array<{ key: string; epoch: string; tier?: number; episode?: string; room?: number }>;
+  items: Array<{ key: string; epoch: string; tier?: number; episode?: string; room?: number; line?: string }>;
 };
 export type PushEvent = {
   id: string;

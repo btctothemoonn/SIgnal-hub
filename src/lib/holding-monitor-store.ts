@@ -92,9 +92,9 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
   function record(id:string,position:Position|null,kind:string,title:string,body:string,at:number,important:boolean) {
     return db.prepare('INSERT OR IGNORE INTO holding_monitor_events VALUES(?,?,?,?,?,?)').run(id,position?.key??null,position?.epoch??null,kind,at,JSON.stringify({id,symbol:position?.symbol??null,side:position?.side??null,kind,title,body,occurredAt:new Date(at).toISOString(),important})).changes>0;
   }
-  function openOutage(state:State,title:string,body:string,nowMs:number,notify:boolean) {
+  function openOutage(state:State,title:string,body:string,nowMs:number,notify:boolean,important=notify) {
     state.outage=randomUUID();state.outageNotified=false;
-    record('holding:health:'+state.outage,null,'health',title,body,nowMs,notify);
+    record('holding:health:'+state.outage,null,'health',title,body,nowMs,important);
     if(notify) notifyOutage(state,title,body,nowMs);
   }
   function notifyOutage(state:State,title:string,body:string,nowMs:number) {
@@ -110,7 +110,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
   }
   /** Three failed reads in a row: independent of any price-source outage that was already reported. */
   function notifyReadOutage(state:State,title:string,body:string,nowMs:number) {
-    if(!state.outage) openOutage(state,title,body,nowMs,false);
+    if(!state.outage) openOutage(state,title,body,nowMs,false,true);
     if(state.readNotified) return;
     const pushes=(state.readPushes??[]).map(at=>Math.min(at,nowMs)).filter(at=>nowMs-at<READ_OUTAGE_WINDOW_MS);
     if(pushes.length>=2 && nowMs-Math.max(...pushes)<READ_OUTAGE_SPACING_MS) return;
@@ -146,7 +146,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
       const alerts:RiskAlert[]=[];
       // The other account interface may answer with an empty list for a moment: such a scan confirms no close.
       const modeChanged=riskAlerts && Boolean(state.accountMode) && Boolean(input.accountMode) && state.accountMode!==input.accountMode;
-      state.accountMode=input.accountMode??null;
+      state.accountMode=input.accountMode??state.accountMode??null;
       const previous=new Map(state.positions.map(p=>[p.key,p]));
       const next:Position[]=[];
       const keys=new Set<string>();
@@ -155,7 +155,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
         if(keys.has(key)) throw new Error('invalid_duplicate_position');
         keys.add(key);
         const old=previous.get(key);
-        const position:Position={key,symbol:raw.symbol,side:raw.side,openedAt:old && Date.parse(old.openedAt)<=nowMs?old.openedAt:input.observedAt,markPrice:raw.markPrice,fundingRate:finite(raw.fundingRate)?raw.fundingRate:null,oiChangePct:finite(raw.oiChangePct)?raw.oiChangePct:null,metricsAt:raw.metricsAt??null,missing:0,epoch:old?.epoch??randomUUID()};
+        const position:Position={key,symbol:raw.symbol,side:raw.side,openedAt:old && Date.parse(old.openedAt)<=nowMs?old.openedAt:old?new Date(sampleAt-ttlMs).toISOString():input.observedAt,markPrice:raw.markPrice,fundingRate:finite(raw.fundingRate)?raw.fundingRate:null,oiChangePct:finite(raw.oiChangePct)?raw.oiChangePct:null,metricsAt:raw.metricsAt??null,missing:0,epoch:old?.epoch??randomUUID()};
         next.push(position);
         if(!old) record('holding:open:'+position.epoch,position,'opened','开始监控',`${raw.symbol} ${raw.side==='LONG'?'多仓':'空仓'}已加入监控`,nowMs,false);
         if(riskAlerts) {
@@ -168,7 +168,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
         }
       }
       for(const old of previous.values()) if(!keys.has(old.key)) {
-        if(modeChanged && old.missing<1) next.push(old);
+        if(modeChanged) next.push({...old,missing:0});
         else if(old.missing<1) next.push({...old,missing:old.missing+1});
         else {const row=rows.get(old.key);if(row?.epoch===old.epoch) markGone(row,nowMs); record('holding:close:'+old.epoch,old,'closed','停止监控','连续两次成功读取确认持仓已平',nowMs,false);}
       }
@@ -304,8 +304,10 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
           const {urgency,...payload}=event;void urgency;
           return state.outage===event.evidence[0] && (state.failures>=3 || (state.criticalSourceFailures??0)>=3)?{action:'send',event:payload}:{action:'expire',reason:'source_no_longer_qualified'};
         }
-        return prepareHoldingAlert(event,{readable:!state.failures && Boolean(state.lastSuccessAt) && isFresh(state.lastSuccessAt!,nowMs),
-          positions:new Map(state.positions.map(p=>[p.key,{epoch:p.epoch,pending:p.missing>0}])),rows:readRows()},nowMs);
+        const rows=readRows(),scannedAt=Date.parse(state.updatedAt??'');
+        return prepareHoldingAlert(event,{rows,queued:inOutbox,readable:!state.failures && Boolean(state.lastSuccessAt) && isFresh(state.lastSuccessAt!,nowMs),
+          // A scan that switched the account interface keeps a position it did not see without counting it as missing.
+          positions:new Map(state.positions.map(p=>[p.key,{epoch:p.epoch,pending:p.missing>0 || (rows.get(p.key)?.at??scannedAt)<scannedAt}]))},nowMs);
       } catch {return {action:'retry',reason:'holding_state_unavailable'};}
     },
     close:()=>db.close(),

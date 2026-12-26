@@ -31,9 +31,9 @@ const PEAK_WAIT_MS=10000;
 let peakKeys=new Set();
 const peakKey=p=>`${p.symbol}:${p.side}`;
 // The refresh goes on in the background; a slow price history must not hold up the scan.
-async function refreshPeaks(holdings) {
+async function readPeaks(holdings,options={}) {
  let timer;
- try {return await Promise.race([getCachedBinancePositionPeakTrackings(holdings,{force:true}),new Promise(done=>{timer=setTimeout(done,PEAK_WAIT_MS,null);})]);}
+ try {return await Promise.race([getCachedBinancePositionPeakTrackings(holdings,{...options,limit:market}),new Promise(done=>{timer=setTimeout(done,PEAK_WAIT_MS,null);})]);}
  catch {return null;} finally {clearTimeout(timer);}
 }
 let riskStatsKey='';let riskStatsDueAt=0;
@@ -106,10 +106,12 @@ try {
    // Trail lines (holding-risk.ts): best price since open from the shared peak tracking, per-position trail %.
    const riskObservations=[];let riskContext=null;
    const readings=new Map();let riskFailed=0;
-   let trackings=symbols.length?await getCachedBinancePositionPeakTrackings(holdings).catch(()=>[]):[];
+   const cachedPeaks=symbols.length?await readPeaks(holdings):[];
+   let trackings=cachedPeaks??[];
    const trackingOf=p=>trackings.find(t=>t.symbol===p.symbol && t.side===p.side);
    // A position opened since the last refresh is not in the cached list: read its peak now, so one that is already in danger is reported at once.
-   if(positions.some(p=>!trackingOf(p) && !peakKeys.has(peakKey(p)))) trackings=(await refreshPeaks(holdings))??trackings;
+   const opened=new Set(positions.filter(p=>!trackingOf(p) && !peakKeys.has(peakKey(p))).map(peakKey));
+   if(cachedPeaks && opened.size) trackings=(await readPeaks(holdings,{force:true,only:opened}))??trackings;
    peakKeys=new Set(positions.map(peakKey));
    let settings=null;
    try {settings=monitor.readRiskSettings();} catch {logWorker('holding.monitor.risk_settings_failed');}
@@ -127,7 +129,7 @@ try {
      const observe=context=>holdingRiskObservations({positions:[{...input,risk}],runner:context?.runner??[],equities:context?.equities??[],observedAt});
      // A malformed board row must not take the trail line down with it.
      try {riskObservations.push(...observe(riskContext));} catch {logWorker('holding.monitor.risk_context_failed');riskObservations.push(...observe(null));}
-     readings.set(peakKey(p),{liquidationPrice,trailPct:risk.trailPct,trailPrice:risk.trailPrice,trailRoomPct:risk.trailRoomPct,favorablePrice:input.favorablePrice,peakTrusted});
+     readings.set(peakKey(p),{liquidationPrice,trailPct:risk.trailPct,trailPrice:risk.trailPrice,favorablePrice:input.favorablePrice,peakTrusted});
     } catch {riskFailed++;readings.set(peakKey(p),{failed:true,liquidationPrice});}
    }
    if(riskFailed) logWorker('holding.monitor.risk_failed',{positions:riskFailed});
@@ -139,7 +141,6 @@ try {
     sourceError,oiFetchErrors,oiMissing:enriched.filter(p=>p.oiChangePct===null).length,
     fundingMissing:enriched.filter(p=>p.fundingRate===null).length,priceScanFailed});
    // After the scan, so the kline fetches never delay an alert.
-   if(!controller.signal.aborted && positions.some(p=>{const t=trackingOf(p);return !t || !isTrustedPeak(t);})) await refreshPeaks(holdings);
    const riskKey=symbols.slice().sort().join(',');
    if(riskContext && symbols.length && (riskKey!==riskStatsKey || Date.now()>=riskStatsDueAt) && !controller.signal.aborted) {
     try {
@@ -158,6 +159,6 @@ try {
    logWorker('holding.monitor.failed');
    if(once) process.exitCode=1;
   }
-  if(!once && !controller.signal.aborted) await waitFor(Math.max(1000,60000-(Date.now()-started)),controller.signal);
+  if(!once && !controller.signal.aborted) await waitFor(Math.min(60000,Math.max(1000,60000-(Date.now()-started))),controller.signal);
  } while(!once && !controller.signal.aborted);
 } finally {monitor.close();market.close();news.close();}

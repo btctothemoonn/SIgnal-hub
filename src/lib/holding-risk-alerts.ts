@@ -32,7 +32,7 @@ export const HOLDING_RISK_ALERT_RULES = {
 } as const;
 
 /** Queue order for holding pushes, lowest first (web-push-store.ts). */
-export const HOLDING_PUSH_URGENCY = { touched: 0, breach: 1, liquidation2: 2, gone: 3, health: 3, near: 4, issue: 4, reduced: 5, other: 7 } as const;
+export const HOLDING_PUSH_URGENCY = { touched: 0, breach: 1, liquidation2: 2, gone: 3, health: 3, near: 4, issue: 4, risk: 4, reduced: 5, other: 7 } as const;
 
 /** The master switch. On unless it is explicitly turned off; off restores the behaviour before PM #108. */
 export function holdingRiskAlertsEnabled(env: EnvLike = process.env) {
@@ -45,7 +45,6 @@ export type HoldingRiskReading = {
   liquidationPrice?: number | null;
   trailPct?: number | null;
   trailPrice?: number | null;
-  trailRoomPct?: number | null;
   favorablePrice?: number | null;
   /** False when the peak history could not be read and the line rests on the current price. */
   peakTrusted?: boolean;
@@ -63,9 +62,9 @@ export type HoldingRiskRow = {
   liq: number | null; liqRoom: number | null; liqHad: boolean;
   /** Worst tier reported since the tiers last started over. */
   tier: LiquidationTier; tierEpisode: string; tierPushes: number[];
-  /** Set when the tiers started over: the liquidation price and tier at that time. */
-  left: { liq: number; tier: LiquidationTier; at: number } | null;
-  /** Last successful trail line. */
+  /** The liquidation price went missing after a tier was reported: judge the position again once it is back. */
+  liqLost: boolean;
+  /** Last successful trail line; `room` is not rounded. */
   trail: { at: number; price: number; pct: number; room: number; peak: number; trusted: boolean } | null;
   /** The price has been back on the safe side since the last crossing. */
   armed: boolean;
@@ -105,14 +104,17 @@ export const positionLabel = (row: { symbol: string; side: Side }) => `${row.sym
 const shortLabel = (row: { symbol: string; side: Side }) => `${row.symbol} ${row.side === "LONG" ? "多" : "空"}`;
 const crossVerb = (side: Side) => (side === "LONG" ? "跌破" : "升破");
 
-export function liquidationRoomPct(side: Side, mark: number, liquidation: number) {
-  return (side === "LONG" ? 100 * (mark - liquidation) : 100 * (liquidation - mark)) / mark;
+export function roomToPricePct(side: Side, mark: number, target: number) {
+  return (side === "LONG" ? 100 * (mark - target) : 100 * (target - mark)) / mark;
 }
 
 export function liquidationTier(roomPct: number): LiquidationTier {
   const [near, close, touched] = HOLDING_RISK_ALERT_RULES.liquidationTiersPct;
   return roomPct <= touched + EPS ? 3 : roomPct <= close + EPS ? 2 : roomPct <= near + EPS ? 1 : 0;
 }
+
+/** Out of every danger zone: the same distance at which the tiers start over. */
+const liquidationCleared = (roomPct: number) => roomPct > HOLDING_RISK_ALERT_RULES.liquidationRearmPct + EPS;
 
 const recent = (times: readonly number[], nowMs: number, windowMs: number) => times.filter(at => nowMs - at < windowMs);
 export function stormOpen(times: readonly number[], nowMs: number) {
@@ -128,7 +130,7 @@ export function newRiskRow(position: { key: string; symbol: string; side: Side; 
   const amount = Math.abs(position.amount);
   return {
     key: position.key, symbol: position.symbol, side: position.side, epoch: position.epoch, at: nowMs, mark: position.markPrice,
-    liq: null, liqRoom: null, liqHad: false, tier: 0, tierEpisode: shortId(), tierPushes: [], left: null,
+    liq: null, liqRoom: null, liqHad: false, tier: 0, tierEpisode: shortId(), tierPushes: [], liqLost: false,
     trail: null, armed: false, breach: null, breachPushes: [], crossed: null, issues: {}, issuePushes: {},
     amount, baseline: amount, reducing: null,
     // A position that is closed and reopened again and again shares one budget.
@@ -144,7 +146,7 @@ export function settleRowClock(row: HoldingRiskRow, nowMs: number): HoldingRiskR
     ...row, at: Math.min(row.at, nowMs), tierPushes: list(row.tierPushes), breachPushes: list(row.breachPushes),
     reducePushes: list(row.reducePushes), gonePushes: list(row.gonePushes),
     issuePushes: Object.fromEntries(Object.entries(row.issuePushes).map(([reason, times]) => [reason, list(times ?? [])])),
-    left: stamp(row.left), trail: stamp(row.trail), crossed: stamp(row.crossed), gone: stamp(row.gone),
+    trail: stamp(row.trail), crossed: stamp(row.crossed), gone: stamp(row.gone),
     reducing: row.reducing && { ...row.reducing, since: Math.min(row.reducing.since, nowMs) },
   };
 }
@@ -180,27 +182,25 @@ export function advanceRiskRow(row: HoldingRiskRow, input: { amount: number; mar
   const liquidation = positive(reading.liquidationPrice) ? reading.liquidationPrice : null;
   issue("liq", liquidation === null && row.liqHad, HOLDING_RISK_ALERT_RULES.issueRounds);
   row.liq = liquidation;
-  row.liqRoom = liquidation === null ? null : liquidationRoomPct(row.side, row.mark, liquidation);
-  if (liquidation !== null && row.liqRoom !== null) {
+  row.liqRoom = liquidation === null ? null : roomToPricePct(row.side, row.mark, liquidation);
+  if (row.liqRoom === null) row.liqLost = row.tier > 0;
+  else {
     row.liqHad = true;
     const tier = liquidationTier(row.liqRoom);
     if (tier === 3 && row.crossed?.what !== "touched") row.crossed = { what: "touched", at: nowMs };
-    if (row.liqRoom > HOLDING_RISK_ALERT_RULES.liquidationRearmPct + EPS) {
-      if (row.tier > 0) {
-        row.left = { liq: liquidation, tier: row.tier, at: nowMs };
-        row.tier = 0;
-        row.tierEpisode = shortId();
-      }
-    } else if (tier > row.tier) {
-      // Back in a reported tier only because the exchange moved the liquidation price back and forth
-      // (cross margin follows every other position): the price itself never came closer, so nothing new to say.
-      const priceStillClear = row.tier === 0 && row.left !== null && tier <= row.left.tier &&
-        nowMs - row.left.at < HOLDING_RISK_ALERT_RULES.stormWindowMs &&
-        liquidationRoomPct(row.side, row.mark, row.left.liq) > HOLDING_RISK_ALERT_RULES.liquidationRearmPct;
-      if (priceStillClear) row.tier = row.left!.tier;
-      else if (tier !== 0 && (tier > 1 || stormOpen(row.tierPushes, nowMs))) {
+    if (liquidationCleared(row.liqRoom)) {
+      if (row.tier > 0) row.tierEpisode = shortId();
+      row.tier = 0;
+      row.liqLost = false;
+    } else {
+      // Back after a gap: what was reported before it no longer counts. The same or a better tier is said again within
+      // the storm limit; a worse one follows the normal rule below.
+      if (row.liqLost) row.tier = Math.min(row.tier, tier) as LiquidationTier;
+      const again = row.liqLost && tier > 0 && tier === row.tier;
+      if (tier !== 0 && (tier > row.tier || again) && ((tier > 1 && !again) || stormOpen(row.tierPushes, nowMs))) {
         row.tier = tier;
-        if (tier === 1) row.tierPushes = [...recent(row.tierPushes, nowMs, HOLDING_RISK_ALERT_RULES.stormWindowMs), nowMs];
+        row.liqLost = false;
+        if (tier === 1 || again) row.tierPushes = [...recent(row.tierPushes, nowMs, HOLDING_RISK_ALERT_RULES.stormWindowMs), nowMs];
         alerts.push(liquidationAlert(row, tier, nowMs));
       }
     }
@@ -209,11 +209,11 @@ export function advanceRiskRow(row: HoldingRiskRow, input: { amount: number; mar
   // ---- trail line: only remembered here, the store turns the observations of holding-risk.ts into events
   issue("calc", Boolean(reading.failed), 1);
   if (!reading.failed) {
-    const known = positive(reading.trailPrice) && typeof reading.trailRoomPct === "number" && positive(reading.favorablePrice);
+    const known = positive(reading.trailPrice) && positive(reading.favorablePrice);
     const trusted = reading.peakTrusted !== false;
     issue("peak", !known || !trusted, HOLDING_RISK_ALERT_RULES.issueRounds);
     if (known) {
-      row.trail = { at: nowMs, price: reading.trailPrice!, pct: reading.trailPct ?? 0, room: reading.trailRoomPct!, peak: reading.favorablePrice!, trusted };
+      row.trail = { at: nowMs, price: reading.trailPrice!, pct: reading.trailPct ?? 0, room: roomToPricePct(row.side, row.mark, reading.trailPrice!), peak: reading.favorablePrice!, trusted };
       if (row.trail.room >= HOLDING_RISK_ALERT_RULES.breachRearmPct) row.armed = true;
       if (row.trail.room <= 0 && !row.crossed) row.crossed = { what: "breach", at: nowMs };
     }
@@ -314,7 +314,7 @@ function liquidationBody(row: HoldingRiskRow) {
 function liquidationAlert(row: HoldingRiskRow, tier: 1 | 2 | 3, nowMs: number): RiskAlert {
   return { group: "liquidation", row, urgency: tier === 3 ? HOLDING_PUSH_URGENCY.touched : tier === 2 ? HOLDING_PUSH_URGENCY.liquidation2 : HOLDING_PUSH_URGENCY.near,
     ttlMs: HOLDING_QUEUE_TTL_MS, title: TIER_TITLE[tier], body: liquidationBody(row),
-    meta: { kind: "liquidation", at: nowMs, items: [{ key: row.key, epoch: row.epoch, tier, episode: row.tierEpisode, room: row.liqRoom! }] } };
+    meta: { kind: "liquidation", at: nowMs, items: [{ key: row.key, epoch: row.epoch, tier, episode: row.tierEpisode, room: row.liqRoom!, line: liquidationLine(row) }] } };
 }
 
 const liquidationLine = (row: HoldingRiskRow) => `${shortLabel(row)} ${row.liqRoom! <= EPS ? "已触及，成交待核实" : `${row.liqRoom!.toFixed(2)}%`}（${price(row.mark)} / ${price(row.liq!)}）`;
@@ -342,14 +342,14 @@ export function mergeAlerts(alerts: readonly RiskAlert[]): RiskAlert[] {
     const sorted = [...group].sort((a, b) => a.urgency - b.urgency || (a.row.liqRoom ?? 0) - (b.row.liqRoom ?? 0));
     const first = sorted[0];
     const meta = { ...first.meta, items: sorted.flatMap(alert => alert.meta.items) };
-    if (first.group === "liquidation") return [{ ...first, meta, title: liquidationBatchTitle(sorted.map(alert => alert.row)), body: `${join(sorted.map(alert => liquidationLine(alert.row)))}。` }];
+    if (first.group === "liquidation") return [{ ...first, meta, title: liquidationBatchTitle(sorted.map(alert => alert.row.liqRoom!)), body: `${join(sorted.map(alert => liquidationLine(alert.row)))}。` }];
     if (first.group === "issue") return [{ ...first, meta, title: `${sorted.length} 个仓位${first.title}`, body: `${join(sorted.map(alert => shortLabel(alert.row)), 150)}。${ISSUE_TEXT[first.meta.reason!].body}。` }];
     return [{ ...first, meta: { ...meta, kind: sorted.some(alert => alert.meta.kind === "gone") ? "gone" as const : "reduced" as const }, title: `${sorted.length} 个仓位有变化`,
       body: `${join(sorted.map(alert => `${shortLabel(alert.row)} ${alert.meta.kind === "gone" ? `已消失${alert.row.gone?.note ? `（${alert.row.gone.note}）` : ""}` : alert.title.replace("仓位", "")}`))}。原因待核实。` }];
   });
 }
-const liquidationBatchTitle = (rows: readonly HoldingRiskRow[]) =>
-  `${rows.length} 个仓位${rows.some(row => (row.liqRoom ?? 1) <= EPS) ? "触及或" : ""}接近参考强平价`;
+const liquidationBatchTitle = (rooms: readonly number[]) =>
+  `${rooms.length} 个仓位${rooms.some(room => room <= EPS) ? "触及或" : ""}接近参考强平价`;
 
 // ---------------------------------------------------------------------------------------------------------
 // Right before sending: say what is true now
@@ -362,9 +362,11 @@ const UNSETTLED_SEND_MS = 2 * MINUTE;
 export type HoldingReadState = {
   /** The last read succeeded and is recent. */
   readable: boolean;
-  /** Open positions by key; `pending`: missing once, not yet confirmed gone. */
+  /** Open positions by key; `pending`: not in the latest scan, not yet confirmed gone. */
   positions: ReadonlyMap<string, { epoch: string; pending: boolean }>;
   rows: ReadonlyMap<string, HoldingRiskRow>;
+  /** The event is in the outbox, waiting or sent. */
+  queued: (id: string) => boolean;
 };
 
 export function prepareHoldingAlert(event: PushEvent, state: HoldingReadState, nowMs: number): PushPreparation {
@@ -389,53 +391,76 @@ export function prepareHoldingAlert(event: PushEvent, state: HoldingReadState, n
   if (!state.readable || !settled.length) {
     const price = meta.kind === "liquidation" || meta.kind === "trail_breach" || meta.kind === "trail_near";
     const lastChance = Date.parse(event.expiresAt) - nowMs < 15_000;
-    if (!price || !(nowMs - meta.at >= UNSETTLED_SEND_MS || lastChance)) return { action: "retry", reason: "holding_read_unsettled" };
+    // Data from the future: the clock was set back, so there is no telling how long it has waited.
+    if (!price || !(nowMs - meta.at >= UNSETTLED_SEND_MS || meta.at > nowMs + 1000 || lastChance)) return { action: "retry", reason: "holding_read_unsettled" };
     return send(event.title, event.body, `（最新状态暂时读不到，以上是北京时间 ${riskClock(meta.at)} 的数据）`);
   }
-  const rows = settled.map(item => ({ item, row: state.rows.get(item.key) })).filter((entry): entry is { item: typeof entry.item; row: HoldingRiskRow } => entry.row?.epoch === entry.item.epoch);
+  const entries = open.map(item => {
+    const row = state.rows.get(item.key);
+    return { item, row: row?.epoch === item.epoch ? row : null, pending: state.positions.get(item.key)!.pending };
+  });
+  const rows = entries.flatMap(({ row }) => row ? [row] : []);
   // Written by a release without rows, or the switch was turned off since: nothing newer to compare with.
   if (!rows.length || meta.kind === "other") return send();
   if (meta.kind === "issue") {
-    const still = rows.filter(({ row }) => row.issues[meta.reason!]);
+    const still = rows.filter(row => row.issues[meta.reason!]);
     return still.length ? send() : { action: "expire", reason: "issue_recovered" };
   }
-  if (meta.kind === "liquidation") return prepareLiquidation(rows, meta, send);
-  const { row } = rows[0];
-  return prepareTrail(row, meta, event, send);
+  if (meta.kind === "liquidation") return prepareLiquidation(entries, meta, send);
+  return prepareTrail(rows[0], meta, event, send, state.queued);
 }
 
 type Send = (title?: string, body?: string, note?: string) => PushPreparation;
 
-function prepareLiquidation(entries: Array<{ item: HoldingPushMeta["items"][number]; row: HoldingRiskRow }>, meta: HoldingPushMeta, send: Send): PushPreparation {
-  const known = entries.filter(({ row }) => row.liq !== null && row.liqRoom !== null);
-  if (!known.length) return send();
+type LiquidationEntry = { item: HoldingPushMeta["items"][number]; row: HoldingRiskRow | null; pending: boolean };
+
+function prepareLiquidation(entries: LiquidationEntry[], meta: HoldingPushMeta, send: Send): PushPreparation {
   // A worse tier of the same episode has its own, more urgent alert.
-  const current = known.filter(({ item, row }) => !(row.tierEpisode === item.episode && row.tier > (item.tier ?? 0)));
+  const current = entries.filter(({ item, row }) => !(row && row.tierEpisode === item.episode && row.tier > (item.tier ?? 0)));
   if (!current.length) return { action: "expire", reason: "superseded" };
-  if (meta.items.length > 1) {
-    const rows = current.map(({ row }) => row).sort((a, b) => a.liqRoom! - b.liqRoom!);
-    const touched = current.filter(({ item, row }) => item.tier === 3 && row.liqRoom! > EPS).map(({ row }) => shortLabel(row));
-    return send(liquidationBatchTitle(rows), `${join(rows.map(liquidationLine), touched.length ? 220 : 290)}。${touched.length ? `${riskClock(meta.at)}（北京时间）曾触及、现已收回：${join(touched, 60)}。` : ""}`);
+  const then = `${riskClock(meta.at)}（北京时间）`;
+  const live = ({ row, pending }: LiquidationEntry) => !pending && row !== null && row.liqRoom !== null;
+  if (current.length === 1 && live(current[0])) {
+    const { item } = current[0], row = current[0].row!, room = row.liqRoom!;
+    if (!liquidationCleared(room)) {
+      return send(`${positionLabel(row)} · ${TIER_TITLE[Math.max(1, liquidationTier(room)) as 1 | 2 | 3]}`,
+        liquidationBody(row) + (item.tier === 3 && room > EPS ? `${then}曾触及，成交待核实。` : ""));
+    }
+    const before = item.tier === 3 ? "曾触及参考强平价" : `曾距参考强平价 ${(item.room ?? 0).toFixed(2)}%`;
+    return send(`${positionLabel(row)} · ${item.tier === 3 ? "曾触及" : "曾接近"}参考强平价，现已收回`,
+      `北京时间 ${riskClock(meta.at)} ${before}，${riskClock(row.at)} 已收回到 ${room.toFixed(2)}%。标记价 ${price(row.mark)}，参考强平价 ${price(row.liq!)}${item.tier === 3 ? "，成交待核实" : ""}。`);
   }
-  const { item, row } = current[0];
-  if (liquidationTier(row.liqRoom!) >= (item.tier ?? 1)) return send(`${positionLabel(row)} · ${TIER_TITLE[(item.tier ?? 1) as 1 | 2 | 3]}`, liquidationBody(row));
-  const before = item.tier === 3 ? "曾触及参考强平价" : `曾距参考强平价 ${(item.room ?? 0).toFixed(2)}%`;
-  return send(`${positionLabel(row)} · ${item.tier === 3 ? "曾触及" : "曾接近"}参考强平价，现已收回`,
-    `北京时间 ${riskClock(meta.at)} ${before}，${riskClock(row.at)} 已收回到 ${row.liqRoom!.toFixed(2)}%。标记价 ${price(row.mark)}，参考强平价 ${price(row.liq!)}${item.tier === 3 ? "，成交待核实" : ""}。`);
+  if (meta.items.length === 1) return send(undefined, undefined, `（强平价最新读数缺失，以上是北京时间 ${riskClock(meta.at)} 的数据）`);
+  // Several positions. One that is missing from the latest scan, or has no liquidation price now, stays in with its last data.
+  const roomOf = ({ item, row }: LiquidationEntry) => row?.liqRoom ?? item.room ?? 0;
+  const recovered = current.filter(entry => live(entry) && liquidationCleared(roomOf(entry)));
+  const danger = current.filter(entry => !recovered.includes(entry)).sort((a, b) => roomOf(a) - roomOf(b));
+  const lines = danger.map(entry => live(entry) ? liquidationLine(entry.row!)
+    : entry.row?.liqRoom != null ? `${liquidationLine(entry.row)}，${riskClock(entry.row.at)} 的数据` : `${entry.item.line ?? entry.item.key}，${riskClock(meta.at)} 的数据`);
+  const changes = [
+    ...danger.filter(entry => entry.item.tier === 3 && roomOf(entry) > EPS).map(({ row }) => `${shortLabel(row!)} 曾触及，成交待核实`),
+    ...recovered.map(({ item, row }) => `${shortLabel(row!)} ${item.tier === 3 ? "曾触及，成交待核实，" : ""}已收回到 ${row!.liqRoom!.toFixed(2)}%`),
+  ];
+  return send(danger.length ? liquidationBatchTitle(danger.map(roomOf))
+    : `${recovered.length} 个仓位曾${recovered.some(({ item }) => item.tier === 3) ? "触及或" : ""}接近参考强平价，现已收回`,
+  [lines.length ? `${join(lines, changes.length ? 180 : 290)}。` : "", changes.length ? `${then}提醒后：${join(changes, lines.length ? 70 : 240)}。` : ""].join(""));
 }
 
-function prepareTrail(row: HoldingRiskRow, meta: HoldingPushMeta, event: PushEvent, send: Send): PushPreparation {
+function prepareTrail(row: HoldingRiskRow, meta: HoldingPushMeta, event: PushEvent, send: Send, queued: (id: string) => boolean): PushPreparation {
   const trail = row.trail;
   if (!trail) return send();
   if (trail.at < row.at) return send(event.title, event.body, `（最新离场线算不出来，以上是北京时间 ${riskClock(meta.at)} 的数据）`);
   if (row.mark === meta.mark && trail.price === meta.line) return send();
   const breached = trail.room <= 0;
-  if (meta.kind === "trail_near" && breached) return { action: "expire", reason: "superseded" };
+  // The crossing has its own alert, unless the storm limit is holding that one back.
+  const crossedInstead = meta.kind === "trail_near" && breached;
+  if (crossedInstead && row.breach && queued(row.breach.id)) return { action: "expire", reason: "superseded" };
   if (meta.kind === "trail_breach" ? breached : trail.room <= HOLDING_RISK_RULES.approachPct) {
-    return send(event.title, trailText({ side: row.side, breached, markPrice: row.mark, trailPrice: trail.price, trailPct: trail.pct, favorablePrice: trail.peak,
+    return send(crossedInstead ? `${positionLabel(row)} · ${crossVerb(row.side)}离场线` : event.title, trailText({ side: row.side, breached, markPrice: row.mark, trailPrice: trail.price, trailPct: trail.pct, favorablePrice: trail.peak,
       liquidationFirstPrice: row.liqRoom !== null && row.liqRoom < trail.room ? row.liq : null, peakTrusted: trail.trusted }));
   }
   const what = meta.kind === "trail_breach" ? `${crossVerb(row.side)}离场线` : "接近离场线";
-  return send(`${positionLabel(row)} · 曾${what}，现已收回`,
-    `北京时间 ${riskClock(meta.at)} 曾${what}${meta.line ? ` ${price(meta.line)}` : ""}，${riskClock(row.at)} 已收回。现价 ${price(row.mark)}，离场线 ${price(trail.price)}，还有 ${trail.room.toFixed(1)}%。`);
+  const close = trail.room <= HOLDING_RISK_RULES.approachPct;
+  return send(`${positionLabel(row)} · 曾${what}，${close ? "仍在附近" : "现已收回"}`,
+    `北京时间 ${riskClock(meta.at)} 曾${what}${meta.line ? ` ${price(meta.line)}` : ""}，${riskClock(row.at)} ${close ? "回到安全侧但仍很近" : "已收回"}。现价 ${price(row.mark)}，离场线 ${price(trail.price)}，还有 ${trail.room.toFixed(1)}%。`);
 }

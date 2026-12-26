@@ -4,6 +4,7 @@ const { nextWorkerDelay, waitFor } = await import("./market-alerts-worker-runtim
 
 assert.equal(nextWorkerDelay(60_000, 1_000, 4_000), 57_000);
 assert.equal(nextWorkerDelay(60_000, 1_000, 62_000), 0);
+assert.equal(nextWorkerDelay(5_000, 3_600_000, 0), 5_000, "the clock went back an hour during the cycle");
 
 function fakeSignal() {
   return {

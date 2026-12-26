@@ -1,48 +1,11 @@
 import assert from 'node:assert/strict';
-import { createECDH, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openHoldingMonitorStore, readHoldingMonitorHealth } from './holding-monitor-store.ts';
-import { holdingRiskObservations, positionRisk } from './holding-risk.ts';
 import { holdingRiskAlertsEnabled, liquidationTier } from './holding-risk-alerts.ts';
-import { openWebPushStore } from './web-push-store.ts';
-import { createHoldingPushSource, runWebPushCycle } from './web-push-worker.ts';
-
-const T0 = Date.parse('2026-12-26T00:00:00Z');
-const MIN = 60_000;
-const iso = ms => new Date(ms).toISOString();
-
-/** A store fed one scan per minute, the way holding-monitor-worker.mjs builds it. `p.peak: null` = missing. */
-function rig(path = ':memory:', { riskAlerts = true } = {}) {
-  let store = openHoldingMonitorStore(path), seen = 0, t = T0;
-  const api = {
-    get store() { return store; }, get now() { return t; }, set now(value) { t = value; }, riskAlerts,
-    reopen() { store.close(); store = openHoldingMonitorStore(path); },
-    pushed() { const rows = store.readAfter(seen, 1000); seen = rows.at(-1)?.sequence ?? seen; return rows.map(row => row.event); },
-    /** One scan, then one minute passes. Returns the new outbox events. */
-    scan(list, options = {}) {
-      const observations = [];
-      const positions = list.map(({ symbol = 'AUSDT', side = 'LONG', amount = 1, mark = 100, liq = side === 'LONG' ? 50 : 150, peak = 100, trusted = true, error = false }) => {
-        const base = { symbol, side, amount: side === 'LONG' ? amount : -amount, markPrice: mark };
-        if (error) return { ...base, risk: { failed: true, liquidationPrice: liq } };
-        const input = { ...base, liquidationPrice: liq ?? 0, notional: mark, favorablePrice: peak, peakTrusted: trusted };
-        const risk = positionRisk(input, 25, 1000);
-        observations.push(...holdingRiskObservations({ positions: [{ ...input, risk }], runner: [], equities: [], observedAt: iso(t) }));
-        return { ...base, risk: { liquidationPrice: liq, trailPct: 25, trailPrice: risk.trailPrice, trailRoomPct: risk.trailRoomPct, favorablePrice: peak, peakTrusted: trusted } };
-      });
-      store.applyScan({ account: 'a', observedAt: iso(t), positions, observations, nowMs: t, riskAlerts: api.riskAlerts, accountMode: 'standard', ...options });
-      t += MIN;
-      return api.pushed();
-    },
-    fail() { store.fail('持仓读取失败', t, api.riskAlerts); t += MIN; return api.pushed(); },
-    close() { store.close(); },
-  };
-  return api;
-}
-const titles = events => events.map(event => event.title.split(' · ').at(-1));
-const using = (run, ...args) => { const r = rig(...args); try { return run(r); } finally { r.close(); } };
+import { T0, MIN, iso, titles, using, rig, queue } from './holding-risk-alerts.fixture.mjs';
 
 assert.deepEqual([undefined, '', 'true', '1', 'false', '0', 'OFF', ' no '].map(value => holdingRiskAlertsEnabled({ HOLDING_RISK_ALERTS_ENABLED: value })), [true, true, true, true, false, false, false, false]);
 assert.deepEqual([5.01, 5, 2.01, 2, 0.001, 0, -1].map(liquidationTier), [0, 1, 1, 2, 2, 3, 3]);
@@ -75,7 +38,9 @@ using(r => {
   // The reference price moves with margin and other positions while the mark stays put.
   r.scan([{ mark: 100, liq: 80 }]);
   assert.equal(r.scan([{ mark: 100, liq: 95.2 }]).length, 1);
-  for (let i = 0; i < 20; i++) assert.deepEqual(r.scan([{ mark: 100, liq: i % 2 ? 95.3 : 93.5 }]), [], 'a reference price that swings does not repeat the tier');
+  let swings = 0;
+  for (let i = 0; i < 60; i++) swings += r.scan([{ mark: 100, liq: i % 2 ? 95.3 : 93.5 }]).length;
+  assert.ok(swings >= 2 && swings <= 6, `an hour of a swinging reference price sent ${swings}: at most three per half hour`);
   assert.deepEqual(titles(r.scan([{ mark: 100, liq: 98.5 }])), ['逼近参考强平价'], 'but a worse tier is still reported');
   r.scan([{ mark: 100, liq: 80 }]);
   assert.deepEqual(titles(r.scan([{ mark: 83.5, liq: 80 }])), ['接近参考强平价'], 'after margin was added the new price counts when the market really gets there');
@@ -301,23 +266,6 @@ try {
 console.log('ok - liquidation tiers, risk data notices, read outages, position changes, repeated crossings; storms, restart, upgrade, clock and lock');
 
 // ---- 5. queue: order, starvation, state right before sending
-const ec = createECDH('prime256v1'); ec.generateKeys();
-const keys = { p256dh: ec.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') };
-const empty = { readAfter: () => [], getBaseline: () => ({ lastSequence: 0 }), revalidate: () => true };
-async function queue(devices, run) {
-  const push = openWebPushStore(':memory:'), r = rig(), sent = [];
-  for (let d = 0; d < devices; d++) push.enrollDevice({ device: { deviceId: randomUUID(), deviceKey: randomBytes(32).toString('base64url') }, subscription: { endpoint: `https://fcm.googleapis.com/d${d}`, keys },
-    baseline: { sources: { market: 0, news: 0, holding: 0 }, marketEpisodes: [], enabledAt: iso(T0 - MIN) }, nowMs: T0 - MIN });
-  const sender = { send: async (subscription, event, options) => { sent.push({ at: r.now, device: subscription.endpoint, event, options }); return { kind: 'accepted' }; } };
-  const cycle = async (at = r.now) => {
-    const back = r.now; r.now = at; const from = sent.length;
-    const stats = await runWebPushCycle({ pushStore: push, marketSource: empty, newsSource: empty, holdingSource: createHoldingPushSource(r.store), sender, nowMs: at, now: () => at, owner: 'test' });
-    r.now = back; return { stats, sent: sent.slice(from) };
-  };
-  const news = (id, at) => ({ id, symbol: 'AUSDT', kind: `news-${id}`, title: `新闻 ${id}`, body: 'x', occurredAt: iso(at - 1000), important: true });
-  try { await run({ r, push, sent, cycle, news }); } finally { r.close(); push.close(); }
-}
-
 await queue(4, async ({ r, cycle, news }) => {
   // Ten positions fall together while ordinary messages are already queued for four devices.
   const all = mark => Array.from({ length: 10 }, (_, i) => ({ symbol: `${'ABCDEFGHIJ'[i]}USDT`, mark: mark - i / 10, liq: 74 }));
@@ -391,10 +339,11 @@ await queue(1, async ({ r, sent, cycle }) => {
 await queue(1, async ({ r, cycle }) => {
   // The clock goes back between the monitor and the push worker.
   r.scan([{ mark: 100, liq: 90 }]); r.scan([{ mark: 90, liq: 90 }]);
-  assert.equal((await cycle(r.now - 60 * MIN)).stats.failed, 0, 'an event from the future does not break the cycle');
+  const early = await cycle(r.now - 60 * MIN);
+  assert.equal(early.stats.failed, 0, 'an event from the future does not break the cycle');
+  assert.deepEqual(early.sent.map(row => row.event.title), ['AUSDT · 多仓 · 已触及参考强平价'], 'and is delivered at once');
   r.now -= 60 * MIN; r.scan([{ mark: 90, liq: 90 }]);
-  await cycle();
-  assert.equal((await cycle(r.now + 5000)).stats.failed, 0);
+  assert.deepEqual([(await cycle()).sent, (await cycle(r.now + 5000)).sent].flat(), [], 'once');
 });
 await queue(1, async ({ r, cycle, push }) => {
   // Recovered notices are not sent any more; a locked database means "try again".

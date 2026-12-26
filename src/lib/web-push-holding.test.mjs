@@ -33,11 +33,12 @@ try {
   const sender = { send: async (_, payload, options) => { sent.push({ payload, options }); return { kind: 'accepted' }; } };
   const input = { pushStore: store, marketSource: empty, newsSource: empty, sender, nowMs: at + 1000, now: () => at + 1000, owner: 'test' };
   assert.deepEqual(await worker.runWebPushCycle(input), { marketSent: 0, newsSent: 0, hynixSent: 0, signalsSent: 0, expired: 0, failed: 0 });
-  for (let i = 0; i < 2; i++) assert.equal((await worker.runWebPushCycle({ ...input, holdingSource })).holdingSent, 1);
+  // Priority-0 holding alerts leave in one urgent batch (PM #108).
+  const first = await worker.runWebPushCycle({ ...input, holdingSource });
+  assert.deepEqual([first.holdingSent, first.expired], [2, 1], 'invalidated holdings expire at send time');
   assert.deepEqual(sent.map(row => row.payload.id), ['alert', 'health'], 'only post-enrollment events reach the device');
   assert.ok(sent.every(row => row.payload.target === '/holding' && row.options.urgency === 'high'));
   assert.equal(store.readSourceCursor('holding'), 7);
-  assert.equal((await worker.runWebPushCycle({ ...input, holdingSource })).expired, 1, 'invalidated holdings expire at send time');
   assert.equal(sent.length, 2);
   assert.equal((await worker.runWebPushCycle({ ...input, holdingSource })).holdingSent, 0, 'no duplicate sends');
   rows.push({ sequence: 8, event: event('revoked') });
