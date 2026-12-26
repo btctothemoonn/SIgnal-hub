@@ -46,7 +46,7 @@ function textOf(node) {
 
 test("PM109-01: /settings handles network failure, stops loading, avoids fake empty list, lets health tab open, retries GET only", () => {
   const settingsSrc = readFileSync(join(rootDir, "src/app/settings/page.tsx"), "utf8");
-  assert.match(settingsSrc, /try\s*\{[\s\S]*?fetch\("\/api\/settings"[\s\S]*?\}\s*catch/, "fetchSettings must catch network/parse failures");
+  assert.match(settingsSrc, /try\s*\{[\s\S]*?fetch(?:WithTimeout)?\("\/api\/settings"[\s\S]*?\}\s*catch/, "fetchSettings must catch network/parse failures");
   assert.match(settingsSrc, /finally\s*\{[\s\S]*?setLoading\(false\)/, "initial load must always end loading in finally");
   assert.match(settingsSrc, /重试读取/, "settings error state must provide a read-only retry button");
   assert.match(settingsSrc, /activeKind === "health"[\s\S]*?loading\s*\?/, "health tab must not be blocked behind settings loading state");
@@ -122,10 +122,10 @@ test("PM109-05: AlphaSummaryCard distinguishes fetch failure from loading and re
 
 test("PM109-06: /news distinguishes 503/network failure from unconfigured collector and offers read-only retry", () => {
   const newsSrc = readFileSync(join(rootDir, "src/components/news-terminal.tsx"), "utf8");
-  assert.match(newsSrc, /feedError && !feed/, "initial news load failure must be handled separately from empty/disabled");
+  assert.match(newsSrc, /feedError && !(?:visibleFeed|feed)/, "initial news load failure must be handled separately from empty/disabled");
   assert.match(newsSrc, /新闻读取失败/, "initial news error must clearly say 新闻读取失败");
   assert.match(newsSrc, /重试读取/, "news error must offer read-only retry");
-  assert.match(newsSrc, /feed\?\.status\.enabled === false/, "only show 采集待启用 when server explicitly reports enabled === false");
+  assert.match(newsSrc, /(?:visibleFeed|feed)\?\.status\.enabled === false/, "only show 采集待启用 when server explicitly reports enabled === false");
 });
 
 test("PM109-07: /news channel bell button is not crushed by mobile tab padding and has adequate tap target", () => {

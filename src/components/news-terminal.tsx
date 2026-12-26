@@ -299,6 +299,7 @@ export function NewsTerminal({
     initialAlertContext ?? null,
   );
   const [feed, setFeed] = useState<NewsFeed | null>(null);
+  const [feedChannel, setFeedChannel] = useState("all");
   const [pendingFeed, setPendingFeed] = useState<NewsFeed | null>(null);
   const [channel, setChannel] = useState("all");
   const [query, setQuery] = useState("");
@@ -522,12 +523,14 @@ export function NewsTerminal({
     async function load(initial = false) {
       if (inFlight) return;
       inFlight = true;
+      if (initial) setFeedError(null);
       try {
         const data = await readNewsJson<NewsFeed>(`/api/eqn-news?${params}`, {
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
         setFeedError(null);
+        setFeedChannel(channel);
         if (!initial && listRef.current && listRef.current.scrollTop > 60) {
           setFeed(previous => previous ? { ...previous, items: refreshNewsPairs(previous.items, data.items) } : previous);
           setPendingFeed(data);
@@ -544,8 +547,9 @@ export function NewsTerminal({
       }
     }
     loadFeedRef.current = () => {
+      setFeedError(null);
       setFeedLoading(true);
-      void load();
+      void load(true);
     };
     void load(true);
     const poll = window.setInterval(() => {
@@ -907,14 +911,15 @@ export function NewsTerminal({
     );
   }
 
-  const items = (feed?.items || []).filter(
+  const visibleFeed = feed && feedChannel === channel ? feed : null;
+  const items = (visibleFeed?.items || []).filter(
     (item) => !onlyCoins || item.coins.length > 0 || newsAiPairs(item, venue).length > 0,
   );
   const sources: [string, string][] = sourceList.length
     ? sourceList.filter((item) => !item.blocked).map((item) => [item.source, item.name])
     : [
         ...new Map(
-          (feed?.items || []).map((item) => [item.source, item.sourceName]),
+          (visibleFeed?.items || []).map((item) => [item.source, item.sourceName]),
         ).entries(),
       ];
   const blockedCount = sourceList.filter((item) => item.blocked).length;
@@ -922,10 +927,10 @@ export function NewsTerminal({
     ? sources.find(([value]) => value.toLowerCase() === source.toLowerCase())?.[1] ?? source
     : "";
   const currentDetail = selected && detailContext === `${selected.id}|${symbol}|${venue}` ? detail : null;
-  const newsForChart = currentDetail?.relatedNews || feed?.items || [];
+  const newsForChart = currentDetail?.relatedNews || visibleFeed?.items || [];
   const newCount =
     pendingFeed?.items.filter(
-      (item) => !feed?.items.some((previous) => previous.id === item.id),
+      (item) => !visibleFeed?.items.some((previous) => previous.id === item.id),
     ).length || 0;
   const currentPrice = matchingMarket?.price;
   const sinceNewsPct = computeSinceNewsPct(selected, matchingMarket);
@@ -982,6 +987,8 @@ export function NewsTerminal({
                   aria-selected={channel === key}
                   key={key}
                   onClick={() => {
+                    setFeedError(null);
+                    setPendingFeed(null);
                     setChannel(key);
                     setFeedLoading(true);
                   }}
@@ -1003,6 +1010,8 @@ export function NewsTerminal({
                   role="tab"
                   aria-selected={channel === key}
                   onClick={() => {
+                    setFeedError(null);
+                    setPendingFeed(null);
                     setChannel(key);
                     setFeedLoading(true);
                   }}
@@ -1125,7 +1134,12 @@ export function NewsTerminal({
             aria-label="更多新闻频道"
             value={CHANNELS.some(([key]) => key === channel) ? "" : channel}
             onChange={(event) => {
-              if (event.target.value) setChannel(event.target.value);
+              if (event.target.value) {
+                setFeedError(null);
+                setPendingFeed(null);
+                setChannel(event.target.value);
+                setFeedLoading(true);
+              }
             }}
           >
             <option value="">更多频道</option>
@@ -1223,7 +1237,7 @@ export function NewsTerminal({
             </button>
           ) : null}
           <div ref={listRef} className={styles.feedList}>
-            {feedError && feed ? (
+            {feedError && visibleFeed ? (
               <div className={styles.errorText} role="alert">
                 <span>刷新失败，当前显示上次读取的新闻：{feedError}</span>
                 <button
@@ -1243,7 +1257,7 @@ export function NewsTerminal({
                 </button>
               </div>
             ) : null}
-            {feedLoading && !feed
+            {feedLoading && !visibleFeed
               ? Array.from({ length: 5 }, (_, index) => (
                   <div className={styles.skeleton} key={index}>
                     <i />
@@ -1252,7 +1266,7 @@ export function NewsTerminal({
                   </div>
                 ))
               : null}
-            {!feedLoading && feedError && !feed ? (
+            {!feedLoading && feedError && !visibleFeed ? (
               <div className={styles.empty} role="alert" data-news-load-error>
                 <Newspaper size={24} />
                 <span>新闻读取失败</span>
@@ -1270,11 +1284,11 @@ export function NewsTerminal({
               <div className={styles.empty}>
                 <Newspaper size={24} />
                 <span>
-                  {feed?.status.enabled === false
+                  {visibleFeed?.status.enabled === false
                     ? "新闻采集待启用"
                     : "当前筛选下暂无新闻"}
                 </span>
-                {feed?.status.enabled !== false ? (
+                {visibleFeed?.status.enabled !== false ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -1977,16 +1991,16 @@ export function NewsTerminal({
         >
           <Radio size={12} />
           {feedError
-            ? feed
+            ? visibleFeed
               ? "新闻刷新失败 · 显示旧数据"
               : "新闻读取失败"
-            : feedLoading && !feed
+            : feedLoading && !visibleFeed
               ? "新闻加载中"
-              : feed?.status.connected
+              : visibleFeed?.status.connected
                 ? "新闻实时连接"
-                : feed?.status.enabled === true
+                : visibleFeed?.status.enabled === true
                   ? "新闻连接中"
-                  : feed?.status.enabled === false
+                  : visibleFeed?.status.enabled === false
                     ? "采集待启用"
                     : "新闻状态待读取"}
         </span>

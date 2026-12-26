@@ -18,7 +18,7 @@ import { SystemHealthPanel } from "@/components/system-health-panel";
 import { AiUsagePanel } from "@/components/ai-usage-panel";
 import { ImportantPushSettings } from "@/components/important-push-settings";
 import { NewsSoundSettings } from "@/components/news-sound-settings";
-import { friendlyFetchError } from "@/lib/friendly-fetch-error";
+import { FetchTimeoutError, fetchWithTimeout, friendlyFetchError } from "@/lib/friendly-fetch-error";
 
 type WatchItem = { ref: string; tags: string[] };
 
@@ -77,11 +77,16 @@ async function callSettings(body: unknown): Promise<ApiResponse> {
   return payload;
 }
 
-async function fetchSettings(): Promise<ApiResponse> {
+const SETTINGS_FETCH_TIMEOUT_MS = 12_000;
+
+async function fetchSettings(signal?: AbortSignal): Promise<ApiResponse> {
   try {
-    const response = await fetch("/api/settings", {
+    const response = await fetchWithTimeout("/api/settings", {
       method: "GET",
       cache: "no-store",
+      signal,
+      timeoutMs: SETTINGS_FETCH_TIMEOUT_MS,
+      timeoutMessage: "设置读取超时，请检查网络后重试",
     });
     let payload: ApiResponse | null = null;
     try {
@@ -100,6 +105,12 @@ async function fetchSettings(): Promise<ApiResponse> {
     }
     return payload;
   } catch (err) {
+    if (err instanceof FetchTimeoutError) {
+      return {
+        success: false,
+        error: err.message,
+      };
+    }
     return {
       success: false,
       error: friendlyFetchError(err, "设置读取失败，请检查网络后重试"),
@@ -194,7 +205,8 @@ export default function SettingsPage() {
 
   useEffect(() => {
     let active = true;
-    void fetchSettings()
+    const controller = new AbortController();
+    void fetchSettings(controller.signal)
       .then((result) => {
         if (!active) return;
         applySettingsResult(result);
@@ -208,6 +220,7 @@ export default function SettingsPage() {
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [applySettingsResult]);
 

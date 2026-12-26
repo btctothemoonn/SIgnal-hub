@@ -1,3 +1,49 @@
+export class FetchTimeoutError extends Error {
+  constructor(message = "请求超时，请检查网络后重试") {
+    super(message);
+    this.name = "FetchTimeoutError";
+  }
+}
+
+/**
+ * Fetch wrapper with an explicit abort timeout that still forwards an outer AbortSignal.
+ * Throws FetchTimeoutError only when the timeout fires (not when the outer signal aborts).
+ */
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit & { timeoutMs?: number; timeoutMessage?: string } = {},
+): Promise<Response> {
+  const { timeoutMs, timeoutMessage, signal: outerSignal, ...rest } = init;
+  if (!timeoutMs || timeoutMs <= 0) {
+    return fetch(input, { ...rest, signal: outerSignal });
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => controller.abort();
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      controller.abort();
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(input, { ...rest, signal: controller.signal });
+  } catch (error) {
+    if (timedOut && !outerSignal?.aborted) {
+      throw new FetchTimeoutError(timeoutMessage);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    outerSignal?.removeEventListener("abort", onOuterAbort);
+  }
+}
+
 /**
  * Map raw browser/network/HTTP error messages to concise Chinese copy so
  * trader-facing UI never leaks raw English strings like "Failed to fetch".

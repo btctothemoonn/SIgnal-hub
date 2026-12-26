@@ -2,6 +2,7 @@
 
 import {
   useCallback,
+  useEffect,
   useState,
   type FormEvent,
   type ReactNode,
@@ -1363,6 +1364,24 @@ export function HoldingPanel() {
   }, [reloadRisk]);
   const refreshBinance = useHoldingRefresh(activeHoldingView === "binance", load);
 
+  const closeApiDialog = useCallback(() => {
+    setApiKey("");
+    setApiSecret("");
+    setSaveError(null);
+    setApiDialogOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (!apiDialogOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeApiDialog();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [apiDialogOpen, closeApiDialog]);
+
   const saveApiCredentials = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -1377,14 +1396,17 @@ export function HoldingPanel() {
           },
           body: JSON.stringify({ apiKey, apiSecret }),
         });
-        const payload = (await response.json()) as BinanceCredentialResponse;
-        if (!payload.success) {
-          throw new Error(payload.error || "API 保存失败。");
+        let payload: BinanceCredentialResponse | null = null;
+        try {
+          payload = (await response.json()) as BinanceCredentialResponse;
+        } catch {
+          payload = null;
         }
-        setApiKey("");
-        setApiSecret("");
+        if (!response.ok || !payload?.success) {
+          throw new Error((payload && !payload.success ? payload.error : null) || "API 保存失败。");
+        }
         clearBrowserCachedSnapshot();
-        setApiDialogOpen(false);
+        closeApiDialog();
         await refreshBinance();
       } catch (saveErrorValue) {
         setSaveError(
@@ -1396,7 +1418,7 @@ export function HoldingPanel() {
         setSaveState("idle");
       }
     },
-    [apiKey, apiSecret, refreshBinance],
+    [apiKey, apiSecret, closeApiDialog, refreshBinance],
   );
 
   const loadTracked = useCallback(
@@ -1670,10 +1692,10 @@ export function HoldingPanel() {
               aria-modal="true"
               aria-labelledby="holding-api-dialog-title"
               onKeyDown={(event) => {
-                if (event.key === "Escape") setApiDialogOpen(false);
+                if (event.key === "Escape") closeApiDialog();
               }}
               onClick={(event) => {
-                if (event.target === event.currentTarget) setApiDialogOpen(false);
+                if (event.target === event.currentTarget) closeApiDialog();
               }}
               className="fixed inset-0 z-[90] flex items-center justify-center bg-background/72 p-2 sm:p-4"
             >
@@ -1692,7 +1714,7 @@ export function HoldingPanel() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setApiDialogOpen(false)}
+                    onClick={closeApiDialog}
                     className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line/70 bg-panel text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
                     aria-label="关闭"
                   >
@@ -1746,7 +1768,7 @@ export function HoldingPanel() {
                 >
                   <button
                     type="button"
-                    onClick={() => setApiDialogOpen(false)}
+                    onClick={closeApiDialog}
                     className="inline-flex h-9 items-center justify-center rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
                   >
                     取消

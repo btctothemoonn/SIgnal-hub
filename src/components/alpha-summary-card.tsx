@@ -4,7 +4,7 @@ import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react
 import Link from "next/link";
 import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { formatSignalSummaryTime, SignalSummaryFreshness } from "./signal-summary-events";
-import { friendlyFetchError } from "@/lib/friendly-fetch-error";
+import { FetchTimeoutError, fetchWithTimeout, friendlyFetchError } from "@/lib/friendly-fetch-error";
 import type {
   AlphaSummaryAudience,
   AlphaSummaryOpinion,
@@ -19,6 +19,7 @@ const POLL_INTERVAL_MS = 10 * 60 * 1000;
 /** Generating a summary usually takes 10 to 35 seconds. */
 const REFRESH_RECHECK_MS = 45_000;
 const MIN_MANUAL_BUSY_MS = 700;
+const SUMMARY_READ_TIMEOUT_MS = 15_000;
 const SUMMARY_SCOPES: {
   id: AlphaSummaryScope;
   label: string;
@@ -56,6 +57,7 @@ type AlphaSummaryCardProps = {
   deskLabel?: string;
   endpoint?: string;
   showHeaderMeta?: boolean;
+  readTimeoutMs?: number;
 };
 
 type AlphaSummaryScopeResultProps = {
@@ -405,6 +407,7 @@ export function AlphaSummaryCard({
   deskLabel = "Signals AI",
   endpoint = "/api/alpha-summary",
   showHeaderMeta = true,
+  readTimeoutMs = SUMMARY_READ_TIMEOUT_MS,
 }: AlphaSummaryCardProps) {
   const [scope, setScope] = useState<AlphaSummaryScope>("12h");
   const [snapshotRecord, setSnapshotRecord] = useState<{
@@ -474,13 +477,18 @@ export function AlphaSummaryCard({
           scope: targetScope,
           message: manualProgressMessage,
         });
+      } else {
+        // Clear any stale read error as soon as a fresh read starts.
+        setLoadErrorRecord((current) =>
+          current?.scope === targetScope ? null : current,
+        );
       }
       setBusyScope(targetScope);
       setBusyMode(force ? "generate" : "read");
       try {
         const params = new URLSearchParams({ scope: targetScope });
         if (audience !== "signals") params.set("audience", audience);
-        const response = await fetch(`${endpoint}?${params.toString()}`, {
+        const response = await fetchWithTimeout(`${endpoint}?${params.toString()}`, {
           method: force ? "POST" : "GET",
           headers: force ? { "Content-Type": "application/json" } : undefined,
           body: force
@@ -488,6 +496,8 @@ export function AlphaSummaryCard({
             : undefined,
           cache: "no-store",
           signal: controller.signal,
+          timeoutMs: force ? undefined : readTimeoutMs,
+          timeoutMessage: "总结读取超时，请检查网络后点击重新读取",
         });
         let payload: AlphaSummarySnapshot | null = null;
         try {
@@ -517,6 +527,15 @@ export function AlphaSummaryCard({
           return payload.refreshing === true;
         }
       } catch (error) {
+        if (error instanceof FetchTimeoutError) {
+          if (!controller.signal.aborted && scope === targetScope) {
+            setLoadErrorRecord({
+              scope: targetScope,
+              message: error.message,
+            });
+          }
+          return;
+        }
         if (error instanceof DOMException && error.name === "AbortError") {
           if (force) {
             setManualMessageRecord((current) =>
@@ -568,7 +587,7 @@ export function AlphaSummaryCard({
         });
       }
     },
-    [audience, endpoint, scope],
+    [audience, endpoint, readTimeoutMs, scope],
   );
 
   useEffect(() => {
@@ -628,7 +647,10 @@ export function AlphaSummaryCard({
             key={item.id}
             type="button"
             aria-pressed={selected}
-            onClick={() => setScope(item.id)}
+            onClick={() => {
+              setLoadErrorRecord(null);
+              setScope(item.id);
+            }}
             className={`min-h-11 rounded px-1 text-xs font-semibold transition-colors lg:min-h-8 ${
               selected
                 ? "bg-brand text-brand-contrast"

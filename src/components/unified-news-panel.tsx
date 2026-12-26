@@ -6,6 +6,17 @@ import { groupFeedMedia, isMediaPage, playableMediaUrl, xVideoUrl } from "@/lib/
 import { SignalFeedFloatingNavigation } from "@/components/signal-feed-floating-navigation";
 import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import {
+  STREAM_DISCONNECT_GRACE_MS,
+  createSignalFeedHealth,
+  evaluateSignalFeedHealth,
+  markRestFailure,
+  markRestSuccess,
+  markStreamConnected,
+  markStreamDisconnected,
+  type SignalFeedHealthState,
+  type SignalFeedSourceKey,
+} from "@/lib/signal-feed-health";
+import {
   Fragment,
   memo,
   startTransition,
@@ -1718,7 +1729,19 @@ export function UnifiedNewsPanel({
   const lastRefreshAtRef = useRef(0);
   const signalRefreshRangeRef = useRef<SignalFeedRange | null>(null);
   const manualFeedRetryRef = useRef<(() => void) | null>(null);
-  const [feedFetchError, setFeedFetchError] = useState<string | null>(null);
+  const [feedHealth, setFeedHealth] = useState<SignalFeedHealthState>(() =>
+    createSignalFeedHealth({
+      xEnabled: initialXSnapshot.status !== "paused",
+      nowMs: Date.now(),
+      initialTelegramOk:
+        initialTelegramSnapshot.status !== "error" &&
+        initialTelegramSnapshot.errors.length === 0,
+      initialXOk:
+        initialXSnapshot.status !== "error" &&
+        initialXSnapshot.errors.length === 0,
+    }),
+  );
+  const [healthNowMs, setHealthNowMs] = useState(() => Date.now());
   const [feedRetrying, setFeedRetrying] = useState(false);
   const [lastFeedSuccessAt, setLastFeedSuccessAt] = useState<string | null>(null);
 
@@ -1726,6 +1749,18 @@ export function UnifiedNewsPanel({
     let isActive = true;
     let refreshInFlight = false;
     const refreshAbort = new AbortController();
+    const xEnabled = initialXSnapshot.status !== "paused";
+    const graceTimers: Record<SignalFeedSourceKey, number | null> = {
+      telegram: null,
+      x: null,
+    };
+
+    const clearGraceFallback = (source: SignalFeedSourceKey) => {
+      if (graceTimers[source] !== null) {
+        window.clearTimeout(graceTimers[source]!);
+        graceTimers[source] = null;
+      }
+    };
 
     const refreshSources = async ({
       ignoreThrottle = false,
@@ -1768,28 +1803,53 @@ export function UnifiedNewsPanel({
         return;
       }
 
+      const now = Date.now();
       const [telegramResult, xResult] = results;
-      const anyFulfilled =
-        telegramResult.status === "fulfilled" || xResult?.status === "fulfilled";
-      if (!anyFulfilled) {
-        setFeedFetchError("暂时无法更新，请检查网络后重试");
-        setFeedRetrying(false);
+      const telegramOk = telegramResult.status === "fulfilled";
+      const xOk = xResult?.status === "fulfilled";
+
+      setHealthNowMs(now);
+      setFeedHealth((current) => {
+        let next = current;
+        if (telegramOk) {
+          next = markRestSuccess(next, "telegram", now);
+        } else {
+          next = markRestFailure(
+            next,
+            "telegram",
+            friendlyFetchError(telegramResult.reason, "暂时无法更新，请检查网络后重试"),
+          );
+        }
+        if (xEnabled && xResult) {
+          if (xOk) {
+            next = markRestSuccess(next, "x", now);
+          } else {
+            next = markRestFailure(
+              next,
+              "x",
+              friendlyFetchError(xResult.reason, "暂时无法更新，请检查网络后重试"),
+            );
+          }
+        }
+        return next;
+      });
+      setFeedRetrying(false);
+
+      if (!telegramOk && !xOk) {
         return;
       }
-      setFeedFetchError(null);
-      setFeedRetrying(false);
-      setLastFeedSuccessAt(new Date().toISOString());
+      setLastFeedSuccessAt(new Date(now).toISOString());
 
       stageReadingPositionCompensation();
       startTransition(() => {
-        if (telegramResult.status === "fulfilled") {
+        if (telegramOk) {
           setTelegramSnapshot((current) => {
             if (replace) return telegramResult.value;
             const limit = getSignalFeedRangeLimit(feedRange, "telegram");
             return mergeTelegramSnapshot(current, telegramResult.value, limit, streamUpdates.telegram);
           });
         }
-        if (xResult?.status === "fulfilled") {
+        if (xOk && xResult) {
           setXSnapshot((current) => {
             if (replace) return xResult.value;
             const limit = getSignalFeedRangeLimit(feedRange, "x");
@@ -1797,6 +1857,16 @@ export function UnifiedNewsPanel({
           });
         }
       });
+    };
+
+    const scheduleGraceFallback = (source: SignalFeedSourceKey) => {
+      if (graceTimers[source] !== null) return;
+      graceTimers[source] = window.setTimeout(() => {
+        graceTimers[source] = null;
+        if (!isActive) return;
+        setHealthNowMs(Date.now());
+        void refreshSources({ ignoreThrottle: true });
+      }, STREAM_DISCONNECT_GRACE_MS);
     };
 
     manualFeedRetryRef.current = () => {
@@ -1858,9 +1928,12 @@ export function UnifiedNewsPanel({
           return;
         }
 
+        const now = Date.now();
         xStreamConnected = true;
-        setFeedFetchError(null);
-        setLastFeedSuccessAt(new Date().toISOString());
+        clearGraceFallback("x");
+        setHealthNowMs(now);
+        setFeedHealth((current) => markStreamConnected(current, "x", now, true));
+        setLastFeedSuccessAt(new Date(now).toISOString());
         for (const updates of pendingSnapshotUpdatesRef.current) {
           for (const item of payload.feed) updates.x.set(item.id, item);
         }
@@ -1883,10 +1956,11 @@ export function UnifiedNewsPanel({
             source.addEventListener("x-snapshot", handleXSnapshot);
           },
           () => {
+            const now = Date.now();
             xStreamConnected = false;
-            if (!telegramStreamConnected) {
-              setFeedFetchError("暂时无法更新，请检查网络后重试");
-            }
+            setHealthNowMs(now);
+            setFeedHealth((current) => markStreamDisconnected(current, "x", now));
+            scheduleGraceFallback("x");
             startTransition(() => {
               setXSnapshot((current) => ({
                 ...current,
@@ -1901,8 +1975,11 @@ export function UnifiedNewsPanel({
             });
           },
           () => {
+            const now = Date.now();
             xStreamConnected = true;
-            setFeedFetchError(null);
+            clearGraceFallback("x");
+            setHealthNowMs(now);
+            setFeedHealth((current) => markStreamConnected(current, "x", now, false));
           },
         ),
       );
@@ -1914,9 +1991,12 @@ export function UnifiedNewsPanel({
         return;
       }
 
+      const now = Date.now();
       telegramStreamConnected = true;
-      setFeedFetchError(null);
-      setLastFeedSuccessAt(new Date().toISOString());
+      clearGraceFallback("telegram");
+      setHealthNowMs(now);
+      setFeedHealth((current) => markStreamConnected(current, "telegram", now, true));
+      setLastFeedSuccessAt(new Date(now).toISOString());
       for (const updates of pendingSnapshotUpdatesRef.current) {
         for (const item of payload.feed) updates.telegram.set(item.id, item);
       }
@@ -1939,10 +2019,11 @@ export function UnifiedNewsPanel({
           source.addEventListener("telegram-snapshot", handleTelegramSnapshot);
         },
         () => {
+          const now = Date.now();
           telegramStreamConnected = false;
-          if (!xStreamConnected || initialXSnapshot.status === "paused") {
-            setFeedFetchError("暂时无法更新，请检查网络后重试");
-          }
+          setHealthNowMs(now);
+          setFeedHealth((current) => markStreamDisconnected(current, "telegram", now));
+          scheduleGraceFallback("telegram");
           startTransition(() => {
             setTelegramSnapshot((current) => ({
               ...current,
@@ -1952,13 +2033,19 @@ export function UnifiedNewsPanel({
           });
         },
         () => {
+          const now = Date.now();
           telegramStreamConnected = true;
-          setFeedFetchError(null);
+          clearGraceFallback("telegram");
+          setHealthNowMs(now);
+          setFeedHealth((current) => markStreamConnected(current, "telegram", now, false));
         },
       ),
     );
 
     const refreshTimer = window.setInterval(() => {
+      if (!telegramStreamConnected || !xStreamConnected) {
+        setHealthNowMs(Date.now());
+      }
       if (document.visibilityState !== "hidden" && shouldReconcileSignalSnapshots({
         streamsConnected: telegramStreamConnected && xStreamConnected,
         elapsedMs: Date.now() - lastRefreshAtRef.current,
@@ -1992,6 +2079,8 @@ export function UnifiedNewsPanel({
       isActive = false;
       manualFeedRetryRef.current = null;
       refreshAbort.abort();
+      clearGraceFallback("telegram");
+      clearGraceFallback("x");
       window.clearInterval(refreshTimer);
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -2007,6 +2096,16 @@ export function UnifiedNewsPanel({
     pollXSnapshot,
     stageReadingPositionCompensation,
   ]);
+
+  const feedHealthEval = evaluateSignalFeedHealth(feedHealth, healthNowMs);
+  const activeTabError =
+    activeTab === "telegram"
+      ? feedHealthEval.telegramError
+      : activeTab === "x" || activeTab === "truth"
+        ? feedHealthEval.xError
+        : feedHealthEval.hasError
+          ? feedHealthEval.summaryMessage
+          : null;
 
   const mergedErrors = Array.from(
     new Set([
@@ -2045,6 +2144,10 @@ export function UnifiedNewsPanel({
     pendingSnapshotUpdatesRef.current.add(streamUpdates);
     try {
       const snapshot = await requestTelegramSnapshot({ range: feedRange });
+      const now = Date.now();
+      setHealthNowMs(now);
+      setFeedHealth((current) => markRestSuccess(current, "telegram", now));
+      setLastFeedSuccessAt(new Date(now).toISOString());
       stageReadingPositionCompensation();
       startTransition(() => {
         setTelegramSnapshot((current) =>
@@ -2062,9 +2165,11 @@ export function UnifiedNewsPanel({
         `TG 已刷新：${formatStatusTime(refreshedAt)}，${snapshot.feed.length} 条`,
       );
     } catch (error) {
-      setTelegramManualStatus(
-        `TG 刷新失败：${error instanceof Error ? error.message : String(error)}`,
-      );
+      const message = friendlyFetchError(error, "暂时无法更新，请检查网络后重试");
+      const now = Date.now();
+      setHealthNowMs(now);
+      setFeedHealth((current) => markRestFailure(current, "telegram", message));
+      setTelegramManualStatus(`TG 刷新失败：${message}`);
     } finally {
       pendingSnapshotUpdatesRef.current.delete(streamUpdates);
       setTelegramRefreshBusy(false);
@@ -2925,11 +3030,17 @@ export function UnifiedNewsPanel({
             </div>
           ) : null}
           </>
-        ) : feedFetchError && unifiedFeed.length === 0 ? (
+        ) : (unifiedFeed.length === 0 && feedHealthEval.hasError) || activeTabError ? (
           <div className="space-y-2.5 px-4 py-12 text-center" role="alert" data-signal-feed-error>
-            <p className="text-sm font-semibold text-danger">暂时无法读取信号列表</p>
+            <p className="text-sm font-semibold text-danger">
+              {feedHealthEval.summaryMessage || "暂时无法读取信号列表"}
+            </p>
             <p className="text-xs text-muted">
-              尚未取得最新信号数据，请检查网络连接后重试。
+              {feedHealthEval.telegramError && !feedHealthEval.xError
+                ? "Telegram 信号读取失败，请检查网络连接后重试。"
+                : !feedHealthEval.telegramError && feedHealthEval.xError
+                  ? "X 信号读取失败，请检查网络连接后重试。"
+                  : "尚未取得最新信号数据，请检查网络连接后重试。"}
             </p>
             <button
               type="button"
@@ -2955,14 +3066,14 @@ export function UnifiedNewsPanel({
       </div>
 
       {/* Stale feed fetch notice when showing existing signals */}
-      {feedFetchError && unifiedFeed.length > 0 ? (
+      {feedHealthEval.hasError && unifiedFeed.length > 0 ? (
         <div
           role="alert"
           data-signal-feed-stale
           className="flex flex-wrap items-center justify-between gap-2 border-t border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
         >
           <span>
-            暂时无法更新，当前显示旧数据
+            {feedHealthEval.summaryMessage || "暂时无法更新"}，当前显示旧数据
             {lastFeedSuccessAt
               ? `（最近更新 ${formatStatusTime(lastFeedSuccessAt)}）`
               : ""}
