@@ -20,21 +20,22 @@ const shell = read("../../components/app-shell.tsx");
 assert.match(shell, /key: "review", label: "复盘", href: "\/review"/);
 
 const card = read("../../components/signal-scorecard.tsx");
-for (const label of ["交易信号", "观察信号", "最近信号", "上线以来", "近 30 天", "妖币雷达", "样本不足", "回测"]) {
+for (const label of ["观察信号", "最近信号", "上线以来", "近 30 天", "妖币雷达", "回测", "最近实盘记分卡未显示优势"]) {
   assert.match(card, new RegExp(label));
 }
+assert.doesNotMatch(card, /aria-label="交易信号"/);
 assert.match(card, /\/api\/scorecard/);
 // Watched signals with a simulated-trade backtest show the trade table before their first live trade.
 assert.match(card, /group\.mode === "trade" \|\| bt\?\.trades !== undefined/);
-// 2026-12 layout: no KPI strip; trade cards fold details; 主升 always visible; others and the entry list start collapsed.
+// 2026-12 layout: no KPI strip; 主升 and 庄撤退 · 强 visible as observe cards; others and entry list start collapsed.
 assert.doesNotMatch(card, /KpiStrip|KpiTile/);
-for (const label of ["展开详细数据与规则", "主升", "其余", "最近信号明细", "含迟到", "不亮灯", "口径说明", "每页", "进行中", "已结算", "迟到"]) {
+for (const label of ["展开窗口表与规则", "主升", "其余", "最近信号明细", "含迟到", "不亮灯", "口径说明", "每页", "进行中", "已结算", "迟到"]) {
   assert.match(card, new RegExp(label));
 }
 assert.match(card, /group\.key === "run"/);
+assert.match(card, /group\.key === "exitStrong"/);
 assert.match(card, /aria-expanded/);
 assert.match(card, /ENTRY_PAGE = 20/);
-assert.match(card, /role="progressbar"/);
 // Watched groups with simulated trades show closed / running trades (counts.tradeOpen), never a subtraction;
 // the cases live in signal-ledger.test.mjs (observeSummary / progressCell).
 assert.match(card, /progressCell\(group\)/);

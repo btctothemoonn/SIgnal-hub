@@ -172,7 +172,7 @@ try {
   store.insertMarketAlertEvent(event('trend-squeeze','SQTRUSDT',minute,null,'short_squeeze'));
   enrich('SQTRUSDT',{pct1m:-2,pct5m:-2,pct15m:100,volumeRatio5m:50,watchlist:closed});
   const sqTrend=store.getMarketBriefInput(now)['3h'].items.find(item=>item.symbol==='SQTRUSDT');
-  assert.equal(sqTrend.tracking.trend,'strong_up','complete candles also support squeeze candidates without old trigger values');
+  assert.equal(sqTrend.tracking.trend,'neutral','squeeze candidates stay neutral and are not promoted to strong_up (PM #106)');
   assert.deepEqual(sqTrend.figures,{fast:-.2,slow:.3,vol:.6,hour:6.95,dist:-.7},'squeeze with complete candles uses context instead of squeeze trigger values and still omits OI');
   assert.doesNotMatch(sqTrend.tracking.evidence.join(' '),/100\.00|50\.00/);
   store.insertMarketAlertEvent(event('trend-down','WEAKUSDT',minute,'SHORT'));

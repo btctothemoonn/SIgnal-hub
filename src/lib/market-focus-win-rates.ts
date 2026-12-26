@@ -14,11 +14,13 @@ type FocusAlertFields = {
 };
 
 // Used by both the live cards and their historical scorecard.
+// Squeeze alerts are excluded from directional bullish hit statistics (PM #106).
 export function specialAlertCategory(event: FocusAlertFields): AlertCategory | null {
   const category = alertCategory(event);
-  if (!category || event.level >= 2) return category;
+  if (!category || category === "squeeze") return null;
+  if (event.level >= 2) return category;
   const strength = event.metrics?.strengthPct;
-  if (category !== "squeeze" && event.level === 1 && event.trigger.includes("B加速") &&
+  if (event.level === 1 && event.trigger.includes("B加速") &&
       typeof strength === "number" && Number.isFinite(strength) && strength >= 5 &&
       event.volumeRatio !== null && event.volumeRatio >= 20) return category;
   return null;
@@ -61,7 +63,7 @@ export function summarizeFocusAlerts(
   const triggers = new Map<AlertCategory, Map<string, FocusWinRateRow>>();
   const returns = new Map<HorizonStats, number[]>();
   for (const candidate of candidates) {
-    if (!eligible.has(candidate.symbol) || seen.has(candidate.id) || (market === "equities" && candidate.kind === "squeeze")) continue;
+    if (!eligible.has(candidate.symbol) || seen.has(candidate.id) || candidate.kind === "squeeze") continue;
     seen.add(candidate.id);
     const group = rows[candidate.kind];
     group.total++;
@@ -97,5 +99,5 @@ export function summarizeFocusAlerts(
     rows[kind].triggers = [...attribution].map(([label, { total, horizons }]) => ({ label, total, horizons }))
       .sort((left, right) => right.total - left.total || left.label.localeCompare(right.label));
   }
-  return market === "equities" ? [rows.pump, rows.crash] : [rows.pump, rows.crash, rows.squeeze];
+  return [rows.pump, rows.crash];
 }

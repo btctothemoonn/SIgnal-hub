@@ -27,10 +27,46 @@ function trackItem(item: MarketBriefItem, row: Row | undefined, previous: Market
   const closedAt = context ? Date.parse(context.candleClosedAt) : observed;
   if (!Number.isFinite(closedAt) || closedAt > nowMs || nowMs-closedAt > 20*minutes) return null;
   const squeeze = item.squeeze > 0;
+  const squeezeOnly = item.direction === "squeeze";
   const fast = context ? context.pct5m : squeeze ? metrics.pct1m : metrics.pct5m;
   const slow = context ? context.pct15m : squeeze ? metrics.pct5m : metrics.pct15m;
   const volume = context ? context.volumeRatio5m : squeeze ? metrics.volumeRatio1m : metrics.volumeRatio5m;
   if (!finite(fast) || !finite(slow) || !finite(volume) || volume < 0) return null;
+  if (squeezeOnly) {
+    if (nowMs - alertAt > 60 * minutes || (context ? volume <= 0 : volume < 0.8)) return null;
+    const periods = context ? "5m / 15m" : "1m / 5m";
+    const signed = (value: number) => `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+    const evidence = [
+      `轧空异动，${periods} 涨跌 ${signed(fast)} / ${signed(slow)}`,
+      `${context ? "已收盘短周期" : "1m"} 成交量比 ${volume.toFixed(2)} 倍；${metrics.spotAvailable ? "有现货数据" : "缺少现货佐证"}`,
+    ];
+    const nextWatch = "轧空异动仅供观察，回测显示追多表现差；不作为看涨或做空方向依据。";
+    const dropIf = "量比无有效正值，或行情数据超过 20 分钟 / 最新预警超过 60 分钟时移出。";
+    const narrativeFacts = [
+      "出现轧空异动，仅供观察，回测显示追多表现差，不作为看涨或做空方向依据",
+      "尚未满足方向性持续趋势条件",
+      "短线尚待观察",
+    ];
+    const figures: MarketBriefFigures = { fast, slow, vol: volume };
+    if (context && finite(context.pct1h)) figures.hour = context.pct1h;
+    if (context && finite(context.distanceFromHighPct)) figures.dist = context.distanceFromHighPct;
+    const tracking: NonNullable<MarketBriefItem["tracking"]> = {
+      state: "waiting",
+      trend: "neutral",
+      confirmation: "waiting",
+      expiresAt: new Date(Math.min(observed + 20 * minutes, fetched + 20 * minutes, closedAt + 20 * minutes, alertAt + 60 * minutes)).toISOString(),
+      observedAt: new Date(closedAt).toISOString(),
+      evidence,
+      nextWatch,
+      dropIf,
+      strength: 0,
+      bands: [0, 0, 0, 0],
+      narrativeFacts,
+      signalKey: JSON.stringify(["squeeze", "waiting", "neutral", "waiting", Boolean(metrics.spotAvailable), narrativeFacts]),
+    };
+    const reason = "出现轧空异动，仅供观察，回测显示追多表现差。";
+    return { item: { ...item, reason, figures, tracking }, rank: (nowMs - alertAt <= 15 * minutes ? 3 : 0) + (metrics.spotAvailable ? 1 : 0) };
+  }
   const sign = item.direction === "down" ? -1 : 1;
   const distance = context && (sign > 0 ? context.distanceFromHighPct : context.distanceFromLowPct);
   // Both extremes certify complete high/low inputs. Missing support/breakout
@@ -149,7 +185,7 @@ export function createMarketBriefStore(db: DatabaseSync) {
         symbol: String(row.symbol), total:number(row.total), pump:number(row.pump), crash:number(row.crash), squeeze:number(row.squeeze),
         latestAt:String(row.latest_at), latestPrice:nullable(row.latest_price), latestChangePct:nullable(row.latest_change), maxLevel:number(row.max_level),
         direction: row.latest_type === "short_squeeze" ? "squeeze" : row.latest_side === "SHORT" ? "down" : "up",
-        reason: number(row.pump) && number(row.crash) ? "涨跌预警均有触发，注意方向反复。" : number(row.squeeze) ? "出现轧空信号，等待后续价格确认。" : "同币预警已合并，关注最新触发方向。",
+        reason: number(row.pump) && number(row.crash) ? "涨跌预警均有触发，注意方向反复。" : number(row.squeeze) ? "出现轧空异动，仅供观察，回测显示追多表现差。" : "同币预警已合并，关注最新触发方向。",
       }));
       let changes: MarketBriefSnapshot["changes"];
       if (scope === "3h") {
@@ -168,7 +204,7 @@ export function createMarketBriefStore(db: DatabaseSync) {
       reports[scope] = {
         scope,schemaVersion:2,changes,windowStart,windowEnd,generatedAt:null,checkedAt:windowEnd,model:null,status:items.length ? "pending" : "empty",stale:false,
         headline: scope === "3h" ? items.length ? `本轮筛出 ${items.length} 个跟踪候选，观察量价是否延续。` : "暂无证据充分且新鲜的跟踪候选。" : totals.total ? "过去 24 小时预警回顾，触发次数不代表当前强度。" : "本时间段暂无异动预警。",totals,items,
-        risks:[...(scope === "3h" ? ["仅覆盖已缓存的候选；OI 变化不等于主力方向，轧空预警不等于已经轧空。"] : []),...(mixed.length ? [`${mixed.join("、")} 同时出现上涨与下跌预警，注意反复。`] : []),...(old.length ? [`${old.join("、")} 最近一次触发距今较久，不代表当前行情。`] : [])],
+        risks:[...(scope === "3h" ? ["仅覆盖已缓存的候选；OI 变化不等于主力方向，轧空异动仅供观察，回测显示追多表现差。"] : []),...(mixed.length ? [`${mixed.join("、")} 同时出现上涨与下跌预警，注意反复。`] : []),...(old.length ? [`${old.join("、")} 最近一次触发距今较久，不代表当前行情。`] : [])],
       };
     }
     return reports;

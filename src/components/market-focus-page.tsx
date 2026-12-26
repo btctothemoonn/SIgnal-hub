@@ -47,7 +47,7 @@ export function MarketFocusPage({ market }: { market: FocusTab }) {
       <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
         <MarketTabs market={market} />
         {equities ? <p className="text-xs text-muted">币安美股及 ETF 的 USDT 永续合约：盘外异动、开盘跳空、大涨后破位，杠杆 ETF 归到对应正股。</p>
-          : <p className="text-xs text-muted">妖币雷达：跟住持续上涨的币，在大涨后破位时提示庄撤退。阶段按小时收盘价计算，离场与撤退每 15 分钟确认。</p>}
+          : <p className="text-xs text-muted">妖币雷达（观察）：仅作阶段展示与复盘，最近实盘记分卡未显示优势。阶段按小时收盘价计算，离场与撤退每 15 分钟确认。</p>}
       </div>
       {"offHours" in data ? <MarketEquityBoard initialData={data} /> : <MarketRunnerBoard initialData={data} />}
     </AppShell>

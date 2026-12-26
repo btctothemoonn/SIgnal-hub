@@ -529,18 +529,18 @@ const shortRule = `收盘做空，收盘站上前高止损，从最低收盘反�
 const SIMULATED_KINDS = new Set<LedgerKind>(["runner_run", "runner_watch", "runner_exit", "runner_early", "equity_breakdown"]);
 
 export const SCORECARD_GROUPS: readonly GroupDef[] = [
-  // 主升 and 启动观察 broke even over all 517 coins (research/runner-derivatives), so they are watched, not traded:
-  // their trades are still simulated and shown, but they never raise a failing alert.
+  // PM #106: all 5 crypto board signals are display/review only (mode: "observe").
+  // Their simulated trades still settle identically, but none are presented as buy/sell signals or raise red-light pushes.
   { key: "run", label: "主升", kind: "runner_run", direction: "long", mode: "observe", rule: longRule,
-    backtest: { period: RB.period, trades: RB.run.trades, winRatePct: RB.run.winRatePct, meanPct: RB.run.meanPct, profitFactor: RB.run.profitFactor, note: "7 天 ≥+50% 且贴近高点；回测扣费后打平，仅观察" } },
-  { key: "exitStrong", label: "庄撤退 · 强", kind: "runner_exit", variant: "strong", direction: "short", mode: "trade", rule: shortRule,
-    backtest: { period: RB.period, trades: RB.exitStrong.trades, winRatePct: RB.exitStrong.winRatePct, meanPct: RB.exitStrong.meanPct, profitFactor: RB.exitStrong.profitFactor, note: `前期涨幅 ≥${RUNNER_RULES.exitStrongPumpPct}%` } },
+    backtest: { period: RB.period, trades: RB.run.trades, winRatePct: RB.run.winRatePct, meanPct: RB.run.meanPct, profitFactor: RB.run.profitFactor, note: "7 天 ≥+50% 且贴近高点；最近实盘记分卡未显示优势，仅作观察" } },
+  { key: "exitStrong", label: "庄撤退 · 强", kind: "runner_exit", variant: "strong", direction: "short", mode: "observe", rule: shortRule,
+    backtest: { period: RB.period, trades: RB.exitStrong.trades, winRatePct: RB.exitStrong.winRatePct, meanPct: RB.exitStrong.meanPct, profitFactor: RB.exitStrong.profitFactor, note: `前期涨幅 ≥${RUNNER_RULES.exitStrongPumpPct}%；最近实盘记分卡未显示优势，仅作观察` } },
   { key: "exitMedium", label: "庄撤退 · 中", kind: "runner_exit", variant: "medium", direction: "short", mode: "observe", rule: shortRule,
-    backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, meanPct: RB.exitMedium.meanPct, profitFactor: RB.exitMedium.profitFactor, note: "回测亏损，仅作提醒" } },
+    backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, meanPct: RB.exitMedium.meanPct, profitFactor: RB.exitMedium.profitFactor, note: "最近实盘记分卡未显示优势，仅作观察" } },
   { key: "watch", label: "启动观察", kind: "runner_watch", direction: "long", mode: "observe", rule: longRule,
-    backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径，扣费后打平，仅观察" } },
+    backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径；最近实盘记分卡未显示优势，仅作观察" } },
   { key: "early", label: "起涨点（试运行）", kind: "runner_early", direction: "long", mode: "observe", rule: longRule,
-    backtest: { period: RB.period, trades: RB.early.full.trades, profitFactor: RB.early.full.profitFactor, note: "已扣 0.2% 往返费用。仅观察" } },
+    backtest: { period: RB.period, trades: RB.early.full.trades, profitFactor: RB.early.full.profitFactor, note: "已扣 0.2% 往返费用；最近实盘记分卡未显示优势，仅作观察" } },
   // US equities left the review on 2026-12-08: the board watches an AI list and is not scored. Old equity_* rows
   // stay in the ledger but are neither settled nor shown (docs/signal-scorecard.md).
 ];
@@ -726,12 +726,12 @@ const SCORECARD_PUSH_TTL_MS = 24 * HOUR_MS;
  * once a week per signal. Nothing is sent from the first snapshot, so a release never pushes old states.
  */
 export function scorecardStatusPushes(previous: ScorecardSnapshot | null, next: ScorecardSnapshot, nowMs: number,
-  lastPushedAt: (key: string) => number | null): Array<{ key: string; event: PushEvent }> {
+  lastPushedAt: (key: string) => number | null, pushKeys: ReadonlySet<string> = SCORECARD_PUSH_KEYS): Array<{ key: string; event: PushEvent }> {
   if (!previous) return [];
   const before = new Map(previous.groups.all.map(group => [group.key, group.status]));
   const out: Array<{ key: string; event: PushEvent }> = [];
   for (const group of next.groups.all) {
-    if (group.status !== "failing" || before.get(group.key) === "failing" || !group.trade || !SCORECARD_PUSH_KEYS.has(group.key)) continue;
+    if (group.status !== "failing" || before.get(group.key) === "failing" || !group.trade || !pushKeys.has(group.key)) continue;
     const last = lastPushedAt(group.key);
     if (last !== null && nowMs - last < SCORECARD_PUSH_REPEAT_MS) continue;
     const t = group.trade, bt = group.backtest;

@@ -58,7 +58,7 @@ try {
   assert.equal(crash.total, 2, "include signals missing the outcome row in total only");
   assert.deepEqual(crash.horizons, { "1h": { wins: 1, settled: 1, medianPct: 1 }, "4h": { wins: 0, settled: 1, medianPct: -1 }, "24h": { wins: 0, settled: 0 } });
   assert.deepEqual(crash.triggers.map(({ label, total }) => ({ label, total })), [{ label: "A+B", total: 1 }, { label: "B加速", total: 1 }]);
-  assert.deepEqual(rows.find(row => row.kind === "squeeze").horizons["1h"], { wins: 1, settled: 1, medianPct: 1 });
+  assert.equal(rows.find(row => row.kind === "squeeze"), undefined, "squeeze is excluded from bullish hit statistics (PM #106)");
   const equities = snapshot("equities");
   assert.deepEqual(equities.map(row => [row.kind, row.total]), [["pump", 0], ["crash", 1]]);
   assert.deepEqual(equities[1].horizons["1h"], { wins: 1, settled: 1, medianPct: 2 });

@@ -13,6 +13,7 @@ export type MarketOpportunityStage =
   | "做空结构确认"
   | "轧空蓄势"
   | "轧空启动"
+  | "轧空异动"
   | "杠杆拉盘，谨防回撤";
 
 export type MarketOpportunityAction =
@@ -177,7 +178,7 @@ export function scoreCapitalDrivenLong(
   const evidence: string[] = [];
   const confirmations: string[] = [];
   const invalidations = ["5m 跌破启动结构且主动卖盘持续", "OI 与价格同步转弱"];
-  const risks: string[] = [];
+  const risks: string[] = ["仅供观察，回测显示追多表现差"];
   let score = 0;
 
   if (value(metrics.pct5m) >= 2) {
@@ -298,7 +299,7 @@ export function scoreDistributionShort(
   const evidence: string[] = [];
   const confirmations: string[] = [];
   const invalidations = ["重新突破近期高点", "主动买盘恢复并伴随 OI 扩张"];
-  const risks: string[] = [];
+  const risks: string[] = ["仅供观察，回测显示追多表现差"];
   let score = 0;
 
   if (value(metrics.priorRunUpPct) >= 20) {
@@ -399,7 +400,7 @@ export function scoreSqueezeLong(
   const evidence: string[] = [];
   const confirmations: string[] = [];
   const invalidations = ["资金费率转正且 OI 回落", "价格跌破轧空启动区间"];
-  const risks: string[] = [];
+  const risks: string[] = ["仅供观察，回测显示追多表现差"];
   let score = 0;
 
   if (value(metrics.funding, 1) <= -0.001) {
@@ -460,12 +461,6 @@ export function scoreSqueezeLong(
     metrics.takerBuySellRatio,
   ];
   const mandatoryComplete = critical.every(finite);
-  const setup =
-    mandatoryComplete &&
-    value(metrics.funding) <= -0.0005 &&
-    value(metrics.oiGrowth15m) >= 4 &&
-    value(metrics.globalLongShortRatio) <= 0.9 &&
-    value(metrics.topTraderLongShortRatio) <= 0.9;
   const hardInvalidated =
     value(metrics.pct15m) <= -3 ||
     (finite(metrics.funding) && value(metrics.funding) > 0.0005);
@@ -473,20 +468,12 @@ export function scoreSqueezeLong(
   if (!mandatoryComplete) confirmations.push("等待费率、OI 与持仓比例数据完整");
 
   score = capIncomplete(score, mandatoryComplete);
-  const actionable =
-    setup &&
-    score >= MARKET_OPPORTUNITY_RULES.actionableScore &&
-    value(metrics.oiGrowth15m) >= 6 &&
-    value(metrics.takerBuySellRatio) >= 1.15 &&
-    (metrics.breakout20 || value(metrics.pct15m) >= 1.5) &&
-    !metrics.stale &&
-    !hardInvalidated;
 
   return finishDecision(metrics, {
     model: "short_squeeze",
     direction: "LONG",
-    stage: actionable ? "轧空启动" : "轧空蓄势",
-    decision: actionable ? "关注做多" : "等待确认",
+    stage: "轧空异动",
+    decision: "等待确认",
     score,
     evidence,
     confirmations,
@@ -511,8 +498,6 @@ export function chooseMarketOpportunityDecision(
     .sort((left, right) =>
       decisionPriority(right) - decisionPriority(left) ||
       right.score - left.score ||
-      (right.model === "short_squeeze" ? 1 : 0) -
-        (left.model === "short_squeeze" ? 1 : 0) ||
       left.model.localeCompare(right.model),
     )[0] ?? null;
 }

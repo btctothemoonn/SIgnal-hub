@@ -13,6 +13,14 @@ export function liveHint(live: BoardLive, backtestProfitFactor: number, minTrade
   return `实盘 ${n} 笔${pf}${n < minTrades ? " · 样本不足" : ""}`;
 }
 
+export function liveSummaryText(live: BoardLive) {
+  const n = live?.n ?? 0;
+  if (!n) return "实盘尚无已平仓样本";
+  const wr = live?.winRatePct === null || live?.winRatePct === undefined ? "—" : `${Math.round(live.winRatePct)}%`;
+  const pf = live?.profitFactor === null || live?.profitFactor === undefined ? "—" : String(live.profitFactor);
+  return `实盘 ${n} 笔 · 胜率 ${wr} · 盈亏比 ${pf}`;
+}
+
 type SummaryGroup = Pick<ScorecardGroup, "trade" | "horizons" | "counts" | "backtest">;
 
 /** Watched groups that settle as simulated trades (主升, 启动观察, 庄撤退 · 中); older snapshots lack counts.tradeOpen. */

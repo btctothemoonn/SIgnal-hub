@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 // These cases exercise the generic legacy delivery path with long pushes, which the backtested filter blocks by default.
 process.env.MARKET_SIGNAL_LEGACY_PUSH_FILTER = 'false';
 import { enrichOpportunitySeeds } from './market-opportunity-enrichment.ts';
-import { scoreSqueezeLong } from './market-opportunity-core.ts';
+import { scoreCapitalDrivenLong, scoreSqueezeLong } from './market-opportunity-core.ts';
 import { qualifyOpportunity, qualifySqueeze } from './important-push-policy.ts';
 import { openMarketAlertsStore } from './market-alerts-store.ts';
 import { createMarketPushSource } from './web-push-worker.ts';
@@ -49,7 +49,9 @@ assert.equal(network.metrics.pushEvidence.sourceTimes.takerBuySellRatio, pushNow
 assert.equal(network.metrics.pushEvidence.sourceTimes.oiGrowth15m, pushNow,
   'push provenance must use the same sorted, non-future OI sample as scoring');
 assert.equal(network.metrics.pushEvidence.sourceTimes.oiNotional, pushNow);
-assert.equal(qualifyOpportunity({ decision: scoreSqueezeLong(network.metrics), enrichment: network, scanId: 'current-network' }, pushNowMs).classification, 'qualified');
+assert.equal(qualifyOpportunity({ decision: scoreSqueezeLong(network.metrics), enrichment: network, scanId: 'current-network' }, pushNowMs).classification, 'complete_unqualified', 'neutralized squeeze no longer qualifies as bullish opportunity push (PM #106)');
+const longDecision = scoreCapitalDrivenLong({ ...network.metrics, pct5m: 3.5, pct15m: 6.5, pct1h: 12, volumeRatio5m: 3, oiGrowth15m: 8, funding: 0.0001 });
+assert.equal(qualifyOpportunity({ decision: longDecision, enrichment: network, scanId: 'current-network-long' }, pushNowMs).classification, 'qualified');
 const badNetwork = { ...network.metrics, pushEvidence: { ...network.metrics.pushEvidence, sourceTimes: { ...network.metrics.pushEvidence.sourceTimes, funding: oldAt } } };
 assert.equal(qualifyOpportunity({ decision: scoreSqueezeLong(badNetwork), enrichment: network, scanId: 'old-premium' }, pushNowMs).classification, 'incomplete');
 }

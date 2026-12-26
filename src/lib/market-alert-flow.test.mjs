@@ -22,15 +22,21 @@ test("an escalation of the same move is one wave carrying its strongest level", 
   });
 });
 
-test("a squeeze joins the concurrent rally and keeps the price move", () => {
-  const [wave] = buildAlertFlow([
+test("a squeeze stays in its own neutral wave and does not merge into a bullish rally", () => {
+  const waves = buildAlertFlow([
     alert("MANTRAUSDT", 0, { level: 2, changePct: 11 }),
     alert("MANTRAUSDT", 0.5, { type: "short_squeeze", level: 3, changePct: 4 }),
   ]);
-  assert.equal(wave.count, 2);
-  assert.equal(wave.level, 3);
-  assert.equal(wave.squeeze, true);
-  assert.equal(wave.changePct, 11);
+  assert.equal(waves.length, 2);
+  const squeezeWave = waves.find(w => w.direction === "squeeze");
+  const upWave = waves.find(w => w.direction === "up");
+  assert.equal(squeezeWave.count, 1);
+  assert.equal(squeezeWave.level, 3);
+  assert.equal(squeezeWave.squeeze, true);
+  assert.equal(squeezeWave.choppy, false);
+  assert.equal(upWave.count, 1);
+  assert.equal(upWave.changePct, 11);
+  assert.equal(upWave.squeeze, false);
 });
 
 test("a gap over an hour or a reversal starts a new wave; a quick reversal is choppy", () => {

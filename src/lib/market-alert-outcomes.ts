@@ -165,13 +165,18 @@ function median(values: number[]) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function horizonStats(rows: AlertOutcomeRow[], key: "ret1hPct" | "ret4hPct" | "ret24hPct"): AlertHorizonStats {
+function horizonStats(
+  rows: AlertOutcomeRow[],
+  key: "ret1hPct" | "ret4hPct" | "ret24hPct",
+  neutral = false,
+): AlertHorizonStats {
   const values = rows
     .filter((row) => row[key] !== null)
-    .map((row) => directionalPct(row.category, row[key] as number));
+    .map((row) => (neutral ? (row[key] as number) : directionalPct(row.category, row[key] as number)));
   return {
     n: values.length,
-    winRate: values.length ? values.filter((value) => value > 0).length / values.length : null,
+    // Squeeze alerts are observation-only (PM #106): do not count them in bullish hit rates.
+    winRate: !neutral && values.length ? values.filter((value) => value > 0).length / values.length : null,
     medianPct: values.length ? roundPct(median(values) as number) : null,
   };
 }
@@ -183,16 +188,19 @@ export const ALERT_OUTCOME_ESCALATION_GROUP = "L2+ 升级";
 // One "全部" row per category, then each trigger condition, then escalations (L2+) as their own row.
 export function summarizeAlertOutcomes(rows: AlertOutcomeRow[]): AlertOutcomeGroupStats[] {
   const out: AlertOutcomeGroupStats[] = [];
-  const build = (category: AlertCategory, group: string, members: AlertOutcomeRow[]): AlertOutcomeGroupStats => ({
-    category,
-    group,
-    total: members.length,
-    horizons: {
-      "1h": horizonStats(members, "ret1hPct"),
-      "4h": horizonStats(members, "ret4hPct"),
-      "24h": horizonStats(members, "ret24hPct"),
-    },
-  });
+  const build = (category: AlertCategory, group: string, members: AlertOutcomeRow[]): AlertOutcomeGroupStats => {
+    const neutral = category === "squeeze";
+    return {
+      category,
+      group,
+      total: members.length,
+      horizons: {
+        "1h": horizonStats(members, "ret1hPct", neutral),
+        "4h": horizonStats(members, "ret4hPct", neutral),
+        "24h": horizonStats(members, "ret24hPct", neutral),
+      },
+    };
+  };
   for (const category of CATEGORY_ORDER) {
     const members = rows.filter((row) => row.category === category);
     if (!members.length) continue;
