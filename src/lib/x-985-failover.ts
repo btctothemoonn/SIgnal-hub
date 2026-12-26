@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { get985Detection } from './x-985-detect.ts';
 import { normalizeXOwnedUsername } from './x-owned-reader-config.ts';
 
 export const X_985_FAILOVER_BATCH = 4;
@@ -22,8 +23,21 @@ export function record985FailoverStream(state: 'connected' | 'heartbeat' | 'disc
   }
 }
 
+/**
+ * Whether the owned reader may add its bounded takeover batch to the next scheduled round. With `detect` (PM #107) a
+ * recognised outage qualifies at once and lasts until the stream was steady for ten minutes; the previous rule still
+ * counts, so takeover never starts later than before and works while an older 985 worker writes only its own tables.
+ */
+export function get985FailoverStatus(db: DatabaseSync, nowMs: number, detect = false) {
+  const previous = previous985FailoverStatus(db,nowMs);
+  if (!detect) return previous;
+  const {verdict} = get985Detection(db,nowMs);
+  if (!verdict.active) return previous;
+  return { active:true, unavailableSinceAt:new Date(verdict.sinceAt ?? nowMs).toISOString() };
+}
+
 // Read-only: a quiet feed or an old error message alone cannot prove a transport outage.
-export function get985FailoverStatus(db: DatabaseSync, nowMs: number) {
+function previous985FailoverStatus(db: DatabaseSync, nowMs: number) {
   const stream = exists(db,'x_985_stream') ? db.prepare('select * from x_985_stream where id=1').get() : undefined;
   const activity = Date.parse(String(stream?.last_activity_at ?? ''));
   const connected = Date.parse(String(stream?.connected_since_at ?? ''));

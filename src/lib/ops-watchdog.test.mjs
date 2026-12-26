@@ -211,3 +211,31 @@ test('after a long stop an urgent problem needs a fresh confirmation', () => {
   // The six-hour reminder waits for the second sample as well.
   assert.deepEqual(run(web, { to: 510, down: t => t > 10 && t < 500 }).sent, ['alert service-web@2', 'alert service-web@501']);
 });
+
+test('PM #107: a 985 outage counts from its own start, is told once and recovers without a second wait', () => {
+  const outage = (since, extra = {}) => item('x-985', 'error', { state: 'disconnected', impactMs: 0, notifyOnce: true, ...extra });
+  // Down since minute 0, first seen as an error at minute 3, steady again (and ok) from minute 60.
+  const sent = run(t => [t < 3 ? item('x-985', 'unknown') : t < 60 ? outage(0, { impactMs: t * minute }) : ok('x-985', t < 70 ? { steadyMs: (t - 50) * minute } : undefined)], { to: 1600 }).sent;
+  assert.deepEqual(sent, ['alert x-985@10', 'ok x-985@61']);
+  assert.deepEqual(run(t => [outage(0, { impactMs: t * minute })], { to: 3 * 1440 }).sent, ['alert x-985@10'], 'no daily reminder');
+  // Brief outages never add up to an alert: the check itself reports how long this one lasted.
+  assert.deepEqual(run(t => [t < 9 ? outage(0, { impactMs: t * minute }) : item('x-985', 'warning', { impactMs: 8 * minute, notifyOnce: true })], { to: 200 }).sent, []);
+  // Watchdog restarted in the middle: same incident, no second alert.
+  const first = run(t => [outage(0, { impactMs: t * minute })], { to: 20 });
+  assert.deepEqual(run(t => [outage(0, { impactMs: t * minute })], { from: 40, to: 200, state: first.state }).sent, []);
+});
+
+test('PM #107: a muted item neither alerts nor ends an incident, the process stop is still urgent', () => {
+  const muted = t => item('x-985', 'error', { impactMs: t * minute, notifyOnce: true, pushMuted: true });
+  assert.deepEqual(run(t => [muted(t), item('service-signal-hub-monitor985')], { to: 60 }).sent, ['alert service-signal-hub-monitor985@2']);
+  // A process that crashes and restarts every other minute: neither item may keep the other quiet for good.
+  assert.deepEqual(run(t => t % 2 ? [muted(t), item('service-signal-hub-monitor985')]
+    : [item('x-985', 'error', { impactMs: t * minute, notifyOnce: true }), ok('service-signal-hub-monitor985')], { to: 60 }).sent, ['alert x-985@10']);
+  const sent = run(t => [t < 20 || t > 40 ? item('x-985', 'error', { impactMs: t * minute, notifyOnce: true }) : muted(t)], { to: 200 }).sent;
+  assert.deepEqual(sent, ['alert x-985@10']);
+});
+
+test('PM #107: no working X source at all is urgent, an ordinary X problem is not', () => {
+  assert.deepEqual(run(() => [item('x', 'error', { allSourcesDown: true })], { to: 5 }).sent, ['alert x@2']);
+  assert.equal(watchdogUrgency(item('x', 'error', { accountCount: 3 })).urgent, false);
+});

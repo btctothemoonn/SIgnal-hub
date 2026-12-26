@@ -19,7 +19,8 @@ import {
   getXPipelineSnapshot,
   hasRecentXFallback,
 } from "./x-pipeline-store.ts";
-import { isX6551WsEnabled } from "./x-pipeline-config.ts";
+import { is985DetectEnabled, isX6551WsEnabled } from "./x-pipeline-config.ts";
+import { get985Detection, summarize985, X_985_STATE_LABELS, type X985Record, type X985Verdict } from "./x-985-detect.ts";
 import { summarizeX6551, X_6551_SCOPE } from "./x-6551-health.ts";
 import { getSignalHubSystemdServiceLabel, isSignalHubServiceEnabled } from "./signal-hub-services.ts";
 import { isPushHeartbeatStale, readWebPushDiagnostics } from "./web-push-diagnostics.ts";
@@ -65,6 +66,8 @@ export type SystemdServiceState = {
   detail?: string;
 };
 
+/** Same limit as the mutual backup uses for "LA stopped". */
+const LA_DOWN_AFTER_MS = 95 * 60_000;
 const DEFAULT_STALE_MS = {
   telegram: 15 * 60 * 1000,
   x: 15 * 60 * 1000,
@@ -286,6 +289,54 @@ function xHealthItem(now: Date, realtime: SystemHealthItem | null): SystemHealth
   } catch (error) {
     return healthErrorItem("x", "X 采集", error);
   }
+}
+
+type X985View = { record: X985Record; verdict: X985Verdict };
+const MONITOR985_UNIT = "signal-hub-monitor985";
+
+/** Hong Kong's reader is off, stopped, or has no author left whose check is current. */
+function hkReaderDown(item: SystemHealthItem | null) {
+  if (!item) return true;
+  const meta = item.meta;
+  if (!meta) return item.status === "error";
+  const assigned = Number(meta.accountCount) - Number(meta.unavailableCount);
+  return Boolean(meta.stopReason) || assigned <= 0 || Number(meta.failedCount) >= assigned || Number(meta.staleCount) >= assigned;
+}
+
+/** Los Angeles as Hong Kong last heard of it. Read from the database because the watchdog has no LA credentials. */
+function laReaderDown(env: EnvLike, now: Date) {
+  const { receivedAt, status } = readLaHealth(getXPipelineDb(), getXOwnedReaderConfig(env).laNode, now.getTime());
+  return !receivedAt || !status || isStale(receivedAt, now, LA_DOWN_AFTER_MS) || Boolean(status.pause && !status.pause.nextRetryAt);
+}
+
+/**
+ * PM #107 (X_985_DETECT_ENABLED only). The overall X item no longer repeats a 985 fault or turns a quiet feed into one:
+ * the 985 item, the reader items and the service items each report their own cause. What is left here is the case none
+ * of them covers, no working source at all.
+ */
+export function summarizeXOverall(base: SystemHealthItem, verdict: X985Verdict, allSourcesDown: boolean): SystemHealthItem {
+  if (base.updatedAt === null && base.status === "error" && !base.meta) return base; // the database could not be read
+  const { state, active } = verdict;
+  return { ...base, stale: false, status: allSourcesDown ? "error" : "ok",
+    detail: allSourcesDown ? "全部来源失效：985 不可用，香港和洛杉矶读取器也没有在工作"
+      : `${base.meta?.accountCount ?? 0} 位作者 · 985 ${active && verdict.recovering ? "恢复观察中" : X_985_STATE_LABELS[state]}`,
+    meta: { ...base.meta, ...(allSourcesDown ? { allSourcesDown: true } : {}) } };
+}
+
+function x985HealthItems(env: EnvLike, now: Date, base: SystemHealthItem, ownedReader: SystemHealthItem | null, serviceStates: SystemdServiceState[]): SystemHealthItem[] {
+  let view: X985View;
+  let laDown: boolean;
+  try {
+    view = get985Detection(getXPipelineDb(), now.getTime());
+    laDown = laReaderDown(env, now);
+  } catch {
+    return [base, healthErrorItem("x-985", "X 985 实时源", "无法读取 985 状态")];
+  }
+  const service = serviceStates.find(entry => entry.name === MONITOR985_UNIT);
+  const processDown = Boolean(service && !["active", "unknown"].includes(service.activeState.trim() || "unknown"));
+  const allDown = (view.verdict.active || processDown) && hkReaderDown(ownedReader) && laDown;
+  const muted = processDown ? "采集进程未运行" : allDown ? "全部来源失效" : null;
+  return [summarizeXOverall(base, view.verdict, allDown), summarize985(view.record, view.verdict, now.getTime(), muted)];
 }
 
 type XOwnedCoverageHealthInput = {
@@ -775,7 +826,7 @@ export async function getSystemHealthSnapshot({
   const realtime = isX6551WsEnabled(env) ? x6551HealthItem(now) : null;
   const items: SystemHealthItem[] = [
     telegramHealthItem(now),
-    xHealthItem(now, realtime),
+    ...(is985DetectEnabled(env) ? x985HealthItems(env, now, xHealthItem(now, realtime), ownedReader, serviceStates) : [xHealthItem(now, realtime)]),
     ...(realtime ? [realtime] : []),
     ...(ownedReader ? [ownedReader] : []),
     ...(laReader ? [laReader] : []),

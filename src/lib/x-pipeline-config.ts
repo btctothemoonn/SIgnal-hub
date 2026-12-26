@@ -49,6 +49,11 @@ export function isMonitor985Enabled(env: Record<string, string | undefined> = pr
   return ["1", "true", "yes", "on"].includes(raw || "");
 }
 
+/** PM #107 step 1: 985 outage detection. Off keeps the previous collection, takeover and health rules. */
+export function is985DetectEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return isMonitor985Enabled(env) && ["1", "true", "yes", "on"].includes(env.X_985_DETECT_ENABLED?.trim().toLowerCase() || "");
+}
+
 export function hasXPipelineDataSource(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {

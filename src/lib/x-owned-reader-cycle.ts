@@ -36,7 +36,7 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     if(mutual) hkEvidence=readHkEvidence(db);
     config=getEffectiveXOwnedReaderConfig(config,db);
     const usernames=accounts.map(account=>typeof account === "string" ? account : account.username);
-    const failover=get985FailoverStatus(db,nowMs);
+    const failover=get985FailoverStatus(db,nowMs,config.detect985);
     result.failoverActive=config.enabled && config.failoverEnabled && failover.active;
     if(config.auditEnabled)sync985ConfiguredAuthors(usernames,db,nowMs);
     recordXOwnedReaderRoutes(usernames,config,db,nowMs);

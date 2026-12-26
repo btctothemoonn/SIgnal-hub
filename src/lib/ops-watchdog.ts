@@ -68,6 +68,8 @@ export function watchdogUrgency(item: SystemHealthItem): { urgent: boolean; key:
     if (meta?.stopReason) return { urgent: true, key: null, detail: `X 已停采（${stopReasonText(String(meta.stopReason))}），需人工处理` };
     return { urgent: failed && !meta, key: null };
   }
+  // PM #107: 985 is down and neither reader is working, so nothing collects X any more.
+  if (item.id === "x" && meta?.allSourcesDown) return { urgent: failed, key: null };
   // Without this worker no other notification is delivered.
   if (item.id === "web-push") return { urgent: failed || item.stale, key: null };
   return { urgent: false, key: null };
@@ -144,6 +146,11 @@ function refreshMs(item: SystemHealthItem) {
   return typeof value === "number" && value > 0 ? value + ERROR_MS : 0;
 }
 
+function metaMs(item: SystemHealthItem, key: "impactMs" | "steadyMs") {
+  const value = item.meta?.[key];
+  return typeof value === "number" && value >= 0 ? value : null;
+}
+
 export function evaluateWatchdog({ state, items, nowMs, deploying }: {
   state: WatchdogState | null;
   items: ReadonlyArray<SystemHealthItem>;
@@ -183,9 +190,12 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
       if (previous && previous.lastAlert === null) observations.delete(id);
       continue;
     }
-    if (status === "unknown") {
+    // pushMuted: another check reports the same cause (or the page alone is enough), so this one neither starts nor ends anything.
+    const muted = item.meta?.pushMuted === true && status !== "ok";
+    if (status === "unknown" || muted) {
       // Neither confirms nor clears anything: timers keep their start, samples are counted afresh.
-      if (previous) observations.set(id, { ...previous, rounds: 0, urgentRounds: 0, okSince: null, okRounds: 0 });
+      // A muted sample is known to be abnormal, so it does not undo the ones before it.
+      if (previous) observations.set(id, { ...previous, rounds: muted ? previous.rounds : 0, urgentRounds: 0, okSince: null, okRounds: 0 });
       continue;
     }
     if (status === "ok") {
@@ -193,7 +203,9 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
       if (previous.lastAlert === null) { observations.delete(id); continue; }
       const okSince = previous.okSince ?? nowMs;
       const okRounds = (gap ? 0 : previous.okRounds ?? 0) + 1;
-      if (okRounds >= CONFIRM_ROUNDS && nowMs - okSince >= RECOVERY_MS) {
+      // steadyMs: the check itself already waited for a steady period before turning ok.
+      const steady = Math.max(nowMs - okSince, metaMs(item, "steadyMs") ?? 0);
+      if (okRounds >= CONFIRM_ROUNDS && steady >= RECOVERY_MS) {
         recovered.push({ id, label, detail: "已恢复正常" });
         close(previous);
       } else {
@@ -216,9 +228,11 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     const sameFailure = continued && continued.seenKey === urgency.key ? continued : undefined;
     const urgentRounds = urgency.urgent ? (gap ? 0 : sameFailure?.urgentRounds ?? 0) + 1 : 0;
     const urgentSince = urgency.urgent ? sameFailure?.urgentSince ?? nowMs : null;
+    // impactMs: the check measured how long the outage has really lasted, also before the first sample. Only that counts then.
+    const impact = metaMs(item, "impactMs");
     const errorLasted = rounds >= CONFIRM_ROUNDS && errorSince !== null &&
-      nowMs - errorSince >= Math.max(ERROR_MS, refreshMs(item));
-    const warningLasted = rounds >= CONFIRM_ROUNDS && nowMs - since >= Math.max(WARNING_MS, refreshMs(item));
+      (impact ?? nowMs - errorSince) >= Math.max(ERROR_MS, refreshMs(item));
+    const warningLasted = impact === null && rounds >= CONFIRM_ROUNDS && nowMs - since >= Math.max(WARNING_MS, refreshMs(item));
     const ready = level === 3 ? urgentRounds >= CONFIRM_ROUNDS : errorLasted || warningLasted;
     // A worse problem than the reported one must itself have lasted, not just the milder one before it.
     const worse = level === 3 ? ready : errorLasted;
@@ -236,7 +250,7 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
       if (urgency.key !== null && urgency.key === openKey) notify = false;
       else if (urgency.key !== null) notify = ready;
       else if (level > reported!) notify = worse;
-      else notify = ready && nowMs - open.lastAlert! >= (level === 3 ? URGENT_REMIND_MS : REMIND_MS);
+      else notify = ready && item.meta?.notifyOnce !== true && nowMs - open.lastAlert! >= (level === 3 ? URGENT_REMIND_MS : REMIND_MS);
     } else if (!before) notify = ready;
     else if (urgency.key !== null) notify = ready && urgency.key !== before.key;
     else if (level === 3 && before.level === 3) notify = nowMs - before.at >= URGENT_REPEAT_MS ? ready : ready && nowMs - urgentSince! >= ERROR_MS;

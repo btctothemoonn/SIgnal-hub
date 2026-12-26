@@ -1613,7 +1613,7 @@ export function getXPipelineSnapshot(
   const errors =
     healthStatus === "error" ? [stringValue(health?.detail)].filter(Boolean) : [];
   const readerConfig=getXOwnedReaderConfig();
-  if(readerConfig.enabled && readerConfig.failoverEnabled && get985FailoverStatus(db,Date.now()).active) {
+  if(readerConfig.enabled && readerConfig.failoverEnabled && get985FailoverStatus(db,Date.now(),readerConfig.detect985).active) {
     const takeover=db.prepare("select status,detail,updated_at from x_health where scope='985-failover'").get();
     const fresh=Date.now()-Date.parse(String(takeover?.updated_at || '')) < readerConfig.intervalMs+readerConfig.deadlineMs;
     errors.push(fresh && takeover?.status!=='closed'

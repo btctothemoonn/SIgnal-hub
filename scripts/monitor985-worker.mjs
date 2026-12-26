@@ -9,10 +9,13 @@ import {
   shouldRefreshMonitor985FeedItem,
 } from "../src/lib/monitor985-enrichment.ts";
 import { createLocalAccountReader } from "./monitor985-local-accounts.mjs";
-import { isMonitor985Enabled } from "../src/lib/x-pipeline-config.ts";
+import { is985DetectEnabled, isMonitor985Enabled } from "../src/lib/x-pipeline-config.ts";
+import { create985Detector } from "../src/lib/x-985-detect.ts";
+import { create985Intake, next985Reconnect, read985Stream, receive985Page } from "../src/lib/monitor985-live.ts";
 import { record985RawPayload, record985StreamState } from "../src/lib/x-985-audit.ts";
 import {
   disableXPipelineAccountsExcept,
+  getXPipelineDb,
   getXPipelineFeedItem,
   setXPipelineHealth,
   upsertXPipelineAccount,
@@ -48,6 +51,8 @@ const DEFAULT_BASE_URL = "https://985monitor.xyz";
 const DEFAULT_RECONNECT_MS = 5_000;
 const DEFAULT_CATCHUP_INTERVAL_MS = 60_000;
 const SSE_EVENT_TYPES = new Set(["twitter"]);
+const DETECT_TICK_MS = 15_000;
+const DETECT_REST_TIMEOUT_MS = 20_000;
 
 let accountSyncTimer = null;
 let catchupTimer = null;
@@ -57,6 +62,10 @@ let stopRequested = false;
 // Both REST and an already-open SSE connection retain this Set.
 const allowedAccountKeys = new Set();
 let localAccounts = [];
+// Set only with X_985_DETECT_ENABLED (PM #107): separate stream/REST records, queued processing, reconnect on silence.
+let detector = null;
+let intake = null;
+let detectTimer = null;
 const refreshLocalAccounts = createLocalAccountReader(RUNTIME_CONFIG_PATH, (accounts) => {
   for (const account of accounts) upsertXPipelineAccount(account);
   disableXPipelineAccountsExcept(accounts.map(account => account.username));
@@ -176,6 +185,7 @@ async function fetchJson(path) {
   const response = await fetch(requestUrl(path), {
     cache: "no-store",
     headers: requestHeaders(),
+    ...(detector ? { signal: AbortSignal.timeout(DETECT_REST_TIMEOUT_MS) } : {}),
   });
   if (!response.ok) {
     throw new Error(`985monitor HTTP ${response.status}`);
@@ -376,6 +386,98 @@ async function readSseStream(response, allowedAccountKeys) {
   return { accepted, ignored };
 }
 
+function startDetection() {
+  const db = getXPipelineDb();
+  detector = create985Detector(db, { log });
+  intake = create985Intake({
+    db, detector, log,
+    isAllowed: (update) => shouldAcceptUpdate(update, allowedAccountKeys),
+    recordRaw: record985RawPayload,
+    store: (update) => upsertXPipelineRealtimeUpdate({
+      ...update,
+      remark: "985monitor",
+      feedItem: { ...update.feedItem, queryLabel: update.feedItem.queryLabel || "985monitor" },
+    }),
+    enhance: async (update) => translateMonitor985Update(await refreshMonitor985Update(update)),
+    onStored: (update) => markHealth("live", `985monitor received ${update.eventType} from @${update.account}`),
+  });
+  detectTimer = setInterval(() => {
+    intake.report();
+    detector.tick();
+  }, DETECT_TICK_MS);
+}
+
+// A locked or full database must not end the connection.
+function quietly(action) {
+  try {
+    action();
+  } catch (error) {
+    log("monitor985_state_write_failed", { error: String(error) });
+  }
+}
+
+async function runDetectCatchup(reason) {
+  try {
+    refreshLocalAccounts();
+    detector.accounts(true);
+  } catch (error) {
+    detector.accounts(false);
+    log("monitor985_local_accounts_failed", { error: String(error) });
+  }
+  if (catchupInFlight) return;
+  catchupInFlight = true;
+  try {
+    const payload = await fetchJson(`/api/twitter-live-events?limit=${getBootstrapLimit()}`);
+    log("monitor985_catchup", { reason, ...receive985Page(payload, intake, detector) });
+    // Runs on its own: slow translation must not hold up the next catchup or a reconnect.
+    void runTranslationBackfill(reason);
+  } catch (error) {
+    detector.restFailed();
+    log("monitor985_catchup_failed", { reason, error: String(error) });
+  } finally {
+    catchupInFlight = false;
+  }
+}
+
+async function runDetectedStream() {
+  let attempt = 0;
+  while (!stopRequested) {
+    void runDetectCatchup("before-sse-connect");
+    const result = await read985Stream({
+      open: (signal) => fetch(requestUrl("/api/events-stream"), {
+        cache: "no-store",
+        headers: { ...requestHeaders(), Accept: "text/event-stream" },
+        signal,
+      }),
+      detector,
+      parseBlock: parseSseBlock,
+      onState: (state) => quietly(() => {
+        record985StreamState(state);
+        if (state === "connected") markHealth("connected", "985monitor SSE connected");
+      }),
+      onMessage: (event, data) => {
+        if (!SSE_EVENT_TYPES.has(event) || !data) return;
+        let payload = {};
+        try {
+          payload = JSON.parse(data);
+        } catch {
+          log("monitor985_event_unparsed");
+        }
+        // An unreadable event is still noted as a parse fault, so the audit draws no conclusion from this period.
+        const received = intake.receive(payload?.event ?? {}, "sse");
+        if (received.accepted) log("monitor985_event", received);
+      },
+    });
+    if (stopRequested) return;
+    const next = next985Reconnect(attempt, result.readyMs, getReconnectMs());
+    attempt = next.attempt;
+    quietly(() => markHealth(result.error ? "error" : "closed",
+      result.error ? `985monitor SSE failed: ${result.error}` : "985monitor SSE ended"));
+    log("monitor985_sse_ended", { error: result.error, silent: result.silent, readyMs: Math.round(result.readyMs), retryInMs: next.delayMs });
+    await new Promise((resolve) => setTimeout(resolve, next.delayMs));
+  }
+}
+
 async function connectSse(allowedAccountKeys) {
   record985StreamState("disconnected");
   try {
@@ -405,6 +507,8 @@ async function main() {
     log("monitor985_disabled");
     return;
   }
+  // Reads what the previous process left before the line below overwrites it.
+  if (!once && is985DetectEnabled()) startDetection();
   record985StreamState("disconnected");
 
   await syncConfiguredAccounts();
@@ -418,18 +522,19 @@ async function main() {
     log("monitor985_no_configured_accounts");
   }
 
-  await runRestCatchup("bootstrap");
+  if (!detector) await runRestCatchup("bootstrap");
   if (once) return;
 
   accountSyncTimer = setInterval(() => {
     void syncConfiguredAccounts().catch((error) => {
+      detector?.accounts(false);
       markHealth("error", `985monitor account sync failed: ${String(error)}`);
       log("monitor985_account_sync_failed", { error: String(error) });
     });
   }, getAccountSyncIntervalMs());
 
   catchupTimer = setInterval(() => {
-    void runRestCatchup("interval");
+    void (detector ? runDetectCatchup : runRestCatchup)("interval");
   }, getCatchupIntervalMs());
 
   log("monitor985_worker_started", {
@@ -442,7 +547,10 @@ async function main() {
     reconnectMs: getReconnectMs(),
     catchupIntervalMs: getCatchupIntervalMs(),
     accountSyncIntervalMs: getAccountSyncIntervalMs(),
+    detection: Boolean(detector),
   });
+
+  if (detector) return runDetectedStream();
 
   while (!stopRequested) {
     try {
@@ -469,6 +577,12 @@ async function main() {
 
 function shutdown() {
   stopRequested = true;
+  if (detector) {
+    // Posts not yet in the database are kept by ID for the next process.
+    intake.report();
+    detector.disconnected();
+    clearInterval(detectTimer);
+  }
   if (isMonitor985Enabled()) record985StreamState("disconnected");
   if (accountSyncTimer) clearInterval(accountSyncTimer);
   if (catchupTimer) clearInterval(catchupTimer);
