@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { getRuntimeDataPath } from './runtime-storage.ts';
 import type { PushEvent, SequencedPushEvent } from './important-push-types.ts';
-import { HOLDING_PUSH_URGENCY, activeIssues, advanceRiskRow, flushGone, issueLabel, markGone, mergeAlerts, newRiskRow, positionLabel, prepareHoldingAlert, riskErrorText, rowFinished, settleRowClock, stormOpen,
+import { HOLDING_PUSH_URGENCY, HOLDING_QUEUE_TTL_MS, activeIssues, advanceRiskRow, flushGone, issueLabel, markGone, mergeAlerts, newRiskRow, positionLabel, prepareHoldingAlert, riskErrorText, rowFinished, settleRowClock, stormOpen,
   type HoldingRiskReading, type HoldingRiskRow, type PushPreparation, type RiskAlert } from './holding-risk-alerts.ts';
 
 type Side = 'LONG' | 'SHORT';
@@ -18,8 +18,6 @@ type State = {account:string|null;updatedAt:string|null;lastSuccessAt:string|nul
   riskError?:string|null;accountMode?:string|null;readNotified?:boolean;readOkScans?:number;readPushes?:number[]};
 const freshMs = 180_000;
 const ttlMs = 600_000;
-// Trail events are compared with the latest scan before sending, so a blocked queue may hold them longer.
-const trailTtlMs = 1_800_000;
 const cooldownMs = 30 * 60_000;
 const HEALTHY_SCANS_TO_CLEAR_OUTAGE = 3;
 // Health notifications are about the monitor itself, not the market. A source that
@@ -264,7 +262,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
     const cooldownKey=`${position.epoch}:${observation.kind}:`,last=lastPushAt(cooldownKey,nowMs);
     if(!free && last && nowMs-last<cooldownMs) return;
     append({id,source:'holding',stage:'holding_alert',episodeId:id,priority:0,title:again?title.replace(observation.title,'再次'+observation.title):title,body,target:'/holding',occurredAt:new Date(nowMs).toISOString(),sourcePublishedAt:observation.occurredAt,
-      expiresAt:new Date(nowMs+trailTtlMs).toISOString(),ruleVersion:'holding-v3',evidence:[position.key,position.epoch],urgency:breach?HOLDING_PUSH_URGENCY.breach:HOLDING_PUSH_URGENCY.near,
+      expiresAt:new Date(nowMs+HOLDING_QUEUE_TTL_MS).toISOString(),ruleVersion:'holding-v3',evidence:[position.key,position.epoch],urgency:breach?HOLDING_PUSH_URGENCY.breach:HOLDING_PUSH_URGENCY.near,
       holding:{kind:breach?'trail_breach':'trail_near',at:nowMs,...observation.trail,items:[{key:position.key,epoch:position.epoch}]}});
     db.prepare('INSERT OR REPLACE INTO holding_monitor_cooldowns VALUES(?,?)').run(cooldownKey,nowMs);
     if(breach) row.breachPushes=[...row.breachPushes.filter(time=>nowMs-time<cooldownMs),nowMs];

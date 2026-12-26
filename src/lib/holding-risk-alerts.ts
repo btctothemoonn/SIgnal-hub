@@ -89,7 +89,10 @@ export type RiskAlert = {
   body: string;
 };
 
+/** How long the push provider may hold a price alert for an offline device. */
 const TTL_MS = 10 * MINUTE;
+/** Our own queue may hold it longer: it is compared with the latest scan before it leaves. */
+export const HOLDING_QUEUE_TTL_MS = 30 * MINUTE;
 // A vanished or reduced position stays true, unlike a price: keep it deliverable for an hour.
 const CHANGE_TTL_MS = 60 * MINUTE;
 const EPS = 1e-9;
@@ -298,7 +301,7 @@ export function riskErrorText(rows: Iterable<HoldingRiskRow>) {
 
 function issueAlert(row: HoldingRiskRow, reason: IssueReason, nowMs: number): RiskAlert {
   const last = reason !== "liq" && row.trail?.trusted && row.trail.at < nowMs ? `；最近一次有效计算在 ${riskClock(row.trail.at)}（北京时间）` : "";
-  return { group: "issue", row, urgency: HOLDING_PUSH_URGENCY.issue, ttlMs: TTL_MS, title: ISSUE_TEXT[reason].title, body: `${ISSUE_TEXT[reason].body}${last}。`,
+  return { group: "issue", row, urgency: HOLDING_PUSH_URGENCY.issue, ttlMs: HOLDING_QUEUE_TTL_MS, title: ISSUE_TEXT[reason].title, body: `${ISSUE_TEXT[reason].body}${last}。`,
     meta: { kind: "issue", reason, at: nowMs, items: [{ key: row.key, epoch: row.epoch }] } };
 }
 
@@ -310,7 +313,7 @@ function liquidationBody(row: HoldingRiskRow) {
 }
 function liquidationAlert(row: HoldingRiskRow, tier: 1 | 2 | 3, nowMs: number): RiskAlert {
   return { group: "liquidation", row, urgency: tier === 3 ? HOLDING_PUSH_URGENCY.touched : tier === 2 ? HOLDING_PUSH_URGENCY.liquidation2 : HOLDING_PUSH_URGENCY.near,
-    ttlMs: TTL_MS, title: TIER_TITLE[tier], body: liquidationBody(row),
+    ttlMs: HOLDING_QUEUE_TTL_MS, title: TIER_TITLE[tier], body: liquidationBody(row),
     meta: { kind: "liquidation", at: nowMs, items: [{ key: row.key, epoch: row.epoch, tier, episode: row.tierEpisode, room: row.liqRoom! }] } };
 }
 

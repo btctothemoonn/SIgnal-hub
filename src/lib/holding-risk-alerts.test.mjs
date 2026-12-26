@@ -380,6 +380,14 @@ await queue(1, async ({ r, cycle, push }) => {
   assert.match(sent[0].event.body, /消失前 08:01 曾跌破离场线/);
   assert.equal(push.readDeliveryCounts().expired, 1);
 });
+await queue(1, async ({ r, sent, cycle }) => {
+  // The push worker stood still for fifteen minutes while the position stayed close to liquidation.
+  r.scan([{ mark: 100, liq: 90 }]);
+  for (let i = 0; i < 15; i++) r.scan([{ mark: 94, liq: 90 }]);
+  await cycle();
+  assert.deepEqual(sent.map(row => row.event.title), ['AUSDT · 多仓 · 接近参考强平价']);
+  assert.ok(sent[0].options.ttlSeconds <= 600, 'an offline device does not get a stale price later than ten minutes');
+});
 await queue(1, async ({ r, cycle }) => {
   // The clock goes back between the monitor and the push worker.
   r.scan([{ mark: 100, liq: 90 }]); r.scan([{ mark: 90, liq: 90 }]);
