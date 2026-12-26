@@ -9,10 +9,13 @@ import {
   shouldRefreshMonitor985FeedItem,
 } from "../src/lib/monitor985-enrichment.ts";
 import { createLocalAccountReader } from "./monitor985-local-accounts.mjs";
-import { isMonitor985Enabled } from "../src/lib/x-pipeline-config.ts";
+import { is985DetectEnabled, isMonitor985Enabled } from "../src/lib/x-pipeline-config.ts";
+import { create985Monitor } from "../src/lib/x-985-outage.ts";
+import { next985Reconnect, read985Stream } from "../src/lib/monitor985-stream.ts";
 import { record985RawPayload, record985StreamState } from "../src/lib/x-985-audit.ts";
 import {
   disableXPipelineAccountsExcept,
+  getXPipelineDb,
   getXPipelineFeedItem,
   setXPipelineHealth,
   upsertXPipelineAccount,
@@ -48,12 +51,21 @@ const DEFAULT_BASE_URL = "https://985monitor.xyz";
 const DEFAULT_RECONNECT_MS = 5_000;
 const DEFAULT_CATCHUP_INTERVAL_MS = 60_000;
 const SSE_EVENT_TYPES = new Set(["twitter"]);
+const OUTAGE_SAVE_MS = 15_000;
+const STATE_RETRY_MS = 5_000;
 
 let accountSyncTimer = null;
 let catchupTimer = null;
 let catchupInFlight = false;
 let translationBackfillInFlight = false;
 let stopRequested = false;
+// Set only with X_985_DETECT_ENABLED (PM #107).
+let detect = false;
+let monitor = null;
+let streamChange = null;
+let stateRetryAt = -Infinity;
+let stateLoggedAt = -Infinity;
+let ingestRetryTimer = null;
 // Both REST and an already-open SSE connection retain this Set.
 const allowedAccountKeys = new Set();
 let localAccounts = [];
@@ -161,7 +173,33 @@ async function syncConfiguredAccounts() {
 }
 
 function markHealth(status, detail) {
-  setXPipelineHealth({ scope: "collector", status, detail });
+  writeState(() => setXPipelineHealth({ scope: "collector", status, detail }));
+}
+
+/** With detection on, a locked or full database must not end the connection, nor hold up reading more than once in 5 s. */
+function writeState(action) {
+  if (!detect) return action();
+  if (performance.now() < stateRetryAt) return;
+  try {
+    action();
+  } catch (error) {
+    stateRetryAt = performance.now() + STATE_RETRY_MS;
+    if (stateRetryAt - stateLoggedAt < 60_000) return;
+    stateLoggedAt = stateRetryAt;
+    log("monitor985_state_write_failed", { error: String(error) });
+  }
+}
+
+/** The tables the previous rules read. A connect or disconnect that could not be written is written later; a heartbeat is just skipped. */
+function recordStream(state) {
+  if (state === "connected" || state === "disconnected") streamChange = { state, at: Date.now() };
+  if (streamChange) {
+    writeState(() => {
+      record985StreamState(streamChange.state, undefined, streamChange.at);
+      if (streamChange.state === "connected") setXPipelineHealth({ scope: "collector", status: "connected", detail: "985monitor SSE connected" });
+      streamChange = null;
+    });
+  } else if (state) writeState(() => record985StreamState(state));
 }
 
 function requestUrl(path) {
@@ -395,6 +433,53 @@ async function connectSse(allowedAccountKeys) {
   }
 }
 
+async function runDetectedStream() {
+  let attempt = 0;
+  while (!stopRequested) {
+    // Not awaited: slow translation of older posts must not keep us disconnected.
+    void runRestCatchup("before-sse-connect");
+    const result = await read985Stream({
+      open: (signal) => fetch(requestUrl("/api/events-stream"), {
+        cache: "no-store",
+        headers: { ...requestHeaders(), Accept: "text/event-stream" },
+        signal,
+      }),
+      parseBlock: parseSseBlock,
+      onReady: () => {
+        recordStream("connected");
+        monitor.ready();
+      },
+      onBytes: () => {
+        recordStream("heartbeat");
+        monitor.bytes();
+      },
+      onMessage: async (event, data) => {
+        if (!SSE_EVENT_TYPES.has(event) || !data) return;
+        try {
+          const ingested = await ingestRawEvent(JSON.parse(data)?.event, allowedAccountKeys);
+          if (ingested.accepted) log("monitor985_event", ingested);
+        } catch (error) {
+          // Our own trouble, not 985's: keep the connection and fetch the post again, after the wait a reconnect used to take.
+          log("monitor985_event_failed", { error: String(error) });
+          stateRetryAt = performance.now() + STATE_RETRY_MS;
+          ingestRetryTimer ??= setTimeout(() => {
+            ingestRetryTimer = null;
+            void runRestCatchup("after-event-failure");
+          }, getReconnectMs());
+        }
+      },
+    });
+    if (stopRequested) return;
+    recordStream("disconnected");
+    monitor.lost(result.silent);
+    markHealth(result.error ? "error" : "closed", result.error ? `985monitor SSE failed: ${result.error}` : "985monitor SSE ended");
+    const next = next985Reconnect(attempt, result, getReconnectMs());
+    attempt = next.attempt;
+    log("monitor985_sse_ended", { error: result.error, readyMs: Math.round(result.readyMs), retryInMs: next.delayMs });
+    await new Promise((resolve) => setTimeout(resolve, next.delayMs));
+  }
+}
+
 async function main() {
   await loadEnvFile(resolve(process.cwd(), ".env.local"));
   await loadEnvFile(resolve(process.cwd(), ".env"));
@@ -405,6 +490,9 @@ async function main() {
     log("monitor985_disabled");
     return;
   }
+  detect = !once && is985DetectEnabled();
+  // Reads what the previous process left before the line below changes it.
+  if (detect) monitor = create985Monitor(getXPipelineDb(), { write: writeState, log });
   record985StreamState("disconnected");
 
   await syncConfiguredAccounts();
@@ -418,7 +506,7 @@ async function main() {
     log("monitor985_no_configured_accounts");
   }
 
-  await runRestCatchup("bootstrap");
+  if (!detect) await runRestCatchup("bootstrap");
   if (once) return;
 
   accountSyncTimer = setInterval(() => {
@@ -443,6 +531,14 @@ async function main() {
     catchupIntervalMs: getCatchupIntervalMs(),
     accountSyncIntervalMs: getAccountSyncIntervalMs(),
   });
+
+  if (detect) {
+    setInterval(() => {
+      recordStream(null);
+      monitor.tick();
+    }, OUTAGE_SAVE_MS);
+    return runDetectedStream();
+  }
 
   while (!stopRequested) {
     try {
@@ -469,7 +565,11 @@ async function main() {
 
 function shutdown() {
   stopRequested = true;
-  if (isMonitor985Enabled()) record985StreamState("disconnected");
+  if (monitor) {
+    stateRetryAt = -Infinity; // the last chance to write
+    recordStream("disconnected");
+    monitor.lost();
+  } else if (isMonitor985Enabled()) record985StreamState("disconnected");
   if (accountSyncTimer) clearInterval(accountSyncTimer);
   if (catchupTimer) clearInterval(catchupTimer);
 }

@@ -162,10 +162,26 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
     }
   };
 
+  // PM #107: the 985 item measures its own outages and names them. The name of the last one told is kept in `history`, which
+  // the previous release carries along untouched, so neither a rollback nor the switch loses a recovery or repeats an alert.
+  const outage = items.find(item => item.id === "x-985");
+  if (outage?.meta?.outageId !== undefined) {
+    const { id, label, detail, meta: { outageId, downMs } } = outage;
+    const told = history.get(id)?.key ?? null;
+    if (told !== null && told !== outageId) {
+      recovered.push({ id, label, detail: outageId === null ? "已恢复正常" : "上一次断线已恢复，之后又断开" });
+      history.delete(id);
+    }
+    if (typeof outageId === "string" && told !== outageId && Number(downMs) >= ERROR_MS) {
+      alerts.push({ id, label, detail });
+      history.set(id, { id, at: nowMs, level: 2, key: outageId });
+    }
+  }
+
   const seen = new Set(items.map(item => item.id));
   // "market-alerts" stands in for the market-* checks while their database cannot be read.
   const marketUnreadable = seen.has("market-alerts");
-  const current = [...items];
+  const current = items.filter(item => item !== outage);
   for (const observation of observations.values()) {
     if (seen.has(observation.id)) continue;
     if (observation.id === "market-alerts" && seen.has("market-volatility-ws")) {
@@ -177,7 +193,9 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
   }
 
   for (const item of current) {
-    const { id, label, status } = item;
+    const { id, label } = item;
+    // The overall X item turns red over the same 985 outage; one cause is told once.
+    const status = id === "x" && item.status !== "ok" && outage?.meta?.outageId ? "unknown" : item.status;
     const previous = observations.get(id);
     if (deploying && (item.meta?.service || id === "web-push") && status !== "ok") {
       if (previous && previous.lastAlert === null) observations.delete(id);

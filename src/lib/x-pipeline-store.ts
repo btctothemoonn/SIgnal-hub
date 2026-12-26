@@ -11,7 +11,7 @@ import type {
 } from "@/lib/6551-twitter";
 import type { TranslationNote } from "./translate.ts";
 import { classifyXFeedSource } from "./x-feed-source.ts";
-import { get985FailoverStatus } from './x-985-failover.ts';
+import { detect985ForTakeover, get985FailoverStatus } from './x-985-failover.ts';
 import { getXOwnedReaderConfig } from './x-owned-reader-config.ts';
 import {
   matchesXFeedTranslationSnapshot,
@@ -1613,7 +1613,7 @@ export function getXPipelineSnapshot(
   const errors =
     healthStatus === "error" ? [stringValue(health?.detail)].filter(Boolean) : [];
   const readerConfig=getXOwnedReaderConfig();
-  if(readerConfig.enabled && readerConfig.failoverEnabled && get985FailoverStatus(db,Date.now()).active) {
+  if(readerConfig.enabled && readerConfig.failoverEnabled && get985FailoverStatus(db,Date.now(),detect985ForTakeover(readerConfig,db)).active) {
     const takeover=db.prepare("select status,detail,updated_at from x_health where scope='985-failover'").get();
     const fresh=Date.now()-Date.parse(String(takeover?.updated_at || '')) < readerConfig.intervalMs+readerConfig.deadlineMs;
     errors.push(fresh && takeover?.status!=='closed'

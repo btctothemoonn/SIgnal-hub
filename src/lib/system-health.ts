@@ -19,7 +19,8 @@ import {
   getXPipelineSnapshot,
   hasRecentXFallback,
 } from "./x-pipeline-store.ts";
-import { isX6551WsEnabled } from "./x-pipeline-config.ts";
+import { is985DetectEnabled, isX6551WsEnabled } from "./x-pipeline-config.ts";
+import { x985HealthItem } from "./x-985-outage.ts";
 import { summarizeX6551, X_6551_SCOPE } from "./x-6551-health.ts";
 import { getSignalHubSystemdServiceLabel, isSignalHubServiceEnabled } from "./signal-hub-services.ts";
 import { isPushHeartbeatStale, readWebPushDiagnostics } from "./web-push-diagnostics.ts";
@@ -249,6 +250,10 @@ function x6551HealthItem(now: Date): SystemHealthItem {
   } catch {
     return healthErrorItem("x-6551-wss", "X 6551 实时通道", "无法读取 6551 通道状态");
   }
+}
+
+function x985Item(): SystemHealthItem {
+  try { return x985HealthItem(getXPipelineDb()); } catch { return healthErrorItem("x-985", "985 连接", "无法读取 985 连接状态"); }
 }
 
 function xHealthItem(now: Date, realtime: SystemHealthItem | null): SystemHealthItem {
@@ -776,6 +781,7 @@ export async function getSystemHealthSnapshot({
   const items: SystemHealthItem[] = [
     telegramHealthItem(now),
     xHealthItem(now, realtime),
+    ...(is985DetectEnabled(env) ? [x985Item()] : []),
     ...(realtime ? [realtime] : []),
     ...(ownedReader ? [ownedReader] : []),
     ...(laReader ? [laReader] : []),

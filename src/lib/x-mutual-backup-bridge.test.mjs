@@ -14,6 +14,7 @@ import { runXOwnedReaderCycle } from "./x-owned-reader-cycle.ts";
 import { record985StreamState } from "./x-985-audit.ts";
 import { ensureLaTables } from "./x-reader-la-ingest.ts";
 import { readHkCoversLa } from "./x-mutual-backup.ts";
+import { create985Monitor } from "./x-985-outage.ts";
 
 const MIN = 60_000;
 const INTERVAL = 30 * MIN;
@@ -22,7 +23,7 @@ const at = m => BASE + m * MIN;
 const iso = ms => new Date(ms).toISOString();
 const HARNESS = new URL("../../scripts/x-mutual-backup-bridge-sim.test.py", import.meta.url).pathname;
 
-function setup({ owned, la, other985 = [], audit = false, busy = [] }) {
+function setup({ owned, la, other985 = [], audit = false, busy = [], detect = false }) {
   const dir = mkdtempSync(join(tmpdir(), "xmb-bridge-"));
   const db = new DatabaseSync(":memory:");
   initXPipelineDb(db);
@@ -35,7 +36,7 @@ function setup({ owned, la, other985 = [], audit = false, busy = [] }) {
   }
   const env = { MONITOR985_ENABLED: "true", X_OWNED_READER_ENABLED: "true", X_OWNED_READER_USERNAMES: owned.join(","), X_OWNED_READER_INTERVAL_MS: String(INTERVAL),
     X_OWNED_READER_SESSION_DB: join(dir, "session.db"), X_OWNED_READER_COOLDOWN_FILE: join(dir, "cooldown.json"), X_MUTUAL_BACKUP_ENABLED: "true",
-    ...(audit ? { X_985_AUDIT_ENABLED: "true" } : {}) };
+    ...(audit ? { X_985_AUDIT_ENABLED: "true" } : {}), ...(detect ? { X_985_DETECT_ENABLED: "true" } : {}) };
   const config = getXOwnedReaderConfig(env);
   const rounds = [];
   const bridgeRunner = async (task, _config, onEvent) => {
@@ -46,7 +47,7 @@ function setup({ owned, la, other985 = [], audit = false, busy = [] }) {
     rounds.push({ task, events, log: JSON.parse(readFileSync(logPath, "utf8")) });
     for (const event of events) await onEvent(event);
   };
-  const cycle = m => runXOwnedReaderCycle({ accounts: [...owned, ...la, ...other985], config, db, nowMs: at(m), clock: () => at(m), bridgeRunner,
+  const cycle = m => runXOwnedReaderCycle({ accounts: [...owned, ...la, ...other985], config, db, nowMs: at(m), clock: () => at(m), hostClock: () => ({ boot: "one", ms: at(m) }), bridgeRunner,
     auditEvidenceProvider: async () => ({ healthy: true, monitored: [...la, ...other985], tweetIds: [] }) });
   return { db, dir, rounds, cycle, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
@@ -154,5 +155,45 @@ test("必须修 2：985 对账照常抽其他 985 作者，与顶班并存", asy
     assert.equal(r.auditAttempted, 1);
     assert.equal(r.status, "live");
     assert.equal(r.laCoverCompleted, 3);
+  } finally { t.cleanup(); }
+});
+
+// PM #107：打开 985 断线判断后，香港正在替洛杉矶的那一轮，接管门槛、人数和请求余额与关开关时逐项一致。
+for (const n of [29, 36, 38]) for (const [phase, minutes] of [["985 刚断 4 分钟", 4], ["断了 30 分钟", 30], ["重连 5 分钟的观察期", -5]]) {
+  test(`PM #107：香港 ${n} 位、${phase}，替洛杉矶的一轮不受判断开关影响`, async () => {
+    const owned = range("own", n), la = range("la", 10), other985 = range("m", 4);
+    const seen = [];
+    for (const detect of [false, true]) {
+      const t = setup({ owned, la, other985, detect });
+      try {
+        laSilent(t.db, la, at(-96));
+        let now = at(-60);
+        const d = create985Monitor(t.db, { clock: () => ({ boot: "one", ms: now }) });
+        const both = state => { record985StreamState(state, t.db, now); d[{ heartbeat: "bytes", connected: "ready", disconnected: "lost" }[state]](); };
+        const down = minutes > 0 ? -minutes : -20, up = minutes > 0 ? Infinity : minutes;
+        both("connected");
+        for (let m = -59; m <= 0; m += 1) { now = at(m); if (m === down) both("disconnected"); else if (m === up) both("connected"); else if (m < down || m > up) both("heartbeat"); d.tick(); }
+        const r = await t.cycle(0), round = t.rounds[0];
+        const count = purpose => round.task.accounts.filter(a => (a.purpose ?? "own") === purpose).length;
+        seen.push({ status: r.status, accounts: round.task.accounts.map(a => [a.username, a.purpose ?? null]), log: round.log, cover: r.laCoverCompleted, takeover: r.failoverAttempted, active: r.failoverActive, own: count("own"), requests: r.requests });
+      } finally { t.cleanup(); }
+    }
+    // After half an hour the previous rule takes over as well, and always did use up places.
+    if (minutes !== 30) assert.ok(seen[0].cover > 0 && seen[0].takeover === 0);
+    assert.deepEqual(seen[1], seen[0]);
+  });
+}
+
+test("PM #107：洛杉矶正常时，985 断 4 分钟就能在原定轮次接管，人数仍是 4 位", async () => {
+  const owned = range("own", 5), la = range("la", 3), other985 = range("m", 2);
+  const t = setup({ owned, la, other985, detect: true });
+  try {
+    laSilent(t.db, la, at(-10));
+    let now = at(-30);
+    const d = create985Monitor(t.db, { clock: () => ({ boot: "one", ms: now }) });
+    record985StreamState("connected", t.db, now); d.ready();
+    for (let m = -29; m <= 0; m += 1) { now = at(m); if (m === -4) { record985StreamState("disconnected", t.db, now); d.lost(); } else if (m < -4) { record985StreamState("heartbeat", t.db, now); d.bytes(); } d.tick(); }
+    const r = await t.cycle(0);
+    assert.equal(r.laCoverActive, false); assert.equal(r.failoverActive, true); assert.equal(r.failoverAttempted, 4);
   } finally { t.cleanup(); }
 });

@@ -1,4 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { get985Outage, type HostTime } from './x-985-outage.ts';
+import { readHkCoversLa } from './x-mutual-backup.ts';
 import { normalizeXOwnedUsername } from './x-owned-reader-config.ts';
 
 export const X_985_FAILOVER_BATCH = 4;
@@ -12,7 +14,7 @@ function exists(db: DatabaseSync, name: string) {
 export function record985FailoverStream(state: 'connected' | 'heartbeat' | 'disconnected', db: DatabaseSync, nowMs: number) {
   db.exec('create table if not exists x_985_failover_control (id integer primary key check(id=1), unavailable_since_at text)');
   if (state === 'disconnected') {
-    const inferred = Date.parse(get985FailoverStatus(db,nowMs).unavailableSinceAt ?? '');
+    const inferred = Date.parse(previous985FailoverStatus(db,nowMs).unavailableSinceAt ?? '');
     const since = Number.isFinite(inferred) ? Math.min(nowMs,inferred) : nowMs;
     db.prepare(`insert into x_985_failover_control values(1,?) on conflict(id) do update
       set unavailable_since_at=coalesce(unavailable_since_at,excluded.unavailable_since_at)`)
@@ -22,8 +24,24 @@ export function record985FailoverStream(state: 'connected' | 'heartbeat' | 'disc
   }
 }
 
+/**
+ * With `detect` (PM #107) a recognised outage qualifies for the next scheduled round at once, until the stream was steady
+ * for ten minutes. The previous rule decides without the switch, without a usable record, and while Hong Kong covers
+ * Los Angeles (callers pass false then, so LA's places and requests stay as they were).
+ */
+export function get985FailoverStatus(db: DatabaseSync, nowMs: number, detect = false, clock?: () => HostTime) {
+  const outage = detect ? get985Outage(db,clock) : null;
+  if (!outage) return previous985FailoverStatus(db,nowMs);
+  return { active:outage.active, unavailableSinceAt:outage.active ? new Date(nowMs-outage.downMs).toISOString() : null };
+}
+
+/** For the pages: the same rule the last round used. */
+export function detect985ForTakeover(config: {detect985?: boolean; mutualBackup: boolean; laNode: string}, db: DatabaseSync) {
+  return Boolean(config.detect985) && !(config.mutualBackup && readHkCoversLa(db,config.laNode));
+}
+
 // Read-only: a quiet feed or an old error message alone cannot prove a transport outage.
-export function get985FailoverStatus(db: DatabaseSync, nowMs: number) {
+function previous985FailoverStatus(db: DatabaseSync, nowMs: number) {
   const stream = exists(db,'x_985_stream') ? db.prepare('select * from x_985_stream where id=1').get() : undefined;
   const activity = Date.parse(String(stream?.last_activity_at ?? ''));
   const connected = Date.parse(String(stream?.connected_since_at ?? ''));

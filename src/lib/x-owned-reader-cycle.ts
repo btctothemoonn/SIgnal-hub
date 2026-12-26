@@ -8,16 +8,17 @@ import { isXOwnedReaderCheckDue, xOwnedReaderCheckRounds, xOwnedReaderSpreadQuie
 import { prepare985AuditAccounts, complete985Audit, fetch985AuditEvidence, get985AuditLiveSince, record985PostRecheckAttempt, sync985ConfiguredAuthors, sync985AuthorMonitoringEvidence, type X985AuditEvidence } from "./x-985-audit.ts";
 import type { TwitterFeedItem } from "./6551-twitter.ts";
 import { get985FailoverStatus, select985FailoverAccounts } from './x-985-failover.ts';
+import type { HostTime } from './x-985-outage.ts';
 import { bothStopped, decideHkCoversLa, laCoverLookbackFrom, notices, readHkEvidence, recordHkRound, sendNotice, XMB, type HkCoversLa, type HkEvidence, type HkRoundResult, type Notify } from './x-mutual-backup.ts';
 
 let inFlight=false;
 // PM #100: activity tiers apply from the first round of a process. Tiers come from SQLite (posts and last
 // successful checks), so a restart keeps them; deploy readiness leaves deferred quiet authors out of its sample.
 type BridgeRunner=(task:XOwnedReaderTask,config:XOwnedReaderConfig,onEvent:(event:XOwnedReaderEvent)=>unknown|Promise<unknown>)=>Promise<void>;
-type CycleOptions={accounts:readonly (string|{username:string})[];config:XOwnedReaderConfig;db?:DatabaseSync;nowMs?:number;clock?:()=>number;bridgeRunner?:BridgeRunner;auditEvidenceProvider?:()=>Promise<X985AuditEvidence>;notify?:Notify};
+type CycleOptions={accounts:readonly (string|{username:string})[];config:XOwnedReaderConfig;db?:DatabaseSync;nowMs?:number;clock?:()=>number;bridgeRunner?:BridgeRunner;auditEvidenceProvider?:()=>Promise<X985AuditEvidence>;notify?:Notify;hostClock?:()=>HostTime};
 type LaCoverCounts={laCoverActive:boolean;laCoverAttempted:number;laCoverCompleted:number;laCoverIncomplete:number};
 
-export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),nowMs=Date.now(),clock=Date.now,bridgeRunner=runOwnedReaderBridge,auditEvidenceProvider=fetch985AuditEvidence,notify}:CycleOptions) {
+export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),nowMs=Date.now(),clock=Date.now,bridgeRunner=runOwnedReaderBridge,auditEvidenceProvider=fetch985AuditEvidence,notify,hostClock}:CycleOptions) {
   const result={status:"live",runId:randomUUID(),attempted:0,completed:0,incomplete:0,unavailable:0,deferredUnavailable:0,ingested:0,requests:null as number|null,deferredQuiet:0,failoverActive:false,failoverAttempted:0,failoverCompleted:0,failoverIncomplete:0,auditAttempted:0,auditCompleted:0,auditIncomplete:0,promotedUsernames:[] as string[],reason:null as string|null,nextRetryAt:null as string|null} as {status:string;runId:string;attempted:number;completed:number;incomplete:number;unavailable:number;deferredUnavailable:number;ingested:number;requests:number|null;deferredQuiet:number;failoverActive:boolean;failoverAttempted:number;failoverCompleted:number;failoverIncomplete:number;auditAttempted:number;auditCompleted:number;auditIncomplete:number;promotedUsernames:string[];reason:string|null;nextRetryAt:string|null} & Partial<LaCoverCounts>;
   // PM #98 (X_MUTUAL_BACKUP_ENABLED only): LA's authors join this round while LA is down. Without the flag nothing below changes.
   const mutual=config.mutualBackup && config.enabled;
@@ -36,7 +37,7 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     if(mutual) hkEvidence=readHkEvidence(db);
     config=getEffectiveXOwnedReaderConfig(config,db);
     const usernames=accounts.map(account=>typeof account === "string" ? account : account.username);
-    const failover=get985FailoverStatus(db,nowMs);
+    const failover=get985FailoverStatus(db,nowMs,config.detect985,hostClock);
     result.failoverActive=config.enabled && config.failoverEnabled && failover.active;
     if(config.auditEnabled)sync985ConfiguredAuthors(usernames,db,nowMs);
     recordXOwnedReaderRoutes(usernames,config,db,nowMs);
@@ -71,6 +72,8 @@ export async function runXOwnedReaderCycle({accounts,config,db=getXPipelineDb(),
     if(mutual) {
       laCover=decideHkCoversLa(db,{node:config.laNode,nowMs,ownedAllowlist:config.allowlist,configured:usernames});
       result.laCoverActive=!!laCover.active;
+      // PM #107: an earlier 985 takeover would use up places and requests LA's authors get today, so the previous rule decides.
+      if(laCover.active && config.detect985) result.failoverActive=config.enabled && config.failoverEnabled && get985FailoverStatus(db,nowMs).active;
       // Same activity tiers as Hong Kong's own authors; the least recently checked go first.
       laCoverDue=(laCover.active?.authors ?? []).filter(key=>{
         const state=getXOwnedReaderAccountState(key,db);
