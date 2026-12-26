@@ -19,7 +19,7 @@ const POLL_INTERVAL_MS = 10 * 60 * 1000;
 /** Generating a summary usually takes 10 to 35 seconds. */
 const REFRESH_RECHECK_MS = 45_000;
 const MIN_MANUAL_BUSY_MS = 700;
-const SUMMARY_READ_TIMEOUT_MS = 15_000;
+const SUMMARY_READ_TIMEOUT_MS = 90_000;
 const SUMMARY_SCOPES: {
   id: AlphaSummaryScope;
   label: string;
@@ -497,7 +497,7 @@ export function AlphaSummaryCard({
           cache: "no-store",
           signal: controller.signal,
           timeoutMs: force ? undefined : readTimeoutMs,
-          timeoutMessage: "总结读取超时，请检查网络后点击重新读取",
+          timeoutMessage: "总结还没读取到，请稍后重新读取",
         });
         let payload: AlphaSummarySnapshot | null = null;
         try {

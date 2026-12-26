@@ -134,7 +134,12 @@ function evaluateSource(
   staleTimeoutMs: number,
 ): string | null {
   if (!source.enabled) return null;
-  if (source.restError) return source.restError;
+  if (
+    source.restError &&
+    (!source.streamConnected || source.lastReadOkAtMs === null)
+  ) {
+    return source.restError;
+  }
   if (source.streamDisconnectedSinceMs !== null) {
     const disconnectedFor = nowMs - source.streamDisconnectedSinceMs;
     const sinceLastRead =

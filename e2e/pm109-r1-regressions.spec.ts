@@ -234,6 +234,82 @@ test("R1-2d: TG REST+SSE fail while X succeeds with empty feed shows error and N
   await expect(page.locator("body")).not.toContainText("暂无已采集信号");
 });
 
+test("R2-1: real live SSE stays green when /api/telegram + /api/x (or X only) return a one-off 502 on focus after 16s", async ({ page }) => {
+  test.setTimeout(90_000);
+  await stubHomeAuxApis(page);
+
+  let failTgOnce = false;
+  let failXOnce = false;
+  let serveTgItem = false;
+  let tg502Count = 0;
+  let x502Count = 0;
+
+  await page.route(/\/api\/telegram(\?|$)/, async (route) => {
+    if (failTgOnce) {
+      failTgOnce = false;
+      tg502Count += 1;
+      await route.fulfill({ status: 502, json: { error: "Bad Gateway" } });
+      return;
+    }
+    if (serveTgItem) {
+      await route.fulfill({ json: tgWithItem });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route(/\/api\/x(\?|$)/, async (route) => {
+    if (failXOnce) {
+      failXOnce = false;
+      x502Count += 1;
+      await route.fulfill({ status: 502, json: { error: "Bad Gateway" } });
+      return;
+    }
+    await route.continue();
+  });
+
+  const tgStreamReady = page.waitForResponse(
+    (res) => res.url().includes("/api/telegram/events") && res.status() === 200,
+  );
+  const xStreamReady = page.waitForResponse(
+    (res) => res.url().includes("/api/x/events") && res.status() === 200,
+  );
+
+  await login(page, "/");
+  await Promise.all([tgStreamReady, xStreamReady]);
+
+  // Step 1 (empty feed): wait 16s (past the 15s focus refresh throttle), then fail both /api/telegram and /api/x once on focus.
+  await page.waitForTimeout(16_000);
+  failTgOnce = true;
+  failXOnce = true;
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect.poll(() => tg502Count).toBe(1);
+  await expect.poll(() => x502Count).toBe(1);
+
+  await page.waitForTimeout(3_000);
+  await expect(page.locator("[data-signal-feed-error]")).toHaveCount(0);
+  await expect(page.locator("[data-signal-feed-stale]")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("尚未取得最新信号数据");
+  await expect(page.locator("body")).not.toContainText("暂时无法更新，当前显示旧数据");
+
+  // Step 2 (populated feed): wait another 16s, let /api/telegram return an item while only /api/x fails 502 once on focus -> still stays green.
+  await page.waitForTimeout(16_000);
+  serveTgItem = true;
+  failXOnce = true;
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect.poll(() => x502Count).toBe(2);
+  await expect(page.getByText("R1 test telegram signal")).toBeVisible();
+
+  await page.waitForTimeout(3_000);
+  await expect(page.locator("[data-signal-feed-error]")).toHaveCount(0);
+  await expect(page.locator("[data-signal-feed-stale]")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("尚未取得最新信号数据");
+  await expect(page.locator("body")).not.toContainText("暂时无法更新，当前显示旧数据");
+});
+
 test("R1-5: Holding add-API dialog clears Key/Secret/error on cancel, Esc, backdrop, close, save success; preserves on save failure", async ({ page }) => {
   let postShouldFail = true;
   await page.route("**/api/holdings/binance*", async (route) => {

@@ -1735,10 +1735,12 @@ export function UnifiedNewsPanel({
       nowMs: Date.now(),
       initialTelegramOk:
         initialTelegramSnapshot.status !== "error" &&
-        initialTelegramSnapshot.errors.length === 0,
+        initialTelegramSnapshot.errors.length === 0 &&
+        initialTelegramSnapshot.feed.length > 0,
       initialXOk:
         initialXSnapshot.status !== "error" &&
-        initialXSnapshot.errors.length === 0,
+        initialXSnapshot.errors.length === 0 &&
+        initialXSnapshot.feed.length > 0,
     }),
   );
   const [healthNowMs, setHealthNowMs] = useState(() => Date.now());
