@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Save } from "lucide-react";
+import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import {
   CandlestickSeries,
   ColorType,
@@ -166,6 +167,7 @@ export function StocksHynixPremiumCurve({
   const [error, setError] = useState<string | null>(null);
   const [quoteStale, setQuoteStale] = useState(false);
   const [fundingError, setFundingError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
   const [premiumAlertCycle, setPremiumAlertCycle] =
     useState<HynixPremiumAlertCycle>({
       isOverThreshold: false,
@@ -574,7 +576,7 @@ export function StocksHynixPremiumCurve({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [selectedInterval, writeCachedSelectedInterval, writeCachedSnapshot]);
+  }, [selectedInterval, retryToken, writeCachedSelectedInterval, writeCachedSnapshot]);
 
   useEffect(() => {
     let cancelled = false;
@@ -609,7 +611,7 @@ export function StocksHynixPremiumCurve({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [writeCachedFundingSnapshot]);
+  }, [retryToken, writeCachedFundingSnapshot]);
 
   useEffect(() => {
     const websocketUrl = snapshot?.websocket?.url;
@@ -817,10 +819,22 @@ export function StocksHynixPremiumCurve({
             {(() => {
               const rawMsg = error || fundingError;
               if (!rawMsg) return null;
-              const friendly = /fetch failed/i.test(rawMsg)
-                ? "行情服务暂时不可达，稍后自动重试"
-                : rawMsg;
-              return <span className="text-[11px] text-warning">{friendly}</span>;
+              const friendly = friendlyFetchError(rawMsg, "暂时无法更新");
+              const cacheLabel = latest
+                ? `（缓存 ${formatTime(snapshot?.dataAsOf || latest.capturedAt)}）`
+                : "（尚未取得数据）";
+              return (
+                <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-warning">
+                  <span>{friendly}{cacheLabel}</span>
+                  <button
+                    type="button"
+                    onClick={() => setRetryToken((current) => current + 1)}
+                    className="rounded border border-warning/40 px-1.5 py-0.5 text-[11px] font-semibold text-warning transition-colors hover:bg-warning-soft"
+                  >
+                    重试
+                  </button>
+                </span>
+              );
             })()}
           </div>
           <button
@@ -990,10 +1004,21 @@ export function StocksHynixPremiumCurve({
           className="h-[360px] w-full"
         />
         {shownPoints.length <= 1 ? (
-          <div className="absolute inset-0 flex items-center justify-center bg-background/55 px-4 text-sm text-muted">
-            {error && /fetch failed/i.test(error)
-              ? "行情服务暂时不可达，稍后自动重试。"
-              : (error ?? "等待 Binance K 线数据。")}
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/55 px-4 text-sm text-muted">
+            <span>
+              {error
+                ? `${friendlyFetchError(error, "暂时无法更新")}（尚未取得数据）`
+                : "等待 Binance K 线数据。"}
+            </span>
+            {error ? (
+              <button
+                type="button"
+                onClick={() => setRetryToken((current) => current + 1)}
+                className="rounded-md border border-line bg-workspace-surface px-3 py-1 text-xs font-semibold text-foreground transition-colors hover:border-accent/60 hover:text-accent"
+              >
+                重试
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -1057,13 +1082,23 @@ export function StocksHynixPremiumCurve({
         {latest ? <span>数据时间 {formatTime(snapshot?.dataAsOf || latest.capturedAt)}</span> : null}
         {quoteStale ? <span className="text-warning">数据可能已过期</span> : null}
         {error ? (
-          <span className="text-warning">
-            {/fetch failed/i.test(error) ? "行情服务暂时不可达" : error}
+          <span className="inline-flex items-center gap-1.5 text-warning">
+            <span>
+              {friendlyFetchError(error, "暂时无法更新")}
+              {latest ? `（缓存 ${formatTime(snapshot?.dataAsOf || latest.capturedAt)}）` : "（尚未取得数据）"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setRetryToken((current) => current + 1)}
+              className="rounded border border-warning/40 px-1.5 py-0.5 text-[11px] font-semibold text-warning transition-colors hover:bg-warning-soft"
+            >
+              重试
+            </button>
           </span>
         ) : null}
         {fundingError && fundingError !== error ? (
           <span className="text-warning">
-            {/fetch failed/i.test(fundingError) ? "资金费率暂时不可达" : fundingError}
+            {friendlyFetchError(fundingError, "资金费率暂时无法更新")}
           </span>
         ) : null}
       </div>

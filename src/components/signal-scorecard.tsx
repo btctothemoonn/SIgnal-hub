@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ChevronDown, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { FreshnessBadge, useNow } from "@/components/market-context";
+import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import type { ScorecardEntryView, ScorecardGroup, ScorecardHorizon, ScorecardStatus } from "@/lib/signal-ledger";
 import type { ScorecardData } from "@/lib/signal-scorecard-view";
 import { observeSummary, progressCell } from "@/lib/scorecard-format";
@@ -324,15 +325,28 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
   const [data, setData] = useState(initialData);
   const [range, setRange] = useState<"all" | "recent">("all");
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(() => {
+    const parsed = Date.parse(initialData.generatedAt);
+    return Number.isFinite(parsed) ? parsed : null;
+  });
   const nowMs = useNow(30_000, Date.parse(initialData.generatedAt));
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
       const response = await fetch("/api/scorecard", { cache: "no-store" });
-      if (response.ok) setData(await response.json() as ScorecardData);
-    } catch {
-      // Keep the last snapshot; the next interval tries again.
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const next = (await response.json()) as ScorecardData;
+      setData(next);
+      setRefreshError(null);
+      const parsed = Date.parse(next.generatedAt);
+      setLastSuccessAt(Number.isFinite(parsed) ? parsed : Date.now());
+    } catch (error) {
+      // Keep the last snapshot; surface the failure clearly to the user.
+      setRefreshError(friendlyFetchError(error, "暂时无法读取最新记分卡"));
     } finally {
       setRefreshing(false);
     }
@@ -379,6 +393,27 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
             staleMs={SCORECARD_STALE_MS} empty="等待第一次结算" /></span>
           <span>· 共 {sum("total")} 条（进行中 {sum("open")} / 已结算 {sum("settled")}）</span>
         </p>
+        {refreshError ? (
+          <div
+            role="alert"
+            data-scorecard-refresh-error
+            className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+          >
+            <span>
+              {snap
+                ? `刷新失败，仍显示上次结果${lastSuccessAt ? `（上次成功 ${timeFormatter.format(lastSuccessAt)}）` : ""}：${refreshError}`
+                : `记分卡读取失败：${refreshError}`}
+            </span>
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void refresh()}
+              className="shrink-0 rounded-md border border-danger/40 bg-panel px-2.5 py-1 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+            >
+              {refreshing ? "读取中..." : "重试读取"}
+            </button>
+          </div>
+        ) : null}
       </header>
 
       {!snap || entries.length === 0 ? (

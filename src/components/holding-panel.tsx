@@ -6,6 +6,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { useHoldingRefresh, type HoldingRefreshMode } from "./use-holding-refresh";
 import {
   analyzeFuturesPositions,
@@ -1662,98 +1663,107 @@ export function HoldingPanel() {
         </div>
       ) : null}
 
-      {apiDialogOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="holding-api-dialog-title"
-          onKeyDown={(event) => {
-            if (event.key === "Escape") setApiDialogOpen(false);
-          }}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) setApiDialogOpen(false);
-          }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-background/72 px-3 backdrop-blur-sm"
-        >
-          <form
-            onSubmit={saveApiCredentials}
-            className="w-full max-w-lg rounded-md border border-line/80 bg-panel-strong shadow-2xl"
-          >
-            <div className="flex items-center justify-between gap-3 border-b border-line/70 px-4 py-3">
-              <div>
-                <div className="text-xs font-semibold uppercase tracking-normal text-accent">
-                  Binance
+      {apiDialogOpen && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="holding-api-dialog-title"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") setApiDialogOpen(false);
+              }}
+              onClick={(event) => {
+                if (event.target === event.currentTarget) setApiDialogOpen(false);
+              }}
+              className="fixed inset-0 z-[90] flex items-center justify-center bg-background/72 p-2 sm:p-4"
+            >
+              <form
+                onSubmit={saveApiCredentials}
+                className="flex max-h-[calc(100dvh-16px)] w-full max-w-lg flex-col overflow-hidden rounded-md border border-line/80 bg-panel-strong shadow-2xl"
+              >
+                <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line/70 px-4 py-2.5">
+                  <div>
+                    <div className="text-xs font-semibold uppercase tracking-normal text-accent">
+                      Binance
+                    </div>
+                    <h3 id="holding-api-dialog-title" className="text-base font-semibold text-foreground">
+                      添加 API
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setApiDialogOpen(false)}
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line/70 bg-panel text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
+                    aria-label="关闭"
+                  >
+                    <CloseIcon />
+                  </button>
                 </div>
-                <h3 id="holding-api-dialog-title" className="text-base font-semibold text-foreground">
-                  添加 API
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setApiDialogOpen(false)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line/70 bg-panel text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
-                aria-label="关闭"
-              >
-                <CloseIcon />
-              </button>
-            </div>
 
-            <div className="space-y-3 px-4 py-4">
-              <label className="block space-y-1.5 text-xs font-semibold text-muted">
-                <span>API Key（密钥）</span>
-                <input
-                  value={apiKey}
-                  onChange={(event) => setApiKey(event.target.value)}
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="selectable-text h-10 w-full rounded-md border border-line/80 bg-background px-3 font-mono text-sm font-normal text-foreground outline-none transition-colors focus:border-info/60"
-                  placeholder="输入 Binance API Key"
-                />
-              </label>
-              <label className="block space-y-1.5 text-xs font-semibold text-muted">
-                <span>API Secret（私钥）</span>
-                <input
-                  value={apiSecret}
-                  onChange={(event) => setApiSecret(event.target.value)}
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="selectable-text h-10 w-full rounded-md border border-line/80 bg-background px-3 font-mono text-sm font-normal text-foreground outline-none transition-colors focus:border-info/60"
-                  placeholder="输入 Binance API Secret"
-                />
-              </label>
+                <div
+                  data-holding-api-dialog-body
+                  className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3"
+                >
+                  <label className="block space-y-1.5 text-xs font-semibold text-muted">
+                    <span>API Key（密钥）</span>
+                    <input
+                      value={apiKey}
+                      onChange={(event) => setApiKey(event.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="selectable-text h-10 w-full rounded-md border border-line/80 bg-background px-3 font-mono text-base font-normal text-foreground outline-none transition-colors focus:border-info/60 sm:text-sm"
+                      placeholder="输入 Binance API Key"
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-xs font-semibold text-muted">
+                    <span>API Secret（私钥）</span>
+                    <input
+                      value={apiSecret}
+                      onChange={(event) => setApiSecret(event.target.value)}
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="selectable-text h-10 w-full rounded-md border border-line/80 bg-background px-3 font-mono text-base font-normal text-foreground outline-none transition-colors focus:border-info/60 sm:text-sm"
+                      placeholder="输入 Binance API Secret"
+                    />
+                  </label>
 
-              <div className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
-                建议只开启读取权限，不开启交易和提现。密钥会保存到本机
-                .signal-hub/binance-api.json。
-              </div>
+                  <div className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
+                    建议只开启读取权限，不开启交易和提现。密钥会保存到本机
+                    .signal-hub/binance-api.json。
+                  </div>
 
-              {saveError ? (
-                <div className="rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
-                  {saveError}
+                  {saveError ? (
+                    <div className="rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
+                      {saveError}
+                    </div>
+                  ) : null}
                 </div>
-              ) : null}
-            </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-line/70 px-4 py-3">
-              <button
-                type="button"
-                onClick={() => setApiDialogOpen(false)}
-                className="inline-flex h-9 items-center justify-center rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={saveState === "saving"}
-                className="inline-flex h-9 items-center justify-center rounded-md bg-brand px-3.5 text-xs font-semibold text-brand-contrast shadow-sm transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {saveState === "saving" ? "保存中..." : "保存并刷新"}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
+                <div
+                  data-holding-api-dialog-footer
+                  className="flex shrink-0 items-center justify-end gap-2 border-t border-line/70 bg-panel-strong px-4 py-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setApiDialogOpen(false)}
+                    className="inline-flex h-9 items-center justify-center rounded-md border border-line/70 bg-panel px-3 text-xs font-semibold text-muted transition-colors hover:bg-panel-strong hover:text-foreground"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saveState === "saving"}
+                    className="inline-flex h-9 items-center justify-center rounded-md bg-brand px-3.5 text-xs font-semibold text-brand-contrast shadow-sm transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {saveState === "saving" ? "保存中..." : "保存并刷新"}
+                  </button>
+                </div>
+              </form>
+            </div>,
+            document.body,
+          )
+        : null}
       </div>
         </section>
       ) : null}

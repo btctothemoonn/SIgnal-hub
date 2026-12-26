@@ -4,6 +4,7 @@ import Image from "next/image";
 import { SIGNAL_FEED_READ_KEY, parseReadMarks, serializeReadMarks } from "@/lib/signal-feed-read-store";
 import { groupFeedMedia, isMediaPage, playableMediaUrl, xVideoUrl } from "@/lib/feed-media";
 import { SignalFeedFloatingNavigation } from "@/components/signal-feed-floating-navigation";
+import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import {
   Fragment,
   memo,
@@ -726,6 +727,7 @@ const CopyButton = memo(function CopyButton({ text }: { text: string }) {
 
   return (
     <button
+      type="button"
       onClick={(e) => {
         e.stopPropagation();
         void navigator.clipboard.writeText(text).then(() => {
@@ -733,10 +735,10 @@ const CopyButton = memo(function CopyButton({ text }: { text: string }) {
           setTimeout(() => setCopied(false), 1500);
         });
       }}
-      className="group/copy flex items-center gap-1 text-xs text-muted transition-colors hover:text-accent"
+      className="group/copy inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted transition-colors hover:bg-workspace-surface-raised hover:text-accent"
       aria-label="复制内容"
     >
-      <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
         <rect x="9" y="9" width="13" height="13" rx="2" />
         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
       </svg>
@@ -1715,6 +1717,10 @@ export function UnifiedNewsPanel({
 
   const lastRefreshAtRef = useRef(0);
   const signalRefreshRangeRef = useRef<SignalFeedRange | null>(null);
+  const manualFeedRetryRef = useRef<(() => void) | null>(null);
+  const [feedFetchError, setFeedFetchError] = useState<string | null>(null);
+  const [feedRetrying, setFeedRetrying] = useState(false);
+  const [lastFeedSuccessAt, setLastFeedSuccessAt] = useState<string | null>(null);
 
   useEffect(() => {
     let isActive = true;
@@ -1762,9 +1768,20 @@ export function UnifiedNewsPanel({
         return;
       }
 
+      const [telegramResult, xResult] = results;
+      const anyFulfilled =
+        telegramResult.status === "fulfilled" || xResult?.status === "fulfilled";
+      if (!anyFulfilled) {
+        setFeedFetchError("暂时无法更新，请检查网络后重试");
+        setFeedRetrying(false);
+        return;
+      }
+      setFeedFetchError(null);
+      setFeedRetrying(false);
+      setLastFeedSuccessAt(new Date().toISOString());
+
       stageReadingPositionCompensation();
       startTransition(() => {
-        const [telegramResult, xResult] = results;
         if (telegramResult.status === "fulfilled") {
           setTelegramSnapshot((current) => {
             if (replace) return telegramResult.value;
@@ -1780,6 +1797,11 @@ export function UnifiedNewsPanel({
           });
         }
       });
+    };
+
+    manualFeedRetryRef.current = () => {
+      setFeedRetrying(true);
+      void refreshSources({ ignoreThrottle: true });
     };
 
     const cleanups: Array<() => void> = [];
@@ -1836,6 +1858,9 @@ export function UnifiedNewsPanel({
           return;
         }
 
+        xStreamConnected = true;
+        setFeedFetchError(null);
+        setLastFeedSuccessAt(new Date().toISOString());
         for (const updates of pendingSnapshotUpdatesRef.current) {
           for (const item of payload.feed) updates.x.set(item.id, item);
         }
@@ -1859,6 +1884,9 @@ export function UnifiedNewsPanel({
           },
           () => {
             xStreamConnected = false;
+            if (!telegramStreamConnected) {
+              setFeedFetchError("暂时无法更新，请检查网络后重试");
+            }
             startTransition(() => {
               setXSnapshot((current) => ({
                 ...current,
@@ -1872,7 +1900,10 @@ export function UnifiedNewsPanel({
               }));
             });
           },
-          () => { xStreamConnected = true; },
+          () => {
+            xStreamConnected = true;
+            setFeedFetchError(null);
+          },
         ),
       );
     }
@@ -1883,6 +1914,9 @@ export function UnifiedNewsPanel({
         return;
       }
 
+      telegramStreamConnected = true;
+      setFeedFetchError(null);
+      setLastFeedSuccessAt(new Date().toISOString());
       for (const updates of pendingSnapshotUpdatesRef.current) {
         for (const item of payload.feed) updates.telegram.set(item.id, item);
       }
@@ -1906,6 +1940,9 @@ export function UnifiedNewsPanel({
         },
         () => {
           telegramStreamConnected = false;
+          if (!xStreamConnected || initialXSnapshot.status === "paused") {
+            setFeedFetchError("暂时无法更新，请检查网络后重试");
+          }
           startTransition(() => {
             setTelegramSnapshot((current) => ({
               ...current,
@@ -1914,7 +1951,10 @@ export function UnifiedNewsPanel({
             }));
           });
         },
-        () => { telegramStreamConnected = true; },
+        () => {
+          telegramStreamConnected = true;
+          setFeedFetchError(null);
+        },
       ),
     );
 
@@ -1950,6 +1990,7 @@ export function UnifiedNewsPanel({
     }
     return () => {
       isActive = false;
+      manualFeedRetryRef.current = null;
       refreshAbort.abort();
       window.clearInterval(refreshTimer);
       window.removeEventListener("focus", handleFocus);
@@ -1971,7 +2012,7 @@ export function UnifiedNewsPanel({
     new Set([
       ...telegramSnapshot.errors,
       ...xSnapshot.errors,
-    ]),
+    ].map((err) => friendlyFetchError(err, "暂时无法更新，请稍后重试"))),
   );
 
   const truthFeedCount = xSnapshot.feed.filter((item) =>
@@ -2835,7 +2876,7 @@ export function UnifiedNewsPanel({
                     </div>
                   )}
 
-                  <div className="mt-2 flex max-w-[230px] items-center justify-between text-muted">
+                  <div className="mt-2 flex max-w-[260px] items-center gap-2 text-muted">
                     <CopyButton text={`${copyText}${quotedCopyText}`} />
 
                     {item.link !== "#" ? (
@@ -2844,10 +2885,10 @@ export function UnifiedNewsPanel({
                         target="_blank"
                         rel="noreferrer"
                         onClick={(e) => e.stopPropagation()}
-                        className="flex items-center gap-1 text-xs transition-colors hover:text-accent"
+                        className="inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted transition-colors hover:bg-workspace-surface-raised hover:text-accent"
                         aria-label={item.linkLabel}
                       >
-                        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                           <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
                           <polyline points="15 3 21 3 21 9" />
                           <line x1="10" y1="14" x2="21" y2="3" />
@@ -2856,7 +2897,10 @@ export function UnifiedNewsPanel({
                     ) : null}
 
                     {isMergedXSignalSource(item.source) ? null : (
-                      <span className="text-[11px] uppercase opacity-50">
+                      <span
+                        data-signal-source-label
+                        className="ml-auto text-[11px] font-medium uppercase text-muted"
+                      >
                         {item.sourceLabel}
                       </span>
                     )}
@@ -2881,6 +2925,21 @@ export function UnifiedNewsPanel({
             </div>
           ) : null}
           </>
+        ) : feedFetchError && unifiedFeed.length === 0 ? (
+          <div className="space-y-2.5 px-4 py-12 text-center" role="alert" data-signal-feed-error>
+            <p className="text-sm font-semibold text-danger">暂时无法读取信号列表</p>
+            <p className="text-xs text-muted">
+              尚未取得最新信号数据，请检查网络连接后重试。
+            </p>
+            <button
+              type="button"
+              disabled={feedRetrying}
+              onClick={() => manualFeedRetryRef.current?.()}
+              className="inline-flex h-8 items-center justify-center rounded-md border border-danger/40 bg-panel px-3 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+            >
+              {feedRetrying ? "读取中..." : "重新读取"}
+            </button>
+          </div>
         ) : (
           <div className="px-4 py-12 text-center">
             <p className="text-sm font-medium text-foreground">
@@ -2894,6 +2953,30 @@ export function UnifiedNewsPanel({
           </div>
         )}
       </div>
+
+      {/* Stale feed fetch notice when showing existing signals */}
+      {feedFetchError && unifiedFeed.length > 0 ? (
+        <div
+          role="alert"
+          data-signal-feed-stale
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
+        >
+          <span>
+            暂时无法更新，当前显示旧数据
+            {lastFeedSuccessAt
+              ? `（最近更新 ${formatStatusTime(lastFeedSuccessAt)}）`
+              : ""}
+          </span>
+          <button
+            type="button"
+            disabled={feedRetrying}
+            onClick={() => manualFeedRetryRef.current?.()}
+            className="shrink-0 rounded-md border border-danger/40 bg-panel px-2.5 py-1 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+          >
+            {feedRetrying ? "读取中..." : "重新读取"}
+          </button>
+        </div>
+      ) : null}
 
       {/* Errors */}
       {mergedErrors.length > 0 ? (

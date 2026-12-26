@@ -57,6 +57,7 @@ import {
   NewsTradePanel,
   type OrderDraft,
 } from "./news-trade-panel";
+import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import styles from "./news-terminal.module.css";
 import { prefetchNewsMarket } from "@/lib/news-market-client";
 import { useNewsMarket } from "./use-news-market";
@@ -536,13 +537,14 @@ export function NewsTerminal({
         }
       } catch (error) {
         if (!controller.signal.aborted)
-          setFeedError(error instanceof Error ? error.message : "新闻加载失败");
+          setFeedError(friendlyFetchError(error, "新闻读取失败，请检查网络后重试"));
       } finally {
         inFlight = false;
         if (!controller.signal.aborted) setFeedLoading(false);
       }
     }
     loadFeedRef.current = () => {
+      setFeedLoading(true);
       void load();
     };
     void load(true);
@@ -1221,10 +1223,25 @@ export function NewsTerminal({
             </button>
           ) : null}
           <div ref={listRef} className={styles.feedList}>
-            {feedError ? (
-              <p className={styles.errorText} role="alert">
-                {feedError}
-              </p>
+            {feedError && feed ? (
+              <div className={styles.errorText} role="alert">
+                <span>刷新失败，当前显示上次读取的新闻：{feedError}</span>
+                <button
+                  type="button"
+                  disabled={feedLoading}
+                  onClick={() => loadFeedRef.current?.()}
+                  style={{
+                    marginLeft: "8px",
+                    padding: "2px 8px",
+                    borderRadius: "4px",
+                    border: "1px solid currentColor",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                  }}
+                >
+                  {feedLoading ? "读取中..." : "重试读取"}
+                </button>
+              </div>
             ) : null}
             {feedLoading && !feed
               ? Array.from({ length: 5 }, (_, index) => (
@@ -1235,24 +1252,41 @@ export function NewsTerminal({
                   </div>
                 ))
               : null}
-            {!feedLoading && !items.length ? (
+            {!feedLoading && feedError && !feed ? (
+              <div className={styles.empty} role="alert" data-news-load-error>
+                <Newspaper size={24} />
+                <span>新闻读取失败</span>
+                <p className={styles.errorText}>{feedError}</p>
+                <button
+                  type="button"
+                  disabled={feedLoading}
+                  onClick={() => loadFeedRef.current?.()}
+                >
+                  重试读取
+                </button>
+              </div>
+            ) : null}
+            {!feedLoading && !feedError && !items.length ? (
               <div className={styles.empty}>
                 <Newspaper size={24} />
                 <span>
-                  {feed?.status.enabled
-                    ? "当前筛选下暂无新闻"
-                    : "新闻采集待启用"}
+                  {feed?.status.enabled === false
+                    ? "新闻采集待启用"
+                    : "当前筛选下暂无新闻"}
                 </span>
-                <button
-                  onClick={() => {
-                    setChannel("all");
-                    setQuery("");
-                    setSource("");
-                    setOnlyCoins(false);
-                  }}
-                >
-                  清除筛选
-                </button>
+                {feed?.status.enabled !== false ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChannel("all");
+                      setQuery("");
+                      setSource("");
+                      setOnlyCoins(false);
+                    }}
+                  >
+                    清除筛选
+                  </button>
+                ) : null}
               </div>
             ) : null}
             {items.map((item) => (
@@ -1480,9 +1514,9 @@ export function NewsTerminal({
                     }}
                   >
                     {copied === item.id ? (
-                      <Check size={12} />
+                      <Check size={14} />
                     ) : (
-                      <Copy size={12} />
+                      <Copy size={14} />
                     )}
                   </button>
                 </div>
@@ -1933,14 +1967,28 @@ export function NewsTerminal({
       </div>
       <div className={styles.statusBar}>
         <span
-          className={feed?.status.connected ? styles.positive : styles.muted}
+          className={
+            feedError
+              ? styles.negative
+              : feed?.status.connected
+                ? styles.positive
+                : styles.muted
+          }
         >
           <Radio size={12} />
-          {feed?.status.connected
-            ? "新闻实时连接"
-            : feed?.status.enabled
-              ? "新闻连接中"
-              : "采集待启用"}
+          {feedError
+            ? feed
+              ? "新闻刷新失败 · 显示旧数据"
+              : "新闻读取失败"
+            : feedLoading && !feed
+              ? "新闻加载中"
+              : feed?.status.connected
+                ? "新闻实时连接"
+                : feed?.status.enabled === true
+                  ? "新闻连接中"
+                  : feed?.status.enabled === false
+                    ? "采集待启用"
+                    : "新闻状态待读取"}
         </span>
         <span>
           {feed?.status.lastMessageAt

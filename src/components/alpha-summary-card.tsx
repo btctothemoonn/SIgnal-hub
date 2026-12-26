@@ -4,6 +4,7 @@ import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react
 import Link from "next/link";
 import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { formatSignalSummaryTime, SignalSummaryFreshness } from "./signal-summary-events";
+import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import type {
   AlphaSummaryAudience,
   AlphaSummaryOpinion,
@@ -63,6 +64,9 @@ type AlphaSummaryScopeResultProps = {
   scope: AlphaSummaryScope;
   snapshot: AlphaSummarySnapshot | null;
   manualMessage: string | null;
+  loadError?: string | null;
+  retryingRead?: boolean;
+  onRetryRead?: () => void;
 };
 
 function scopeConfig(scope: AlphaSummaryScope) {
@@ -73,8 +77,11 @@ function scopeTitle(scope: AlphaSummaryScope) {
   return scopeConfig(scope).title;
 }
 
-function statusLabel(snapshot: AlphaSummarySnapshot | null) {
-  if (!snapshot) return "加载中";
+function statusLabel(
+  snapshot: AlphaSummarySnapshot | null,
+  loadError?: string | null,
+) {
+  if (!snapshot) return loadError ? "读取失败" : "加载中";
   if (snapshot.status === "needs_key") return "待配置";
   if (snapshot.status === "empty") return "暂无数据";
   if (snapshot.status === "error") return "生成失败";
@@ -82,8 +89,13 @@ function statusLabel(snapshot: AlphaSummarySnapshot | null) {
   return "缓存";
 }
 
-function statusTone(snapshot: AlphaSummarySnapshot | null) {
-  if (!snapshot) return "bg-info-soft text-info";
+function statusTone(
+  snapshot: AlphaSummarySnapshot | null,
+  loadError?: string | null,
+) {
+  if (!snapshot) {
+    return loadError ? "bg-danger-soft text-danger" : "bg-info-soft text-info";
+  }
   if (snapshot.status === "needs_key" || snapshot.status === "error") {
     return "bg-danger-soft text-danger";
   }
@@ -235,10 +247,15 @@ function AlphaSummaryScopeResult({
   scope,
   snapshot,
   manualMessage,
+  loadError = null,
+  retryingRead = false,
+  onRetryRead,
 }: AlphaSummaryScopeResultProps) {
   const summary = snapshot?.summary ?? null;
   const isProblem =
-    snapshot?.status === "needs_key" || snapshot?.status === "error";
+    snapshot?.status === "needs_key" ||
+    snapshot?.status === "error" ||
+    Boolean(loadError);
   const activeScopeTitle = scopeTitle(scope);
 
   const insightGridClass = compact
@@ -247,7 +264,14 @@ function AlphaSummaryScopeResult({
 
   return (
     <div className="px-4 py-4 sm:px-5">
-        {audience === "signals" ? <SignalSummaryFreshness snapshot={snapshot} /> : null}
+        {audience === "signals" ? (
+          <SignalSummaryFreshness
+            snapshot={snapshot}
+            loadError={loadError}
+            retryingRead={retryingRead}
+            onRetryRead={onRetryRead}
+          />
+        ) : null}
         {manualMessage ? (
           <p
             className={`mb-4 rounded-lg border px-3 py-2 text-xs leading-5 [overflow-wrap:anywhere] ${
@@ -334,19 +358,40 @@ function AlphaSummaryScopeResult({
                 {activeScopeTitle}
               </p>
               <h2 className="mt-2 text-xl font-semibold text-foreground">
-                等待可总结信号
+                {!snapshot && loadError
+                  ? "总结读取失败"
+                  : snapshot?.status === "empty"
+                    ? "暂无可总结信号"
+                    : "等待可总结信号"}
               </h2>
             </div>
-            <p
-              className={`rounded-lg border border-line/60 bg-panel-strong px-3 py-2 text-sm leading-6 [overflow-wrap:anywhere] ${
-                isProblem ? "text-danger" : "text-muted"
+            <div
+              role={!snapshot && loadError ? "alert" : "status"}
+              className={`space-y-2.5 rounded-lg border px-3 py-2.5 text-sm leading-6 [overflow-wrap:anywhere] ${
+                isProblem
+                  ? "border-danger/30 bg-danger-soft text-danger"
+                  : "border-line/60 bg-panel-strong text-muted"
               }`}
             >
-              {snapshot?.error ||
-                (snapshot?.status === "empty"
-                  ? "当前周期还没有可总结的消息。"
-                  : "正在读取本地缓存。")}
-            </p>
+              <p>
+                {!snapshot && loadError
+                  ? loadError
+                  : snapshot?.error ||
+                    (snapshot?.status === "empty"
+                      ? "当前周期还没有可总结的消息。"
+                      : "正在读取本地缓存。")}
+              </p>
+              {!snapshot && loadError && onRetryRead ? (
+                <button
+                  type="button"
+                  disabled={retryingRead}
+                  onClick={onRetryRead}
+                  className="inline-flex h-8 items-center justify-center rounded-md border border-danger/40 bg-panel px-3 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+                >
+                  {retryingRead ? "读取中..." : "重新读取"}
+                </button>
+              ) : null}
+            </div>
           </div>
         )}
     </div>
@@ -367,6 +412,11 @@ export function AlphaSummaryCard({
     snapshot: AlphaSummarySnapshot;
   } | null>(null);
   const [busyScope, setBusyScope] = useState<AlphaSummaryScope | null>(null);
+  const [busyMode, setBusyMode] = useState<"read" | "generate" | null>(null);
+  const [loadErrorRecord, setLoadErrorRecord] = useState<{
+    scope: AlphaSummaryScope;
+    message: string;
+  } | null>(null);
   const [manualMessageRecord, setManualMessageRecord] = useState<{
     scope: AlphaSummaryScope;
     message: string;
@@ -377,8 +427,12 @@ export function AlphaSummaryCard({
   );
   const snapshot =
     snapshotRecord?.scope === scope ? snapshotRecord.snapshot : null;
+  const loadError =
+    loadErrorRecord?.scope === scope ? loadErrorRecord.message : null;
   const manualMessage =
     manualMessageRecord?.scope === scope ? manualMessageRecord.message : null;
+  const isGenerating = busyScope === scope && busyMode === "generate";
+  const isRetryingRead = busyScope === scope && busyMode === "read";
   const activeScope = scopeConfig(scope);
   const summaryPeriodLabel = snapshot?.period.label ?? activeScope.emptyWindow;
   const summaryTimeZone = snapshot?.period.timeZone || "Asia/Shanghai";
@@ -399,7 +453,7 @@ export function AlphaSummaryCard({
     : [
         { label: "窗口", value: activeScope.emptyWindow },
         { label: "模型", value: "AI" },
-        { label: "来源", value: "读取中" },
+        { label: "来源", value: loadError ? "读取失败" : "读取中" },
         { label: "更新", value: "n/a" },
       ];
 
@@ -422,6 +476,7 @@ export function AlphaSummaryCard({
         });
       }
       setBusyScope(targetScope);
+      setBusyMode(force ? "generate" : "read");
       try {
         const params = new URLSearchParams({ scope: targetScope });
         if (audience !== "signals") params.set("audience", audience);
@@ -434,9 +489,25 @@ export function AlphaSummaryCard({
           cache: "no-store",
           signal: controller.signal,
         });
-        const payload = (await response.json()) as AlphaSummarySnapshot;
+        let payload: AlphaSummarySnapshot | null = null;
+        try {
+          payload = (await response.json()) as AlphaSummarySnapshot;
+        } catch {
+          payload = null;
+        }
+        if (!payload || (!response.ok && !payload.period)) {
+          throw new Error(
+            friendlyFetchError(
+              payload?.error,
+              `读取失败（HTTP ${response.status}），请稍后重试`,
+            ),
+          );
+        }
         if (!controller.signal.aborted && scope === targetScope) {
           setSnapshotRecord({ scope: targetScope, snapshot: payload });
+          setLoadErrorRecord((current) =>
+            current?.scope === targetScope ? null : current,
+          );
           if (force) {
             setManualMessageRecord({
               scope: targetScope,
@@ -457,13 +528,22 @@ export function AlphaSummaryCard({
           }
           return;
         }
-        if (force && !controller.signal.aborted && scope === targetScope) {
-          setManualMessageRecord({
-            scope: targetScope,
-            message: `请求失败：${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          });
+        if (!controller.signal.aborted && scope === targetScope) {
+          const message = friendlyFetchError(
+            error,
+            "总结读取失败，请检查网络后点击重新读取",
+          );
+          if (force) {
+            setManualMessageRecord({
+              scope: targetScope,
+              message: `请求失败：${message}`,
+            });
+          } else {
+            setLoadErrorRecord({
+              scope: targetScope,
+              message,
+            });
+          }
         }
       } finally {
         if (force && !controller.signal.aborted) {
@@ -479,7 +559,13 @@ export function AlphaSummaryCard({
         if (currentScopedControllers?.size === 0) {
           abortControllers.current.delete(targetScope);
         }
-        setBusyScope((current) => (current === targetScope ? null : current));
+        setBusyScope((current) => {
+          if (current === targetScope) {
+            setBusyMode(null);
+            return null;
+          }
+          return current;
+        });
       }
     },
     [audience, endpoint, scope],
@@ -573,9 +659,9 @@ export function AlphaSummaryCard({
                 {deskLabel}
               </span>
               <span
-                className={`rounded-md px-2 py-1 text-[11px] font-semibold ${statusTone(snapshot)}`}
+                className={`rounded-md px-2 py-1 text-[11px] font-semibold ${statusTone(snapshot, loadError)}`}
               >
-                {statusLabel(snapshot)}
+                {statusLabel(snapshot, loadError)}
               </span>
               {metaItems.map((item) => (
                 <span
@@ -606,7 +692,7 @@ export function AlphaSummaryCard({
               className="inline-flex min-w-24 shrink-0 items-center justify-center gap-1.5 rounded-md border border-line bg-workspace-surface-raised px-2 text-xs font-semibold text-foreground transition-colors hover:border-accent/60 hover:text-accent disabled:opacity-60"
             >
               <RefreshCw aria-hidden="true" size={14} />
-              {busyScope === scope ? "生成中..." : "重新生成"}
+              {isGenerating ? "生成中..." : "重新生成"}
             </button>
           </div>
         </div>
@@ -617,6 +703,9 @@ export function AlphaSummaryCard({
         scope={scope}
         snapshot={snapshot}
         manualMessage={manualMessage}
+        loadError={loadError}
+        retryingRead={isRetryingRead}
+        onRetryRead={() => void loadSummary(false, scope)}
       />
     </section>
   );
