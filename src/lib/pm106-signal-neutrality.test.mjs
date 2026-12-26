@@ -70,8 +70,8 @@ test("PM106-1: squeeze scoring never outputs 关注做多 or 关注做空, uses 
   assert.notEqual(result.decision, "关注做空", "squeeze must not flip to short advice");
   assert.equal(result.stage, "轧空异动", "squeeze stage must be neutral 轧空异动");
   assert.ok(
-    result.risks.some(risk => risk.includes("仅供观察，回测显示追多表现差")),
-    `expected neutral observation risk, got: ${JSON.stringify(result.risks)}`,
+    result.risks.some(risk => risk.includes("2026-11-06 至 2026-12-26") && risk.includes("回测显示追多表现差")),
+    `expected neutral observation risk with backtest period, got: ${JSON.stringify(result.risks)}`,
   );
 
   // Opportunity push qualification must not qualify squeeze as a bullish trade push.
@@ -357,15 +357,15 @@ test("PM106-2: legacy LONG push interception stays on AND holding squeeze alert 
   }
 });
 
-test("PM106-3: all 5 runner/scorecard groups are observe-only, retain settlement, and UI copy avoids buy/sell", () => {
+test("PM106-3: UI display marks all 5 groups as observe via dynamic scorecard verdict while exitStrong keeps failing alert", () => {
   assert.deepEqual(SCORECARD_GROUPS.map(g => [g.key, g.mode]), [
     ["run", "observe"],
-    ["exitStrong", "observe"],
+    ["exitStrong", "trade"],
     ["exitMedium", "observe"],
     ["watch", "observe"],
     ["early", "observe"],
   ]);
-  assert.equal(SCORECARD_PUSH_KEYS.size, 0);
+  assert.deepEqual([...SCORECARD_PUSH_KEYS], ["exitStrong"]);
 
   const trade = grossPct => ({ exitAt: T, exitPrice: 1, reason: "trail", grossPct, feePct: 0.1, fundingPct: 0, netPct: grossPct - 0.1, holdHours: 10 });
   const exitStrongRows = Array.from({ length: 20 }, (_, i) => ({
@@ -376,21 +376,25 @@ test("PM106-3: all 5 runner/scorecard groups are observe-only, retain settlement
   }));
   const groups = summarizeLedger(exitStrongRows);
   const exitStrong = groups.find(g => g.key === "exitStrong");
-  assert.equal(exitStrong.mode, "observe");
-  assert.equal(exitStrong.status, "observe");
+  assert.equal(exitStrong.mode, "trade");
+  assert.equal(exitStrong.status, "failing");
   assert.equal(exitStrong.trade.n, 20, "settlement stats still computed identically");
 
-  const snap = buildScorecardSnapshot(exitStrongRows, T, T - 30 * 24 * H);
-  assert.deepEqual(scorecardStatusPushes(snap, snap, T + H, () => null), []);
+  const healthySnap = buildScorecardSnapshot(exitStrongRows.map((r, i) => ({
+    ...r,
+    outcome: { ...r.outcome, trade: trade(i < 10 ? 10 : -3) },
+  })), T - H, T - 30 * 24 * H);
+  const failingSnap = buildScorecardSnapshot(exitStrongRows, T, T - 30 * 24 * H);
+  assert.equal(scorecardStatusPushes(healthySnap, failingSnap, T, () => null).length, 1);
 
   const board = readFileSync(new URL("../components/market-runner-board.tsx", import.meta.url), "utf8");
   const scorecard = readFileSync(new URL("../components/signal-scorecard.tsx", import.meta.url), "utf8");
   const focus = readFileSync(new URL("../components/market-focus-page.tsx", import.meta.url), "utf8");
   assert.match(board, /轧空异动/);
-  assert.match(board, /仅供观察，回测显示追多表现差/);
-  assert.match(board, /最近实盘记分卡未显示优势/);
+  assert.match(board, /2026-11-06 至 2026-12-26 回测显示追多表现差/);
+  assert.match(board, /scorecardObservationVerdict/);
   assert.doesNotMatch(board, /跟住，直到|（做空方向）/);
   assert.doesNotMatch(focus, /跟住持续上涨/);
-  assert.match(scorecard, /最近实盘记分卡未显示优势/);
+  assert.match(scorecard, /scorecardObservationVerdict/);
   assert.doesNotMatch(scorecard, /<Chip>\{group\.direction === "long" \? "做多" : "做空"\}<\/Chip>/);
 });

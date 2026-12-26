@@ -7,7 +7,7 @@ import { FreshnessBadge, useNow } from "@/components/market-context";
 import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import type { ScorecardEntryView, ScorecardGroup, ScorecardHorizon, ScorecardStatus } from "@/lib/signal-ledger";
 import type { ScorecardData } from "@/lib/signal-scorecard-view";
-import { observeSummary, progressCell } from "@/lib/scorecard-format";
+import { observeSummary, progressCell, scorecardObservationVerdict, tradeOpenText } from "@/lib/scorecard-format";
 
 // 复盘 · 信号实盘记分卡: each board signal's live record next to the backtest it was built on.
 const REFRESH_MS = 5 * 60_000;
@@ -168,14 +168,56 @@ function Header({ group, min }: { group: ScorecardGroup; min: number }) {
       <h3 className="text-sm font-bold text-foreground">{group.label}</h3>
       <Chip>{group.market === "crypto" ? "加密" : "美股"}</Chip>
       <Chip>{group.direction === "long" ? "上行复盘" : "下行复盘"}</Chip>
+      <Chip>观察</Chip>
       <span className="ml-auto"><StatusBadge status={group.status} n={group.trade?.n ?? 0} min={min} /></span>
     </header>
+  );
+}
+
+function Versus({ label, live, backtest }: { label: string; live: string; backtest: string }) {
+  return (
+    <div className="min-w-0 rounded-lg bg-workspace-surface-raised px-3 py-2">
+      <p className="text-[11px] text-muted">{label}</p>
+      <p className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 tabular-nums">
+        <b className="text-xl font-bold text-foreground">{live}</b>
+        <span className="text-xs text-muted">实盘 · 回测 {backtest}</span>
+      </p>
+    </div>
+  );
+}
+
+function TradeCard({ group, min }: { group: ScorecardGroup; min: number }) {
+  const n = group.trade?.n ?? 0;
+  const progress = Math.min(100, (n / min) * 100);
+  const verdict = scorecardObservationVerdict(group.trade, min);
+  return (
+    <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
+      <Header group={group} min={min} />
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        <Versus label="胜率" live={winRate(group)} backtest={btWinRate(group)} />
+        <Versus label="盈亏比" live={profitFactor(group)} backtest={ratio(group.backtest?.profitFactor)} />
+      </div>
+      <div className="mt-3">
+        <div className="flex items-baseline justify-between text-[11px] text-muted">
+          <span>样本进度（满 {min} 笔亮灯）</span><span className="tabular-nums text-foreground">{n}/{min} 笔</span>
+        </div>
+        <div role="progressbar" aria-label={`${group.label} 样本进度`} aria-valuemin={0} aria-valuemax={min} aria-valuenow={Math.min(n, min)}
+          className="mt-1 h-1.5 overflow-hidden rounded-full bg-workspace-surface-raised">
+          <div className={`h-full rounded-full ${n >= min ? STATUS[group.status].dot : "bg-accent"}`} style={{ width: `${progress}%` }} />
+        </div>
+      </div>
+      <p className="mt-2 text-[11px] text-muted tabular-nums">
+        均益（净）<b className={tone(group.trade?.meanNetPct)}>{pct(group.trade?.meanNetPct, 2)}</b> · 进行中 {tradeOpenText(group)} · {verdict}
+      </p>
+      <Disclosure label="展开详细数据与规则" className="mt-2"><GroupDetail group={group} /></Disclosure>
+    </article>
   );
 }
 
 function RunCard({ group, min }: { group: ScorecardGroup; min: number }) {
   const sum = observeSummary(group);
   const cell = progressCell(group);
+  const verdict = scorecardObservationVerdict(group.trade, min);
   return (
     <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <Header group={group} min={min} />
@@ -184,6 +226,7 @@ function RunCard({ group, min }: { group: ScorecardGroup; min: number }) {
         <div><dt className="text-[11px] text-muted">胜率</dt><dd className="font-semibold text-foreground">{sum.win}</dd></div>
         <div><dt className="text-[11px] text-muted">均益</dt><dd className={`font-semibold ${tone(sum.meanValue)}`}>{sum.mean}</dd></div>
       </dl>
+      <p className="mt-2 text-[11px] text-muted">{verdict}</p>
       <Disclosure label="展开窗口表与规则" className="mt-2"><GroupDetail group={group} /></Disclosure>
     </article>
   );
@@ -360,17 +403,17 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
   const snap = data.snapshot;
   const min = snap?.minTrades ?? 20;
   // US equities left the review on 2026-12-08; a snapshot written before that may still carry their groups.
-  // PM #106: all 5 crypto signals are observe-only (even if reading a pre-rebuild snapshot).
-  const groups = (snap?.groups[range] ?? [])
-    .filter(group => group.market === "crypto")
-    .map(group => ({ ...group, mode: "observe" as const, status: "observe" as const }));
+  // Display copy labels all crypto signals as 观察, separate from scorecard status lights and failing pushes.
+  const groups = (snap?.groups[range] ?? []).filter(group => group.market === "crypto");
   const entries = (snap?.entries ?? []).filter(entry => entry.market === "crypto");
-  const featuredObserve = groups.filter(group => group.key === "run" || group.key === "exitStrong");
-  const otherObserve = groups.filter(group => group.key !== "run" && group.key !== "exitStrong");
+  const monitoredGroups = groups.filter(group => group.mode === "trade");
+  const observeGroups = groups.filter(group => group.mode !== "trade");
+  const runGroup = observeGroups.find(group => group.key === "run");
+  const otherObserve = observeGroups.filter(group => group !== runGroup);
   const sum = (key: "total" | "open" | "settled") => groups.reduce((total, group) => total + group.counts[key], 0);
 
   const pill = (active: boolean) => `rounded-full px-3 py-1 text-xs font-semibold transition-colors ${active ? "bg-workspace-surface-raised text-foreground" : "text-muted hover:text-foreground"}`;
-  const methodology = `「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点，手续费按双边 ${snap?.feePct ?? 0.1}% 计。系统晚于 2 小时才看到的信号标为「迟到」，只展示不计入统计。目前所有信号均仅作展示和复盘（观察），不作为买卖依据。`;
+  const methodology = `「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点，手续费按双边 ${snap?.feePct ?? 0.1}% 计。系统晚于 2 小时才看到的信号标为「迟到」，只展示不计入统计。至少 ${min} 笔后对开启失效提醒的信号亮状态灯：盈亏比低于 1 为「可能失效」，胜率明显低于回测（约 95% 置信）为「偏弱」。所有信号界面均仅作展示和复盘（观察），不作为买卖依据。`;
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -423,14 +466,17 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
         </p>
       ) : null}
 
-      {groups.length ? (
+      {monitoredGroups.length ? (
+        <section aria-label="观察信号（含失效提醒）" className="grid min-w-0 gap-2">
+          <h2 className="text-sm font-bold text-foreground">观察信号 · 含失效提醒 <span className="ml-1 text-xs font-normal text-muted">按回测离场规则模拟，满 {min} 笔亮状态灯并开启失效提醒；界面统一标「观察」，仅作展示和复盘</span></h2>
+          <div className={`grid min-w-0 items-start gap-3 ${monitoredGroups.length > 1 ? "lg:grid-cols-2" : ""}`}>{monitoredGroups.map(group => <TradeCard key={group.key} group={group} min={min} />)}</div>
+        </section>
+      ) : null}
+
+      {observeGroups.length ? (
         <section aria-label="观察信号" className="grid min-w-0 gap-2">
-          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">最近实盘记分卡未显示优势，仅作展示和复盘；照样记录和结算，不亮灯、不作为买卖依据</span></h2>
-          {featuredObserve.length ? (
-            <div className={`grid min-w-0 items-start gap-3 ${featuredObserve.length > 1 ? "lg:grid-cols-2" : ""}`}>
-              {featuredObserve.map(group => <RunCard key={group.key} group={group} min={min} />)}
-            </div>
-          ) : null}
+          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">照样记录和结算，不亮灯、不发失效提醒；仅作展示和复盘</span></h2>
+          {runGroup ? <RunCard group={runGroup} min={min} /> : null}
           {otherObserve.length ? <ObserveTable groups={otherObserve} /> : null}
         </section>
       ) : null}

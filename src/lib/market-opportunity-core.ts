@@ -1,6 +1,9 @@
 import { MARKET_OPPORTUNITY_RULES } from "./market-opportunity-config.ts";
 import type { OpportunityPushEvidence } from "./market-push-freshness.ts";
 
+export const SQUEEZE_OBSERVATION_NOTE =
+  "仅供观察，2026-11-06 至 2026-12-26 回测显示追多表现差";
+
 export type MarketOpportunityModel =
   | "capital_long"
   | "distribution_short"
@@ -178,7 +181,7 @@ export function scoreCapitalDrivenLong(
   const evidence: string[] = [];
   const confirmations: string[] = [];
   const invalidations = ["5m 跌破启动结构且主动卖盘持续", "OI 与价格同步转弱"];
-  const risks: string[] = ["仅供观察，回测显示追多表现差"];
+  const risks: string[] = [];
   let score = 0;
 
   if (value(metrics.pct5m) >= 2) {
@@ -299,7 +302,7 @@ export function scoreDistributionShort(
   const evidence: string[] = [];
   const confirmations: string[] = [];
   const invalidations = ["重新突破近期高点", "主动买盘恢复并伴随 OI 扩张"];
-  const risks: string[] = ["仅供观察，回测显示追多表现差"];
+  const risks: string[] = [];
   let score = 0;
 
   if (value(metrics.priorRunUpPct) >= 20) {
@@ -400,7 +403,7 @@ export function scoreSqueezeLong(
   const evidence: string[] = [];
   const confirmations: string[] = [];
   const invalidations = ["资金费率转正且 OI 回落", "价格跌破轧空启动区间"];
-  const risks: string[] = ["仅供观察，回测显示追多表现差"];
+  const risks: string[] = [SQUEEZE_OBSERVATION_NOTE];
   let score = 0;
 
   if (value(metrics.funding, 1) <= -0.001) {

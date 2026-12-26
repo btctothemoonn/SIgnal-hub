@@ -12,30 +12,15 @@ const trade = grossPct => ({ exitAt: at, exitPrice: 1, reason: 'trail', grossPct
 const rows = (n, gross) => Array.from({ length: n }, (_, i) => ({ id: `r${i}:${gross}`, kind: 'runner_exit', market: 'crypto', symbol: 'AUSDT',
   direction: 'short', variant: 'strong', signalAt: at - 10 * D, seenAt: at - 10 * D, entryAt: at - 10 * D, entryPrice: 1, seenPrice: null, late: false,
   detail: {}, status: 'settled', outcome: { horizons: {}, trade: trade(gross), lastBarAt: at } }));
-const withStatus = (snap, status) => ({
-  ...snap,
-  groups: { ...snap.groups, all: snap.groups.all.map(g => (g.key === 'exitStrong' ? { ...g, status } : g)) },
-});
-const healthy = nowMs => withStatus(buildScorecardSnapshot([...rows(7, 10), ...rows(13, -3)], nowMs, at - 30 * D), 'ok');
-const failing = nowMs => withStatus(buildScorecardSnapshot([...rows(7, 3), ...rows(13, -3)], nowMs, at - 30 * D), 'failing');
+const healthy = nowMs => buildScorecardSnapshot([...rows(7, 10), ...rows(13, -3)], nowMs, at - 30 * D);
+const failing = nowMs => buildScorecardSnapshot([...rows(7, 3), ...rows(13, -3)], nowMs, at - 30 * D);
 
 const signals = openMarketSignalsStore(':memory:');
 const store = openWebPushStore(':memory:');
 const empty = { readAfter: () => [], getBaseline: () => ({ lastSequence: 0 }), revalidate: () => true };
 const market = { getMarketPushBaseline: () => ({ lastSequence: 0, episodes: [] }) };
 try {
-  // Default PM #106 state: observe-only signals never emit red-light pushes.
-  assert.equal(scorecardStatusPushes(
-    buildScorecardSnapshot([...rows(7, 10), ...rows(13, -3)], at, at - 30 * D),
-    buildScorecardSnapshot([...rows(7, 3), ...rows(13, -3)], at + H, at - 30 * D),
-    at + H,
-    () => null,
-  ).length, 0);
-
-  const signalsSource = {
-    ...worker.createSignalsPushSource(signals),
-    revalidate: (event, nowMs) => Date.parse(event.expiresAt) > nowMs && signals.ledger.readScorecard()?.groups.all.some(g => g.key === 'exitStrong' && g.status === 'failing') === true,
-  };
+  const signalsSource = worker.createSignalsPushSource(signals);
   const ec = createECDH('prime256v1'); ec.generateKeys();
   const keys = { p256dh: ec.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') };
   const device = { deviceId: randomUUID(), deviceKey: randomBytes(32).toString('base64url') };
@@ -45,12 +30,11 @@ try {
   const sender = { send: async (_, payload) => { sent.push(payload); return { kind: 'accepted' }; } };
   const cycle = nowMs => worker.runWebPushCycle({ pushStore: store, marketSource: empty, newsSource: empty, signalsSource, sender, nowMs, now: () => nowMs, owner: 'test' });
 
-  // Healthy → failing, then recovered and failing again more than a week later (with explicit trade pushKey).
-  const testKeys = new Set(['exitStrong']);
+  // Healthy → failing, then recovered and failing again more than a week later.
   for (const turnsRed of [at + H, at + 9 * D]) {
     const previous = healthy(turnsRed - H), next = failing(turnsRed);
     signals.ledger.writeScorecard(next);
-    const pushes = scorecardStatusPushes(previous, next, turnsRed, key => signals.ledger.lastStatusPushAt(key), testKeys);
+    const pushes = scorecardStatusPushes(previous, next, turnsRed, key => signals.ledger.lastStatusPushAt(key));
     assert.equal(pushes.length, 1);
     for (const { key, event } of pushes) signals.queueScorecardPush(key, event, turnsRed);
     assert.equal((await cycle(turnsRed + 1000)).signalsSent, 1, 'the device receives this red light');

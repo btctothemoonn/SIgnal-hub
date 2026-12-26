@@ -12,7 +12,7 @@ import type { CalendarEvent } from "@/lib/market-calendar";
 import { getBoardWorkerHealth } from "@/lib/market-alerts-health";
 import { RUNNER_BACKTEST, RUNNER_RULES, type RunnerCoin, type RunnerExit, type RunnerRunning, type RunnerWatch } from "@/lib/market-runners";
 import type { MarketRunnerBoardData } from "@/lib/market-runners-view";
-import { liveHint, liveSummaryText, liveWinRate } from "@/lib/scorecard-format";
+import { liveHint, liveSummaryText, liveWinRate, scorecardObservationVerdict, type BoardLive } from "@/lib/scorecard-format";
 import { matchesSymbolQuery } from "@/lib/symbol-search";
 
 type Ticker = MarketRunnerBoardData["tickers"][number];
@@ -305,7 +305,7 @@ function FlowRow({ wave }: { wave: AlertWave }) {
   const isSqueeze = wave.direction === "squeeze";
   const up = wave.direction === "up";
   const detail = isSqueeze
-    ? [`轧空异动 L${wave.level}`, wave.count > 1 ? `${wave.count} 条合并` : null, "仅供观察，回测显示追多表现差"].filter(Boolean).join(" · ")
+    ? [`轧空异动 L${wave.level}`, wave.count > 1 ? `${wave.count} 条合并` : null, "仅供观察，2026-11-06 至 2026-12-26 回测显示追多表现差"].filter(Boolean).join(" · ")
     : [`${up ? "急涨" : "急跌"} L${wave.level}`, wave.count > 1 ? `${wave.count} 条合并` : null].filter(Boolean).join(" · ");
   const badgeClass = isSqueeze || wave.choppy
     ? "bg-workspace-surface-raised text-foreground"
@@ -385,17 +385,18 @@ function EarlySignalRow({ signal }: { signal: EarlyData["signals"][number] }) {
   );
 }
 
-function EarlyColumn({ early }: { early: EarlyData }) {
+function EarlyColumn({ early, scorecard }: { early: EarlyData; scorecard?: BoardLive }) {
   const { signals, stats, pushStatus, backtest } = early;
+  const verdict = scorecardObservationVerdict(scorecard);
   const badge = pushStatus === "braked" ? { label: "观察 · 已自动停推", tone: "bg-warning-soft text-warning" }
     : pushStatus === "on" ? { label: "观察 · 推送中", tone: "bg-workspace-surface-raised text-muted" }
       : { label: "观察 · 未推送", tone: "bg-workspace-surface-raised text-muted" };
   return (
     <Column label="起涨点" dot="bg-accent" count={`近 72 小时 ${signals.length} 个`}
       badge={<span className={`ml-auto shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${badge.tone}`}>{badge.label}</span>}
-      rule="仅作展示和复盘，最近实盘记分卡未显示优势。突破 24 小时高点、1 小时涨 ≥3%、放量 ≥3 倍，且离 30 天高点 ≤8.6%、主动买入 ≥55.5%。"
+      rule={`仅作展示和复盘（${verdict}）。突破 24 小时高点、1 小时涨 ≥3%、放量 ≥3 倍，且离 30 天高点 ≤8.6%、主动买入 ≥55.5%。`}
       empty="近 72 小时没有起涨点信号"
-      note={<>最近实盘记分卡未显示优势（实盘已平仓 {stats.closedTrades} 笔、盈亏比 {stats.profitFactor?.toFixed(2) ?? "—"}，模拟进行中 {stats.openTrades} 笔）。仅作展示和复盘，不作为买入依据；模拟结算采用 −15% 止损与最高收盘回撤 25% 规则。回测 5–11 月：验证段 {backtest.validation.trades} 笔、盈亏比 {backtest.validation.profitFactor.toFixed(2)}，全样本 {backtest.full.trades} 笔、{backtest.full.profitFactor.toFixed(2)}。</>}>
+      note={<>{verdict}（实盘已平仓 {stats.closedTrades} 笔、盈亏比 {stats.profitFactor?.toFixed(2) ?? "—"}，模拟进行中 {stats.openTrades} 笔）。仅作展示和复盘，不作为买入依据；模拟结算采用 −15% 止损与最高收盘回撤 25% 规则。回测 5–11 月：验证段 {backtest.validation.trades} 笔、盈亏比 {backtest.validation.profitFactor.toFixed(2)}，全样本 {backtest.full.trades} 笔、{backtest.full.profitFactor.toFixed(2)}。</>}>
       {[...signals].sort((a, b) => b.signalAt - a.signalAt).map(signal => (
         <EarlySignalRow key={`${signal.symbol}:${signal.signalAt}`} signal={signal} />
       ))}
@@ -515,29 +516,33 @@ export function MarketRunnerBoard({ initialData }: { initialData: RunnerBoardPay
   const liquidationOf = (symbol: string) => (data.liquidations === undefined ? undefined : data.liquidations === null ? null : data.liquidations[symbol]);
 
   const observeBadge = <span className="ml-auto shrink-0 rounded-full bg-workspace-surface-raised px-2 py-0.5 text-[11px] font-semibold text-muted">观察</span>;
+  const runVerdict = scorecardObservationVerdict(data.scorecard?.run);
+  const watchVerdict = scorecardObservationVerdict(data.scorecard?.watch);
+  const exitStrongVerdict = scorecardObservationVerdict(data.scorecard?.exitStrong);
+  const exitMediumVerdict = scorecardObservationVerdict(data.scorecard?.exitMedium);
   const renderRunColumn = (idPrefix = "") => (
     <Column label="主升中" dot="bg-success" count={`${running.length} 个 · 按涨幅排序`} badge={observeBadge}
-      rule={`仅作阶段展示与复盘，最近实盘记分卡未显示优势。15 分钟收盘跌破离场线（最高小时收盘价回撤 ${R.trailPct}%）结束阶段；距高点回撤 ≥${R.toppingDrawdownPct}% 标「见顶迹象」。`}
+      rule={`仅作阶段展示与复盘（${runVerdict}）。15 分钟收盘跌破离场线（最高小时收盘价回撤 ${R.trailPct}%）结束阶段；距高点回撤 ≥${R.toppingDrawdownPct}% 标「见顶迹象」。`}
       empty={hasSearch ? `没有匹配「${trimmedQuery}」的主升币种` : "当前没有处于主升段的币"}
       more={!hasSearch && running.length > RUN_CARD_LIMIT ? <button type="button" aria-expanded={showAllRuns} onClick={() => setShowAllRuns(value => !value)}
         className="mt-3 w-full rounded-lg border border-line bg-workspace-surface px-3 py-2 text-xs font-medium text-muted hover:text-foreground">
         {showAllRuns ? "收起" : `显示全部 ${running.length} 个`}
       </button> : null}
-      note={<>最近实盘记分卡未显示优势（{liveSummaryText(data.scorecard?.run)}）。只作观察，不是买点；离场线是阶段参考，不是预测。回测 {B.coins} 个合约胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}。</>}>
+      note={<>{runVerdict}（{liveSummaryText(data.scorecard?.run)}）。只作观察，不是买点；离场线是阶段参考，不是预测。回测 {B.coins} 个合约胜率约 <b className="text-foreground">{B.run.winRatePct}%</b>，平均每笔 {pct(B.run.meanPct)}，盈亏比 {B.run.profitFactor}。</>}>
       {(hasSearch || showAllRuns ? running : running.slice(0, RUN_CARD_LIMIT)).map(coin => <RunCard key={coin.symbol} nowMs={nowMs} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
     </Column>
   );
   const renderWatchSection = (idPrefix = "", compactEmpty = false) => compactEmpty && !watch.length ? (
     <section aria-label="启动观察" className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-workspace-surface px-4 py-2.5 text-xs">
       <span className="font-bold text-foreground">启动观察 <span className="ml-1 font-normal text-muted">· 0 个（{hasSearch ? `没有匹配「${trimmedQuery}」的观察币种` : `当前没有连续 3 天收高且 3 天涨幅 ≥${R.watchGainPct}% 的币`}）</span></span>
-      <span className="text-muted">观察 · 最近实盘记分卡未显示优势</span>
+      <span className="text-muted">观察 · {watchVerdict}</span>
     </section>
   ) : (
     <section aria-label="启动观察" className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <header className="mb-1 flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-bold text-foreground">启动观察</h2>
         <span className="rounded-full bg-workspace-surface-raised px-2 py-0.5 text-[11px] font-semibold text-muted">观察</span>
-        <span className="ml-auto text-xs text-muted">最近实盘记分卡未显示优势（{liveSummaryText(data.scorecard?.watch)}）</span>
+        <span className="ml-auto text-xs text-muted">{watchVerdict}（{liveSummaryText(data.scorecard?.watch)}）</span>
       </header>
       {watch.length ? <ul className="divide-y divide-line">{watch.map(coin => <WatchRow key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} idPrefix={idPrefix} />)}</ul>
         : <p className="py-6 text-center text-xs text-muted">{hasSearch ? `没有匹配「${trimmedQuery}」的观察币种` : `当前没有连续 3 天收高且 3 天涨幅 ≥${R.watchGainPct}% 的币`}</p>}
@@ -545,9 +550,9 @@ export function MarketRunnerBoard({ initialData }: { initialData: RunnerBoardPay
   );
   const renderExitColumn = (idPrefix = "") => (
     <Column label="庄撤退" dot="bg-danger" count={`${exits.length} 个 · ${R.exitShowHours} 小时内触发`} badge={observeBadge}
-      rule={`仅作展示和复盘，最近实盘记分卡未显示优势。前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点（前期 ≥${R.exitStrongPumpPct}% 标「强」）。`}
+      rule={`仅作展示和复盘。前期涨幅 ≥${R.exitPumpPct}%，15 分钟收盘从高点回撤 ≥${R.exitDrawdownPct}% 并跌破前 ${R.exitBreakHours} 小时收盘低点（前期 ≥${R.exitStrongPumpPct}% 标「强」）。`}
       empty={hasSearch ? `没有匹配「${trimmedQuery}」的撤退币种` : "当前没有大涨后破位的币"}
-      note={<>最近实盘记分卡未显示优势（强档：{liveSummaryText(data.scorecard?.exitStrong)}；中档：{liveSummaryText(data.scorecard?.exitMedium)}）。仅作价格结构破坏展示与复盘，不作为卖出或做空依据。回测参考：强档 {B.exitStrong.winRatePct}%、盈亏比 {B.exitStrong.profitFactor}；中档 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}。</>}>
+      note={<>强档：{exitStrongVerdict}（{liveSummaryText(data.scorecard?.exitStrong)}）；中档：{exitMediumVerdict}（{liveSummaryText(data.scorecard?.exitMedium)}）。仅作价格结构破坏展示与复盘，不作为卖出或做空依据。回测参考：强档 {B.exitStrong.winRatePct}%、盈亏比 {B.exitStrong.profitFactor}；中档 {B.exitMedium.winRatePct}%、盈亏比 {B.exitMedium.profitFactor}。</>}>
       {exits.map(coin => <ExitCard key={coin.symbol} coin={coin} ticker={tickers.get(coin.symbol)} minutes={data.minutes?.[coin.symbol]} liquidation={liquidationOf(coin.symbol)} events={events} idPrefix={idPrefix} />)}
     </Column>
   );
@@ -558,7 +563,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: RunnerBoardPay
           <span className="text-sm font-bold text-foreground">实时异动流 <span className="ml-1 text-xs font-normal text-muted group-open:hidden">展开</span></span>
           <span className="text-xs text-muted">24h {flowTotal} 波 · 原始 {flowAlerts} 条预警</span>
         </summary>
-        <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌与轧空异动，同一波升级合并为一条。轧空异动仅供观察，回测显示追多表现差；它们是原始信号，不是买卖点。</p>
+        <p className="mt-1 text-xs text-muted">分钟级暴涨暴跌与轧空异动，同一波升级合并为一条。轧空异动仅供观察，2026-11-06 至 2026-12-26 回测显示追多表现差；它们是原始信号，不是买卖点。</p>
         {flowWaves.length ? <ol className="mt-1 divide-y divide-line">{flowWaves.map(wave => <FlowRow key={wave.id} wave={wave} />)}</ol>
           : <p className="py-6 text-center text-xs text-muted">{hasSearch ? `24 小时内没有匹配「${trimmedQuery}」的预警` : "24 小时内没有预警"}</p>}
       </details>
@@ -623,7 +628,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: RunnerBoardPay
           <div className="grid min-w-0 grid-cols-2 items-start gap-3">
             {renderRunColumn("wide-")}
             <div className="grid min-w-0 gap-3">
-              {early ? <EarlyColumn early={early} /> : null}
+              {early ? <EarlyColumn early={early} scorecard={data.scorecard?.early} /> : null}
               {early && !watch.length ? renderWatchSection("wide-", true) : null}
               {watch.length ? renderWatchSection("wide-", false) : null}
               {renderExitColumn("wide-")}
@@ -658,7 +663,7 @@ export function MarketRunnerBoard({ initialData }: { initialData: RunnerBoardPay
             hint={liveHint(data.scorecard?.exitStrong, B.exitStrong.profitFactor)} />
         </KpiStrip>
 
-        {early ? <EarlyColumn early={early} /> : null}
+        {early ? <EarlyColumn early={early} scorecard={data.scorecard?.early} /> : null}
 
         <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
           {renderRunColumn()}

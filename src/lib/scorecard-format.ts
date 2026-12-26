@@ -1,6 +1,41 @@
-import type { ScorecardGroup } from "./signal-ledger.ts";
+import type { ScorecardGroup, ScorecardTradeStats } from "./signal-ledger.ts";
 // Board KPI text for a signal's live record next to its backtest (see signal-ledger.ts).
-export type BoardLive = { n: number; winRatePct: number | null; profitFactor: number | null; status: string } | undefined;
+export type BoardLive = {
+  n: number;
+  winRatePct: number | null;
+  profitFactor: number | null;
+  meanNetPct?: number | null;
+  netN?: number;
+  profitFactorNet?: number | null;
+  status: string;
+} | undefined;
+
+export type ScorecardVerdictInput =
+  | BoardLive
+  | Pick<ScorecardTradeStats, "n" | "meanNetPct" | "netN" | "profitFactorNet" | "profitFactor">
+  | null
+  | undefined;
+
+/**
+ * Single site-wide observation conclusion derived dynamically from live scorecard stats:
+ * - missing data or < minTrades closed trades: "样本不足，仅观察"
+ * - >= minTrades closed trades and unprofitable after fees: "最近实盘记分卡未显示优势"
+ * - otherwise: "仅观察"
+ */
+export function scorecardObservationVerdict(
+  stats: ScorecardVerdictInput,
+  minTrades = 20,
+): string {
+  const n = stats?.n ?? 0;
+  if (!stats || n < minTrades) return "样本不足，仅观察";
+  if (stats.meanNetPct !== undefined && stats.meanNetPct !== null) {
+    return stats.meanNetPct <= 0 ? "最近实盘记分卡未显示优势" : "仅观察";
+  }
+  if (stats.profitFactorNet !== undefined && stats.profitFactorNet !== null) {
+    return stats.profitFactorNet <= 1 ? "最近实盘记分卡未显示优势" : "仅观察";
+  }
+  return "仅观察";
+}
 
 export function liveWinRate(live: BoardLive) {
   return live && live.n > 0 && live.winRatePct !== null ? `${Math.round(live.winRatePct)}%` : "—";
@@ -17,6 +52,13 @@ export function liveSummaryText(live: BoardLive) {
   const n = live?.n ?? 0;
   if (!n) return "实盘尚无已平仓样本";
   const wr = live?.winRatePct === null || live?.winRatePct === undefined ? "—" : `${Math.round(live.winRatePct)}%`;
+  if (live?.profitFactorNet !== undefined && live?.profitFactorNet !== null) {
+    const netPart =
+      live.meanNetPct !== undefined && live.meanNetPct !== null
+        ? ` · 净均 ${signedPct(live.meanNetPct)}`
+        : "";
+    return `实盘 ${n} 笔 · 胜率 ${wr}${netPart} · 扣费后盈亏比 ${live.profitFactorNet}`;
+  }
   const pf = live?.profitFactor === null || live?.profitFactor === undefined ? "—" : String(live.profitFactor);
   return `实盘 ${n} 笔 · 胜率 ${wr} · 盈亏比 ${pf}`;
 }

@@ -200,22 +200,23 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
 // ---- scorecard
 {
   const trade = (grossPct) => ({ exitAt: T, exitPrice: 1, reason: "trail", grossPct, feePct: 0.1, fundingPct: 0, netPct: grossPct - 0.1, holdHours: 10 });
-  // PM #106: all 5 crypto signals (including 庄撤退 · 强) are observe-only; trades still settle and summarize,
-  // while status stays "observe" and SCORECARD_PUSH_KEYS is empty.
+  // Strong exits keep mode: "trade" for scorecard status light and failing push (display is labeled 观察 separately).
   const rows = (n, gross, over = {}) => Array.from({ length: n }, (_, i) => ledgerRow({ id: `r${over.kind ?? "exit"}${i}${gross}`, kind: "runner_exit",
     variant: "strong", direction: "short", status: "settled", outcome: { horizons: { "24h": { pct: gross } }, trade: trade(gross), lastBarAt: T }, ...over }));
   const runRows = (n, gross) => rows(n, gross, { kind: "runner_run", variant: null, direction: "long" });
   const find = (groups, key) => groups.find(group => group.key === key);
 
-  assert.equal(find(summarizeLedger(rows(5, 3)), "exitStrong").status, "observe");
+  assert.equal(find(summarizeLedger(rows(5, 3)), "exitStrong").status, "insufficient");
+  // 7 wins of +10 and 13 losses of -3: win rate 35% (not significantly under the backtest's 49%), PF 70/39 = 1.79 -> ok.
   const okExit = find(summarizeLedger([...rows(7, 10), ...rows(13, -3)]), "exitStrong");
-  assert.equal(okExit.mode, "observe");
-  assert.equal(okExit.status, "observe");
+  assert.equal(okExit.status, "ok");
   assert.equal(okExit.trade.n, 20);
   assert.equal(okExit.trade.winRatePct, 35);
   assert.equal(okExit.trade.profitFactor, 1.79);
-  assert.equal(find(summarizeLedger([...rows(7, 3), ...rows(13, -3)]), "exitStrong").status, "observe");
-  assert.equal(find(summarizeLedger([...rows(2, 100), ...rows(38, -1)]), "exitStrong").status, "observe");
+  // PF under 1 -> failing.
+  assert.equal(find(summarizeLedger([...rows(7, 3), ...rows(13, -3)]), "exitStrong").status, "failing");
+  // PF above 1 but a win rate far under the backtest's 49%: 2 wins out of 40 -> weak.
+  assert.equal(find(summarizeLedger([...rows(2, 100), ...rows(38, -1)]), "exitStrong").status, "weak");
   // Late entries are counted but left out of the statistics.
   const withLate = find(summarizeLedger([...rows(3, 5), ...rows(4, -50, { late: true })]), "exitStrong");
   assert.deepEqual([withLate.counts.total, withLate.counts.late, withLate.trade.n], [7, 4, 3]);
@@ -268,14 +269,16 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   assert.deepEqual([cleaned.total, cleaned.groups.all.some(g => g.market !== "crypto"), cleaned.groups.recent.some(g => g.market !== "crypto"), cleaned.entries.map(e => e.market)],
     [1, false, false, ["crypto"]]);
   assert.equal(cryptoScorecard(legacy), legacy, "a crypto-only snapshot passes through");
-  assert.deepEqual([...SCORECARD_PUSH_KEYS], []);
+  assert.deepEqual([...SCORECARD_PUSH_KEYS], ["exitStrong"]);
   // A red equity light in either snapshot never makes a push.
   assert.deepEqual(scorecardStatusPushes({ ...old, groups: { all: [...legacy.groups.all, { ...eqGroup, status: "ok" }], recent: [] } }, old, T, () => null), []);
 
   const snapshot = buildScorecardSnapshot([...runRows(2, 4)], T, START);
   assert.equal(snapshot.entries.length, 2);
   assert.equal(snapshot.entries[0].horizons["24h"], 4);
-  assert.deepEqual(boardScorecard(snapshot, ["run"]), { run: { n: 2, winRatePct: 100, profitFactor: null, status: "observe" } });
+  assert.deepEqual(boardScorecard(snapshot, ["run"]), {
+    run: { n: 2, winRatePct: 100, profitFactor: null, meanNetPct: 3.9, netN: 2, profitFactorNet: null, status: "observe" },
+  });
 }
 
 // ---- transition: an old snapshot cut at 150 entries with US rows refills its crypto entries from the ledger
@@ -388,43 +391,34 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   const trade = (grossPct) => ({ exitAt: T, exitPrice: 1, reason: "trail", grossPct, feePct: 0.1, fundingPct: 0, netPct: grossPct - 0.1, holdHours: 10 });
   const rows = (n, gross, kind = "runner_exit") => Array.from({ length: n }, (_, i) => ledgerRow({ id: `p${kind}${i}${gross}`, kind, variant: kind === "runner_exit" ? "strong" : null,
     direction: kind === "runner_exit" ? "short" : "long", status: "settled", outcome: { horizons: {}, trade: trade(gross), lastBarAt: T } }));
-  const withStatus = (snap, status) => ({
-    ...snap,
-    groups: { ...snap.groups, all: snap.groups.all.map(g => (g.key === "exitStrong" ? { ...g, status } : g)) },
-  });
-  const healthyRaw = buildScorecardSnapshot([...rows(7, 10), ...rows(13, -3)], T, START);
-  const failingRaw = buildScorecardSnapshot([...rows(7, 3), ...rows(13, -3)], T + H, START);
-  // Observe-only exitStrong never emits a red-light push by default.
-  assert.deepEqual(scorecardStatusPushes(healthyRaw, failingRaw, T + H, () => null), []);
-  // With an explicit trade pushKey, the red-light push mechanism remains verified.
-  const healthy = withStatus(healthyRaw, "ok");
-  const failing = withStatus(failingRaw, "failing");
-  const testKeys = new Set(["exitStrong"]);
-  assert.deepEqual(scorecardStatusPushes(null, failing, T + H, () => null, testKeys), []);
+  const healthy = buildScorecardSnapshot([...rows(7, 10), ...rows(13, -3)], T, START);
+  const failing = buildScorecardSnapshot([...rows(7, 3), ...rows(13, -3)], T + H, START);
+  assert.deepEqual(scorecardStatusPushes(null, failing, T + H, () => null), []);
   // A watched signal losing money never pushes.
   const runLosing = buildScorecardSnapshot([...rows(7, 3, "runner_run"), ...rows(13, -3, "runner_run")], T + H, START);
-  assert.deepEqual(scorecardStatusPushes(buildScorecardSnapshot(rows(20, 5, "runner_run"), T, START), runLosing, T + H, () => null, testKeys), []);
-  const [push] = scorecardStatusPushes(healthy, failing, T + H, () => null, testKeys);
+  assert.deepEqual(scorecardStatusPushes(buildScorecardSnapshot(rows(20, 5, "runner_run"), T, START), runLosing, T + H, () => null), []);
+  const [push] = scorecardStatusPushes(healthy, failing, T + H, () => null);
   assert.equal(push.key, "exitStrong");
   assert.deepEqual([push.event.source, push.event.stage, push.event.episodeId, push.event.target], ["signals", "scorecard_status", `scorecard:exitStrong:${T + H}`, "/review"]);
   assert.ok(push.event.sourcePublishedAt, "signals pushes need sourcePublishedAt to be delivered");
-  const [later] = scorecardStatusPushes(healthy, failing, T + 9 * 24 * H, () => T + H, testKeys);
+  const [later] = scorecardStatusPushes(healthy, failing, T + 9 * 24 * H, () => T + H);
   assert.notEqual(later.event.episodeId, push.event.episodeId, "a later red light is a new episode, not a repeat the device skips");
   assert.match(push.event.title, /庄撤退 · 强 可能失效/);
-  assert.deepEqual(scorecardStatusPushes(failing, failing, T + 2 * H, () => null, testKeys), [], "still red: no repeat");
-  assert.deepEqual(scorecardStatusPushes(healthy, failing, T + H, () => T, testKeys), [], "pushed within the week");
+  assert.deepEqual(scorecardStatusPushes(failing, failing, T + 2 * H, () => null), [], "still red: no repeat");
+  assert.deepEqual(scorecardStatusPushes(healthy, failing, T + H, () => T), [], "pushed within the week");
 
   const signals = openMarketSignalsStore(":memory:");
   signals.ledger.writeScorecard(failing);
   signals.queueScorecardPush(push.key, push.event, T + H);
   assert.equal(signals.ledger.lastStatusPushAt("exitStrong"), T + H);
   assert.deepEqual(signals.readAfter(0, 10).map(row => row.event.id), [push.event.id]);
-  // Live SCORECARD_PUSH_KEYS is empty (PM #106), so queued legacy scorecard pushes are dropped at delivery.
-  assert.equal(signals.revalidate(push.event, T + 2 * H), false);
+  assert.equal(signals.revalidate(push.event, T + 2 * H), true);
+  // An equity push queued before 2026-12-08 is dropped at delivery even while the old snapshot is red.
   const equityPush = { ...push.event, id: "scorecard:breakdown:failing:1", episodeId: `scorecard:breakdown:${T + H}`, title: "记分卡：美股 · 大涨后破位 可能失效" };
   const redEquity = { ...failing, groups: { all: [...failing.groups.all, { ...failing.groups.all[0], key: "breakdown", market: "equities", status: "failing" }], recent: [] } };
   signals.ledger.writeScorecard(redEquity);
   assert.equal(signals.revalidate(equityPush, T + 2 * H), false);
+  assert.equal(signals.revalidate(push.event, T + 2 * H), true, "the crypto push still goes out");
   assert.ok(signals.ledger.readScorecard().groups.all.every(g => g.market === "crypto"));
   signals.ledger.writeScorecard(healthy);
   assert.equal(signals.revalidate(push.event, T + 2 * H), false, "recovered before delivery: dropped");

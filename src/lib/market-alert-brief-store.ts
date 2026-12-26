@@ -12,60 +12,98 @@ const nullable = (value: unknown) => value == null || !Number.isFinite(Number(va
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const minutes = 60_000;
 
-function trackItem(item: MarketBriefItem, row: Row | undefined, previous: MarketBriefItem | undefined, nowMs: number) {
-  const alertAt = Date.parse(item.latestAt);
-  if (!Number.isFinite(alertAt) || alertAt > nowMs || nowMs-alertAt > 120*minutes || !row || row.stale || row.error) return null;
+function trackSqueezeOnly(
+  item: MarketBriefItem,
+  metrics: MarketOpportunityMetrics,
+  observed: number,
+  fetched: number,
+  closedAt: number,
+  squeezeAt: number,
+  nowMs: number,
+) {
+  if (!Number.isFinite(squeezeAt) || squeezeAt > nowMs || nowMs - squeezeAt > 60 * minutes) return null;
+  const context = metrics.watchlist;
+  const fast = context ? context.pct5m : metrics.pct1m;
+  const slow = context ? context.pct15m : metrics.pct5m;
+  const volume = context ? context.volumeRatio5m : metrics.volumeRatio1m;
+  if (!finite(fast) || !finite(slow) || !finite(volume) || volume < 0) return null;
+  if (context ? volume <= 0 : volume < 0.8) return null;
+  const periods = context ? "5m / 15m" : "1m / 5m";
+  const signed = (value: number) => `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+  const evidence = [
+    `轧空异动，${periods} 涨跌 ${signed(fast)} / ${signed(slow)}`,
+    `${context ? "已收盘短周期" : "1m"} 成交量比 ${volume.toFixed(2)} 倍；${metrics.spotAvailable ? "有现货数据" : "缺少现货佐证"}`,
+  ];
+  const nextWatch = "轧空异动仅供观察，2026-11-06 至 2026-12-26 回测显示追多表现差；不作为看涨或做空方向依据。";
+  const dropIf = "量比无有效正值，或行情数据超过 20 分钟 / 最新预警超过 60 分钟时移出。";
+  const narrativeFacts = [
+    "出现轧空异动，仅供观察，2026-11-06 至 2026-12-26 回测显示追多表现差，不作为看涨或做空方向依据",
+    "尚未满足方向性持续趋势条件",
+    "短线尚待观察",
+  ];
+  const figures: MarketBriefFigures = { fast, slow, vol: volume };
+  if (context && finite(context.pct1h)) figures.hour = context.pct1h;
+  if (context && finite(context.distanceFromHighPct)) figures.dist = context.distanceFromHighPct;
+  const tracking: NonNullable<MarketBriefItem["tracking"]> = {
+    state: "waiting",
+    trend: "neutral",
+    confirmation: "waiting",
+    expiresAt: new Date(Math.min(observed + 20 * minutes, fetched + 20 * minutes, closedAt + 20 * minutes, squeezeAt + 60 * minutes)).toISOString(),
+    observedAt: new Date(closedAt).toISOString(),
+    evidence,
+    nextWatch,
+    dropIf,
+    strength: 0,
+    bands: [0, 0, 0, 0],
+    narrativeFacts,
+    signalKey: JSON.stringify(["squeeze", "waiting", "neutral", "waiting", Boolean(metrics.spotAvailable), narrativeFacts]),
+  };
+  // Keep item.reason free of digits so market-alert-brief-worker prose() accepts it as a valid fallback.
+  const reason = "出现轧空异动，仅供观察，回测显示追多表现差。";
+  return {
+    item: { ...item, direction: "squeeze" as const, reason, figures, tracking },
+    rank: (nowMs - squeezeAt <= 15 * minutes ? 3 : 0) + (metrics.spotAvailable ? 1 : 0),
+  };
+}
+
+function trackItem(
+  item: MarketBriefItem,
+  row: Row | undefined,
+  previous: MarketBriefItem | undefined,
+  nowMs: number,
+  directionalAtIso?: string | null,
+  squeezeAtIso?: string | null,
+) {
+  const latestAt = Date.parse(item.latestAt);
+  if (!Number.isFinite(latestAt) || latestAt > nowMs || nowMs - latestAt > 120 * minutes || !row || row.stale || row.error) return null;
   let metrics: MarketOpportunityMetrics;
   try { metrics = JSON.parse(String(row.metrics_json)); } catch { return null; }
   if (!metrics || metrics.symbol !== item.symbol || metrics.stale) return null;
   const observed = Date.parse(metrics.observedAt);
   const fetched = Date.parse(String(row.fetched_at));
-  if (![observed,fetched].every(at => Number.isFinite(at) && at <= nowMs && nowMs-at <= 20*minutes)) return null;
+  if (![observed, fetched].every(at => Number.isFinite(at) && at <= nowMs && nowMs - at <= 20 * minutes)) return null;
   // The optional context comes only from complete candles, independently of
   // squeeze trigger values. Legacy caches retain their old impulse-only route.
   const context = metrics.watchlist;
   const closedAt = context ? Date.parse(context.candleClosedAt) : observed;
-  if (!Number.isFinite(closedAt) || closedAt > nowMs || nowMs-closedAt > 20*minutes) return null;
-  const squeeze = item.squeeze > 0;
-  const squeezeOnly = item.direction === "squeeze";
-  const fast = context ? context.pct5m : squeeze ? metrics.pct1m : metrics.pct5m;
-  const slow = context ? context.pct15m : squeeze ? metrics.pct5m : metrics.pct15m;
-  const volume = context ? context.volumeRatio5m : squeeze ? metrics.volumeRatio1m : metrics.volumeRatio5m;
-  if (!finite(fast) || !finite(slow) || !finite(volume) || volume < 0) return null;
-  if (squeezeOnly) {
-    if (nowMs - alertAt > 60 * minutes || (context ? volume <= 0 : volume < 0.8)) return null;
-    const periods = context ? "5m / 15m" : "1m / 5m";
-    const signed = (value: number) => `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
-    const evidence = [
-      `轧空异动，${periods} 涨跌 ${signed(fast)} / ${signed(slow)}`,
-      `${context ? "已收盘短周期" : "1m"} 成交量比 ${volume.toFixed(2)} 倍；${metrics.spotAvailable ? "有现货数据" : "缺少现货佐证"}`,
-    ];
-    const nextWatch = "轧空异动仅供观察，回测显示追多表现差；不作为看涨或做空方向依据。";
-    const dropIf = "量比无有效正值，或行情数据超过 20 分钟 / 最新预警超过 60 分钟时移出。";
-    const narrativeFacts = [
-      "出现轧空异动，仅供观察，回测显示追多表现差，不作为看涨或做空方向依据",
-      "尚未满足方向性持续趋势条件",
-      "短线尚待观察",
-    ];
-    const figures: MarketBriefFigures = { fast, slow, vol: volume };
-    if (context && finite(context.pct1h)) figures.hour = context.pct1h;
-    if (context && finite(context.distanceFromHighPct)) figures.dist = context.distanceFromHighPct;
-    const tracking: NonNullable<MarketBriefItem["tracking"]> = {
-      state: "waiting",
-      trend: "neutral",
-      confirmation: "waiting",
-      expiresAt: new Date(Math.min(observed + 20 * minutes, fetched + 20 * minutes, closedAt + 20 * minutes, alertAt + 60 * minutes)).toISOString(),
-      observedAt: new Date(closedAt).toISOString(),
-      evidence,
-      nextWatch,
-      dropIf,
-      strength: 0,
-      bands: [0, 0, 0, 0],
-      narrativeFacts,
-      signalKey: JSON.stringify(["squeeze", "waiting", "neutral", "waiting", Boolean(metrics.spotAvailable), narrativeFacts]),
-    };
-    const reason = "出现轧空异动，仅供观察，回测显示追多表现差。";
-    return { item: { ...item, reason, figures, tracking }, rank: (nowMs - alertAt <= 15 * minutes ? 3 : 0) + (metrics.spotAvailable ? 1 : 0) };
+  if (!Number.isFinite(closedAt) || closedAt > nowMs || nowMs - closedAt > 20 * minutes) return null;
+
+  const squeezeAt = squeezeAtIso ? Date.parse(squeezeAtIso) : latestAt;
+  if (item.direction === "squeeze") {
+    return trackSqueezeOnly(item, metrics, observed, fetched, closedAt, squeezeAt, nowMs);
+  }
+
+  // Directional tracking must be anchored to non-squeeze volatility events so a
+  // newer short_squeeze neither invalidates an active real pump nor revives an expired one.
+  const alertAt = directionalAtIso ? Date.parse(directionalAtIso) : latestAt;
+  const directionalFresh = Number.isFinite(alertAt) && alertAt <= nowMs && nowMs - alertAt <= 120 * minutes;
+  const fast = context ? context.pct5m : metrics.pct5m;
+  const slow = context ? context.pct15m : metrics.pct15m;
+  const volume = context ? context.volumeRatio5m : metrics.volumeRatio5m;
+  if (!directionalFresh || !finite(fast) || !finite(slow) || !finite(volume) || volume < 0) {
+    return item.squeeze > 0
+      ? trackSqueezeOnly(item, metrics, observed, fetched, closedAt, squeezeAt, nowMs)
+      : null;
   }
   const sign = item.direction === "down" ? -1 : 1;
   const distance = context && (sign > 0 ? context.distanceFromHighPct : context.distanceFromLowPct);
@@ -77,7 +115,12 @@ function trackItem(item: MarketBriefItem, row: Row | undefined, previous: Market
     && finite(distance) && Math.abs(distance) <= 1.5 && intact
     && sign*slow >= -.5 && sign*fast > -.8 && volume > 0);
   const impulse = nowMs-alertAt <= 60*minutes && sign*slow >= .5 && sign*fast > -.5 && volume >= .8;
-  if (!sustained && !impulse) return null;
+  if (!sustained && !impulse) {
+    return item.squeeze > 0
+      ? trackSqueezeOnly(item, metrics, observed, fetched, closedAt, squeezeAt, nowMs)
+      : null;
+  }
+  const squeeze = false;
   const mixed = item.pump > 0 && item.crash > 0;
   const aligned = sign*fast >= 0.5 && sign*slow >= 1 && volume >= 1.5 && !mixed;
   const trend = sustained ? sign > 0 ? "strong_up" : "strong_down" : "neutral";
@@ -168,7 +211,9 @@ export function createMarketBriefStore(db: DatabaseSync) {
       const windowStart = new Date(nowMs - (scope === "3h" ? 3 : 24) * 60 * 60_000).toISOString();
       // Aggregate the complete time window, independent of the UI's paginated feed.
       const rows = db.prepare(`WITH recent AS (
-        SELECT *, ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY occurred_at DESC, created_at DESC, id DESC) AS n
+        SELECT *,
+          ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY occurred_at DESC, created_at DESC, id DESC) AS n,
+          ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY CASE WHEN type!='short_squeeze' THEN 0 ELSE 1 END, occurred_at DESC, created_at DESC, id DESC) AS dn
         FROM market_alert_events WHERE occurred_at>? AND occurred_at<=?
       ) SELECT symbol, COUNT(*) AS total,
         SUM(type='volatility' AND side='LONG') AS pump,
@@ -178,19 +223,44 @@ export function createMarketBriefStore(db: DatabaseSync) {
         MAX(CASE WHEN n=1 THEN price END) AS latest_price,
         MAX(CASE WHEN n=1 THEN change_pct END) AS latest_change,
         MAX(CASE WHEN n=1 THEN type END) AS latest_type,
-        MAX(CASE WHEN n=1 THEN side END) AS latest_side
+        MAX(CASE WHEN n=1 THEN side END) AS latest_side,
+        MAX(CASE WHEN dn=1 AND type!='short_squeeze' THEN occurred_at END) AS latest_dir_at,
+        MAX(CASE WHEN dn=1 AND type!='short_squeeze' THEN side END) AS latest_dir_side,
+        MAX(CASE WHEN type='short_squeeze' THEN occurred_at END) AS latest_squeeze_at
       FROM recent GROUP BY symbol ORDER BY total DESC, max_level DESC, latest_at DESC, symbol`).all(windowStart, windowEnd) as Row[];
       const totals = rows.reduce<MarketBriefSnapshot["totals"]>((sum, row) => ({ symbols: sum.symbols + 1, total: sum.total + number(row.total), pump: sum.pump + number(row.pump), crash: sum.crash + number(row.crash), squeeze: sum.squeeze + number(row.squeeze) }), {symbols:0,total:0,pump:0,crash:0,squeeze:0});
-      let items: MarketBriefItem[] = rows.map(row => ({
-        symbol: String(row.symbol), total:number(row.total), pump:number(row.pump), crash:number(row.crash), squeeze:number(row.squeeze),
-        latestAt:String(row.latest_at), latestPrice:nullable(row.latest_price), latestChangePct:nullable(row.latest_change), maxLevel:number(row.max_level),
-        direction: row.latest_type === "short_squeeze" ? "squeeze" : row.latest_side === "SHORT" ? "down" : "up",
-        reason: number(row.pump) && number(row.crash) ? "涨跌预警均有触发，注意方向反复。" : number(row.squeeze) ? "出现轧空异动，仅供观察，回测显示追多表现差。" : "同币预警已合并，关注最新触发方向。",
-      }));
+      const rowMetaBySymbol = new Map(
+        rows.map(row => [
+          String(row.symbol),
+          {
+            dirAt: row.latest_dir_at ? String(row.latest_dir_at) : null,
+            squeezeAt: row.latest_squeeze_at ? String(row.latest_squeeze_at) : null,
+          },
+        ]),
+      );
+      let items: MarketBriefItem[] = rows.map(row => {
+        const hasDirectional = Boolean(row.latest_dir_side);
+        const dir: MarketBriefItem["direction"] = hasDirectional
+          ? row.latest_dir_side === "SHORT" ? "down" : "up"
+          : "squeeze";
+        return {
+          symbol: String(row.symbol), total:number(row.total), pump:number(row.pump), crash:number(row.crash), squeeze:number(row.squeeze),
+          latestAt:String(row.latest_at), latestPrice:nullable(row.latest_price), latestChangePct:nullable(row.latest_change), maxLevel:number(row.max_level),
+          direction: dir,
+          reason: number(row.pump) && number(row.crash)
+            ? "涨跌预警均有触发，注意方向反复。"
+            : !hasDirectional && number(row.squeeze)
+              ? "出现轧空异动，仅供观察，回测显示追多表现差。"
+              : "同币预警已合并，关注最新触发方向。",
+        };
+      });
       let changes: MarketBriefSnapshot["changes"];
       if (scope === "3h") {
         const previousItems = previous?.items ?? [];
-        items = items.map(item => trackItem(item,bySymbol.get(item.symbol),previousItems.find(old => old.symbol===item.symbol),nowMs))
+        items = items.map(item => {
+          const meta = rowMetaBySymbol.get(item.symbol);
+          return trackItem(item, bySymbol.get(item.symbol), previousItems.find(old => old.symbol===item.symbol), nowMs, meta?.dirAt, meta?.squeezeAt);
+        })
           .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null)
           .sort((a,b) => b.rank-a.rank || Date.parse(b.item.latestAt)-Date.parse(a.item.latestAt) || b.item.total-a.item.total || a.item.symbol.localeCompare(b.item.symbol))
           .slice(0,3).map(candidate => candidate.item);
@@ -204,7 +274,7 @@ export function createMarketBriefStore(db: DatabaseSync) {
       reports[scope] = {
         scope,schemaVersion:2,changes,windowStart,windowEnd,generatedAt:null,checkedAt:windowEnd,model:null,status:items.length ? "pending" : "empty",stale:false,
         headline: scope === "3h" ? items.length ? `本轮筛出 ${items.length} 个跟踪候选，观察量价是否延续。` : "暂无证据充分且新鲜的跟踪候选。" : totals.total ? "过去 24 小时预警回顾，触发次数不代表当前强度。" : "本时间段暂无异动预警。",totals,items,
-        risks:[...(scope === "3h" ? ["仅覆盖已缓存的候选；OI 变化不等于主力方向，轧空异动仅供观察，回测显示追多表现差。"] : []),...(mixed.length ? [`${mixed.join("、")} 同时出现上涨与下跌预警，注意反复。`] : []),...(old.length ? [`${old.join("、")} 最近一次触发距今较久，不代表当前行情。`] : [])],
+        risks:[...(scope === "3h" ? ["仅覆盖已缓存的候选；OI 变化不等于主力方向，轧空异动仅供观察，2026-11-06 至 2026-12-26 回测显示追多表现差。"] : []),...(mixed.length ? [`${mixed.join("、")} 同时出现上涨与下跌预警，注意反复。`] : []),...(old.length ? [`${old.join("、")} 最近一次触发距今较久，不代表当前行情。`] : [])],
       };
     }
     return reports;

@@ -133,7 +133,7 @@ assert.ok(squeeze.score >= 80);
 assert.equal(squeeze.stage, "轧空异动");
 assert.equal(squeeze.direction, "LONG");
 assert.equal(squeeze.decision, "等待确认");
-assert.ok(squeeze.risks.some((item) => item.includes("仅供观察，回测显示追多表现差")));
+assert.ok(squeeze.risks.some((item) => item.includes("2026-11-06 至 2026-12-26") && item.includes("回测显示追多表现差")));
 
 const squeezeSetup = scoreSqueezeLong(
   metrics({
