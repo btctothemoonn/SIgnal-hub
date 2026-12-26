@@ -178,6 +178,16 @@ test('what cannot be kept is counted, not called a retry', async () => {
   cut.intake.receive(event(idAt(BASE, 1)), 'sse'); appendFileSync(cut.spoolPath, '{"id":"12'); cut.intake.receive(event(idAt(BASE, 2)), 'sse');
   assert.equal(readFileSync(cut.spoolPath, 'utf8').split('\n').filter(Boolean).length, 3);
   cut.refuse(null); cut.boot(); assert.equal(cut.count(), 2); assert.ok(cut.logs.some(l => l.name === 'monitor985_spool_damaged'));
+  assert.equal(cut.view().item.meta.lost, 1, 'the cut-off line was a post');
+});
+
+test('hours of refusals: repeats with other counts take no room, and a stop before the authors are known drops nothing', () => {
+  const r = rig({ retryMs: 60_000 }), id = idAt(BASE);
+  r.refuse('x');
+  for (let likes = 0; likes < 300; likes += 1) { const e = event(id); e.content.favoriteCount = likes; r.intake.receive(e, 'rest'); }
+  assert.equal(readFileSync(r.spoolPath, 'utf8').split('\n').filter(Boolean).length, 1);
+  r.following.clear(); r.boot(false); r.intake.close();
+  r.following.add('alice'); r.refuse(null); r.boot(); assert.equal(r.count(), 1);
 });
 
 test('shutdown writes what it can', () => {

@@ -24,6 +24,12 @@ export function open985Spool(path: string, log: Log) {
   const unsaved = new Set<Kept>();
   let damaged = 0;
   const line = (entry: Kept) => `${JSON.stringify(entry)}\n`;
+  /** The page repeats a post every minute with other like counts; only another text is another copy. */
+  const copyOf = (entry: Kept) => {
+    const item = normalizeMonitor985Event(entry.raw)?.feedItem;
+    return JSON.stringify([entry.id, item?.text, item?.quotedTweet?.text]);
+  };
+  const copies = new Set<string>();
   function rewrite() {
     try {
       if (!entries.length) rmSync(path, { force: true });
@@ -41,10 +47,14 @@ export function open985Spool(path: string, log: Log) {
         try {
           const entry = JSON.parse(text) as Kept;
           if (typeof entry.id !== "string" || typeof entry.at !== "number") throw new Error("not a post");
-          entries.push(entry);
+          entries.push(entry); copies.add(copyOf(entry));
         } catch { damaged += 1; }
       }
-    } catch (error) { log("monitor985_spool_failed", { error: String(error) }); }
+    } catch (error) {
+      log("monitor985_spool_failed", { error: String(error) });
+      // Never write over a file that could not be read.
+      path = `${path}.${Date.now()}`;
+    }
     if (damaged) { log("monitor985_spool_damaged", { lines: damaged }); rewrite(); }
     if (entries.length) log("monitor985_spool_opened", { posts: entries.length });
   }
@@ -52,14 +62,16 @@ export function open985Spool(path: string, log: Log) {
     has: (id: string) => entries.some(entry => entry.id === id),
     ids: () => new Set(entries.map(entry => entry.id)),
     entries: () => entries.slice(),
+    /** Lines a crash cut off: each was one post. */
+    damaged: () => damaged,
     /** Posts that exist in memory only. */
     unsaved: () => [...unsaved],
     /** False when there is no room. */
     add(entry: Kept) {
-      const raw = JSON.stringify(entry.raw);
-      if (entries.some(other => other.id === entry.id && JSON.stringify(other.raw) === raw)) return true;
+      const copy = copyOf(entry);
+      if (copies.has(copy)) return true;
       if (entries.length >= KEEP_LIMIT) return false;
-      entries.push(entry);
+      entries.push(entry); copies.add(copy);
       // The leading line break keeps a line cut off by a crash or a full disk from spoiling this one.
       try { appendFileSync(path, `\n${line(entry)}`, { mode: 0o600 }); } catch (error) {
         unsaved.add(entry); log("monitor985_spool_failed", { tweetId: entry.id, error: String(error) });
@@ -69,7 +81,7 @@ export function open985Spool(path: string, log: Log) {
     remove(done: ReadonlySet<Kept>) {
       if (!done.size) return;
       entries = entries.filter(entry => !done.has(entry));
-      for (const entry of done) unsaved.delete(entry);
+      for (const entry of done) { unsaved.delete(entry); copies.delete(copyOf(entry)); }
       rewrite();
     },
   };
@@ -154,6 +166,7 @@ export function create985Intake({ db, detector, spoolPath, isAllowed, recordRaw,
     if (!lost.some(post => post.id === id)) lost.push({ id, at: now() });
     log("monitor985_post_lost", { tweetId: id, reason });
   }
+  for (let n = 0; n < spool.damaged(); n += 1) lose(`unreadable-${now()}-${n}`, "damaged_line");
 
   /** Synchronous. One bad event must not end the connection, so nothing here throws. */
   function receive(raw: unknown, channel: X985Channel): { accepted: boolean; reason?: string; id?: string; account?: string; eventType?: string } {
@@ -296,8 +309,10 @@ export function create985Intake({ db, detector, spoolPath, isAllowed, recordRaw,
     start() { started = true; flush(); scheduleFlush(); pump(); },
     /** Before the process ends: one more attempt; what stays is in the file, and what is not even there is counted. */
     close() {
-      clearTimeout(flushTimer); clearTimeout(wake); started = false;
-      flush(KEEP_LIMIT);
+      clearTimeout(flushTimer); clearTimeout(wake);
+      // Before start() nobody is known to be followed yet, and every post would be dropped as not followed.
+      if (started) flush(KEEP_LIMIT);
+      started = false;
       for (const entry of spool.unsaved()) lose(entry.id, "not_saved_at_exit");
       report();
     },
