@@ -95,7 +95,7 @@ using(r => {
   for (let i = 0; i < 10; i++) assert.deepEqual(r.scan([{ liq: i % 2 ? 0 : null }]), [], 'never had a liquidation price: page only');
   assert.deepEqual({ ...r.store.snapshot(r.now).positions[0].risk }, { liquidationPrice: null, liquidationRoomPct: null, liquidationProvided: false, issues: [] });
   assert.equal(r.store.snapshot(r.now).status, 'live');
-  r.scan([{ liq: 60 }]);
+  r.scan([{ liq: 80 }]);
   assert.deepEqual([r.scan([{ liq: 0 }]), r.scan([{ liq: 0 }]), r.scan([{ liq: 0 }])].map(titles), [[], ['强平价暂不可用'], []]);
   assert.deepEqual(r.store.snapshot(r.now).positions[0].risk.issues, ['强平价暂不可用']);
 });

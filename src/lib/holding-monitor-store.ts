@@ -165,6 +165,7 @@ export function openHoldingMonitorStore(path = getRuntimeDataPath(process.env,'h
           const result=advanceRiskRow(row,{amount:raw.amount,markPrice:raw.markPrice,reading:raw.risk??{failed:true}},nowMs);
           alerts.push(...result.alerts);
           for(const reason of result.recovered) record(`holding:${position.epoch}:recovered:${reason}:${nowMs}`,position,'risk_recovered',`${positionLabel(position)} · ${issueLabel(reason).replace('暂不可用','已恢复')}`,'恢复正常监控',nowMs,false);
+          for(const note of result.notes) record(`holding:${position.epoch}:note:${nowMs}`,position,'risk_note',`${positionLabel(position)} · ${note.title}`,note.body,nowMs,false);
         }
       }
       for(const old of previous.values()) if(!keys.has(old.key)) {

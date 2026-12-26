@@ -20,6 +20,10 @@ export const HOLDING_RISK_ALERT_RULES = {
   breachRearmPct: 1,
   /** Consecutive scans before a missing peak or a vanished liquidation price is reported. */
   issueRounds: 2,
+  /** A vanished liquidation price is pushed only if the last known one is within this distance of the current mark, in %. */
+  liquidationLostPushPct: 30,
+  /** Farther away it is only noted on the site, at most once per position in this time. */
+  liquidationLostNoteMs: 24 * 60 * MINUTE,
   /** Good scans that close a reported issue. */
   issueClearRounds: 2,
   /** A reduction of at least this share of the last confirmed size is reported. */
@@ -64,6 +68,13 @@ export type HoldingRiskRow = {
   tier: LiquidationTier; tierEpisode: string; tierPushes: number[];
   /** The liquidation price went missing after a tier was reported: judge the position again once it is back. */
   liqLost: boolean;
+  /**
+   * While the liquidation price is missing: the last one, and the scan that carried it on. Rows of 46326ac have none, and
+   * that release passes ours along without updating it, so it counts only if `at` is the row's own last scan.
+   */
+  liqLast?: { price: number; at: number } | null;
+  /** Last time a far-away loss was noted on the site. */
+  liqNotedAt?: number | null;
   /** Last successful trail line; `room` is not rounded. */
   trail: { at: number; price: number; pct: number; room: number; peak: number; trusted: boolean } | null;
   /** The price has been back on the safe side since the last crossing. */
@@ -146,20 +157,23 @@ export function settleRowClock(row: HoldingRiskRow, nowMs: number): HoldingRiskR
     ...row, at: Math.min(row.at, nowMs), tierPushes: list(row.tierPushes), breachPushes: list(row.breachPushes),
     reducePushes: list(row.reducePushes), gonePushes: list(row.gonePushes),
     issuePushes: Object.fromEntries(Object.entries(row.issuePushes).map(([reason, times]) => [reason, list(times ?? [])])),
+    liqLast: stamp(row.liqLast ?? null), liqNotedAt: row.liqNotedAt ? Math.min(row.liqNotedAt, nowMs) : null,
     trail: stamp(row.trail), crossed: stamp(row.crossed), gone: stamp(row.gone),
     reducing: row.reducing && { ...row.reducing, since: Math.min(row.reducing.since, nowMs) },
   };
 }
 
-/** One successful scan of a held position. Mutates `row`; returns what to push and which reported issues ended. */
+/** One successful scan of a held position. Mutates `row`; returns what to push, which reported issues ended and what to note on the site only. */
 export function advanceRiskRow(row: HoldingRiskRow, input: { amount: number; markPrice: number; reading: HoldingRiskReading }, nowMs: number) {
   const { reading } = input;
   const alerts: RiskAlert[] = [];
   const recovered: IssueReason[] = [];
+  const notes: { title: string; body: string }[] = [];
+  const lastLiq = row.liq ?? (row.liqLast?.at === row.at ? row.liqLast.price : null);
   row.at = nowMs;
   row.mark = input.markPrice;
 
-  const issue = (reason: IssueReason, bad: boolean, rounds: number) => {
+  const issue = (reason: IssueReason, bad: boolean, rounds: number, farPct: number | null = null) => {
     const current = row.issues[reason];
     if (!bad) {
       if (!current) return;
@@ -170,7 +184,15 @@ export function advanceRiskRow(row: HoldingRiskRow, input: { amount: number; mar
       delete row.issues[reason];
       return;
     }
-    const next = row.issues[reason] = { rounds: (current?.rounds ?? 0) + 1, good: 0, notified: current?.notified ?? false };
+    const next = row.issues[reason] = { rounds: (current?.rounds ?? 0) + 1, good: 0,
+      // Reported, back, and now lost far away: should it get close during this gap, that is news again.
+      notified: Boolean(current?.notified && !(farPct !== null && current.good > 0)) };
+    if (farPct !== null) {
+      if (next.notified || next.rounds < rounds || (row.liqNotedAt && nowMs - row.liqNotedAt < HOLDING_RISK_ALERT_RULES.liquidationLostNoteMs)) return;
+      row.liqNotedAt = nowMs;
+      notes.push({ title: ISSUE_TEXT[reason].title, body: `最后一次参考强平价 ${price(lastLiq!)}，距当前标记价 ${price(row.mark)} 还有 ${farPct.toFixed(2)}%，距离较远，只在站内记录` });
+      return;
+    }
     const pushes = row.issuePushes[reason] ?? [];
     if (next.notified || next.rounds < rounds || !stormOpen(pushes, nowMs)) return;
     next.notified = true;
@@ -180,7 +202,11 @@ export function advanceRiskRow(row: HoldingRiskRow, input: { amount: number; mar
 
   // ---- liquidation distance: independent of the trail line and the peak
   const liquidation = positive(reading.liquidationPrice) ? reading.liquidationPrice : null;
-  issue("liq", liquidation === null && row.liqHad, HOLDING_RISK_ALERT_RULES.issueRounds);
+  const lastRoom = liquidation === null && lastLiq !== null ? roomToPricePct(row.side, row.mark, lastLiq) : null;
+  // Without a last price (the upgrade fell between the two rounds) the distance is unknown: that counts as close.
+  issue("liq", liquidation === null && row.liqHad, HOLDING_RISK_ALERT_RULES.issueRounds,
+    lastRoom !== null && lastRoom > HOLDING_RISK_ALERT_RULES.liquidationLostPushPct + EPS ? lastRoom : null);
+  row.liqLast = liquidation === null && lastLiq !== null ? { price: lastLiq, at: nowMs } : null;
   row.liq = liquidation;
   row.liqRoom = liquidation === null ? null : roomToPricePct(row.side, row.mark, liquidation);
   if (row.liqRoom === null) row.liqLost = row.tier > 0;
@@ -236,7 +262,7 @@ export function advanceRiskRow(row: HoldingRiskRow, input: { amount: number; mar
       row.reducing = null;
     }
   }
-  return { alerts, recovered };
+  return { alerts, recovered, notes };
 }
 
 /** The position is confirmed gone (two successful scans). Mutates `row`; push through `flushGone`. */
