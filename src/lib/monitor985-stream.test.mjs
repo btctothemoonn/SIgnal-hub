@@ -61,6 +61,15 @@ test('a long connection keeps nothing per chunk', async () => {
   assert.ok(heap.at(-1) - heap[0] < 3, `${heap.map(v => v.toFixed(1))} MiB`);
 });
 
+test('only time with bytes after ready counts as a working connection', async () => {
+  let n = 0;
+  const quiet = await read(async c => { n += 1; if (n === 1) c.enqueue(bytes('event: ready\n\n')); else { await pause(150); c.close(); } });
+  assert.deepEqual([quiet.error, quiet.readyMs], [null, 0]);
+  n = 0;
+  const good = await read(async c => { n += 1; if (n === 1) c.enqueue(bytes('event: ready\n\n')); else if (n < 4) { await pause(60); c.enqueue(bytes(': ok\n\n')); } else c.close(); });
+  assert.ok(good.readyMs >= 110, `${good.readyMs}`);
+});
+
 test('waits longer after each failure; a connection that went silent is no success', () => {
   const waits = (result, count = 6) => { let attempt = 0; return Array.from({ length: count }, () => { const next = next985Reconnect(attempt, result, 5000); attempt = next.attempt; return next.delayMs / 1000; }); };
   assert.deepEqual(waits({ readyMs: 0, silent: false }), [5, 10, 20, 40, 60, 60]);

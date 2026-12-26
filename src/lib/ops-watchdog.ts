@@ -195,7 +195,7 @@ export function evaluateWatchdog({ state, items, nowMs, deploying }: {
   for (const item of current) {
     const { id, label } = item;
     // The overall X item turns red over the same 985 outage; one cause is told once.
-    const status = id === "x" && item.status !== "ok" && outage?.meta?.outageId ? "unknown" : item.status;
+    const status = id === "x" && item.status !== "ok" && outage && outage.status !== "ok" && outage.meta?.outageId ? "unknown" : item.status;
     const previous = observations.get(id);
     if (deploying && (item.meta?.service || id === "web-push") && status !== "ok") {
       if (previous && previous.lastAlert === null) observations.delete(id);

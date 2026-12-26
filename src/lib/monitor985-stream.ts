@@ -14,7 +14,7 @@ type StreamOptions = {
   maxFrame?: number;
 };
 
-/** Never throws. `silent` is true when the connection was given up for want of bytes. */
+/** Never throws. `readyMs` is how long bytes kept coming after ready. `silent` is true when the connection was given up for want of bytes. */
 export async function read985Stream({ open, parseBlock, onMessage, onReady, onBytes, silentMs = X_985_SILENT_MS, maxFrame = 1_000_000 }: StreamOptions) {
   const controller = new AbortController();
   let silent = false;
@@ -55,10 +55,10 @@ export async function read985Stream({ open, parseBlock, onMessage, onReady, onBy
     }
   } catch (cause) { error = String(cause); }
   controller.abort(); // frees the socket, whatever ended the reading
-  return { error: silent ? "no_bytes" : error, silent, readyMs: readyAt === null ? 0 : performance.now() - readyAt };
+  return { error: silent ? "no_bytes" : error, silent, readyMs: readyAt === null ? 0 : Math.max(0, lastByte - readyAt) };
 }
 
-/** The configured wait first, doubling up to a minute. Only a connection that held for a minute and did not go silent starts over. */
+/** The configured wait first, doubling up to a minute. Only a connection that delivered for a minute and did not go silent starts over. */
 export function next985Reconnect(attempt: number, { readyMs, silent }: { readyMs: number; silent: boolean }, baseMs: number) {
   const current = readyMs >= 60_000 && !silent ? 0 : attempt;
   return { attempt: current + 1, delayMs: Math.max(baseMs, Math.min(60_000, baseMs * 2 ** Math.min(current, 10))) };

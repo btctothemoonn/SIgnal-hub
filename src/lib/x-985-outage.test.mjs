@@ -19,7 +19,7 @@ function rig() {
   const r = {
     db, time, clock, monitor: null, up: false, watch: null, sent: [], takeovers: [], minute: 0,
     legacy: state => record985StreamState(state, db, time.wall),
-    boot() { r.monitor = create985Monitor(db, { clock }); r.legacy('disconnected'); r.up = false; },
+    boot() { r.monitor = create985Monitor(db, { clock }); r.legacy('disconnected'); r.monitor.tick(); r.up = false; },
     ready() { r.legacy('connected'); r.monitor.ready(); r.up = true; },
     drop(silent = false) { r.legacy('disconnected'); r.monitor.lost(silent); r.up = false; },
     beat() { r.legacy('heartbeat'); r.monitor.bytes(); },
@@ -80,8 +80,29 @@ test('a connection without a byte counts from the last byte, and "ready" alone d
   cycle();
   assert.equal(r.takeover(), true, 'recognised with the first silence'); assert.equal(r.item().meta.downMs, 180_000 + 5000);
   for (let i = 0; i < 9; i += 1) cycle();
-  assert.deepEqual(r.sent, ['alert x-985@10']);
-  r.run(12); assert.deepEqual(r.sent, ['alert x-985@10', 'ok x-985@40'], 'recovery counts from the connection that delivers again');
+  assert.deepEqual(r.sent, ['alert x-985@13'], 'the silence of each connection is added when it is given up');
+  r.run(12); assert.deepEqual(r.sent, ['alert x-985@13', 'ok x-985@40'], 'recovery counts from the connection that delivers again');
+});
+
+test('waiting for the first heartbeat after a reconnect is not time spent down', () => {
+  const r = steady();
+  const wait = seconds => { r.time.wall += seconds * SEC; r.time.host += seconds * SEC; };
+  for (const gap of [5, 10]) { r.run(3, { beats: () => false }); r.drop(true); wait(gap); r.ready(); }
+  // 75 s without a byte, a plain drop of 20 s, then a good connection whose first heartbeat takes 2 min 40 s.
+  wait(75); r.drop(); wait(20); r.ready();
+  const atReady = r.item().meta.downMs; assert.ok(atReady > 7 * MIN && atReady < 10 * MIN && atReady + 160 * SEC > 10 * MIN, `${atReady}`);
+  for (let i = 0; i < 10; i += 1) { wait(15); r.monitor.tick(); r.round(); assert.equal(r.item().meta.downMs, atReady); }
+  wait(10); r.beat(); r.monitor.tick(); assert.equal(r.item().meta.downMs, atReady, 'the page never counts back');
+  r.run(12, { beats: () => true }); assert.deepEqual(r.sent, []);
+
+  // No byte ever comes on that connection: the whole time is added once it is given up.
+  const dead = steady();
+  dead.run(3, { beats: () => false }); dead.drop(true); dead.time.host += 5 * SEC; dead.ready();
+  const first = dead.item().meta.downMs; dead.run(3, { beats: () => false }); assert.equal(dead.item().meta.downMs, first);
+  dead.drop(true); assert.equal(dead.item().meta.downMs, first + 3 * MIN);
+  // The worker is killed while it waits: what was shown stays.
+  dead.time.host += 5 * SEC; dead.ready(); const shownThen = dead.item().meta.downMs; dead.run(1, { beats: () => false }); dead.boot();
+  assert.equal(dead.item().meta.downMs, shownThen);
 });
 
 test('flapping: short blips are nothing, frequent ones are one outage', () => {
@@ -178,10 +199,21 @@ test('switching off and on, or rolling back and forth', () => {
   assert.deepEqual([get985Outage(r.db, r.clock), r.takeover()], [null, false]);
 });
 
+test('killed again right after a restart: still the same outage', () => {
+  const r = steady(); r.drop(); r.run(12); r.ready(); r.run(2);
+  r.boot(); r.time.host += 5 * SEC; r.time.wall += 5 * SEC; r.boot(); r.run(2, { alive: false }); assert.equal(r.takeover(), true);
+  r.boot(); r.run(30); assert.deepEqual(r.sent, ['alert x-985@10']);
+  r.ready(); r.run(12); assert.deepEqual(r.sent, ['alert x-985@10', 'ok x-985@56']);
+});
+
 test('the overall X item is not pushed for the same outage, but for anything else as before', () => {
   const x = status => ({ id: 'x', label: 'X 采集', status, detail: '', updatedAt: null, stale: false });
   let r = steady(); r.drop(); r.run(30, { extra: [x('error')] }); assert.deepEqual(r.sent, ['alert x-985@10']);
   r = steady(); r.run(30, { extra: [x('error')] }); assert.deepEqual(r.sent, ['alert x@11']);
+  // Connected again, while the end of an outage from before the switch was off is still being confirmed.
+  r = steady(); r.drop(); r.run(12); away(r, 60, { up: true }); r.boot(); r.ready(); r.sent.length = 0;
+  for (let i = 0; i < 2; i += 1) r.round([x('error')]); assert.equal(r.item().status, 'ok');
+  assert.equal(r.watch.observations.find(o => o.id === 'x')?.rounds, 2, 'the X item is timed as usual');
   r = steady(); r.time.host += 1; const items = [x('error')];
   for (let i = 0; i < 12; i += 1) { r.time.wall += MIN; r.minute += 1; r.round([], items); }
   assert.deepEqual(r.sent, ['alert x@11'], 'switch off: no 985 item, nothing changes');

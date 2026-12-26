@@ -50,6 +50,11 @@ function readRecord(db: DatabaseSync): OutageRecord | null {
   } catch { return null; }
 }
 
+/** The down period still running. Once reconnected it stands still: either a byte confirms that end, or `lost` adds the rest. */
+function runningDown(record: OutageRecord) {
+  return record.downFrom === null ? 0 : Math.max(0, (record.upSince ?? record.ms) - record.downFrom);
+}
+
 /** updated_at stays fixed: x_health's newest time feeds the "X data is old" check, which this row must not hide. */
 function writeRecord(db: DatabaseSync, record: OutageRecord) {
   db.prepare(`insert into x_health(scope,status,detail,updated_at) values(?,'internal',?,'1970-01-01T00:00:00.000Z')
@@ -69,13 +74,13 @@ type MonitorOptions = {
   log?: (event: string, data?: Record<string, unknown>) => void;
 };
 
-/** Worker side. The caller first records each change in the previous version's tables, then here. */
+/** Worker side. The caller first records each change in the previous version's tables, then here; at the start with tick(). */
 export function create985Monitor(db: DatabaseSync, { clock = hostTime, write = action => action(), log = () => {} }: MonitorOptions = {}) {
   const start = clock();
   const before = readRecord(db);
   const state: OutageRecord = { ...start, marker: "", upSince: null, downFrom: start.ms, downs: [], outage: before?.outage ?? null };
   if (before) {
-    const known = before.downFrom === null ? 0 : Math.max(0, before.ms - before.downFrom);
+    const known = runningDown(before);
     const otherVersionRan = before.marker !== streamMarker(db);
     if (state.outage) {
       if (!state.outage.unseen) state.outage.downMs += known;
@@ -114,8 +119,6 @@ export function create985Monitor(db: DatabaseSync, { clock = hostTime, write = a
     state.ms = now;
     write(() => { state.marker = streamMarker(db); writeRecord(db, state); });
   }
-  save(start.ms);
-
   return {
     ready() {
       const now = clock().ms;
@@ -154,7 +157,7 @@ export function get985Outage(db: DatabaseSync, clock: () => HostTime = hostTime)
   const open = outage !== null && !outage.unseen;
   return { stale, up: record.upSince !== null, outageId: outage?.id ?? null,
     active: open || (stale && now.ms - (record.downFrom ?? record.ms) >= OPEN_MS),
-    downMs: open ? outage.downMs + (record.downFrom === null ? 0 : record.ms - record.downFrom) : 0 };
+    downMs: open ? outage.downMs + runningDown(record) : 0 };
 }
 
 /** One line on the health page. Without meta (state not known) the watchdog changes nothing; a stopped worker is the service item's to report. */

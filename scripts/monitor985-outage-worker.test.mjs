@@ -14,14 +14,17 @@ mkdirSync(join(dir, ".signal-hub"));
 writeFileSync(join(dir, ".signal-hub", "runtime-config.json"), JSON.stringify({ twitterAccounts: [{ ref: "alice", tags: [] }] }));
 const dbPath = join(dir, "x.sqlite"), offPath = join(dir, "off.sqlite");
 
-let rest = [], restMode = "ok", opened = 0;
+let rest = [], restMode = "ok", streamMode = "ok", opened = 0, restCount = 0, restActive = 0, restMost = 0;
 const streams = new Set();
 const server = createServer((request, response) => {
   if (request.url.startsWith("/api/twitter-live-events")) {
     if (restMode === "hang") return;
-    response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ events: rest }));
+    restCount += 1; restActive += 1; restMost = Math.max(restMost, restActive);
+    // The page is what 985 had when it was asked.
+    const page = JSON.stringify({ events: rest });
+    setTimeout(() => { restActive -= 1; response.setHeader("content-type", "application/json"); response.end(page); }, restMode === "slow" ? 1500 : 0);
   } else {
+    if (streamMode === "hang") return;
     opened += 1;
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.write("event: ready\ndata: {}\n\n");
@@ -94,6 +97,38 @@ try {
   assert.ok(second.logs.filter(line => line.includes("monitor985_state_write_failed")).length === 1, "one log line, not one per write");
   second.child.kill("SIGTERM"); assert.equal(await second.exited, 0);
   assert.equal(state().upSince, null);
+
+  // A post is refused while an older page is still being fetched: that page cannot hold it, so another follows, one at a time.
+  const change = sql => { const db = new DatabaseSync(dbPath); try { db.exec("pragma busy_timeout=5000"); db.exec(sql); } finally { db.close(); } };
+  const refuse = message => change(`create trigger refuse before insert on x_feed begin select raise(fail,'${message}'); end`);
+  await until(() => streams.size === 0, "stream closes", second);
+  restMode = "slow"; rest = []; restMost = 0; restCount = 0;
+  const third = start();
+  await until(() => restActive === 1 && connected(), "connects while the page is on its way", third);
+  refuse("test");
+  const missed = event(30); send(missed); rest = [missed];
+  await until(() => third.logs.some(line => line.includes("monitor985_event_failed")), "is refused", third); change("drop trigger refuse");
+  await until(() => inFeed(missed), "asks again after the page", third);
+  assert.deepEqual([restMost, restCount], [1, 2]);
+  // The page's own posts are refused because the database is locked: one more try later, and only one.
+  restMode = "ok"; restCount = 0;
+  refuse("database is locked"); const later = event(31); rest = [later]; send(later);
+  await until(() => third.logs.some(line => line.includes("monitor985_catchup_failed")), "the page fails too", third); change("drop trigger refuse");
+  await until(() => inFeed(later), "tries once more", third); assert.equal(restCount, 2);
+  refuse("database is locked"); rest = [event(32)]; send(rest[0]);
+  await new Promise(resolve => setTimeout(resolve, 3000)); assert.equal(restCount, 4, "no endless retries"); change("drop trigger refuse");
+
+  // Killed while an outage is being watched, and again seconds after the restart: still the same outage.
+  third.child.kill("SIGKILL"); await third.exited; streamMode = "hang";
+  const told = { ...state(), outage: { id: "told", downMs: 720_000 } };
+  change(`update x_health set detail='${JSON.stringify(told)}' where scope='985-outage'`);
+  for (let i = 0; i < 2; i += 1) {
+    const saved = state().ms, again = start();
+    await until(() => state().ms > saved && again.logs.some(line => line.includes("monitor985_worker_started")), "restarts", again);
+    again.child.kill("SIGKILL"); await again.exited;
+    assert.equal(state().outage.id, "told"); assert.equal(state().outage.unseen, undefined, `restart ${i + 1}`);
+  }
+  streamMode = "ok";
 
   // Switch off, on the same database and on a new one: the previous code, and nothing of this is written.
   const before = JSON.stringify(state());

@@ -66,6 +66,8 @@ let streamChange = null;
 let stateRetryAt = -Infinity;
 let stateLoggedAt = -Infinity;
 let ingestRetryTimer = null;
+let catchupPending = false;
+let lockRetryUsed = false;
 // Both REST and an already-open SSE connection retain this Set.
 const allowedAccountKeys = new Set();
 let localAccounts = [];
@@ -334,6 +336,14 @@ async function bootstrapRecentEvents(allowedAccountKeys, reason = "bootstrap") {
   return { fetched: events.length, accepted, ignored };
 }
 
+/** Fetches the page again for a post that could not be stored. */
+function retryCatchup(delayMs) {
+  ingestRetryTimer ??= setTimeout(() => {
+    ingestRetryTimer = null;
+    void runRestCatchup("after-event-failure");
+  }, delayMs);
+}
+
 async function runRestCatchup(reason) {
   try {
     refreshLocalAccounts();
@@ -342,17 +352,28 @@ async function runRestCatchup(reason) {
   }
   if (catchupInFlight) {
     log("monitor985_catchup_skipped", { reason, skipped: "previous catchup running" });
+    // The page being worked on may be older than the failed post, so another run follows it.
+    if (reason === "after-event-failure") catchupPending = true;
     return;
   }
 
   catchupInFlight = true;
   try {
     await bootstrapRecentEvents(allowedAccountKeys, reason);
+    lockRetryUsed = false;
   } catch (error) {
     markHealth("error", `985monitor REST catchup failed: ${String(error)}`);
     log("monitor985_catchup_failed", { reason, error: String(error) });
+    if (reason === "after-event-failure" && !lockRetryUsed && /database is locked/.test(String(error))) {
+      lockRetryUsed = true; // one more try until a run succeeds; after that the regular interval has to do
+      retryCatchup(3 * getReconnectMs());
+    }
   } finally {
     catchupInFlight = false;
+    if (catchupPending) {
+      catchupPending = false;
+      void runRestCatchup("after-event-failure");
+    }
   }
 }
 
@@ -462,10 +483,7 @@ async function runDetectedStream() {
           // Our own trouble, not 985's: keep the connection and fetch the post again, after the wait a reconnect used to take.
           log("monitor985_event_failed", { error: String(error) });
           stateRetryAt = performance.now() + STATE_RETRY_MS;
-          ingestRetryTimer ??= setTimeout(() => {
-            ingestRetryTimer = null;
-            void runRestCatchup("after-event-failure");
-          }, getReconnectMs());
+          retryCatchup(getReconnectMs());
         }
       },
     });
@@ -494,6 +512,7 @@ async function main() {
   // Reads what the previous process left before the line below changes it.
   if (detect) monitor = create985Monitor(getXPipelineDb(), { write: writeState, log });
   record985StreamState("disconnected");
+  monitor?.tick(); // before anything can fail: the saved state has to match the tables just changed
 
   await syncConfiguredAccounts();
   markHealth(
