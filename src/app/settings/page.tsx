@@ -18,6 +18,7 @@ import { SystemHealthPanel } from "@/components/system-health-panel";
 import { AiUsagePanel } from "@/components/ai-usage-panel";
 import { ImportantPushSettings } from "@/components/important-push-settings";
 import { NewsSoundSettings } from "@/components/news-sound-settings";
+import { FetchTimeoutError, fetchWithTimeout, friendlyFetchError } from "@/lib/friendly-fetch-error";
 
 type WatchItem = { ref: string; tags: string[] };
 
@@ -61,15 +62,60 @@ async function callSettings(body: unknown): Promise<ApiResponse> {
     body: JSON.stringify(body),
     cache: "no-store",
   });
-  return (await response.json()) as ApiResponse;
+  let payload: ApiResponse | null = null;
+  try {
+    payload = (await response.json()) as ApiResponse;
+  } catch {
+    payload = null;
+  }
+  if (!response.ok || !payload) {
+    return {
+      success: false,
+      error: friendlyFetchError(payload?.error, "操作失败，请稍后重试"),
+    };
+  }
+  return payload;
 }
 
-async function fetchSettings(): Promise<ApiResponse> {
-  const response = await fetch("/api/settings", {
-    method: "GET",
-    cache: "no-store",
-  });
-  return (await response.json()) as ApiResponse;
+const SETTINGS_FETCH_TIMEOUT_MS = 12_000;
+
+async function fetchSettings(signal?: AbortSignal): Promise<ApiResponse> {
+  try {
+    const response = await fetchWithTimeout("/api/settings", {
+      method: "GET",
+      cache: "no-store",
+      signal,
+      timeoutMs: SETTINGS_FETCH_TIMEOUT_MS,
+      timeoutMessage: "设置读取超时，请检查网络后重试",
+    });
+    let payload: ApiResponse | null = null;
+    try {
+      payload = (await response.json()) as ApiResponse;
+    } catch {
+      payload = null;
+    }
+    if (!response.ok || !payload) {
+      return {
+        success: false,
+        error: friendlyFetchError(
+          payload?.error,
+          "设置读取失败，请检查网络后重试",
+        ),
+      };
+    }
+    return payload;
+  } catch (err) {
+    if (err instanceof FetchTimeoutError) {
+      return {
+        success: false,
+        error: err.message,
+      };
+    }
+    return {
+      success: false,
+      error: friendlyFetchError(err, "设置读取失败，请检查网络后重试"),
+    };
+  }
 }
 
 function splitInput(raw: string): string[] {
@@ -124,22 +170,59 @@ export default function SettingsPage() {
     useState<ConfigurationStatus>(emptyConfiguration);
   const [activeKind, setActiveKind] = useState<Kind>("telegram");
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [syncResults, setSyncResults] = useState<SyncResult[] | null>(null);
 
-  useEffect(() => {
-    void fetchSettings().then((result) => {
-      if (result.success && result.config) {
-        setConfig(result.config);
-        if (result.configuration) setConfiguration(result.configuration);
-      } else if (result.error) {
-        setError(result.error);
-      }
-      setLoading(false);
-    });
+  const applySettingsResult = useCallback((result: ApiResponse) => {
+    if (result.success && result.config) {
+      setConfig(result.config);
+      if (result.configuration) setConfiguration(result.configuration);
+      setLoaded(true);
+      setLoadError(null);
+      setError(null);
+    } else {
+      setLoadError(
+        friendlyFetchError(result.error, "设置读取失败，请检查网络后重试"),
+      );
+    }
   }, []);
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      applySettingsResult(await fetchSettings());
+    } catch (err) {
+      setLoadError(friendlyFetchError(err, "设置读取失败，请检查网络后重试"));
+    } finally {
+      setLoading(false);
+    }
+  }, [applySettingsResult]);
+
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    void fetchSettings(controller.signal)
+      .then((result) => {
+        if (!active) return;
+        applySettingsResult(result);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(friendlyFetchError(err, "设置读取失败，请检查网络后重试"));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [applySettingsResult]);
 
   const handleAction = useCallback(
     async (body: unknown): Promise<ApiResponse> => {
@@ -151,14 +234,16 @@ export default function SettingsPage() {
         const result = await callSettings(body);
         if (result.success && result.config) {
           setConfig(result.config);
+          setLoaded(true);
+          setLoadError(null);
           if (result.warning) setWarning(result.warning);
           if (result.syncResults) setSyncResults(result.syncResults);
         } else {
-          setError(result.error || "操作失败");
+          setError(friendlyFetchError(result.error, "操作失败，请稍后重试"));
         }
         return result;
       } catch (err) {
-        const message = err instanceof Error ? err.message : "网络错误";
+        const message = friendlyFetchError(err, "网络异常，操作失败，请稍后重试");
         setError(message);
         return { success: false, error: message };
       } finally {
@@ -172,8 +257,8 @@ export default function SettingsPage() {
   const twitterItems = config.twitterAccounts;
 
   const sections: Array<{ kind: Kind; title: string; count?: number }> = [
-    { kind: "telegram", title: "Telegram 频道", count: telegramItems.length },
-    { kind: "twitter", title: "X 博主", count: twitterItems.length },
+    { kind: "telegram", title: "Telegram 频道", count: loaded ? telegramItems.length : undefined },
+    { kind: "twitter", title: "X 博主", count: loaded ? twitterItems.length : undefined },
     { kind: "ai", title: "AI 配置" },
     { kind: "health", title: "信息健康" },
     { kind: "notifications", title: "重要通知" },
@@ -243,11 +328,7 @@ export default function SettingsPage() {
           </nav>
 
           <section data-settings-editor className="min-w-0">
-            {loading ? (
-              <div className="rounded-lg border border-line/70 bg-panel-strong p-6 text-sm text-muted shadow-sm">
-                加载中...
-              </div>
-            ) : activeKind === "notifications" ? (
+            {activeKind === "notifications" ? (
               <div className="space-y-4">
                 <NewsSoundSettings variant="card" />
                 <ImportantPushSettings />
@@ -255,54 +336,100 @@ export default function SettingsPage() {
               </div>
             ) : activeKind === "health" ? (
               <SystemHealthPanel />
-            ) : activeKind === "ai" ? (
-              <ConfigurationStatusPanel
-                title="AI 配置"
-                description="凭据状态由服务器环境读取，不会向浏览器返回密钥。"
-                items={[
-                  {
-                    label: "摘要生成",
-                    configured: configuration.summaryConfigured,
-                  },
-                  {
-                    label: "内容翻译",
-                    configured: configuration.translationConfigured,
-                  },
-                ]}
-              />
-            ) : activeKind === "general" ? (
-              <ConfigurationStatusPanel
-                title="通用"
-                description="环境变量由 VPS 管理，需在服务器上修改，无法在浏览器中编辑。"
-                items={[
-                  {
-                    label: "管理员密码与访问",
-                    configured: configuration.adminAccessConfigured,
-                  },
-                ]}
-              />
-            ) : activeKind === "telegram" ? (
-              <WatchListPanel
-                key="telegram"
-                kind="telegram"
-                items={telegramItems}
-                busy={busy}
-                error={error}
-                warning={warning}
-                syncResults={null}
-                handleAction={handleAction}
-              />
+            ) : loading && !loaded ? (
+              <div
+                role="status"
+                className="rounded-lg border border-line/70 bg-panel-strong p-6 text-sm text-muted shadow-sm"
+              >
+                正在加载设置...
+              </div>
+            ) : !loaded && loadError ? (
+              <div
+                role="alert"
+                data-settings-load-error
+                className="space-y-3 rounded-lg border border-danger/35 bg-panel-strong p-6 text-sm shadow-sm"
+              >
+                <p className="font-semibold text-danger">设置读取失败</p>
+                <p className="text-xs leading-5 text-muted">
+                  {loadError}。读取成功前不显示空白名单，以免误判现有配置。
+                </p>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void loadSettings()}
+                  className="inline-flex h-9 items-center justify-center rounded-md border border-line bg-workspace-surface-raised px-3.5 text-xs font-semibold text-foreground transition-colors hover:border-accent/60 hover:text-accent disabled:opacity-60"
+                >
+                  {loading ? "读取中..." : "重试读取"}
+                </button>
+              </div>
             ) : (
-              <WatchListPanel
-                key="twitter"
-                kind="twitter"
-                items={twitterItems}
-                busy={busy}
-                error={error}
-                warning={warning}
-                syncResults={syncResults}
-                handleAction={handleAction}
-              />
+              <div className="space-y-3">
+                {loadError && loaded ? (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft px-3.5 py-2.5 text-xs text-danger"
+                  >
+                    <span>刷新设置失败，当前显示上次读取的配置：{loadError}</span>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void loadSettings()}
+                      className="rounded-md border border-danger/40 bg-panel px-2.5 py-1 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+                    >
+                      {loading ? "读取中..." : "重试读取"}
+                    </button>
+                  </div>
+                ) : null}
+                {activeKind === "ai" ? (
+                  <ConfigurationStatusPanel
+                    title="AI 配置"
+                    description="凭据状态由服务器环境读取，不会向浏览器返回密钥。"
+                    items={[
+                      {
+                        label: "摘要生成",
+                        configured: configuration.summaryConfigured,
+                      },
+                      {
+                        label: "内容翻译",
+                        configured: configuration.translationConfigured,
+                      },
+                    ]}
+                  />
+                ) : activeKind === "general" ? (
+                  <ConfigurationStatusPanel
+                    title="通用"
+                    description="环境变量由 VPS 管理，需在服务器上修改，无法在浏览器中编辑。"
+                    items={[
+                      {
+                        label: "管理员密码与访问",
+                        configured: configuration.adminAccessConfigured,
+                      },
+                    ]}
+                  />
+                ) : activeKind === "telegram" ? (
+                  <WatchListPanel
+                    key="telegram"
+                    kind="telegram"
+                    items={telegramItems}
+                    busy={busy}
+                    error={error}
+                    warning={warning}
+                    syncResults={null}
+                    handleAction={handleAction}
+                  />
+                ) : (
+                  <WatchListPanel
+                    key="twitter"
+                    kind="twitter"
+                    items={twitterItems}
+                    busy={busy}
+                    error={error}
+                    warning={warning}
+                    syncResults={syncResults}
+                    handleAction={handleAction}
+                  />
+                )}
+              </div>
             )}
           </section>
         </div>

@@ -26,8 +26,25 @@ function SummaryField({ label, children }: { label: string; children: ReactNode 
   );
 }
 
-export function SignalSummaryFreshness({ snapshot }: { snapshot: AlphaSummarySnapshot | null }) {
+export function SignalSummaryFreshness({
+  snapshot,
+  loadError = null,
+  retryingRead = false,
+  onRetryRead,
+}: {
+  snapshot: AlphaSummarySnapshot | null;
+  loadError?: string | null;
+  retryingRead?: boolean;
+  onRetryRead?: () => void;
+}) {
   if (!snapshot) {
+    if (loadError) {
+      return (
+        <p className="mb-4 text-xs leading-5 text-danger" role="status">
+          暂时无法读取总结与样本信息
+        </p>
+      );
+    }
     return <p className="mb-4 text-xs leading-5 text-muted" role="status">正在读取总结与样本信息…</p>;
   }
   const timeZone = snapshot.period.timeZone;
@@ -39,6 +56,24 @@ export function SignalSummaryFreshness({ snapshot }: { snapshot: AlphaSummarySna
         <div role="alert" className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-danger">
           <p className="font-semibold">更新失败，正在显示上次总结</p>
           {snapshot.error ? <p className="mt-1 [overflow-wrap:anywhere]">{snapshot.error}</p> : null}
+        </div>
+      ) : null}
+      {!failed && loadError && snapshot.summary ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-danger">
+          <div className="min-w-0">
+            <p className="font-semibold">刷新读取失败，正在显示上次总结</p>
+            <p className="mt-0.5 [overflow-wrap:anywhere]">{loadError}</p>
+          </div>
+          {onRetryRead ? (
+            <button
+              type="button"
+              disabled={retryingRead}
+              onClick={onRetryRead}
+              className="shrink-0 rounded-md border border-danger/40 bg-panel px-2.5 py-1 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+            >
+              {retryingRead ? "读取中..." : "重新读取"}
+            </button>
+          ) : null}
         </div>
       ) : null}
       <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-2 gap-y-1 tabular-nums">

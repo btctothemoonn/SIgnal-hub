@@ -112,13 +112,16 @@
 .sourceRowSoundButton {
   display: inline-flex;
   flex: none;
-  width: 22px;
-  height: 22px;
+  min-width: 30px;
+  min-height: 30px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   align-items: center;
   justify-content: center;
   border-radius: 8px;
   color: var(--muted);
-  opacity: 0.6;
+  opacity: 0.85;
   transition: background 0.15s, color 0.15s, opacity 0.15s;
 }
 .channelSoundButton:hover,
@@ -499,18 +502,28 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 8px;
   margin-top: 8px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 .newsActions a {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
 }
 .newsActions button {
-  display: flex;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 6px;
+  border-radius: 6px;
 }
 .imageStrip {
   display: flex;
@@ -1620,8 +1633,15 @@
   .channelTabs {
     width: 100%;
   }
-  .channelTabs button {
+  .channelTabs button[role="tab"] {
     padding: 6px 10px;
+  }
+  .channelTabs .channelSoundButton {
+    min-width: 32px;
+    min-height: 32px;
+    width: 32px;
+    height: 32px;
+    padding: 0;
   }
   .searchTools {
     width: 100%;

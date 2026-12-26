@@ -200,7 +200,7 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
 // ---- scorecard
 {
   const trade = (grossPct) => ({ exitAt: T, exitPrice: 1, reason: "trail", grossPct, feePct: 0.1, fundingPct: 0, netPct: grossPct - 0.1, holdHours: 10 });
-  // Strong exits are the board's one trade signal left; 主升 and 启动观察 are watched (see below).
+  // Strong exits keep mode: "trade" for scorecard status light and failing push (display is labeled 观察 separately).
   const rows = (n, gross, over = {}) => Array.from({ length: n }, (_, i) => ledgerRow({ id: `r${over.kind ?? "exit"}${i}${gross}`, kind: "runner_exit",
     variant: "strong", direction: "short", status: "settled", outcome: { horizons: { "24h": { pct: gross } }, trade: trade(gross), lastBarAt: T }, ...over }));
   const runRows = (n, gross) => rows(n, gross, { kind: "runner_run", variant: null, direction: "long" });
@@ -276,7 +276,9 @@ const ledgerRow = (over) => ({ id: "x", market: "crypto", variant: null, seenPri
   const snapshot = buildScorecardSnapshot([...runRows(2, 4)], T, START);
   assert.equal(snapshot.entries.length, 2);
   assert.equal(snapshot.entries[0].horizons["24h"], 4);
-  assert.deepEqual(boardScorecard(snapshot, ["run"]), { run: { n: 2, winRatePct: 100, profitFactor: null, status: "observe" } });
+  assert.deepEqual(boardScorecard(snapshot, ["run"]), {
+    run: { n: 2, winRatePct: 100, profitFactor: null, meanNetPct: 3.9, netN: 2, profitFactorNet: null, status: "observe" },
+  });
 }
 
 // ---- transition: an old snapshot cut at 150 entries with US rows refills its crypto entries from the ledger

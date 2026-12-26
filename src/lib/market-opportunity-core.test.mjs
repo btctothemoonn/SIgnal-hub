@@ -130,9 +130,10 @@ const squeeze = scoreSqueezeLong(
   }),
 );
 assert.ok(squeeze.score >= 80);
-assert.equal(squeeze.stage, "轧空启动");
+assert.equal(squeeze.stage, "轧空异动");
 assert.equal(squeeze.direction, "LONG");
-assert.equal(squeeze.decision, "关注做多");
+assert.equal(squeeze.decision, "等待确认");
+assert.ok(squeeze.risks.some((item) => item.includes("2026-11-06 至 2026-12-26") && item.includes("回测显示追多表现差")));
 
 const squeezeSetup = scoreSqueezeLong(
   metrics({
@@ -148,7 +149,7 @@ const squeezeSetup = scoreSqueezeLong(
     alertCounts: { pump: 0, crash: 0, squeeze: 1, total: 1 },
   }),
 );
-assert.equal(squeezeSetup.stage, "轧空蓄势");
+assert.equal(squeezeSetup.stage, "轧空异动");
 assert.equal(squeezeSetup.decision, "等待确认");
 
 const chase = scoreCapitalDrivenLong(
@@ -174,6 +175,6 @@ const chosen = chooseMarketOpportunityDecision([
   { ...confirmedLong, score: 86, stage: "疑似资金推动", decision: "等待确认" },
   { ...squeeze, score: 82 },
 ]);
-assert.equal(chosen?.model, "short_squeeze", "confirmed squeeze beats higher unconfirmed momentum");
+assert.equal(chosen?.model, "capital_long", "neutralized squeeze no longer beats higher-scored momentum");
 
 console.log("ok - market opportunity scoring guards actionable decisions");

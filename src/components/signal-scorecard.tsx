@@ -4,9 +4,10 @@ import Link from "next/link";
 import { ChevronDown, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { FreshnessBadge, useNow } from "@/components/market-context";
+import { friendlyFetchError } from "@/lib/friendly-fetch-error";
 import type { ScorecardEntryView, ScorecardGroup, ScorecardHorizon, ScorecardStatus } from "@/lib/signal-ledger";
 import type { ScorecardData } from "@/lib/signal-scorecard-view";
-import { observeSummary, progressCell, tradeOpenText } from "@/lib/scorecard-format";
+import { observeSummary, progressCell, scorecardObservationVerdict, tradeOpenText } from "@/lib/scorecard-format";
 
 // 复盘 · 信号实盘记分卡: each board signal's live record next to the backtest it was built on.
 const REFRESH_MS = 5 * 60_000;
@@ -35,6 +36,7 @@ function kindLabel(entry: Pick<ScorecardEntryView, "kind" | "variant">) {
     case "runner_run": return "主升";
     case "runner_watch": return "启动观察";
     case "runner_exit": return entry.variant === "strong" ? "庄撤退 · 强" : "庄撤退 · 中";
+    case "runner_early": return "起涨点";
     case "equity_breakdown": return entry.variant === "strong" ? "破位 · 强" : "破位";
     case "equity_gap": return entry.variant === "up" ? "跳空高开" : "跳空低开";
     case "equity_offhours": return entry.variant === "up" ? "休市大涨" : "休市大跌";
@@ -165,7 +167,8 @@ function Header({ group, min }: { group: ScorecardGroup; min: number }) {
     <header className="flex flex-wrap items-center gap-2">
       <h3 className="text-sm font-bold text-foreground">{group.label}</h3>
       <Chip>{group.market === "crypto" ? "加密" : "美股"}</Chip>
-      <Chip>{group.direction === "long" ? "做多" : "做空"}</Chip>
+      <Chip>{group.direction === "long" ? "上行复盘" : "下行复盘"}</Chip>
+      <Chip>观察</Chip>
       <span className="ml-auto"><StatusBadge status={group.status} n={group.trade?.n ?? 0} min={min} /></span>
     </header>
   );
@@ -186,6 +189,7 @@ function Versus({ label, live, backtest }: { label: string; live: string; backte
 function TradeCard({ group, min }: { group: ScorecardGroup; min: number }) {
   const n = group.trade?.n ?? 0;
   const progress = Math.min(100, (n / min) * 100);
+  const verdict = scorecardObservationVerdict(group.trade, min);
   return (
     <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <Header group={group} min={min} />
@@ -203,7 +207,7 @@ function TradeCard({ group, min }: { group: ScorecardGroup; min: number }) {
         </div>
       </div>
       <p className="mt-2 text-[11px] text-muted tabular-nums">
-        均益（净）<b className={tone(group.trade?.meanNetPct)}>{pct(group.trade?.meanNetPct, 2)}</b> · 进行中 {tradeOpenText(group)}
+        均益（净）<b className={tone(group.trade?.meanNetPct)}>{pct(group.trade?.meanNetPct, 2)}</b> · 进行中 {tradeOpenText(group)} · {verdict}
       </p>
       <Disclosure label="展开详细数据与规则" className="mt-2"><GroupDetail group={group} /></Disclosure>
     </article>
@@ -213,6 +217,7 @@ function TradeCard({ group, min }: { group: ScorecardGroup; min: number }) {
 function RunCard({ group, min }: { group: ScorecardGroup; min: number }) {
   const sum = observeSummary(group);
   const cell = progressCell(group);
+  const verdict = scorecardObservationVerdict(group.trade, min);
   return (
     <article aria-label={group.label} className="min-w-0 rounded-xl bg-workspace-surface p-4">
       <Header group={group} min={min} />
@@ -221,6 +226,7 @@ function RunCard({ group, min }: { group: ScorecardGroup; min: number }) {
         <div><dt className="text-[11px] text-muted">胜率</dt><dd className="font-semibold text-foreground">{sum.win}</dd></div>
         <div><dt className="text-[11px] text-muted">均益</dt><dd className={`font-semibold ${tone(sum.meanValue)}`}>{sum.mean}</dd></div>
       </dl>
+      <p className="mt-2 text-[11px] text-muted">{verdict}</p>
       <Disclosure label="展开窗口表与规则" className="mt-2"><GroupDetail group={group} /></Disclosure>
     </article>
   );
@@ -362,15 +368,28 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
   const [data, setData] = useState(initialData);
   const [range, setRange] = useState<"all" | "recent">("all");
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(() => {
+    const parsed = Date.parse(initialData.generatedAt);
+    return Number.isFinite(parsed) ? parsed : null;
+  });
   const nowMs = useNow(30_000, Date.parse(initialData.generatedAt));
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
       const response = await fetch("/api/scorecard", { cache: "no-store" });
-      if (response.ok) setData(await response.json() as ScorecardData);
-    } catch {
-      // Keep the last snapshot; the next interval tries again.
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const next = (await response.json()) as ScorecardData;
+      setData(next);
+      setRefreshError(null);
+      const parsed = Date.parse(next.generatedAt);
+      setLastSuccessAt(Number.isFinite(parsed) ? parsed : Date.now());
+    } catch (error) {
+      // Keep the last snapshot; surface the failure clearly to the user.
+      setRefreshError(friendlyFetchError(error, "暂时无法读取最新记分卡"));
     } finally {
       setRefreshing(false);
     }
@@ -384,16 +403,17 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
   const snap = data.snapshot;
   const min = snap?.minTrades ?? 20;
   // US equities left the review on 2026-12-08; a snapshot written before that may still carry their groups.
+  // Display copy labels all crypto signals as 观察, separate from scorecard status lights and failing pushes.
   const groups = (snap?.groups[range] ?? []).filter(group => group.market === "crypto");
   const entries = (snap?.entries ?? []).filter(entry => entry.market === "crypto");
-  const tradeGroups = groups.filter(group => group.mode === "trade");
+  const monitoredGroups = groups.filter(group => group.mode === "trade");
   const observeGroups = groups.filter(group => group.mode !== "trade");
   const runGroup = observeGroups.find(group => group.key === "run");
   const otherObserve = observeGroups.filter(group => group !== runGroup);
   const sum = (key: "total" | "open" | "settled") => groups.reduce((total, group) => total + group.counts[key], 0);
 
   const pill = (active: boolean) => `rounded-full px-3 py-1 text-xs font-semibold transition-colors ${active ? "bg-workspace-surface-raised text-foreground" : "text-muted hover:text-foreground"}`;
-  const methodology = `「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点，手续费按双边 ${snap?.feePct ?? 0.1}% 计。系统晚于 2 小时才看到的信号标为「迟到」，只展示不计入统计。至少 ${min} 笔后才亮状态灯：盈亏比低于 1 为「可能失效」，胜率明显低于回测（约 95% 置信）为「偏弱」。`;
+  const methodology = `「实盘」是看板信号出现后按规则模拟的结果，不是你的真实成交：入场用信号那根 K 线的收盘价，没有滑点，手续费按双边 ${snap?.feePct ?? 0.1}% 计。系统晚于 2 小时才看到的信号标为「迟到」，只展示不计入统计。至少 ${min} 笔后对开启失效提醒的信号亮状态灯：盈亏比低于 1 为「可能失效」，胜率明显低于回测（约 95% 置信）为「偏弱」。所有信号界面均仅作展示和复盘（观察），不作为买卖依据。`;
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -416,6 +436,27 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
             staleMs={SCORECARD_STALE_MS} empty="等待第一次结算" /></span>
           <span>· 共 {sum("total")} 条（进行中 {sum("open")} / 已结算 {sum("settled")}）</span>
         </p>
+        {refreshError ? (
+          <div
+            role="alert"
+            data-scorecard-refresh-error
+            className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+          >
+            <span>
+              {snap
+                ? `刷新失败，仍显示上次结果${lastSuccessAt ? `（上次成功 ${timeFormatter.format(lastSuccessAt)}）` : ""}：${refreshError}`
+                : `记分卡读取失败：${refreshError}`}
+            </span>
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void refresh()}
+              className="shrink-0 rounded-md border border-danger/40 bg-panel px-2.5 py-1 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+            >
+              {refreshing ? "读取中..." : "重试读取"}
+            </button>
+          </div>
+        ) : null}
       </header>
 
       {!snap || entries.length === 0 ? (
@@ -425,16 +466,16 @@ export function SignalScorecard({ initialData }: { initialData: ScorecardData })
         </p>
       ) : null}
 
-      {tradeGroups.length ? (
-        <section aria-label="交易信号" className="grid min-w-0 gap-2">
-          <h2 className="text-sm font-bold text-foreground">交易信号 <span className="ml-1 text-xs font-normal text-muted">按回测离场规则模拟，和回测同口径对比</span></h2>
-          <div className={`grid min-w-0 items-start gap-3 ${tradeGroups.length > 1 ? "lg:grid-cols-2" : ""}`}>{tradeGroups.map(group => <TradeCard key={group.key} group={group} min={min} />)}</div>
+      {monitoredGroups.length ? (
+        <section aria-label="观察信号（含失效提醒）" className="grid min-w-0 gap-2">
+          <h2 className="text-sm font-bold text-foreground">观察信号 · 含失效提醒 <span className="ml-1 text-xs font-normal text-muted">按回测离场规则模拟，满 {min} 笔亮状态灯并开启失效提醒；界面统一标「观察」，仅作展示和复盘</span></h2>
+          <div className={`grid min-w-0 items-start gap-3 ${monitoredGroups.length > 1 ? "lg:grid-cols-2" : ""}`}>{monitoredGroups.map(group => <TradeCard key={group.key} group={group} min={min} />)}</div>
         </section>
       ) : null}
 
       {observeGroups.length ? (
         <section aria-label="观察信号" className="grid min-w-0 gap-2">
-          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">回测里没有可交易优势：照样记录和结算，不亮灯、不发失效提醒</span></h2>
+          <h2 className="text-sm font-bold text-foreground">观察信号 <span className="ml-1 text-xs font-normal text-muted">照样记录和结算，不亮灯、不发失效提醒；仅作展示和复盘</span></h2>
           {runGroup ? <RunCard group={runGroup} min={min} /> : null}
           {otherObserve.length ? <ObserveTable groups={otherObserve} /> : null}
         </section>

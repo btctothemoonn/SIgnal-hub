@@ -529,18 +529,18 @@ const shortRule = `收盘做空，收盘站上前高止损，从最低收盘反�
 const SIMULATED_KINDS = new Set<LedgerKind>(["runner_run", "runner_watch", "runner_exit", "runner_early", "equity_breakdown"]);
 
 export const SCORECARD_GROUPS: readonly GroupDef[] = [
-  // 主升 and 启动观察 broke even over all 517 coins (research/runner-derivatives), so they are watched, not traded:
-  // their trades are still simulated and shown, but they never raise a failing alert.
+  // Display copy across the UI marks all 5 crypto signals as observe-only, separate from scorecard alerting.
+  // 庄撤退 · 强 keeps mode: "trade" so its status light, sample progress bar, and failing Web Push stay active.
   { key: "run", label: "主升", kind: "runner_run", direction: "long", mode: "observe", rule: longRule,
-    backtest: { period: RB.period, trades: RB.run.trades, winRatePct: RB.run.winRatePct, meanPct: RB.run.meanPct, profitFactor: RB.run.profitFactor, note: "7 天 ≥+50% 且贴近高点；回测扣费后打平，仅观察" } },
+    backtest: { period: RB.period, trades: RB.run.trades, winRatePct: RB.run.winRatePct, meanPct: RB.run.meanPct, profitFactor: RB.run.profitFactor, note: "7 天 ≥+50% 且贴近高点；517 币全期接近打平（盈亏比 1.03），只作阶段观察" } },
   { key: "exitStrong", label: "庄撤退 · 强", kind: "runner_exit", variant: "strong", direction: "short", mode: "trade", rule: shortRule,
-    backtest: { period: RB.period, trades: RB.exitStrong.trades, winRatePct: RB.exitStrong.winRatePct, meanPct: RB.exitStrong.meanPct, profitFactor: RB.exitStrong.profitFactor, note: `前期涨幅 ≥${RUNNER_RULES.exitStrongPumpPct}%` } },
+    backtest: { period: RB.period, trades: RB.exitStrong.trades, winRatePct: RB.exitStrong.winRatePct, meanPct: RB.exitStrong.meanPct, profitFactor: RB.exitStrong.profitFactor, note: `前期涨幅 ≥${RUNNER_RULES.exitStrongPumpPct}%；2026-09–11 验证 91 笔胜率 49%、盈亏比 1.56` } },
   { key: "exitMedium", label: "庄撤退 · 中", kind: "runner_exit", variant: "medium", direction: "short", mode: "observe", rule: shortRule,
-    backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, meanPct: RB.exitMedium.meanPct, profitFactor: RB.exitMedium.profitFactor, note: "回测亏损，仅作提醒" } },
+    backtest: { period: RB.period, trades: RB.exitMedium.trades, winRatePct: RB.exitMedium.winRatePct, meanPct: RB.exitMedium.meanPct, profitFactor: RB.exitMedium.profitFactor, note: "回测未显示正期望" } },
   { key: "watch", label: "启动观察", kind: "runner_watch", direction: "long", mode: "observe", rule: longRule,
-    backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径，扣费后打平，仅观察" } },
+    backtest: { period: RB.period, trades: RB.staircase.trades, winRatePct: RB.staircase.winRatePct, meanPct: RB.staircase.meanPct, profitFactor: RB.staircase.profitFactor, note: "回测「三日阶梯」同口径" } },
   { key: "early", label: "起涨点（试运行）", kind: "runner_early", direction: "long", mode: "observe", rule: longRule,
-    backtest: { period: RB.period, trades: RB.early.full.trades, profitFactor: RB.early.full.profitFactor, note: "已扣 0.2% 往返费用。仅观察" } },
+    backtest: { period: RB.period, trades: RB.early.full.trades, profitFactor: RB.early.full.profitFactor, note: "已扣 0.2% 往返费用；仅保留 34% 样本，未验证实盘，不亮灯" } },
   // US equities left the review on 2026-12-08: the board watches an AI list and is not scored. Old equity_* rows
   // stay in the ledger but are neither settled nor shown (docs/signal-scorecard.md).
 ];
@@ -681,14 +681,31 @@ function recentEntries(sorted: readonly LedgerEntry[]): ScorecardEntryView[] {
   }));
 }
 
-/** The three trade groups the boards show next to their backtest numbers. */
+/** Live scorecard summaries the boards show next to their backtest numbers. */
 export function boardScorecard(snapshot: ScorecardSnapshot | null, keys: readonly string[]) {
-  const out: Record<string, { n: number; winRatePct: number | null; profitFactor: number | null; status: ScorecardStatus } | undefined> = {};
+  const out: Record<
+    string,
+    | {
+        n: number;
+        winRatePct: number | null;
+        profitFactor: number | null;
+        meanNetPct: number | null;
+        netN: number;
+        profitFactorNet: number | null;
+        status: ScorecardStatus;
+      }
+    | undefined
+  > = {};
   for (const group of snapshot?.groups.all ?? []) {
     if (!keys.includes(group.key)) continue;
     out[group.key] = {
-      n: group.trade?.n ?? 0, winRatePct: group.trade?.winRatePct ?? null,
-      profitFactor: group.trade?.profitFactor === Infinity ? null : group.trade?.profitFactor ?? null, status: group.status,
+      n: group.trade?.n ?? 0,
+      winRatePct: group.trade?.winRatePct ?? null,
+      profitFactor: group.trade?.profitFactor === Infinity ? null : group.trade?.profitFactor ?? null,
+      meanNetPct: group.trade?.meanNetPct ?? null,
+      netN: group.trade?.netN ?? 0,
+      profitFactorNet: group.trade?.profitFactorNet === Infinity ? null : group.trade?.profitFactorNet ?? null,
+      status: group.status,
     };
   }
   return out;

@@ -166,6 +166,7 @@ async function generate(input: {
   const prompt = [
     "仅解释下面规则引擎已选出的合约机会，不得改变 symbol、方向、阶段、决策或分数。",
     "不得建议杠杆倍数、仓位比例、立即开仓或下单。不得补充输入中不存在的市场事实。",
+    "对 model 为 short_squeeze（轧空异动）的条目保持中性观察描述，不得给出做多或做空建议，并注明「仅供观察，2026-11-06 至 2026-12-26 回测显示追多表现差」。",
     "返回 JSON：{\"items\":[{\"symbol\":\"...\",\"summary\":\"一句话决策\",\"rationale\":\"规则依据\",\"confirmation\":\"仍需确认\",\"invalidation\":\"失效条件\",\"risk\":\"主要风险\",\"validFor\":\"剩余有效期\"}]}。",
     "每个输入 symbol 必须且只能返回一次。",
     JSON.stringify(rulePayload),

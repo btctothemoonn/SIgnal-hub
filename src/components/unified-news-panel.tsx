@@ -4,6 +4,18 @@ import Image from "next/image";
 import { SIGNAL_FEED_READ_KEY, parseReadMarks, serializeReadMarks } from "@/lib/signal-feed-read-store";
 import { groupFeedMedia, isMediaPage, playableMediaUrl, xVideoUrl } from "@/lib/feed-media";
 import { SignalFeedFloatingNavigation } from "@/components/signal-feed-floating-navigation";
+import { friendlyFetchError } from "@/lib/friendly-fetch-error";
+import {
+  STREAM_DISCONNECT_GRACE_MS,
+  createSignalFeedHealth,
+  evaluateSignalFeedHealth,
+  markRestFailure,
+  markRestSuccess,
+  markStreamConnected,
+  markStreamDisconnected,
+  type SignalFeedHealthState,
+  type SignalFeedSourceKey,
+} from "@/lib/signal-feed-health";
 import {
   Fragment,
   memo,
@@ -726,6 +738,7 @@ const CopyButton = memo(function CopyButton({ text }: { text: string }) {
 
   return (
     <button
+      type="button"
       onClick={(e) => {
         e.stopPropagation();
         void navigator.clipboard.writeText(text).then(() => {
@@ -733,10 +746,10 @@ const CopyButton = memo(function CopyButton({ text }: { text: string }) {
           setTimeout(() => setCopied(false), 1500);
         });
       }}
-      className="group/copy flex items-center gap-1 text-xs text-muted transition-colors hover:text-accent"
+      className="group/copy inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted transition-colors hover:bg-workspace-surface-raised hover:text-accent"
       aria-label="复制内容"
     >
-      <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
         <rect x="9" y="9" width="13" height="13" rx="2" />
         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
       </svg>
@@ -1715,11 +1728,41 @@ export function UnifiedNewsPanel({
 
   const lastRefreshAtRef = useRef(0);
   const signalRefreshRangeRef = useRef<SignalFeedRange | null>(null);
+  const manualFeedRetryRef = useRef<(() => void) | null>(null);
+  const [feedHealth, setFeedHealth] = useState<SignalFeedHealthState>(() =>
+    createSignalFeedHealth({
+      xEnabled: initialXSnapshot.status !== "paused",
+      nowMs: Date.now(),
+      initialTelegramOk:
+        initialTelegramSnapshot.status !== "error" &&
+        initialTelegramSnapshot.errors.length === 0 &&
+        initialTelegramSnapshot.feed.length > 0,
+      initialXOk:
+        initialXSnapshot.status !== "error" &&
+        initialXSnapshot.errors.length === 0 &&
+        initialXSnapshot.feed.length > 0,
+    }),
+  );
+  const [healthNowMs, setHealthNowMs] = useState(() => Date.now());
+  const [feedRetrying, setFeedRetrying] = useState(false);
+  const [lastFeedSuccessAt, setLastFeedSuccessAt] = useState<string | null>(null);
 
   useEffect(() => {
     let isActive = true;
     let refreshInFlight = false;
     const refreshAbort = new AbortController();
+    const xEnabled = initialXSnapshot.status !== "paused";
+    const graceTimers: Record<SignalFeedSourceKey, number | null> = {
+      telegram: null,
+      x: null,
+    };
+
+    const clearGraceFallback = (source: SignalFeedSourceKey) => {
+      if (graceTimers[source] !== null) {
+        window.clearTimeout(graceTimers[source]!);
+        graceTimers[source] = null;
+      }
+    };
 
     const refreshSources = async ({
       ignoreThrottle = false,
@@ -1762,17 +1805,53 @@ export function UnifiedNewsPanel({
         return;
       }
 
+      const now = Date.now();
+      const [telegramResult, xResult] = results;
+      const telegramOk = telegramResult.status === "fulfilled";
+      const xOk = xResult?.status === "fulfilled";
+
+      setHealthNowMs(now);
+      setFeedHealth((current) => {
+        let next = current;
+        if (telegramOk) {
+          next = markRestSuccess(next, "telegram", now);
+        } else {
+          next = markRestFailure(
+            next,
+            "telegram",
+            friendlyFetchError(telegramResult.reason, "暂时无法更新，请检查网络后重试"),
+          );
+        }
+        if (xEnabled && xResult) {
+          if (xOk) {
+            next = markRestSuccess(next, "x", now);
+          } else {
+            next = markRestFailure(
+              next,
+              "x",
+              friendlyFetchError(xResult.reason, "暂时无法更新，请检查网络后重试"),
+            );
+          }
+        }
+        return next;
+      });
+      setFeedRetrying(false);
+
+      if (!telegramOk && !xOk) {
+        return;
+      }
+      setLastFeedSuccessAt(new Date(now).toISOString());
+
       stageReadingPositionCompensation();
       startTransition(() => {
-        const [telegramResult, xResult] = results;
-        if (telegramResult.status === "fulfilled") {
+        if (telegramOk) {
           setTelegramSnapshot((current) => {
             if (replace) return telegramResult.value;
             const limit = getSignalFeedRangeLimit(feedRange, "telegram");
             return mergeTelegramSnapshot(current, telegramResult.value, limit, streamUpdates.telegram);
           });
         }
-        if (xResult?.status === "fulfilled") {
+        if (xOk && xResult) {
           setXSnapshot((current) => {
             if (replace) return xResult.value;
             const limit = getSignalFeedRangeLimit(feedRange, "x");
@@ -1780,6 +1859,21 @@ export function UnifiedNewsPanel({
           });
         }
       });
+    };
+
+    const scheduleGraceFallback = (source: SignalFeedSourceKey) => {
+      if (graceTimers[source] !== null) return;
+      graceTimers[source] = window.setTimeout(() => {
+        graceTimers[source] = null;
+        if (!isActive) return;
+        setHealthNowMs(Date.now());
+        void refreshSources({ ignoreThrottle: true });
+      }, STREAM_DISCONNECT_GRACE_MS);
+    };
+
+    manualFeedRetryRef.current = () => {
+      setFeedRetrying(true);
+      void refreshSources({ ignoreThrottle: true });
     };
 
     const cleanups: Array<() => void> = [];
@@ -1836,6 +1930,12 @@ export function UnifiedNewsPanel({
           return;
         }
 
+        const now = Date.now();
+        xStreamConnected = true;
+        clearGraceFallback("x");
+        setHealthNowMs(now);
+        setFeedHealth((current) => markStreamConnected(current, "x", now, true));
+        setLastFeedSuccessAt(new Date(now).toISOString());
         for (const updates of pendingSnapshotUpdatesRef.current) {
           for (const item of payload.feed) updates.x.set(item.id, item);
         }
@@ -1858,7 +1958,11 @@ export function UnifiedNewsPanel({
             source.addEventListener("x-snapshot", handleXSnapshot);
           },
           () => {
+            const now = Date.now();
             xStreamConnected = false;
+            setHealthNowMs(now);
+            setFeedHealth((current) => markStreamDisconnected(current, "x", now));
+            scheduleGraceFallback("x");
             startTransition(() => {
               setXSnapshot((current) => ({
                 ...current,
@@ -1872,7 +1976,13 @@ export function UnifiedNewsPanel({
               }));
             });
           },
-          () => { xStreamConnected = true; },
+          () => {
+            const now = Date.now();
+            xStreamConnected = true;
+            clearGraceFallback("x");
+            setHealthNowMs(now);
+            setFeedHealth((current) => markStreamConnected(current, "x", now, false));
+          },
         ),
       );
     }
@@ -1883,6 +1993,12 @@ export function UnifiedNewsPanel({
         return;
       }
 
+      const now = Date.now();
+      telegramStreamConnected = true;
+      clearGraceFallback("telegram");
+      setHealthNowMs(now);
+      setFeedHealth((current) => markStreamConnected(current, "telegram", now, true));
+      setLastFeedSuccessAt(new Date(now).toISOString());
       for (const updates of pendingSnapshotUpdatesRef.current) {
         for (const item of payload.feed) updates.telegram.set(item.id, item);
       }
@@ -1905,7 +2021,11 @@ export function UnifiedNewsPanel({
           source.addEventListener("telegram-snapshot", handleTelegramSnapshot);
         },
         () => {
+          const now = Date.now();
           telegramStreamConnected = false;
+          setHealthNowMs(now);
+          setFeedHealth((current) => markStreamDisconnected(current, "telegram", now));
+          scheduleGraceFallback("telegram");
           startTransition(() => {
             setTelegramSnapshot((current) => ({
               ...current,
@@ -1914,11 +2034,20 @@ export function UnifiedNewsPanel({
             }));
           });
         },
-        () => { telegramStreamConnected = true; },
+        () => {
+          const now = Date.now();
+          telegramStreamConnected = true;
+          clearGraceFallback("telegram");
+          setHealthNowMs(now);
+          setFeedHealth((current) => markStreamConnected(current, "telegram", now, false));
+        },
       ),
     );
 
     const refreshTimer = window.setInterval(() => {
+      if (!telegramStreamConnected || !xStreamConnected) {
+        setHealthNowMs(Date.now());
+      }
       if (document.visibilityState !== "hidden" && shouldReconcileSignalSnapshots({
         streamsConnected: telegramStreamConnected && xStreamConnected,
         elapsedMs: Date.now() - lastRefreshAtRef.current,
@@ -1950,7 +2079,10 @@ export function UnifiedNewsPanel({
     }
     return () => {
       isActive = false;
+      manualFeedRetryRef.current = null;
       refreshAbort.abort();
+      clearGraceFallback("telegram");
+      clearGraceFallback("x");
       window.clearInterval(refreshTimer);
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -1967,11 +2099,21 @@ export function UnifiedNewsPanel({
     stageReadingPositionCompensation,
   ]);
 
+  const feedHealthEval = evaluateSignalFeedHealth(feedHealth, healthNowMs);
+  const activeTabError =
+    activeTab === "telegram"
+      ? feedHealthEval.telegramError
+      : activeTab === "x" || activeTab === "truth"
+        ? feedHealthEval.xError
+        : feedHealthEval.hasError
+          ? feedHealthEval.summaryMessage
+          : null;
+
   const mergedErrors = Array.from(
     new Set([
       ...telegramSnapshot.errors,
       ...xSnapshot.errors,
-    ]),
+    ].map((err) => friendlyFetchError(err, "暂时无法更新，请稍后重试"))),
   );
 
   const truthFeedCount = xSnapshot.feed.filter((item) =>
@@ -2004,6 +2146,10 @@ export function UnifiedNewsPanel({
     pendingSnapshotUpdatesRef.current.add(streamUpdates);
     try {
       const snapshot = await requestTelegramSnapshot({ range: feedRange });
+      const now = Date.now();
+      setHealthNowMs(now);
+      setFeedHealth((current) => markRestSuccess(current, "telegram", now));
+      setLastFeedSuccessAt(new Date(now).toISOString());
       stageReadingPositionCompensation();
       startTransition(() => {
         setTelegramSnapshot((current) =>
@@ -2021,9 +2167,11 @@ export function UnifiedNewsPanel({
         `TG 已刷新：${formatStatusTime(refreshedAt)}，${snapshot.feed.length} 条`,
       );
     } catch (error) {
-      setTelegramManualStatus(
-        `TG 刷新失败：${error instanceof Error ? error.message : String(error)}`,
-      );
+      const message = friendlyFetchError(error, "暂时无法更新，请检查网络后重试");
+      const now = Date.now();
+      setHealthNowMs(now);
+      setFeedHealth((current) => markRestFailure(current, "telegram", message));
+      setTelegramManualStatus(`TG 刷新失败：${message}`);
     } finally {
       pendingSnapshotUpdatesRef.current.delete(streamUpdates);
       setTelegramRefreshBusy(false);
@@ -2835,7 +2983,7 @@ export function UnifiedNewsPanel({
                     </div>
                   )}
 
-                  <div className="mt-2 flex max-w-[230px] items-center justify-between text-muted">
+                  <div className="mt-2 flex max-w-[260px] items-center gap-2 text-muted">
                     <CopyButton text={`${copyText}${quotedCopyText}`} />
 
                     {item.link !== "#" ? (
@@ -2844,10 +2992,10 @@ export function UnifiedNewsPanel({
                         target="_blank"
                         rel="noreferrer"
                         onClick={(e) => e.stopPropagation()}
-                        className="flex items-center gap-1 text-xs transition-colors hover:text-accent"
+                        className="inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted transition-colors hover:bg-workspace-surface-raised hover:text-accent"
                         aria-label={item.linkLabel}
                       >
-                        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                           <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
                           <polyline points="15 3 21 3 21 9" />
                           <line x1="10" y1="14" x2="21" y2="3" />
@@ -2856,7 +3004,10 @@ export function UnifiedNewsPanel({
                     ) : null}
 
                     {isMergedXSignalSource(item.source) ? null : (
-                      <span className="text-[11px] uppercase opacity-50">
+                      <span
+                        data-signal-source-label
+                        className="ml-auto text-[11px] font-medium uppercase text-muted"
+                      >
                         {item.sourceLabel}
                       </span>
                     )}
@@ -2881,6 +3032,27 @@ export function UnifiedNewsPanel({
             </div>
           ) : null}
           </>
+        ) : (unifiedFeed.length === 0 && feedHealthEval.hasError) || activeTabError ? (
+          <div className="space-y-2.5 px-4 py-12 text-center" role="alert" data-signal-feed-error>
+            <p className="text-sm font-semibold text-danger">
+              {feedHealthEval.summaryMessage || "暂时无法读取信号列表"}
+            </p>
+            <p className="text-xs text-muted">
+              {feedHealthEval.telegramError && !feedHealthEval.xError
+                ? "Telegram 信号读取失败，请检查网络连接后重试。"
+                : !feedHealthEval.telegramError && feedHealthEval.xError
+                  ? "X 信号读取失败，请检查网络连接后重试。"
+                  : "尚未取得最新信号数据，请检查网络连接后重试。"}
+            </p>
+            <button
+              type="button"
+              disabled={feedRetrying}
+              onClick={() => manualFeedRetryRef.current?.()}
+              className="inline-flex h-8 items-center justify-center rounded-md border border-danger/40 bg-panel px-3 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+            >
+              {feedRetrying ? "读取中..." : "重新读取"}
+            </button>
+          </div>
         ) : (
           <div className="px-4 py-12 text-center">
             <p className="text-sm font-medium text-foreground">
@@ -2894,6 +3066,30 @@ export function UnifiedNewsPanel({
           </div>
         )}
       </div>
+
+      {/* Stale feed fetch notice when showing existing signals */}
+      {feedHealthEval.hasError && unifiedFeed.length > 0 ? (
+        <div
+          role="alert"
+          data-signal-feed-stale
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger"
+        >
+          <span>
+            {feedHealthEval.summaryMessage || "暂时无法更新"}，当前显示旧数据
+            {lastFeedSuccessAt
+              ? `（最近更新 ${formatStatusTime(lastFeedSuccessAt)}）`
+              : ""}
+          </span>
+          <button
+            type="button"
+            disabled={feedRetrying}
+            onClick={() => manualFeedRetryRef.current?.()}
+            className="shrink-0 rounded-md border border-danger/40 bg-panel px-2.5 py-1 text-xs font-semibold text-danger transition-colors hover:bg-panel-strong disabled:opacity-60"
+          >
+            {feedRetrying ? "读取中..." : "重新读取"}
+          </button>
+        </div>
+      ) : null}
 
       {/* Errors */}
       {mergedErrors.length > 0 ? (

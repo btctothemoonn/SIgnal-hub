@@ -9,7 +9,7 @@ export type FlowAlert = {
 export type AlertWave = {
   id: string;
   symbol: string;
-  direction: "up" | "down";
+  direction: "up" | "down" | "squeeze";
   level: number;
   count: number;
   squeeze: boolean;
@@ -17,7 +17,7 @@ export type AlertWave = {
   lastAt: number;
   /** Change reported by the strongest alert in the wave. */
   changePct: number | null;
-  /** The previous wave of this symbol went the other way and ended within two hours of this one starting. */
+  /** The previous directional wave of this symbol went the other way and ended within two hours of this one starting. */
   choppy: boolean;
 };
 
@@ -33,27 +33,41 @@ export function buildAlertFlow(alerts: readonly FlowAlert[]): AlertWave[] {
   const sorted = alerts.map(alert => ({ alert, at: alertTime(alert) })).filter(({ at }) => Number.isFinite(at))
     .sort((a, b) => a.at - b.at || a.alert.id.localeCompare(b.alert.id));
   const waves: AlertWave[] = [];
-  const open = new Map<string, AlertWave>();
+  const openDirectional = new Map<string, AlertWave>();
+  const openSqueeze = new Map<string, AlertWave>();
   for (const { alert, at } of sorted) {
-    const direction = alert.type === "short_squeeze" || alert.side !== "SHORT" ? "up" : "down";
-    const previous = open.get(alert.symbol);
+    if (alert.type === "short_squeeze") {
+      const previous = openSqueeze.get(alert.symbol);
+      if (previous && at - previous.lastAt <= WAVE_GAP_MS) {
+        previous.count++;
+        previous.lastAt = at;
+        if (alert.level >= previous.level && alert.changePct !== null) previous.changePct = alert.changePct;
+        previous.level = Math.max(previous.level, alert.level);
+        continue;
+      }
+      const wave: AlertWave = {
+        id: alert.id, symbol: alert.symbol, direction: "squeeze", level: alert.level, count: 1,
+        squeeze: true, firstAt: at, lastAt: at, changePct: alert.changePct, choppy: false,
+      };
+      openSqueeze.set(alert.symbol, wave);
+      waves.push(wave);
+      continue;
+    }
+    const direction = alert.side !== "SHORT" ? "up" : "down";
+    const previous = openDirectional.get(alert.symbol);
     if (previous && previous.direction === direction && at - previous.lastAt <= WAVE_GAP_MS) {
       previous.count++;
       previous.lastAt = at;
-      previous.squeeze ||= alert.type === "short_squeeze";
-      // Price alerts carry the move size; a squeeze alert only fills it when nothing else did.
-      if (alert.level >= previous.level && alert.changePct !== null && (alert.type !== "short_squeeze" || previous.changePct === null)) {
-        previous.changePct = alert.changePct;
-      }
+      if (alert.level >= previous.level && alert.changePct !== null) previous.changePct = alert.changePct;
       previous.level = Math.max(previous.level, alert.level);
       continue;
     }
     const wave: AlertWave = {
       id: alert.id, symbol: alert.symbol, direction, level: alert.level, count: 1,
-      squeeze: alert.type === "short_squeeze", firstAt: at, lastAt: at, changePct: alert.changePct,
+      squeeze: false, firstAt: at, lastAt: at, changePct: alert.changePct,
       choppy: !!previous && previous.direction !== direction && at - previous.lastAt <= CHOPPY_MS,
     };
-    open.set(alert.symbol, wave);
+    openDirectional.set(alert.symbol, wave);
     waves.push(wave);
   }
   return waves.sort((a, b) => b.lastAt - a.lastAt || a.symbol.localeCompare(b.symbol));
